@@ -4,7 +4,7 @@
 // canonical `Ty` representation without round-tripping through string
 // serialization or re-parsing with a scratch ts-morph SourceFile.
 
-import { Node, SyntaxKind, ts, type Signature, type Type, type TypeNode } from "ts-morph";
+import { Node, SyntaxKind, ts, type Signature, type SourceFile, type Symbol as MorphSymbol, type Type, type TypeNode, type TypeReferenceNode } from "ts-morph";
 import { type Ty, tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 
@@ -18,6 +18,12 @@ export interface ExtractTypeCtx {
   collapsedUnionMap?: ReadonlyMap<string, string>;
   /** Local import alias mapping: imported target `ts.Symbol` -> local alias name. */
   importAliasMap?: ReadonlyMap<ts.Symbol, string>;
+  /** Source file currently being extracted, used to resolve bare local type references. */
+  localSourceFile?: SourceFile;
+  /** Top-level type/interface/enum/class declarations in `localSourceFile`. */
+  localTypeSymbols?: ReadonlyMap<string, MorphSymbol>;
+  /** Optional hook notified whenever a trackable symbol resolves to an emitted name. */
+  onSymbolName?: (emittedName: string, sym: MorphSymbol) => void;
   /** Generic bounds erasure map: type parameter name -> erased text + Ty. */
   typeParamMap?: ReadonlyMap<string, ErasedTypeParam>;
   /** Accumulator for synthesized `T[] | U` array-union and `Opaque_*` TypeDeclInfo entries. */
@@ -28,11 +34,161 @@ export interface ExtractTypeCtx {
 
 const EMPTY_CTX: ExtractTypeCtx = {};
 
-function resolveSymbolName(
-  sym: { getName(): string; compilerSymbol: ts.Symbol },
+const _defaultLibCache = new WeakMap<ts.SourceFile, boolean>();
+
+function isDefaultLibSourceFile(sf: SourceFile): boolean {
+  const cached = _defaultLibCache.get(sf.compilerNode);
+  if (cached !== undefined) return cached;
+  const program = sf.getProject().getProgram().compilerObject;
+  const result = program.isSourceFileDefaultLibrary(sf.compilerNode);
+  _defaultLibCache.set(sf.compilerNode, result);
+  return result;
+}
+
+/** Follow any import/re-export alias chain to the underlying declaration symbol. */
+export function unwrapAliasSymbol(sym: MorphSymbol | undefined): MorphSymbol | undefined {
+  if (!sym) return undefined;
+  const seen = new Set<ts.Symbol>();
+  let cur: MorphSymbol | undefined = sym;
+  while (cur && !seen.has(cur.compilerSymbol)) {
+    seen.add(cur.compilerSymbol);
+    const next = cur.getAliasedSymbol();
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
+}
+
+/** Canonical `ts.Symbol` identity after following import/re-export aliases. */
+export function canonicalCompilerSymbol(sym: MorphSymbol | undefined): ts.Symbol | undefined {
+  return unwrapAliasSymbol(sym)?.compilerSymbol;
+}
+
+/** True when `sym` resolves to a declaration in TypeScript's default library (`lib.*.d.ts`). */
+export function isDefaultLibSymbol(sym: MorphSymbol | undefined): boolean {
+  const target = unwrapAliasSymbol(sym);
+  if (!target) return false;
+  const decls = target.getDeclarations();
+  if (decls.length === 0) return false;
+  return decls.some(d => isDefaultLibSourceFile(d.getSourceFile()));
+}
+
+const BUILTIN_COLLECTION_NAMES = new Set([
+  "Array", "ReadonlyArray", "Set", "ReadonlySet", "Map", "ReadonlyMap", "Record",
+]);
+
+/** True when `sym` is a genuine default-library collection type lowered to `seq`/`set`/`map`. */
+export function isDefaultLibCollectionSymbol(sym: MorphSymbol | undefined): boolean {
+  const target = unwrapAliasSymbol(sym);
+  if (!target || !BUILTIN_COLLECTION_NAMES.has(target.getName())) return false;
+  return isDefaultLibSymbol(target);
+}
+
+/** True when `type` is a genuine default-library `Array<T>` or `ReadonlyArray<T>`.
+ *  ts-morph's `Type.isArray()` / `Type.isReadonlyArray()` matches by symbol name
+ *  alone and misclassifies user-defined `interface Array<T>` / `ReadonlyArray<T>`. */
+export function isBuiltinArrayType(type: Type): boolean {
+  if (!type.isArray() && !type.isReadonlyArray()) return false;
+  const sym = type.getSymbol();
+  if (!sym) return true;
+  const target = unwrapAliasSymbol(sym);
+  if (!target || target.getDeclarations().length === 0) return true;
+  return isDefaultLibSymbol(target);
+}
+
+/** True when `sym` denotes a named user/external type whose emitted name must be collision-checked. */
+export function isTrackableTypeSymbol(sym: MorphSymbol | undefined): boolean {
+  const target = unwrapAliasSymbol(sym);
+  if (!target) return false;
+  const rawName = target.getName();
+  if (rawName.startsWith("__") || rawName === "unknown") return false;
+  if (isDefaultLibCollectionSymbol(target)) return false;
+  const decls = target.getDeclarations();
+  if (decls.some(Node.isTypeParameterDeclaration)) return false;
+  if (decls.length === 0) return true;
+  // Only track actual named type declarations (and unresolved import/export
+  // bindings) — never method/property signatures (e.g. `String.toString` vs
+  // `Object.toString` in `lib.es5.d.ts`) or enum members.
+  return decls.some(d =>
+    Node.isTypeAliasDeclaration(d)
+    || Node.isInterfaceDeclaration(d)
+    || Node.isClassDeclaration(d)
+    || Node.isEnumDeclaration(d)
+    || Node.isImportSpecifier(d)
+    || Node.isImportClause(d)
+    || Node.isNamespaceImport(d)
+    || Node.isExportSpecifier(d),
+  );
+}
+
+function isExternalModuleFile(sf: SourceFile): boolean {
+  return Boolean((sf.compilerNode as ts.SourceFile & { externalModuleIndicator?: unknown }).externalModuleIndicator);
+}
+
+/**
+ * Disambiguate a symbol leaked from an unrelated sibling script file when
+ * ts-morph parses files without `import`/`export` into one global script scope
+ * (e.g. `module: "node16"` + `"type": "module"`). Only redirects when the
+ * current file is a non-module script and every declaration of `sym` lives in a
+ * different non-declaration, non-module script file.
+ */
+export function preferLocalScriptSymbol(
+  sym: MorphSymbol | undefined,
+  ctx: ExtractTypeCtx,
+): MorphSymbol | undefined {
+  if (!sym || !ctx.localSourceFile || !ctx.localTypeSymbols) return sym;
+  if (isExternalModuleFile(ctx.localSourceFile)) return sym;
+  const target = unwrapAliasSymbol(sym) ?? sym;
+  const decls = target.getDeclarations();
+  if (decls.length === 0) return sym;
+  const allFromSiblingScripts = decls.every(d => {
+    const sf = d.getSourceFile();
+    return sf !== ctx.localSourceFile && !sf.isDeclarationFile() && !isExternalModuleFile(sf);
+  });
+  if (!allFromSiblingScripts) return sym;
+  return ctx.localTypeSymbols.get(target.getName()) ?? sym;
+}
+
+/**
+ * Resolve the symbol of a `TypeReferenceNode`, preferring the current file's
+ * own top-level declaration when a bare identifier written inside
+ * `ctx.localSourceFile` resolves outside `ctx.localSourceFile` (e.g. a sibling
+ * script file or `lib.es5.d.ts` shadowing local `type Array<T>`).
+ */
+export function resolveTypeRefSymbol(
+  tn: TypeReferenceNode,
+  ctx: ExtractTypeCtx,
+): MorphSymbol | undefined {
+  const typeName = tn.getTypeName();
+  let sym = typeName.getSymbol();
+  if (
+    Node.isIdentifier(typeName) &&
+    ctx.localTypeSymbols &&
+    ctx.localSourceFile &&
+    tn.getSourceFile() === ctx.localSourceFile
+  ) {
+    const localSym = ctx.localTypeSymbols.get(typeName.getText());
+    if (localSym) {
+      const hasLocalDecl = sym?.getDeclarations().some(d => d.getSourceFile() === ctx.localSourceFile) ?? false;
+      if (!hasLocalDecl) sym = localSym;
+    }
+  }
+  return sym;
+}
+
+export function resolveSymbolName(
+  sym: MorphSymbol,
   ctx: ExtractTypeCtx,
 ): string {
-  return ctx.importAliasMap?.get(sym.compilerSymbol) ?? sym.getName();
+  const resolvedSym = preferLocalScriptSymbol(sym, ctx) ?? sym;
+  const target = unwrapAliasSymbol(resolvedSym);
+  const name = (target && ctx.importAliasMap?.get(target.compilerSymbol))
+    ?? ctx.importAliasMap?.get(resolvedSym.compilerSymbol)
+    ?? resolvedSym.getName();
+  if (ctx.onSymbolName && isTrackableTypeSymbol(target ?? resolvedSym)) {
+    ctx.onSymbolName(name, target ?? resolvedSym);
+  }
+  return name;
 }
 
 /** Sanitize an arbitrary type-string fragment for use inside a generated identifier. */
@@ -220,11 +376,11 @@ function lowerBuiltinCollection(name: string, args: Ty[]): Ty | null {
  *  or branch fields. */
 export function trySynthArrayUnionFromNodes(arms: TypeNode[], ctx: ExtractTypeCtx): string | null {
   if (!ctx.synthArrayUnions || arms.length !== 2) return null;
-  const arrIdx = arms.findIndex(m => m.getType().isArray());
+  const arrIdx = arms.findIndex(m => isBuiltinArrayType(m.getType()));
   if (arrIdx === -1) return null;
   const other = arms[1 - arrIdx];
   const ot = other.getType();
-  if (ot.isArray() || ot.isUndefined() || ot.isNull()) return null;
+  if (isBuiltinArrayType(ot) || ot.isUndefined() || ot.isNull()) return null;
   const arrNode = arms[arrIdx];
   const elemNode = Node.isArrayTypeNode(arrNode) ? arrNode.getElementTypeNode() : undefined;
   const rawElemName = elemNode
@@ -255,9 +411,9 @@ function trySynthArrayUnionFromTypes(
 ): string | null {
   if (!ctx.synthArrayUnions || unionTypes.length !== 2) return null;
   const [m0, m1] = unionTypes;
-  const arrayMember = m0.isArray() ? m0 : (m1.isArray() ? m1 : null);
+  const arrayMember = isBuiltinArrayType(m0) ? m0 : (isBuiltinArrayType(m1) ? m1 : null);
   const otherMember = arrayMember === m0 ? m1 : m0;
-  if (!arrayMember || !otherMember || otherMember.isArray()
+  if (!arrayMember || !otherMember || isBuiltinArrayType(otherMember)
       || otherMember.isUndefined() || otherMember.isNull()) {
     return null;
   }
@@ -321,7 +477,7 @@ export function typeToTsString(type: Type, ctx: ExtractTypeCtx = EMPTY_CTX): str
   if (type.isTuple()) {
     return `[${type.getTupleElements().map(t => typeToTsString(t, ctx)).join(", ")}]`;
   }
-  if (type.isArray()) {
+  if (isBuiltinArrayType(type)) {
     const elem = type.getArrayElementTypeOrThrow();
     return `${typeToTsString(elem, ctx)}[]`;
   }
@@ -552,18 +708,40 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     case SyntaxKind.AnyKeyword: return { kind: "unknown" };
   }
   if (Node.isTypeReference(tn)) {
-    const name = tn.getTypeName().getText();
+    const typeName = tn.getTypeName();
+    const rawName = typeName.getText();
     const args = tn.getTypeArguments();
     if (args.length === 0) {
-      const erased = ctx.typeParamMap?.get(name);
+      const erased = ctx.typeParamMap?.get(rawName);
       if (erased) return erased.ty;
-      if (name === "nat") return { kind: "nat" };
-      if (name === "real") return { kind: "real" };
-      if (name === "int") return { kind: "int" };
+      if (rawName === "nat") return { kind: "nat" };
+      if (rawName === "real") return { kind: "real" };
+      if (rawName === "int") return { kind: "int" };
     }
+    const sym = resolveTypeRefSymbol(tn, ctx);
+    const target = unwrapAliasSymbol(sym);
     const loweredArgs = args.map(a => lowerTypeNode(a, ctx));
-    const builtin = lowerBuiltinCollection(name, loweredArgs);
-    if (builtin) return builtin;
+    // Gate builtin collection lowering on genuine default-lib provenance when a
+    // symbol has a non-default-lib declaration so local or imported aliases
+    // named `Array`/`Set`/`Map`/`Record` cannot be misclassified as builtin
+    // collections. Unbound or declaration-less globals (e.g. `Set<string>` in an
+    // ES5 scratch Project without ES2015 lib) still lower as builtins.
+    const canLowerBuiltin = !target || target.getDeclarations().length === 0 || isDefaultLibSymbol(target);
+    if (canLowerBuiltin) {
+      const builtinName = target ? target.getName() : rawName;
+      const builtin = lowerBuiltinCollection(builtinName, loweredArgs);
+      if (builtin) return builtin;
+    }
+    if (sym) {
+      const resolvedName = resolveSymbolName(sym, ctx);
+      if (Node.isIdentifier(typeName)) {
+        if (args.length > 0) {
+          const argText = args.map(a => eraseTypeText(a.getText(), ctx.typeParamMap)).join(", ");
+          return { kind: "user", name: `${resolvedName}<${argText}>` };
+        }
+        return { kind: "user", name: resolvedName };
+      }
+    }
     return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
   }
   return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
@@ -600,18 +778,21 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // (`Record<K, V>`) before returning `{ kind: "user" }`.
   const aliasSym = type.getAliasSymbol();
   if (aliasSym) {
-    const name = resolveSymbolName(aliasSym, ctx);
+    const aliasTarget = unwrapAliasSymbol(aliasSym);
     const args = type.getAliasTypeArguments();
     if (args.length > 0) {
-      if (visited.has(type)) return { kind: "user", name };
+      if (visited.has(type)) return { kind: "user", name: resolveSymbolName(aliasSym, ctx) };
       const nextVisited = new Set(visited);
       nextVisited.add(type);
       const loweredArgs = args.map(t => lowerCheckerType(t, ctx, nextVisited));
-      const builtin = lowerBuiltinCollection(name, loweredArgs);
-      if (builtin) return builtin;
+      if (aliasTarget && isDefaultLibSymbol(aliasTarget)) {
+        const builtin = lowerBuiltinCollection(aliasTarget.getName(), loweredArgs);
+        if (builtin) return builtin;
+      }
+      const name = resolveSymbolName(aliasSym, ctx);
       return { kind: "user", name: `${name}<${args.map(t => typeToTsString(t, ctx)).join(", ")}>` };
     }
-    return { kind: "user", name };
+    return { kind: "user", name: resolveSymbolName(aliasSym, ctx) };
   }
 
   if (type.isUnion()) {
@@ -692,7 +873,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
     return tupleTyFromElems(elems);
   }
 
-  if (type.isArray() || type.isReadonlyArray()) {
+  if (isBuiltinArrayType(type)) {
     if (visited.has(type)) return { kind: "unknown" };
     const nextVisited = new Set(visited);
     nextVisited.add(type);
@@ -725,24 +906,28 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   const symbol = type.getSymbol();
 
   if (symbol) {
-    const name = resolveSymbolName(symbol, ctx);
+    const symTarget = unwrapAliasSymbol(symbol);
     // Recover collapsed single-variant union alias via property fingerprint.
-    if (name === "__type" && ctx.collapsedUnionMap && ctx.collapsedUnionMap.size > 0) {
+    const rawName = (symTarget ?? symbol).getName();
+    if (rawName === "__type" && ctx.collapsedUnionMap && ctx.collapsedUnionMap.size > 0) {
       const props = type.getProperties().map(p => p.getName()).sort().join(",");
       const alias = ctx.collapsedUnionMap.get(props);
       if (alias) return { kind: "user", name: alias };
     }
     const typeArgs = type.getTypeArguments();
     if (typeArgs.length > 0) {
-      if (visited.has(type)) return { kind: "user", name };
+      if (visited.has(type)) return { kind: "user", name: resolveSymbolName(symbol, ctx) };
       const nextVisited = new Set(visited);
       nextVisited.add(type);
       const loweredArgs = typeArgs.map(t => lowerCheckerType(t, ctx, nextVisited));
-      const builtin = lowerBuiltinCollection(name, loweredArgs);
-      if (builtin) return builtin;
+      if (symTarget && isDefaultLibSymbol(symTarget)) {
+        const builtin = lowerBuiltinCollection(symTarget.getName(), loweredArgs);
+        if (builtin) return builtin;
+      }
+      const name = resolveSymbolName(symbol, ctx);
       return { kind: "user", name: `${name}<${typeArgs.map(t => typeToTsString(t, ctx)).join(", ")}>` };
     }
-    return { kind: "user", name };
+    return { kind: "user", name: resolveSymbolName(symbol, ctx) };
   }
 
   if (type.isVoid()) return { kind: "void" };

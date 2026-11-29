@@ -963,5 +963,557 @@ export function relay(s: LocalStatus): LocalStatus {
   }
 });
 
+test("distinct type symbols sharing an emitted name fail closed across aliases, local types, declare-type, and cross-file modules", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-type-collision-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    writeFileSync(
+      path.join(dir, "one.ts"),
+      `export interface Entity { tag: "one" }
+export function makeOne(): Entity { return { tag: "one" }; }
+export interface Leaf { a: number }
+export interface WrapA { leaf: Leaf }
+`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(dir, "two.ts"),
+      `export interface Local { tag: "two" }
+export function makeTwo(): Local { return { tag: "two" }; }
+export interface Leaf { b: string }
+export interface WrapB { leaf: Leaf }
+`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(dir, "reexport.ts"),
+      `export type { Entity } from "./one";
+export { makeOne } from "./one";
+`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(dir, "union-local.ts"),
+      `export interface Box { a: number }
+export type Local = Box | number;
+export function readLocal(): Local { return 0; }
+`,
+      "utf8",
+    );
+
+    const collisionCases: { name: string; deps: string[]; code: string }[] = [
+      {
+        name: "renamed-import-vs-external.ts",
+        deps: ["one.ts", "two.ts"],
+        code: `import { makeOne, type Entity as Local } from "./one";
+import { makeTwo } from "./two";
+
+//@ ensures \\result
+export function bad(): boolean {
+  const first: Local = makeOne();
+  const second = makeTwo();
+  return first.tag === second.tag;
+}
+`,
+      },
+      {
+        name: "renamed-import-vs-namespace-type.ts",
+        deps: ["one.ts", "two.ts"],
+        code: `import type { Entity as Local } from "./one";
+import type * as two from "./two";
+
+//@ ensures \\result === false
+export function same(x: Local, y: two.Local): boolean {
+  return x.tag === y.tag;
+}
+`,
+      },
+      {
+        name: "local-interface-vs-external.ts",
+        deps: ["two.ts"],
+        code: `import { makeTwo } from "./two";
+
+export interface Local { tag: "one" }
+
+//@ ensures \\result
+export function bad(x: Local): boolean {
+  const second = makeTwo();
+  return x.tag === second.tag;
+}
+`,
+      },
+      {
+        name: "declare-type-shadowing-alias-vs-external.ts",
+        deps: ["one.ts", "two.ts"],
+        code: `import { makeOne, type Entity as Local } from "./one";
+import { makeTwo } from "./two";
+
+//@ declare-type Local { tag: "one" }
+//@ ensures \\result
+export function bad(): boolean {
+  const first = makeOne();
+  const second = makeTwo();
+  return first.tag === second.tag;
+}
+`,
+      },
+      {
+        name: "two-external-unaliased.ts",
+        deps: ["one.ts", "two.ts"],
+        code: `import type { WrapA } from "./one";
+import type { WrapB } from "./two";
+
+export function combine(a: WrapA, b: WrapB): number {
+  return a.leaf.a + b.leaf.b.length;
+}
+`,
+      },
+    ];
+
+    for (const tc of collisionCases) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+
+      const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+      for (const dep of tc.deps) project.addSourceFileAtPath(path.join(dir, dep));
+      const sf = project.addSourceFileAtPath(filePath);
+      assert.throws(() => extractModule(sf), /Type name collision/, `${tc.name} must throw collision error`);
+
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(r.status, 0, `${tc.name} must fail closed in lsc check`);
+    }
+
+    // Selective //@ verify: an unused local `interface Local { x: number }`
+    // must NOT hijack an imported unmodelable `type Local = Box | number` used
+    // inside a verified function (which would fold `!!readLocal()` to `true`).
+    const unusedHijackPath = path.join(dir, "unused-local-no-hijack.ts");
+    writeFileSync(
+      unusedHijackPath,
+      `import { readLocal } from "./union-local";
+
+interface Local { x: number }
+
+//@ verify
+//@ ensures \\result
+export function bad(): boolean {
+  return !!readLocal();
+}
+`,
+      "utf8",
+    );
+    const hijackRes = spawnSync("node", [lscBin, "check", "--backend=dafny", unusedHijackPath], {
+      encoding: "utf8",
+    });
+    assert.notEqual(
+      hijackRes.status,
+      0,
+      `unused local interface must not hijack imported Local union (stdout=${hijackRes.stdout}, stderr=${hijackRes.stderr})`,
+    );
+
+    // Positive control: re-exporting the same symbol through a barrel module
+    // does not trigger a false collision.
+    const barrelPath = path.join(dir, "barrel-same-symbol.ts");
+    writeFileSync(
+      barrelPath,
+      `import { makeOne as makeDirect, type Entity } from "./one";
+import { makeOne as makeBarrel } from "./reexport";
+
+//@ ensures \\result === makeDirect() || \\result === makeBarrel()
+export function pick(flag: boolean): Entity {
+  return flag ? makeDirect() : makeBarrel();
+}
+`,
+      "utf8",
+    );
+    const barrelRes = spawnSync("node", [lscBin, "check", "--backend=dafny", barrelPath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      barrelRes.status,
+      0,
+      `barrel re-export of the same symbol should verify (stdout=${barrelRes.stdout}, stderr=${barrelRes.stderr})`,
+    );
+
+    // Positive control: two script files (no import/export) in the same project
+    // declaring the same local type name (e.g. examples/arrayFind.ts +
+    // examples/autohavoc.ts under module: node16) keep each file's local type
+    // rather than dropping it via an unrelated sibling script's symbol.
+    writeFileSync(
+      path.join(dir, "script-a.ts"),
+      `type ScriptEntry = { key: string; val: number };\n`,
+      "utf8",
+    );
+    const scriptBPath = path.join(dir, "script-b.ts");
+    writeFileSync(
+      scriptBPath,
+      `interface ScriptEntry {
+  id: string;
+  name: string;
+}
+
+function readEntry(raw: any): string {
+  //@ verify
+  //@ autohavoc
+  const entry: ScriptEntry = JSON.parse(raw);
+  return entry.name;
+}
+
+function readEntryParam(entry: ScriptEntry): string {
+  //@ verify
+  return entry.name;
+}
+`,
+      "utf8",
+    );
+    const scriptBRes = spawnSync("node", [lscBin, "check", "--backend=dafny", scriptBPath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      scriptBRes.status,
+      0,
+      `sibling script file with same type name should keep its own local interface (stdout=${scriptBRes.stdout}, stderr=${scriptBRes.stderr})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shadowed builtin collection names and undeclared/opaque user truthiness fail closed", () => {
+  // Syntactic TypeNode and checker Type must not lower module-locally shadowed
+  // builtin collection names (type aliases OR interfaces) to builtin array/set/map.
+  for (const useTypeNode of [false, true]) {
+    assert.equal(
+      getVarType("export {}; type Array<T> = T | number; declare const x: Array<string>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local type Array<T> (useTypeNode=${useTypeNode}) must not lower to array`,
+    );
+    assert.equal(
+      getVarType("export {}; interface Array<T> { tag: T } declare const x: Array<string>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local interface Array<T> (useTypeNode=${useTypeNode}) must not lower to array`,
+    );
+    assert.equal(
+      getVarType("export {}; interface ReadonlyArray<T> { tag: T } declare const x: ReadonlyArray<string>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local interface ReadonlyArray<T> (useTypeNode=${useTypeNode}) must not lower to array`,
+    );
+    assert.equal(
+      getVarType("export {}; type Set<T> = T | number; declare const x: Set<string>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local Set<T> (useTypeNode=${useTypeNode}) must not lower to set`,
+    );
+    assert.equal(
+      getVarType("export {}; type Map<K, V> = K | V; declare const x: Map<string, number>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local Map<K, V> (useTypeNode=${useTypeNode}) must not lower to map`,
+    );
+    assert.equal(
+      getVarType("export {}; type Record<K, V> = K | V; declare const x: Record<string, number>;", "x", { useTypeNode }).ty.kind,
+      "user",
+      `local Record<K, V> (useTypeNode=${useTypeNode}) must not lower to map`,
+    );
+  }
+
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-builtin-shadow-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    writeFileSync(
+      path.join(dir, "dep.ts"),
+      `export interface Box { a: number }
+export type Thing<T> = T | number;
+export type NonGenericThing = Box | number;
+export function get(): Thing<Box> { return 0; }
+export function getNonGeneric(): NonGenericThing { return 0; }
+export function getMaybe(): Thing<Box> | undefined { return 0; }
+`,
+      "utf8",
+    );
+
+    const failCases: { name: string; code: string; checkExtractTy?: boolean }[] = [
+      {
+        name: "import-as-array-double-bang.ts",
+        checkExtractTy: true,
+        code: `import { get, type Thing as Array } from "./dep";
+
+//@ ensures \\result
+export function bad(): boolean {
+  return !!get();
+}
+`,
+      },
+      {
+        name: "import-as-array-if-truthiness.ts",
+        code: `import { get, type Thing as Array } from "./dep";
+
+//@ ensures \\result
+export function bad(): boolean {
+  if (get()) return true;
+  return false;
+}
+`,
+      },
+      {
+        name: "non-generic-union-double-bang.ts",
+        code: `import { getNonGeneric } from "./dep";
+
+//@ ensures \\result
+export function bad(): boolean {
+  return !!getNonGeneric();
+}
+`,
+      },
+      {
+        name: "optional-opaque-if-truthiness.ts",
+        code: `import { getMaybe, type Thing as Array } from "./dep";
+
+//@ ensures \\result
+export function bad(): boolean {
+  const v = getMaybe();
+  if (v) return true;
+  return false;
+}
+`,
+      },
+      {
+        name: "optional-opaque-double-bang.ts",
+        code: `import { getMaybe, type Thing as Array } from "./dep";
+
+//@ ensures \\result
+export function bad(): boolean {
+  return !!getMaybe();
+}
+`,
+      },
+      {
+        name: "optional-opaque-logical-or.ts",
+        code: `import { getMaybe, type Thing as Array, type Box } from "./dep";
+
+//@ ensures \\result !== undefined
+export function bad(fallback: Array<Box>): Array<Box> {
+  return getMaybe() || fallback;
+}
+`,
+      },
+    ];
+
+    for (const tc of failCases) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+
+      if (tc.checkExtractTy) {
+        const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+        project.addSourceFileAtPath(path.join(dir, "dep.ts"));
+        const sf = project.addSourceFileAtPath(filePath);
+        const raw = extractModule(sf);
+        const ext = raw.externs.find(e => e.flat === "get");
+        assert.ok(ext, `${tc.name}: expected extern get`);
+        assert.notEqual(ext.returnTy.kind, "array", `${tc.name}: Thing as Array must not lower to builtin array`);
+        assert.equal(ext.returnTy.kind, "user");
+      }
+
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(
+        r.status,
+        0,
+        `${tc.name} must fail closed in lsc check (stdout=${r.stdout}, stderr=${r.stderr})`,
+      );
+    }
+
+    // Positive control: genuine default-lib Array and Map still lower normally
+    // in a file that shadows an unrelated builtin name (`Thing as Set`).
+    const positivePath = path.join(dir, "genuine-builtins-alongside-shadow.ts");
+    writeFileSync(
+      positivePath,
+      `import { type Thing as Set, type Box } from "./dep";
+
+export function helper(s: Set<Box>): Set<Box> { return s; }
+
+//@ verify
+//@ ensures \\result === xs.length
+export function count(xs: Array<Box>, m: Map<string, number>): number {
+  return xs.length + (m.has("k") ? 0 : 0);
+}
+`,
+      "utf8",
+    );
+    const posRes = spawnSync("node", [lscBin, "check", "--backend=dafny", positivePath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      posRes.status,
+      0,
+      `genuine default-lib Array/Map should still verify (stdout=${posRes.stdout}, stderr=${posRes.stderr})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("selective //@ verify prunes unreachable unsupported top-level types while rejecting reachable, unskipped const, and whole-file uses", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-selective-prune-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const passCases: { name: string; code: string }[] = [
+      {
+        name: "unused-variadic-tuple.ts",
+        code: `type LogArgs = [format: string, ...args: number[]];
+
+//@ verify
+//@ ensures \\result === x
+export function id(x: number): number {
+  return x;
+}
+`,
+      },
+      {
+        name: "unused-asserts-and-skipped-const.ts",
+        code: `type AssertZero = (x: number) => asserts x is 0;
+interface AssertInterface { (x: number): asserts x is 0; }
+//@ skip
+const badArgs: [format: string, ...args: number[]] = ["%d", 1];
+
+//@ verify
+//@ ensures \\result === x + 1
+export function inc(x: number): number {
+  return x + 1;
+}
+`,
+      },
+      {
+        name: "overridden-param-type.ts",
+        code: `type LogArgs = [format: string, ...args: number[]];
+
+//@ verify
+//@ type x number
+//@ ensures \\result === x
+export function id(x: LogArgs): number {
+  return x as unknown as number;
+}
+`,
+      },
+    ];
+
+    for (const tc of passCases) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.equal(
+        r.status,
+        0,
+        `${tc.name} should verify under selective //@ verify (stdout=${r.stdout}, stderr=${r.stderr})`,
+      );
+    }
+
+    const rejectCases: { name: string; code: string; errRe: RegExp }[] = [
+      {
+        name: "reachable-direct-variadic.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `type LogArgs = [format: string, ...args: number[]];
+
+//@ verify
+export function bad(x: LogArgs): boolean {
+  return Boolean(x);
+}
+`,
+      },
+      {
+        name: "reachable-transitive-interface.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `type LogArgs = [format: string, ...args: number[]];
+interface Wrap { args: LogArgs; }
+
+//@ verify
+export function bad(w: Wrap): number {
+  return 0;
+}
+`,
+      },
+      {
+        name: "reachable-transitive-array-alias.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `type LogArgs = [format: string, ...args: number[]];
+type Wrap = LogArgs[];
+
+//@ verify
+export function bad(w: Wrap): number {
+  return w.length;
+}
+`,
+      },
+      {
+        name: "reachable-record-value.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `type LogArgs = [format: string, ...args: number[]];
+
+//@ verify
+export function bad(m: Record<string, LogArgs>): number {
+  return 0;
+}
+`,
+      },
+      {
+        name: "unskipped-const-variadic.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `const badArgs: [format: string, ...args: number[]] = ["%d", 1];
+
+//@ verify
+//@ ensures \\result === x + 1
+export function inc(x: number): number {
+  return x + 1;
+}
+`,
+      },
+      {
+        name: "reachable-const-variadic.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `const badArgs: [format: string, ...args: number[]] = ["%d", 1];
+
+//@ verify
+export function bad(): boolean {
+  return Boolean(badArgs);
+}
+`,
+      },
+      {
+        name: "whole-file-mode-still-rejects.ts",
+        errRe: /Variadic\/rest tuple type/,
+        code: `type LogArgs = [format: string, ...args: number[]];
+
+//@ ensures \\result === x
+export function id(x: number): number {
+  return x;
+}
+`,
+      },
+    ];
+
+    for (const tc of rejectCases) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+
+      const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+      const sf = project.addSourceFileAtPath(filePath);
+      assert.throws(() => extractModule(sf), tc.errRe, `${tc.name}: expected extractModule to reject`);
+
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(
+        r.status,
+        0,
+        `${tc.name} must fail closed in lsc check (stdout=${r.stdout}, stderr=${r.stderr})`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
