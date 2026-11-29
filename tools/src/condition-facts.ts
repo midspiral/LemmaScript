@@ -24,13 +24,14 @@ import type { TExpr, TStmt, Ty } from "./typedir.js";
 import { isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
-import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName } from "./typedecls.js";
+import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
 
 /** Explicit context: declarations, optChain counter, and scope-local binders. */
 export interface CondCtx {
   decls: TypeDecls;
   oc: { n: number };
   typeParams?: ReadonlySet<string>;
+  classNames?: ReadonlySet<string>;
   binders?: { names: Map<string, string>; used: Set<string> };
 }
 
@@ -192,11 +193,14 @@ export const isFalsyCapableTy = (ty: Ty): boolean =>
   ["int", "nat", "string", "bool"].includes(ty.kind);
 
 // `Some(0)` / `Some("")` / `Some(false)` are falsy, so a truthiness check
-// (`if (o)`, `!o`, `o ? :`) over a nullable primitive must still test the bound
-// value. Nullable objects/arrays are always truthy, and `!== undefined` is a pure
-// presence check — neither needs the gate.
-export const canBeFalsy = (f: PresentFact): boolean =>
-  f.truthiness && isFalsyCapableTy(f.innerTy);
+// (`if (o)`, `!o`, `o ? :`) over a nullable primitive — or an undeclared/opaque
+// user type that could hide a falsy value like `T | number` — must still test
+// the bound value. Known always-truthy inners (records, arrays, classes, ...)
+// and `!== undefined` pure presence checks do not need the gate.
+export const canBeFalsy = (f: PresentFact, ctx?: CondCtx): boolean =>
+  f.truthiness && (ctx
+    ? !isAlwaysTruthyTy(f.innerTy, ctx.decls, ctx.classNames)
+    : isFalsyCapableTy(f.innerTy));
 export const bound = (f: PresentFact): TExpr =>
   ({ kind: "var", name: f.binder, ty: f.innerTy });
 
@@ -300,7 +304,7 @@ export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
   const detected = optionalPresentFact(leaf);
   if (detected && detected.negated) {
     const f = bindPresentFact(detected, ctx);
-    const residual: TExpr | null = canBeFalsy(f)
+    const residual: TExpr | null = canBeFalsy(f, ctx)
       ? { kind: "unop", op: "!", expr: { kind: "var", name: f.binder, ty: f.innerTy }, ty: { kind: "bool" } }
       : null;
     return { scrutinee: f.scrutinee, innerTy: f.innerTy, binder: f.binder, residual };
@@ -504,7 +508,7 @@ export function presentMatchStmts(f: PresentFact, some: TStmt[], none: TStmt[], 
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
     binder: f.binder,
-    someBody: canBeFalsy(f) ? [{ kind: "if", cond: bound(f), then: some, else: none }] : some,
+    someBody: canBeFalsy(f, ctx) ? [{ kind: "if", cond: bound(f), then: some, else: none }] : some,
     noneBody: none,
   };
 }
@@ -516,7 +520,7 @@ export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: T
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
     binder: f.binder,
-    someBody: canBeFalsy(f) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
+    someBody: canBeFalsy(f, ctx) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
     noneBody: none,
     ty,
   };

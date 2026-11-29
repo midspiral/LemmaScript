@@ -14,7 +14,7 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { isFalsyCapableTy } from "./condition-facts.js";
-import { declOf, declOfKind, declOfTy, unionDeclOfTy, declWithVariant, tyBaseName, remainingVariant } from "./typedecls.js";
+import { declOf, declOfKind, declOfTy, unionDeclOfTy, declWithVariant, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -228,6 +228,13 @@ let _opts: TransformOptions = DAFNY_OPTIONS;
 /** Type declarations — set once per module transform for discriminated union handling. */
 let _typeDecls: TypeDeclInfo[] = [];
 
+/** Class names declared in the current module (instances are always objects, hence truthy). */
+let _classNames: Set<string> = new Set();
+
+function isKnownAlwaysTruthy(ty: Ty): boolean {
+  return isAlwaysTruthyTy(ty, _typeDecls, _classNames);
+}
+
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
@@ -301,12 +308,14 @@ function isRecordType(ty: Ty): boolean {
 }
 
 /** Truthiness test for a *lowered* value of source type `ty`, used by `||`
- *  falsiness lowering. Which types need one is `isFalsyCapableTy` (shared with
- *  condition-facts' falsy gate); this adds the per-type test. Returns null for
- *  the always-truthy types so callers can unwrap directly instead of emitting
- *  a redundant guard. */
+ *  and optional/nullish truthiness lowering. Returns null only for known
+ *  always-truthy types (records, arrays, classes, etc.) so callers can unwrap
+ *  directly. Undeclared/opaque user types return `value` un-folded so the
+ *  backend rejects them with a type error (fail closed) instead of assuming
+ *  they are always truthy. */
 function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
-  if (!isFalsyCapableTy(ty)) return null;
+  if (isKnownAlwaysTruthy(ty)) return null;
+  if (!isFalsyCapableTy(ty)) return value;
   switch (ty.kind) {
     case "int": case "nat":
       return { kind: "binop", op: "≠", left: value, right: { kind: "num", value: 0 } };
@@ -315,7 +324,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
     case "bool":
       return value;
     default:
-      return null;
+      return value;
   }
 }
 
@@ -441,8 +450,10 @@ function asCondition(e: TExpr): TExpr {
   // falsy-capable inners (0, "", false) and always-truthy inners uniformly.
   if (e.ty.kind === "nullish")
     return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
-  // Arrays, objects, maps, sets, tuples are always truthy in JS (even `[]`/`{}`).
-  if (["array", "user", "map", "set", "tuple"].includes(e.ty.kind))
+  // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
+  // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
+  // Undeclared/opaque user types are left un-folded so verification fails closed.
+  if (isKnownAlwaysTruthy(e.ty))
     return { kind: "bool", value: true, ty: bool };
   return e;
 }
@@ -719,9 +730,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Number truthiness: !n → n == 0
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
-      // Object truthiness: arrays, objects, maps, and sets are always truthy in
-      // JS, so `!x` is always false.
-      if (e.op === "!" && ["array", "user", "map", "set", "tuple"].includes(e.expr.ty.kind)) {
+      // Object truthiness: known always-truthy types (arrays, records, classes,
+      // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
+      // or opaque user types stay un-folded so Dafny rejects them (fail closed).
+      if (e.op === "!" && isKnownAlwaysTruthy(e.expr.ty)) {
         lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
         return { kind: "bool", value: false };
       }
@@ -3405,6 +3417,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _inSpec = false;
   _writeBackFrames = [];
   _typeDecls = mod.typeDecls;
+  _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   const typeDecls = mod.typeDecls.map(transformTypeDecl);

@@ -784,8 +784,8 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   // Do not reserve a body's names because of a contract's \result (or another
   // function's paths). Keep the shared counter's traversal order unchanged.
   const typeParams = new Set(fn.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
-  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams };
-  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams };
+  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
+  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
   return {
     ...fn,
     requires: fn.requires.map(e => walkExpr(e, specCtx)),
@@ -796,7 +796,11 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
 }
 
 export function narrowModule(mod: TModule): TModule {
-  const ctx: CondCtx = { decls: mod.typeDecls, oc: { n: 0 } };
+  const ctx: CondCtx = {
+    decls: mod.typeDecls,
+    oc: { n: 0 },
+    classNames: new Set(mod.classes.map(c => c.name)),
+  };
   const narrowed: TModule = {
     ...mod,
     constants: mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) })),
