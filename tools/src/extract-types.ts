@@ -16,6 +16,8 @@ export interface ErasedTypeParam {
 export interface ExtractTypeCtx {
   /** Collapsed single-variant union alias recovery: sorted property names -> alias name. */
   collapsedUnionMap?: ReadonlyMap<string, string>;
+  /** Local import alias mapping: imported target `ts.Symbol` -> local alias name. */
+  importAliasMap?: ReadonlyMap<ts.Symbol, string>;
   /** Generic bounds erasure map: type parameter name -> erased text + Ty. */
   typeParamMap?: ReadonlyMap<string, ErasedTypeParam>;
   /** Accumulator for synthesized `T[] | U` array-union and `Opaque_*` TypeDeclInfo entries. */
@@ -25,6 +27,13 @@ export interface ExtractTypeCtx {
 }
 
 const EMPTY_CTX: ExtractTypeCtx = {};
+
+function resolveSymbolName(
+  sym: { getName(): string; compilerSymbol: ts.Symbol },
+  ctx: ExtractTypeCtx,
+): string {
+  return ctx.importAliasMap?.get(sym.compilerSymbol) ?? sym.getName();
+}
 
 /** Sanitize an arbitrary type-string fragment for use inside a generated identifier. */
 export function sanitizeSynthFragment(s: string): string {
@@ -282,7 +291,7 @@ export function typeToTsString(type: Type, ctx: ExtractTypeCtx = EMPTY_CTX): str
   if (type.isBoolean() || type.isBooleanLiteral()) return "boolean";
   const aliasSym = type.getAliasSymbol();
   if (aliasSym) {
-    const name = aliasSym.getName();
+    const name = resolveSymbolName(aliasSym, ctx);
     const args = type.getAliasTypeArguments();
     if (args.length > 0) return `${name}<${args.map(t => typeToTsString(t, ctx)).join(", ")}>`;
     return name;
@@ -318,7 +327,7 @@ export function typeToTsString(type: Type, ctx: ExtractTypeCtx = EMPTY_CTX): str
   }
   const symbol = type.getSymbol() ?? type.getAliasSymbol();
   if (symbol) {
-    const name = symbol.getName();
+    const name = resolveSymbolName(symbol, ctx);
     if (name === "__type" && ctx.collapsedUnionMap && ctx.collapsedUnionMap.size > 0) {
       const props = type.getProperties().map(p => p.getName()).sort().join(",");
       const alias = ctx.collapsedUnionMap.get(props);
@@ -582,7 +591,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // (`Record<K, V>`) before returning `{ kind: "user" }`.
   const aliasSym = type.getAliasSymbol();
   if (aliasSym) {
-    const name = aliasSym.getName();
+    const name = resolveSymbolName(aliasSym, ctx);
     const args = type.getAliasTypeArguments();
     if (args.length > 0) {
       if (visited.has(type)) return { kind: "user", name };
@@ -707,7 +716,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   const symbol = type.getSymbol();
 
   if (symbol) {
-    const name = symbol.getName();
+    const name = resolveSymbolName(symbol, ctx);
     // Recover collapsed single-variant union alias via property fingerprint.
     if (name === "__type" && ctx.collapsedUnionMap && ctx.collapsedUnionMap.size > 0) {
       const props = type.getProperties().map(p => p.getName()).sort().join(",");

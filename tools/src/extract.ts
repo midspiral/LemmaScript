@@ -242,6 +242,19 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
 let _collapsedUnionMap: Map<string, string> = new Map();
 
 /**
+ * Maps imported target `ts.Symbol`s to the local identifier bound in the module
+ * (for renamed named imports like `import { type Entity as Renamed }` and
+ * default imports like `import Renamed from "./dep"`). Keeps checker-resolved
+ * extern signatures and cross-file type resolution aligned with local names
+ * and `//@ declare-type` shadows.
+ */
+let _importAliasMap: Map<ts.Symbol, string> = new Map();
+
+function resolveImportAliasName(sym: { getName(): string; compilerSymbol: ts.Symbol }): string {
+  return _importAliasMap.get(sym.compilerSymbol) ?? sym.getName();
+}
+
+/**
  * Accumulator for synthesized `T[] | U` array-union datatypes.
  *
  * Plain TS unions like `string | Part[]` have no backend image (LemmaScript
@@ -307,6 +320,7 @@ function currentTypeCtx(opts?: { eraseGenerics?: boolean }): ExtractTypeCtx {
   return {
     synthArrayUnions: _synthArrayUnions ?? undefined,
     collapsedUnionMap: _collapsedUnionMap,
+    importAliasMap: _importAliasMap,
     typeParamMap: opts?.eraseGenerics ? _typeParamTyMap : undefined,
     isConstEnum: t => constEnumInfo(t) !== undefined,
   };
@@ -2263,6 +2277,43 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   // Extract type declarations in source order to respect dependencies
   // Skip types already declared via //@ declare-type
   const declaredNames = new Set(typeDecls.map(d => d.name));
+
+  // Map imported type symbols to their local import alias so checker-resolved
+  // signatures (extern calls, cross-file records/aliases) preserve local names
+  // like `import { type Entity as Renamed }` and default imports.
+  _importAliasMap = new Map();
+  const importCandidates = new Map<ts.Symbol, Set<string>>();
+  function recordImportBinding(localName: string, localSym: ReturnType<Node["getSymbol"]>) {
+    if (!localSym) return;
+    const seen = new Set<ts.Symbol>([localSym.compilerSymbol]);
+    let cur = localSym.getAliasedSymbol();
+    while (cur && !seen.has(cur.compilerSymbol)) {
+      seen.add(cur.compilerSymbol);
+      let names = importCandidates.get(cur.compilerSymbol);
+      if (!names) {
+        names = new Set<string>();
+        importCandidates.set(cur.compilerSymbol, names);
+      }
+      names.add(localName);
+      cur = cur.getAliasedSymbol();
+    }
+  }
+  for (const imp of sourceFile.getImportDeclarations()) {
+    const def = imp.getDefaultImport();
+    if (def) recordImportBinding(def.getText(), def.getSymbol());
+    for (const binding of imp.getNamedImports()) {
+      const local = binding.getAliasNode() ?? binding.getNameNode();
+      recordImportBinding(local.getText(), local.getSymbol());
+    }
+  }
+  for (const [sym, names] of importCandidates) {
+    const declared = [...names].filter(n => declaredNames.has(n));
+    if (declared.length === 1) {
+      _importAliasMap.set(sym, declared[0]);
+    } else if (names.size === 1) {
+      _importAliasMap.set(sym, [...names][0]);
+    }
+  }
   for (const stmt of sourceFile.getStatements()) {
     if (Node.isTypeAliasDeclaration(stmt) && !declaredNames.has(stmt.getName())) {
       const extra: TypeDeclInfo[] = [];
@@ -2781,7 +2832,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     // aliasless first visit must not suppress the alias extraction.
     const alias = t.getAliasSymbol();
     if (alias) {
-      const aliasName = alias.getName();
+      const aliasName = resolveImportAliasName(alias);
       // A //@ declare-type already defines the verification surface for this
       // alias. Don't walk the imported structure — its union members would
       // leak unrelated variant datatypes (and the types those reference, which
@@ -2792,7 +2843,11 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
         if (decls.length > 0 && Node.isTypeAliasDeclaration(decls[0])) {
           const extra: TypeDeclInfo[] = [];
           const info = extractTypeDecl(decls[0], extra);
-          if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(aliasName); }
+          if (info) {
+            typeDecls.push(...extra);
+            typeDecls.push(info.name === aliasName ? info : { ...info, name: aliasName });
+            knownTypes.add(aliasName);
+          }
         } else if (t.getProperties().length > 0) {
           // Alias declaration not available (e.g. intersection type) — extract from properties
           const extra: TypeDeclInfo[] = [];
@@ -2822,7 +2877,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     }
     for (const arg of t.getTypeArguments()) resolveType(arg, locationNode);
     const sym = t.getSymbol() ?? t.getAliasSymbol();
-    const name = sym?.getName();
+    const name = sym ? resolveImportAliasName(sym) : undefined;
     if (name && !name.startsWith("__") && !builtins.has(name) && (t.isObject() || t.isIntersection())) {
       if (declaredNames.has(name)) return;
       let info = typeDecls.find(d => d.name === name);
@@ -2878,7 +2933,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     // Prefer alias symbol (named type aliases) over underlying object symbol (__type)
     const aliasSym = retType.getAliasSymbol();
     if (aliasSym && !aliasSym.getName().startsWith("__")) {
-      const aliasName = aliasSym.getName();
+      const aliasName = resolveImportAliasName(aliasSym);
       // If the alias name is already locally declared (e.g. via `//@ declare-type
       // Ruleset = Rule[]`), don't unwrap further — the declared shape is the
       // verification surface, and walking the original cross-file alias pulls

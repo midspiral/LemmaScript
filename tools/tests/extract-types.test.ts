@@ -847,5 +847,121 @@ export function truthy(x: Readonly<Fn>): boolean {
   }
 });
 
+test("renamed type imports (named alias, default import, type alias) preserve local names with and without declare-type", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-renamed-import-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    writeFileSync(
+      path.join(dir, "dep.ts"),
+      `export interface Entity { val: number }
+export type Status = "ok" | "err";
+export function f(x: Entity): Entity { return x; }
+export function check(s: Status): Status { return s; }
+export default interface DefaultEntity { val: number }
+export function g(x: DefaultEntity): DefaultEntity { return x; }
+`,
+      "utf8",
+    );
+
+    const files: { name: string; code: string; expectedTypeName: string; externName: string }[] = [
+      {
+        name: "renamed-with-declare-type.ts",
+        expectedTypeName: "Renamed",
+        externName: "f",
+        code: `import { f, type Entity as Renamed } from "./dep";
+
+//@ declare-type Renamed { val: number }
+//@ ensures \\result === f(x)
+export function relay(x: Renamed): Renamed {
+  return f(x);
+}
+`,
+      },
+      {
+        name: "renamed-without-declare-type.ts",
+        expectedTypeName: "Renamed",
+        externName: "f",
+        code: `import { f, type Entity as Renamed } from "./dep";
+
+//@ ensures \\result === f(x)
+export function relay(x: Renamed): Renamed {
+  return f(x);
+}
+`,
+      },
+      {
+        name: "default-import-with-declare-type.ts",
+        expectedTypeName: "LocalDefault",
+        externName: "g",
+        code: `import type LocalDefault from "./dep";
+import { g } from "./dep";
+
+//@ declare-type LocalDefault { val: number }
+//@ ensures \\result === g(x)
+export function relay(x: LocalDefault): LocalDefault {
+  return g(x);
+}
+`,
+      },
+      {
+        name: "default-import-without-declare-type.ts",
+        expectedTypeName: "LocalDefault",
+        externName: "g",
+        code: `import type LocalDefault from "./dep";
+import { g } from "./dep";
+
+//@ ensures \\result === g(x)
+export function relay(x: LocalDefault): LocalDefault {
+  return g(x);
+}
+`,
+      },
+      {
+        name: "renamed-type-alias.ts",
+        expectedTypeName: "LocalStatus",
+        externName: "check",
+        code: `import { check, type Status as LocalStatus } from "./dep";
+
+//@ ensures \\result === check(s)
+export function relay(s: LocalStatus): LocalStatus {
+  return check(s);
+}
+`,
+      },
+    ];
+
+    for (const tc of files) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+
+      const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+      project.addSourceFileAtPath(path.join(dir, "dep.ts"));
+      const sf = project.addSourceFileAtPath(filePath);
+      const raw = extractModule(sf);
+
+      const ext = raw.externs.find(e => e.flat === tc.externName);
+      assert.ok(ext, `${tc.name}: expected extern ${tc.externName}`);
+      assert.deepEqual(ext.params[0].type, { kind: "user", name: tc.expectedTypeName }, `${tc.name}: extern param Ty`);
+      assert.deepEqual(ext.returnTy, { kind: "user", name: tc.expectedTypeName }, `${tc.name}: extern return Ty`);
+      assert.ok(
+        raw.typeDecls.some(d => d.name === tc.expectedTypeName),
+        `${tc.name}: expected typeDecl ${tc.expectedTypeName}, got ${raw.typeDecls.map(d => d.name).join(", ")}`,
+      );
+      assert.equal(
+        raw.typeDecls.some(d => d.name === "Entity" || d.name === "DefaultEntity" || d.name === "Status"),
+        false,
+        `${tc.name}: should not leak unaliased original type name`,
+      );
+
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 0, `${tc.name} should verify end-to-end (stdout=${r.stdout}, stderr=${r.stderr})`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
