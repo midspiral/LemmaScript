@@ -15,6 +15,7 @@
 export type SpecTokenKind =
   | "ident"
   | "number"
+  | "bigint"
   | "str"
   | "arrow"
   | "lt"
@@ -87,6 +88,59 @@ function isDigitCode(c: number): boolean {
   return c >= 48 && c <= 57;
 }
 
+function isBinDigitCode(c: number): boolean {
+  return c === 48 || c === 49;
+}
+
+function isOctDigitCode(c: number): boolean {
+  return c >= 48 && c <= 55;
+}
+
+function hexDigitValue(c: number): number {
+  //@ ensures -1 <= \result && \result <= 15
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 70) return c - 55;
+  if (c >= 97 && c <= 102) return c - 87;
+  return -1;
+}
+
+function isDigitForRadix(c: number, radix: number): boolean {
+  if (radix === 2) return isBinDigitCode(c);
+  if (radix === 8) return isOctDigitCode(c);
+  if (radix === 10) return isDigitCode(c);
+  return hexDigitValue(c) >= 0;
+}
+
+/** Scan 1+ digits in the given radix (2, 8, 10, or 16) with valid single `_`
+ *  numeric separators (no leading `_`, no trailing `_`, no consecutive `__`).
+ *  Returns the index immediately past the last digit, or -1 if malformed. */
+function scanRadixDigits(input: string, start: number, radix: number): number {
+  //@ requires 0 <= start && start <= input.length
+  //@ ensures \result === -1 || (start < \result && \result <= input.length)
+  if (start >= input.length || !isDigitForRadix(input.charCodeAt(start), radix)) {
+    return -1;
+  }
+  let i = start + 1;
+  let prevUnderscore = false;
+  while (i < input.length) {
+    //@ invariant start < i && i <= input.length
+    //@ decreases input.length - i
+    const c = input.charCodeAt(i);
+    if (isDigitForRadix(c, radix)) {
+      prevUnderscore = false;
+      i = i + 1;
+    } else if (c === 95) {
+      if (prevUnderscore) return -1;
+      prevUnderscore = true;
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  if (prevUnderscore) return -1;
+  return i;
+}
+
 function isIdentStartCode(c: number): boolean {
   return (c >= 65 && c <= 90)
     || (c >= 97 && c <= 122)
@@ -124,13 +178,77 @@ export function tokenizeSpecType(input: string): TokenizeResult {
     }
     if (isDigitCode(c)) {
       const start = i;
-      i = i + 1;
-      while (i < input.length && isDigitCode(input.charCodeAt(i))) {
-        //@ invariant start < i && i <= input.length
-        //@ decreases input.length - i
-        i = i + 1;
+      let isBigInt = false;
+      let isRadixInt = false;
+      if (c === 48 && i + 1 < input.length) {
+        const next = input.charCodeAt(i + 1);
+        if (next === 120 || next === 88) {
+          const end = scanRadixDigits(input, i + 2, 16);
+          if (end < 0) return { kind: "err", error: "Invalid hexadecimal literal in type annotation" };
+          i = end;
+          isRadixInt = true;
+        } else if (next === 98 || next === 66) {
+          const end = scanRadixDigits(input, i + 2, 2);
+          if (end < 0) return { kind: "err", error: "Invalid binary literal in type annotation" };
+          i = end;
+          isRadixInt = true;
+        } else if (next === 111 || next === 79) {
+          const end = scanRadixDigits(input, i + 2, 8);
+          if (end < 0) return { kind: "err", error: "Invalid octal literal in type annotation" };
+          i = end;
+          isRadixInt = true;
+        } else if (isDigitCode(next) || next === 95) {
+          return { kind: "err", error: "Invalid leading-zero numeric literal in type annotation" };
+        }
       }
-      tokens.push({ kind: "number", text: input.slice(start, i), strVal: "" });
+      if (isRadixInt) {
+        if (i < input.length && input.charCodeAt(i) === 110) {
+          isBigInt = true;
+          i = i + 1;
+        }
+      } else {
+        if (c === 48) {
+          i = start + 1;
+        } else {
+          const end = scanRadixDigits(input, start, 10);
+          if (end < 0) return { kind: "err", error: "Invalid numeric literal in type annotation" };
+          i = end;
+        }
+        let hasFracOrExp = false;
+        if (i < input.length && input.charCodeAt(i) === 46) {
+          hasFracOrExp = true;
+          i = i + 1;
+          if (i < input.length && input.charCodeAt(i) === 95) {
+            return { kind: "err", error: "Invalid numeric separator after '.' in type annotation" };
+          }
+          if (i < input.length && isDigitCode(input.charCodeAt(i))) {
+            const fracEnd = scanRadixDigits(input, i, 10);
+            if (fracEnd < 0) return { kind: "err", error: "Invalid fractional numeric literal in type annotation" };
+            i = fracEnd;
+          }
+        }
+        if (i < input.length && (input.charCodeAt(i) === 101 || input.charCodeAt(i) === 69)) {
+          hasFracOrExp = true;
+          i = i + 1;
+          if (i < input.length && (input.charCodeAt(i) === 43 || input.charCodeAt(i) === 45)) {
+            i = i + 1;
+          }
+          const expEnd = scanRadixDigits(input, i, 10);
+          if (expEnd < 0) return { kind: "err", error: "Invalid exponent in numeric literal type" };
+          i = expEnd;
+        }
+        if (i < input.length && input.charCodeAt(i) === 110) {
+          if (hasFracOrExp) {
+            return { kind: "err", error: "BigInt literal cannot have fractional or exponent part" };
+          }
+          isBigInt = true;
+          i = i + 1;
+        }
+      }
+      if (i < input.length && (isIdentPartCode(input.charCodeAt(i)) || input.charCodeAt(i) === 46)) {
+        return { kind: "err", error: "Invalid numeric literal '" + input.slice(start, i + 1) + "' in type annotation" };
+      }
+      tokens.push({ kind: isBigInt ? "bigint" : "number", text: input.slice(start, i), strVal: "" });
       continue;
     }
     if (c === 34 || c === 39) {
@@ -144,22 +262,115 @@ export function tokenizeSpecType(input: string): TokenizeResult {
         //@ invariant start < i && i <= input.length
         //@ decreases input.length - i
         const ch = input.charCodeAt(i);
+        if (ch === 10 || ch === 13 || ch === 8232 || ch === 8233) {
+          return { kind: "err", error: "Unescaped line terminator in string literal type" };
+        }
         if (ch === 92) {
-          // Backslash escape
+          // Strict JS string escape decoding — unknown or malformed escapes fail closed.
           if (i + 1 >= input.length) {
             return { kind: "err", error: "Unterminated escape in string literal type" };
           }
           const escCode = input.charCodeAt(i + 1);
-          if (escCode === 110) {
+          if (escCode === 92) {
+            val = val + "\\";
+            i = i + 2;
+          } else if (escCode === 34) {
+            val = val + "\"";
+            i = i + 2;
+          } else if (escCode === 39) {
+            val = val + "'";
+            i = i + 2;
+          } else if (escCode === 110) {
             val = val + "\n";
+            i = i + 2;
           } else if (escCode === 114) {
             val = val + "\r";
+            i = i + 2;
           } else if (escCode === 116) {
             val = val + "\t";
+            i = i + 2;
+          } else if (escCode === 98) {
+            val = val + String.fromCharCode(8);
+            i = i + 2;
+          } else if (escCode === 102) {
+            val = val + String.fromCharCode(12);
+            i = i + 2;
+          } else if (escCode === 118) {
+            val = val + String.fromCharCode(11);
+            i = i + 2;
+          } else if (escCode === 48) {
+            if (i + 2 < input.length && isDigitCode(input.charCodeAt(i + 2))) {
+              return { kind: "err", error: "Legacy octal escape in string literal type is not supported" };
+            }
+            val = val + String.fromCharCode(0);
+            i = i + 2;
+          } else if (escCode === 120) {
+            // \xHH
+            if (i + 3 >= input.length) {
+              return { kind: "err", error: "Invalid hex escape in string literal type" };
+            }
+            const h0 = hexDigitValue(input.charCodeAt(i + 2));
+            const h1 = hexDigitValue(input.charCodeAt(i + 3));
+            if (h0 < 0 || h1 < 0) {
+              return { kind: "err", error: "Invalid hex escape in string literal type" };
+            }
+            val = val + String.fromCharCode(h0 * 16 + h1);
+            i = i + 4;
+          } else if (escCode === 117) {
+            if (i + 2 < input.length && input.charCodeAt(i + 2) === 123) {
+              // \u{H...}
+              let j = i + 3;
+              let cp = 0;
+              let digits = 0;
+              while (j < input.length && input.charCodeAt(j) !== 125) {
+                //@ invariant i + 3 <= j && j <= input.length
+                //@ invariant 0 <= cp && cp <= 1114111
+                //@ decreases input.length - j
+                const d = hexDigitValue(input.charCodeAt(j));
+                if (d < 0) {
+                  return { kind: "err", error: "Invalid unicode code point escape in string literal type" };
+                }
+                const nextCp = cp * 16 + d;
+                if (nextCp > 1114111) {
+                  return { kind: "err", error: "Unicode code point escape out of range in string literal type" };
+                }
+                cp = nextCp;
+                digits = digits + 1;
+                j = j + 1;
+              }
+              if (digits === 0 || j >= input.length || input.charCodeAt(j) !== 125) {
+                return { kind: "err", error: "Invalid unicode code point escape in string literal type" };
+              }
+              if (cp >= 55296 && cp <= 57343) {
+                return { kind: "err", error: "Surrogate code point escape in string literal type is not supported" };
+              }
+              if (cp > 65535) {
+                return { kind: "err", error: "Non-BMP unicode code point escape in string literal type is not supported" };
+              }
+              val = val + String.fromCharCode(cp);
+              i = j + 1;
+            } else {
+              // \uHHHH
+              if (i + 5 >= input.length) {
+                return { kind: "err", error: "Invalid unicode escape in string literal type" };
+              }
+              const h0 = hexDigitValue(input.charCodeAt(i + 2));
+              const h1 = hexDigitValue(input.charCodeAt(i + 3));
+              const h2 = hexDigitValue(input.charCodeAt(i + 4));
+              const h3 = hexDigitValue(input.charCodeAt(i + 5));
+              if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
+                return { kind: "err", error: "Invalid unicode escape in string literal type" };
+              }
+              const code = ((h0 * 16 + h1) * 16 + h2) * 16 + h3;
+              if (code >= 55296 && code <= 57343) {
+                return { kind: "err", error: "Surrogate unicode escape in string literal type is not supported" };
+              }
+              val = val + String.fromCharCode(code);
+              i = i + 6;
+            }
           } else {
-            val = val + input.slice(i + 1, i + 2);
+            return { kind: "err", error: "Unsupported escape sequence '\\" + input.slice(i + 1, i + 2) + "' in string literal type" };
           }
-          i = i + 2;
         } else if (ch === quote) {
           i = i + 1;
           closed = true;
@@ -193,7 +404,31 @@ export function tokenizeSpecType(input: string): TokenizeResult {
     if (c === 44) { tokens.push({ kind: "comma", text: ",", strVal: "" }); i = i + 1; continue; }
     if (c === 124) { tokens.push({ kind: "pipe", text: "|", strVal: "" }); i = i + 1; continue; }
     if (c === 58) { tokens.push({ kind: "colon", text: ":", strVal: "" }); i = i + 1; continue; }
-    if (c === 46) { tokens.push({ kind: "dot", text: ".", strVal: "" }); i = i + 1; continue; }
+    if (c === 46) {
+      if (i + 1 < input.length && isDigitCode(input.charCodeAt(i + 1))) {
+        const start = i;
+        const fracEnd = scanRadixDigits(input, i + 1, 10);
+        if (fracEnd < 0) return { kind: "err", error: "Invalid fractional numeric literal in type annotation" };
+        i = fracEnd;
+        if (i < input.length && (input.charCodeAt(i) === 101 || input.charCodeAt(i) === 69)) {
+          i = i + 1;
+          if (i < input.length && (input.charCodeAt(i) === 43 || input.charCodeAt(i) === 45)) {
+            i = i + 1;
+          }
+          const expEnd = scanRadixDigits(input, i, 10);
+          if (expEnd < 0) return { kind: "err", error: "Invalid exponent in numeric literal type" };
+          i = expEnd;
+        }
+        if (i < input.length && (isIdentPartCode(input.charCodeAt(i)) || input.charCodeAt(i) === 46)) {
+          return { kind: "err", error: "Invalid numeric literal '" + input.slice(start, i + 1) + "' in type annotation" };
+        }
+        tokens.push({ kind: "number", text: input.slice(start, i), strVal: "" });
+        continue;
+      }
+      tokens.push({ kind: "dot", text: ".", strVal: "" });
+      i = i + 1;
+      continue;
+    }
     if (c === 45) { tokens.push({ kind: "minus", text: "-", strVal: "" }); i = i + 1; continue; }
     if (c === 63) { tokens.push({ kind: "question", text: "?", strVal: "" }); i = i + 1; continue; }
     return { kind: "err", error: "Unexpected character '" + input.slice(i, i + 1) + "' in type annotation" };
@@ -536,6 +771,20 @@ function resolveUnionArms(arms: UnionArm[]): SpecTy {
   if (allInt) {
     return wrapNullability({ kind: "int" }, hasNull, hasUndef);
   }
+  // Check if all non-nullish arms are bigint
+  let allBigInt = true;
+  i = 0;
+  while (i < nonNullish.length) {
+    //@ invariant 0 <= i && i <= nonNullish.length
+    //@ decreases nonNullish.length - i
+    if (nonNullish[i].ty.kind !== "bigint") {
+      allBigInt = false;
+    }
+    i = i + 1;
+  }
+  if (allBigInt) {
+    return wrapNullability({ kind: "bigint" }, hasNull, hasUndef);
+  }
   if (hasNull || hasUndef) {
     const innerRaws: string[] = [];
     i = 0;
@@ -714,17 +963,29 @@ function parsePrimary(tokens: SpecTypeToken[], pos: number): SpecParseResult {
     return { kind: "ok", ty: { kind: "user", name: tok.text }, raw: tok.text, nextPos: pos + 1 };
   }
 
-  // Numeric literal type: 0, 42
+  // Numeric literal type: 0, 42, 0x10, 0b101, 0o77, 1_000, 3.14
   if (tok.kind === "number") {
     return { kind: "ok", ty: { kind: "int" }, raw: tok.text, nextPos: pos + 1 };
   }
 
-  // Negative numeric literal type: -1
+  // BigInt literal type: 0n, 42n, 0x10n, 1_000n
+  if (tok.kind === "bigint") {
+    return { kind: "ok", ty: { kind: "bigint" }, raw: tok.text, nextPos: pos + 1 };
+  }
+
+  // Negative numeric / bigint literal type: -1, -0x10, -1n
   if (tok.kind === "minus") {
-    if (pos + 1 >= tokens.length || tokens[pos + 1].kind !== "number") {
+    if (pos + 1 >= tokens.length) {
       return { kind: "err", error: "Expected numeric literal after '-'" };
     }
-    return { kind: "ok", ty: { kind: "int" }, raw: "-" + tokens[pos + 1].text, nextPos: pos + 2 };
+    const next = tokens[pos + 1];
+    if (next.kind === "number") {
+      return { kind: "ok", ty: { kind: "int" }, raw: "-" + next.text, nextPos: pos + 2 };
+    }
+    if (next.kind === "bigint") {
+      return { kind: "ok", ty: { kind: "bigint" }, raw: "-" + next.text, nextPos: pos + 2 };
+    }
+    return { kind: "err", error: "Expected numeric literal after '-'" };
   }
 
   // Named / keyword / generic type reference: ident (.ident)* (<T, ...>)?

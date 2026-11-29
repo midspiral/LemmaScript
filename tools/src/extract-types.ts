@@ -457,6 +457,15 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
       return wrapNullability({ kind: "int" }, hasNull, hasUndef);
     }
 
+    // BigInt literal unions (`0n | 1n`, `-1n | 0n | 1n`) lower to `int (big: true)`.
+    if (nonNullish.length >= 2 && nonNullish.every(a => {
+      if ("syntheticBool" in a) return false;
+      const ty = lowerTypeNode(a.node, ctx);
+      return ty.kind === "int" && !!ty.big;
+    })) {
+      return wrapNullability({ kind: "int", big: true }, hasNull, hasUndef);
+    }
+
     // Deduplicate erased arms (e.g. `T | B` where `T extends B` erases to `B`).
     if (ctx.typeParamMap && ctx.typeParamMap.size > 0 && nonNullish.length >= 2) {
       const lowered = nonNullish.map(a =>

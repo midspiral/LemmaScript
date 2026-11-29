@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Project } from "ts-morph";
 import { parseSpecType } from "../src/spec-type.ts";
@@ -374,4 +375,253 @@ test("self-verification: spec-type-parser.ts is in LemmaScript-files.txt, axiom-
     { cwd: REPO_ROOT, encoding: "utf8" },
   );
   assert.match(out, /0 errors/, `expected Dafny verification with 0 errors, got:\n${out}`);
+});
+
+test("differential: parseSpecType agrees with TypeScript on supported string literal escapes", () => {
+  const supportedEscapes = [
+    String.raw`"a\\b" | "c\"d"`,
+    String.raw`'a\'b' | 'c\\d'`,
+    String.raw`"\n\r\t\b\f\v\0" | "plain"`,
+    String.raw`"\0a" | "x"`,
+    String.raw`"\x61" | "b"`,
+    String.raw`"\x00\x41\x7f\xff" | "z"`,
+    String.raw`"\u0061" | "b"`,
+    String.raw`"\u00e9\u2603" | "snow"`,
+    String.raw`"\u{61}" | "\u{000042}" | "\u{2603}"`,
+    String.raw`'\u0061' | '\x62'`,
+    String.raw`"\u0061" | "b" | null`,
+  ];
+
+  for (const text of supportedEscapes) {
+    assert.deepStrictEqual(
+      parseSpecType(text),
+      oracleParseTypeNode(text),
+      `string escape mismatch against TS oracle for: ${text}`,
+    );
+  }
+});
+
+test("fail-closed: parseSpecType rejects unsupported, malformed, surrogate, and non-BMP string escapes", () => {
+  const rejectedEscapes = [
+    String.raw`"\a" | "b"`,
+    String.raw`"\1" | "b"`,
+    String.raw`"\01" | "b"`,
+    String.raw`"\00" | "b"`,
+    String.raw`"\x1" | "b"`,
+    String.raw`"\xGG" | "b"`,
+    String.raw`"\u123" | "b"`,
+    String.raw`"\uGGGG" | "b"`,
+    String.raw`"\u{}" | "b"`,
+    String.raw`"\u{1234567}" | "b"`,
+    String.raw`"\u{110000}" | "b"`,
+    String.raw`"\u{1F600}" | "b"`,
+    String.raw`"\uD800" | "b"`,
+    String.raw`"\uDC00" | "b"`,
+    String.raw`"\u{D800}" | "b"`,
+    String.raw`"\u{DFFF}" | "b"`,
+    '"raw\nnewline" | "b"',
+    '"raw\rcr" | "b"',
+    '"trailing\\',
+  ];
+
+  for (const bad of rejectedEscapes) {
+    assert.throws(
+      () => parseSpecType(bad),
+      (err: unknown) => err instanceof Error && err.message.includes("Invalid spec type annotation"),
+      `expected parseSpecType(${JSON.stringify(bad)}) to fail closed`,
+    );
+  }
+});
+
+test("differential: parseSpecType agrees with TypeScript on hex, binary, octal, separator, float, and bigint literals", () => {
+  const numericCases = [
+    "0",
+    "42",
+    "-7",
+    "0x10",
+    "0Xff",
+    "-0x10",
+    "0b101",
+    "0B11",
+    "-0b10",
+    "0o77",
+    "0O10",
+    "-0o7",
+    "1_000",
+    "0x1_a",
+    "0b10_01",
+    "0o7_7",
+    "3.14",
+    ".5",
+    "1.",
+    "1e5",
+    "1.5e-2",
+    "1_000.5_0",
+    "1_0e+2_0",
+    "-3.14",
+    "0n",
+    "1n",
+    "-1n",
+    "0x10n",
+    "0b101n",
+    "0o77n",
+    "1_000n",
+    "0x10 | 0x20",
+    "0b1 | 0o7 | 1_000",
+    "0x10 | undefined",
+    "0x10 | null",
+    "1n | 2n | 0x10n",
+    "1n | null",
+    "1n | undefined",
+  ];
+
+  for (const text of numericCases) {
+    assert.deepStrictEqual(
+      parseSpecType(text),
+      oracleParseTypeNode(text),
+      `numeric literal mismatch against TS oracle for: ${JSON.stringify(text)}`,
+    );
+  }
+});
+
+test("fail-closed: parseSpecType rejects malformed numeric and bigint literals", () => {
+  const malformedNumbers = [
+    "0x",
+    "0X",
+    "0b",
+    "0o",
+    "0x10g",
+    "0b102",
+    "0o78",
+    "010",
+    "0_1",
+    "0x_1",
+    "0x1_",
+    "0x1__2",
+    "1_",
+    "1__2",
+    "1._2",
+    "1_.2",
+    "1e_2",
+    "1e2_",
+    "1e",
+    "1e+",
+    "1.5n",
+    "1e5n",
+    "1.2.3",
+    "10foo",
+    "1n2",
+    ".5n",
+    "0x10_n",
+  ];
+
+  for (const bad of malformedNumbers) {
+    assert.throws(
+      () => parseSpecType(bad),
+      (err: unknown) => err instanceof Error && err.message.includes("Invalid spec type annotation"),
+      `expected parseSpecType(${JSON.stringify(bad)}) to fail closed`,
+    );
+  }
+});
+
+function runLscDafnyTemp(source: string): { status: number | null; stdout: string; stderr: string } {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-spec-parser-"));
+  try {
+    const file = join(dir, "case.ts");
+    writeFileSync(file, source, "utf8");
+    const res = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "tools/dist/lsc.js"), "check", "--backend=dafny", file],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("e2e dafny: escaped string literal union in //@ type decodes accurately for record indexing and fails closed on invalid escapes", () => {
+  // Parameter override `//@ type k "\u0061"|"b"` bypasses TS extraction and
+  // runs `parseSpecType`. `r[k]` lowers via `tryRecordIndexByEnum` only when
+  // every decoded member matches a field of `Pair`:
+  // - With "\u0061" decoded as "a", `r[k]` lowers to `k == "a" ? r.a : r.b`.
+  // - If "\u0061" mis-decoded as "u0061", `r[k]` would fail to match field `a`.
+  const validIndex = runLscDafnyTemp(`
+interface Pair {
+  a: number;
+  b: number;
+}
+
+//@ type k "\\u0061"|"b"
+//@ requires r.a === 10 && r.b === 20
+//@ ensures \\result === 10 || \\result === 20
+export function lookup(r: Pair, k: "a" | "b"): number {
+  return r[k];
+}
+`);
+  assert.equal(
+    validIndex.status,
+    0,
+    `valid record lookup with \\u0061 key union should verify cleanly:\n${validIndex.stdout}\n${validIndex.stderr}`,
+  );
+  assert.match(validIndex.stdout, /0 errors/);
+
+  // Adversarial false postcondition: `r.a === -1` is reachable when `k === "a"`.
+  const falseContract = runLscDafnyTemp(`
+interface Pair {
+  a: number;
+  b: number;
+}
+
+//@ type k "\\u0061"|"b"
+//@ requires r.a === -1 && r.b === 20
+//@ ensures \\result === 20
+export function badLookup(r: Pair, k: "a" | "b"): number {
+  return r[k];
+}
+`);
+  assert.notEqual(
+    falseContract.status,
+    0,
+    `false postcondition with \\u0061 key union must fail Dafny verification:\n${falseContract.stdout}\n${falseContract.stderr}`,
+  );
+  assert.match(falseContract.stdout + falseContract.stderr, /postcondition could not be proved/i);
+
+  const unsupportedEscape = runLscDafnyTemp(`
+//@ type "\\1" | "b"
+type Bad = string;
+
+//@ ensures \\result === 1
+export function rejected(k: Bad): number {
+  return 1;
+}
+`);
+  assert.notEqual(unsupportedEscape.status, 0, "unsupported string escape must fail closed");
+  assert.match(unsupportedEscape.stdout + unsupportedEscape.stderr, /Invalid spec type annotation/);
+});
+
+test("e2e dafny: hex and bigint numeric literal unions in //@ type verify cleanly", () => {
+  const res = runLscDafnyTemp(`
+//@ type 0x10 | 0x20
+type HexCode = number;
+
+//@ ensures \\result >= 0
+export function hexArg(x: HexCode): number {
+  return x >= 0 ? x : -x;
+}
+
+//@ type 0x10n | 0x20n
+type BigHex = bigint;
+
+//@ ensures \\result === y
+export function bigintArg(y: BigHex): bigint {
+  return y;
+}
+`);
+  assert.equal(
+    res.status,
+    0,
+    `hex and bigint literal unions in //@ type should verify cleanly:\n${res.stdout}\n${res.stderr}`,
+  );
+  assert.match(res.stdout, /0 errors/);
 });
