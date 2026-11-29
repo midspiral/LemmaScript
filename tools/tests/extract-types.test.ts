@@ -1515,5 +1515,82 @@ export function id(x: number): number {
   }
 });
 
+test("resolveTypeNodeRefs preserves imported type emission order and declare-type shadowing", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-import-order-"));
+  try {
+    writeFileSync(
+      path.join(dir, "dep.ts"),
+      `export type Req =
+  | { kind: "bash"; command: string }
+  | { kind: "other"; tool: string };
+
+export interface TToolResult {
+  toolCallId: string;
+  isError: boolean;
+}
+
+export type Shadowed = { kind: "a"; x: number } | { kind: "b"; y: string };
+`,
+      "utf8",
+    );
+    const mainPath = path.join(dir, "main.ts");
+    writeFileSync(
+      mainPath,
+      `import { type Req, type TToolResult, type Shadowed } from "./dep";
+
+//@ declare-type Shadowed { kind: string }
+
+export interface SCall {
+  id: string;
+  req: Req;
+}
+
+export function batch(calls: SCall[], done: TToolResult[]): number {
+  //@ verify
+  return calls.length + done.length;
+}
+
+export function anchorReq(req: Req): Req {
+  //@ verify
+  return req;
+}
+
+export function takeShadowed(s: Shadowed): Shadowed {
+  //@ verify
+  return s;
+}
+`,
+      "utf8",
+    );
+
+    const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+    project.addSourceFileAtPath(path.join(dir, "dep.ts"));
+    const sf = project.addSourceFileAtPath(mainPath);
+    const mod = extractModule(sf);
+    const declNames = mod.typeDecls.map(d => d.name);
+
+    assert.ok(declNames.includes("Req"), `expected Req in ${declNames.join(", ")}`);
+    assert.ok(declNames.includes("TToolResult"), `expected TToolResult in ${declNames.join(", ")}`);
+    assert.ok(
+      declNames.indexOf("Req") < declNames.indexOf("TToolResult"),
+      `expected Req before TToolResult via SCall.req traversal, got: ${declNames.join(", ")}`,
+    );
+    const shadowedDecls = mod.typeDecls.filter(d => d.name === "Shadowed");
+    assert.equal(
+      shadowedDecls.length,
+      1,
+      `expected exactly one Shadowed declaration, got: ${JSON.stringify(shadowedDecls)}`,
+    );
+    assert.equal(
+      shadowedDecls[0].kind,
+      "record",
+      `declare-type Shadowed must keep its declared record shape rather than materializing imported union`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 

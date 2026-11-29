@@ -2772,7 +2772,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       const isDefaultLib = !!target && isDefaultLibSymbol(target);
       if (sym && !isDefaultLib) {
         resolveImportAliasName(sym);
-        for (const d of (target ?? sym).getDeclarations()) {
+        // Only inspect direct declarations here (not unwrapped ImportSpecifiers):
+        // imported types are extracted in Phase 4 `resolveType` so their emission
+        // order follows signature/record-field traversal and respects
+        // `//@ declare-type` shadowing.
+        for (const d of sym.getDeclarations()) {
           // Skip ambient/built-in declarations: `.d.ts` files (lib.dom.d.ts,
           // node_modules typings) describe runtime/host types, not user code
           // — backends map these directly (`Map<K,V>` → `map<K,V>`) without
@@ -2781,7 +2785,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
           let added: TypeDeclInfo | null = null;
           if (Node.isTypeAliasDeclaration(d)) {
             const resolvedName = resolveImportAliasName(target ?? sym);
-            if (!knownTypeNames.has(resolvedName)) {
+            if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractTypeDecl(d, extra);
               typeDecls.push(...extra);
@@ -2794,7 +2798,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             }
           } else if (Node.isInterfaceDeclaration(d)) {
             const resolvedName = resolveImportAliasName(target ?? sym);
-            if (!knownTypeNames.has(resolvedName)) {
+            if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractInterface(d, extra);
               typeDecls.push(...extra);
