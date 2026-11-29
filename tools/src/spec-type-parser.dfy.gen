@@ -993,12 +993,6 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
           }
           return SpecParseResult.ok(map_(args[0], args[1]), fullRaw, cur);
         }
-        if (name_2 == "Readonly") {
-          if (|args| != 1) {
-            return SpecParseResult.err((name_2 + " expects exactly 1 type argument"));
-          }
-          return SpecParseResult.ok(args[0], fullRaw, cur);
-        }
       }
       return SpecParseResult.ok(user(fullRaw), fullRaw, cur);
     }

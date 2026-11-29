@@ -15,6 +15,8 @@ import {
   extractTy,
   extractTyFromNode,
   hasIndexedAccessType,
+  isAssertionSignature,
+  isVariadicOrRestTuple,
   registerSynthArrayUnion,
   trySynthArrayUnionFromNodes,
   typeToTsString,
@@ -141,6 +143,9 @@ function detectCrossFileExtern(
   if (externalDecl.getSourceFile().getFilePath().endsWith(".d.ts")) return null;
   const sig = callee.getType().getCallSignatures()[0];
   if (!sig) return null;
+  if (isAssertionSignature(sig)) {
+    throw new Error(`Imported assertion function '${callee.getText()}' is not supported`);
+  }
   // Includes global declarations selected by TypeScript without an import edge.
   _validateDependency(externalDecl.getSourceFile());
   // Generic type parameters (e.g. `step<S, A>`). ts-morph reports param/return
@@ -1119,7 +1124,11 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // ts-morph reports these as object-typed with a call signature and no
   // user-visible properties. Emit as a Dafny `type X = (...) -> R` alias.
   if (type.isObject()) {
-    const sig = type.getCallSignatures()[0];
+    const callSigs = type.getCallSignatures();
+    if (callSigs.some(isAssertionSignature)) {
+      throw new Error(`Assertion function type alias '${name}' is not supported`);
+    }
+    const sig = callSigs[0];
     const hasProps = type.getProperties().length > 0;
     if (sig && !hasProps) {
       const paramTypes = sig.getParameters().map(p => p.getTypeAtLocation(decl));
@@ -1137,6 +1146,9 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
         },
       };
     }
+  }
+  if (type.isTuple() && isVariadicOrRestTuple(type)) {
+    throw new Error(`Variadic/rest tuple type '${name}' is not supported`);
   }
   // Array-type alias: `type Board = number[]` → alias to the seq type, not a
   // record. Arrays report as object types, so this must precede the record
@@ -1171,6 +1183,9 @@ function fieldTypeOverride(node: Node | undefined): string | undefined {
 }
 
 function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
+  if (decl.getType().getCallSignatures().some(isAssertionSignature)) {
+    throw new Error(`Assertion callable interface '${decl.getName()}' is not supported`);
+  }
   // Collect field type overrides from trailing //@ type annotations
   const overrides = new Map<string, string>();
   for (const member of decl.getMembers()) {
@@ -2028,11 +2043,13 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
       return { tsType: "void", ty: { kind: "void" } as Ty };  // Promise<void>
     }
     const node = fn.getReturnTypeNode();
-    // A type predicate (`x is T` / `asserts x is T`) is a `boolean` at
-    // runtime; the narrowing it performs is a TS-only refinement with no
-    // counterpart in the model. Without this, `getText()` yields "x is T"
-    // and the type mapper reads the subject name as an opaque type.
-    if (node && node.getKind() === SyntaxKind.TypePredicate) {
+    // A boolean type predicate (`x is T`) returns `boolean` at runtime; the
+    // narrowing it performs is a TS-only refinement. Assertion predicates
+    // (`asserts x` / `asserts x is T`) return `void` or throw and are rejected.
+    if (node && Node.isTypePredicate(node)) {
+      if (node.hasAssertsModifier()) {
+        throw new Error(`Assertion function '${fn.getName() ?? "<anonymous>"}' with return type '${node.getText()}' is not supported`);
+      }
       return { tsType: "boolean", ty: { kind: "bool" } as Ty };
     }
     const inferred = fn.getReturnType();

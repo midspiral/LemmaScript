@@ -4,7 +4,7 @@
 // canonical `Ty` representation without round-tripping through string
 // serialization or re-parsing with a scratch ts-morph SourceFile.
 
-import { Node, SyntaxKind, type Type, type TypeNode } from "ts-morph";
+import { Node, SyntaxKind, ts, type Signature, type Type, type TypeNode } from "ts-morph";
 import { type Ty, tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 
@@ -155,9 +155,43 @@ function tupleTyFromElems(elems: Ty[]): Ty {
   return { kind: "tuple", elems };
 }
 
-/** Lower a builtin collection or wrapper name (`Array`, `ReadonlyArray`, `Set`,
- *  `ReadonlySet`, `Map`, `ReadonlyMap`, `Record`, `Readonly`) to a canonical
- *  `Ty`, or `null` when the name and arity do not match. */
+/** Returns true when a ts-morph tuple Type includes a rest (`...T[]`) or
+ *  variadic (`...T`) element — neither has a fixed-arity tuple model. */
+export function isVariadicOrRestTuple(type: Type): boolean {
+  const ct = type.compilerType as ts.TupleTypeReference;
+  const target = (ct.target ?? ct) as ts.TupleType | undefined;
+  if (!target) return false;
+  if (target.hasRestElement) return true;
+  return Boolean(
+    target.elementFlags?.some(
+      f => (f & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) !== 0,
+    ),
+  );
+}
+
+/** Returns true when a ts-morph call signature is an assertion signature
+ *  (`asserts x` or `asserts x is T`), which returns `void` or throws rather
+ *  than returning `boolean`. */
+export function isAssertionSignature(sig: Signature): boolean {
+  const decl = sig.getDeclaration();
+  if (
+    Node.isFunctionDeclaration(decl) ||
+    Node.isFunctionExpression(decl) ||
+    Node.isArrowFunction(decl) ||
+    Node.isMethodDeclaration(decl) ||
+    Node.isMethodSignature(decl) ||
+    Node.isCallSignatureDeclaration(decl) ||
+    Node.isFunctionTypeNode(decl)
+  ) {
+    const rtn = decl.getReturnTypeNode();
+    if (rtn && Node.isTypePredicate(rtn) && rtn.hasAssertsModifier()) return true;
+  }
+  return false;
+}
+
+/** Lower a builtin collection name (`Array`, `ReadonlyArray`, `Set`,
+ *  `ReadonlySet`, `Map`, `ReadonlyMap`, `Record`) to a canonical `Ty`, or
+ *  `null` when the name and arity do not match. */
 function lowerBuiltinCollection(name: string, args: Ty[]): Ty | null {
   if ((name === "Array" || name === "ReadonlyArray") && args.length === 1) {
     return { kind: "array", elem: args[0] };
@@ -167,9 +201,6 @@ function lowerBuiltinCollection(name: string, args: Ty[]): Ty | null {
   }
   if ((name === "Map" || name === "ReadonlyMap" || name === "Record") && args.length === 2) {
     return { kind: "map", key: args[0], value: args[1] };
-  }
-  if (name === "Readonly" && args.length === 1) {
-    return args[0];
   }
   return null;
 }
@@ -348,7 +379,12 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
   if (Node.isTypeOperatorTypeNode(tn) && tn.getOperator() === SyntaxKind.ReadonlyKeyword) {
     return lowerTypeNode(tn.getTypeNode(), ctx);
   }
-  if (tn.getKind() === SyntaxKind.TypePredicate) return { kind: "bool" };
+  if (Node.isTypePredicate(tn)) {
+    if (tn.hasAssertsModifier()) {
+      throw new Error(`Assertion type predicate '${tn.getText()}' is not supported`);
+    }
+    return { kind: "bool" };
+  }
 
   if (Node.isUnionTypeNode(tn)) {
     const arms = tn.getTypeNodes();
@@ -443,7 +479,13 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
   }
   if (Node.isTupleTypeNode(tn)) {
     const elems = tn.getElements().map(e => {
+      if (e.getKind() === SyntaxKind.RestType) {
+        throw new Error(`Variadic/rest tuple type '${tn.getText()}' is not supported`);
+      }
       if (Node.isNamedTupleMember(e)) {
+        if (e.getDotDotDotToken()) {
+          throw new Error(`Variadic/rest tuple type '${tn.getText()}' is not supported`);
+        }
         const ty = lowerTypeNode(e.getTypeNode(), ctx);
         return e.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
       }
@@ -536,8 +578,8 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // Named type alias — MUST run before `isAny()`/`isUnknown()` because
   // TypeScript represents unresolved imported types (e.g. `import type { Foo }`
   // shadowed by `//@ declare-type Foo`) as `isAny() === true` with `aliasSym`
-  // carrying the imported name, and MUST check built-in collection/wrapper
-  // aliases (`Record<K, V>`, `Readonly<T>`) before returning `{ kind: "user" }`.
+  // carrying the imported name, and MUST check built-in collection aliases
+  // (`Record<K, V>`) before returning `{ kind: "user" }`.
   const aliasSym = type.getAliasSymbol();
   if (aliasSym) {
     const name = aliasSym.getName();
@@ -622,6 +664,9 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
 
   // Tuples BEFORE arrays (tuples are assignable to Array in TS).
   if (type.isTuple()) {
+    if (isVariadicOrRestTuple(type)) {
+      throw new Error(`Variadic/rest tuple type '${type.getText()}' is not supported`);
+    }
     if (visited.has(type)) return { kind: "unknown" };
     const nextVisited = new Set(visited);
     nextVisited.add(type);
@@ -642,6 +687,9 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // fall through to the symbol branch so their identity is preserved and self-
   // referential signatures cannot overflow the stack.
   const callSigs = type.getCallSignatures();
+  if (callSigs.some(isAssertionSignature)) {
+    throw new Error(`Assertion function type '${type.getText()}' is not supported`);
+  }
   if (!type.isInterface() && callSigs.length > 0 && type.getProperties().length === 0) {
     if (visited.has(type)) return { kind: "unknown" };
     const nextVisited = new Set(visited);

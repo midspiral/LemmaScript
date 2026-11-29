@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Project, ScriptTarget, SyntaxKind, type Type, type TypeNode } from "ts-morph";
 import {
   extractTy,
@@ -482,7 +484,7 @@ test("nullability parity edge cases across checker Type and TypeNode", () => {
   }
 });
 
-test("optional function params, optional tuple elements, and Readonly<T> across Type and TypeNode", () => {
+test("optional function params, optional tuple elements, and non-erased Readonly<T> across Type and TypeNode", () => {
   for (const useTypeNode of [false, true]) {
     assert.deepEqual(
       getVarType("declare const x: (a: number, b?: string) => boolean;", "x", { useTypeNode }).ty,
@@ -506,13 +508,15 @@ test("optional function params, optional tuple elements, and Readonly<T> across 
         elems: [{ kind: "int" }, { kind: "optional", inner: { kind: "string" } }],
       },
     );
+    // Readonly<T> is a mapped type (not a no-op on callable interfaces) and
+    // must not be erased to T.
     assert.deepEqual(
       getVarType("interface Foo { a: number } declare const x: Readonly<Foo>;", "x", { useTypeNode }).ty,
-      { kind: "user", name: "Foo" },
+      { kind: "user", name: "Readonly<Foo>" },
     );
     assert.deepEqual(
-      getVarType("declare const x: Readonly<number[]>;", "x", { useTypeNode }).ty,
-      { kind: "array", elem: { kind: "int" } },
+      getVarType("interface Fn { (x: number): number } declare const x: Readonly<Fn>;", "x", { useTypeNode }).ty,
+      { kind: "user", name: "Readonly<Fn>" },
     );
   }
 });
@@ -737,5 +741,111 @@ test("unresolved imported types shadowed by declare-type preserve user names ins
   assert.ok(tClassify);
   assert.equal(tClassify.ensures.length, 1);
 });
+
+test("variadic and rest tuples fail closed across Type, TypeNode, and extractModule", () => {
+  for (const useTypeNode of [false, true]) {
+    assert.throws(
+      () => getVarType("declare const x: [first: number, ...rest: string[]];", "x", { useTypeNode }),
+      /Variadic\/rest tuple type/,
+    );
+    assert.throws(
+      () => getVarType("declare const x: [number, ...string[]];", "x", { useTypeNode }),
+      /Variadic\/rest tuple type/,
+    );
+    assert.throws(
+      () => getVarType("declare const x: [...number[], string];", "x", { useTypeNode }),
+      /Variadic\/rest tuple type/,
+    );
+  }
+  const project = makeProject(true);
+  const sf = project.createSourceFile(
+    "variadic-alias.ts",
+    `
+      type Variadic = [first: number, ...rest: string[]];
+      export function bad(x: Variadic): boolean { return Boolean(x); }
+    `,
+    { overwrite: true },
+  );
+  assert.throws(() => extractModule(sf), /Variadic\/rest tuple type/);
+});
+
+test("assertion predicates (asserts x / asserts x is T) fail closed while boolean type guards remain bool", () => {
+  for (const useTypeNode of [false, true]) {
+    assert.throws(
+      () => getVarType("declare const f: (x: number) => asserts x is 0;", "f", { useTypeNode }),
+      /Assertion/,
+    );
+    assert.throws(
+      () => getVarType("declare const f: (x: unknown) => asserts x;", "f", { useTypeNode }),
+      /Assertion/,
+    );
+    // Regular boolean type predicate `x is T` still lowers to bool.
+    assert.deepEqual(
+      getVarType("declare const g: (x: unknown) => x is number;", "g", { useTypeNode }).ty,
+      { kind: "fn", params: [{ kind: "unknown" }], result: { kind: "bool" } },
+    );
+  }
+
+  for (const [label, src] of [
+    ["top-level asserts fn", `export function assertZero(x: number): asserts x is 0 { if (x !== 0) throw new Error("bad"); }`],
+    ["asserts callback param", `export function f(check: (x: number) => asserts x is 0): boolean { return check(0) !== undefined; }`],
+    ["asserts function alias", `type Check = (x: number) => asserts x is 0; export function f(check: Check): boolean { return check(0) !== undefined; }`],
+    ["asserts callable interface", `interface ICheck { (x: number): asserts x is 0; } export function f(check: ICheck): boolean { return check(0) !== undefined; }`],
+  ] as const) {
+    const project = makeProject(true);
+    const sf = project.createSourceFile(`${label.replace(/\s+/g, "-")}.ts`, src, { overwrite: true });
+    assert.throws(() => extractModule(sf), /Assertion/, `expected ${label} to fail closed`);
+  }
+});
+
+test("end-to-end lsc check --backend=dafny rejects adversarial false contracts for variadic tuples, asserts callbacks, and Readonly<Fn>", () => {
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  const cases: { name: string; code: string }[] = [
+    {
+      name: "variadic-named-tuple.ts",
+      code: `
+//@ ensures \\result
+export function bad(x: [first: number, ...rest: string[]]): boolean {
+  return Boolean(x[1]);
+}
+`,
+    },
+    {
+      name: "asserts-callback.ts",
+      code: `
+//@ ensures \\result
+export function f(check: (x: number) => asserts x is 0): boolean {
+  return check(0) !== undefined;
+}
+`,
+    },
+    {
+      name: "readonly-callable.ts",
+      code: `
+interface Fn {
+  (x: number): number;
+}
+//@ ensures \\result
+export function truthy(x: Readonly<Fn>): boolean {
+  return !!x;
+}
+`,
+    },
+  ];
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-soundness-"));
+  try {
+    for (const c of cases) {
+      const file = path.join(dir, c.name);
+      writeFileSync(file, c.code, "utf8");
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", file], {
+        encoding: "utf8",
+      });
+      assert.notEqual(r.status, 0, `${c.name} must not verify (stdout=${r.stdout}, stderr=${r.stderr})`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

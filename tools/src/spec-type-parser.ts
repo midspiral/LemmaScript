@@ -781,10 +781,6 @@ function parsePrimary(tokens: SpecTypeToken[], pos: number): SpecParseResult {
           if (args.length !== 2) return { kind: "err", error: name + " expects exactly 2 type arguments" };
           return { kind: "ok", ty: { kind: "map", key: args[0], value: args[1] }, raw: fullRaw, nextPos: cur };
         }
-        if (name === "Readonly") {
-          if (args.length !== 1) return { kind: "err", error: name + " expects exactly 1 type argument" };
-          return { kind: "ok", ty: args[0], raw: fullRaw, nextPos: cur };
-        }
       }
       return { kind: "ok", ty: { kind: "user", name: fullRaw }, raw: fullRaw, nextPos: cur };
     }

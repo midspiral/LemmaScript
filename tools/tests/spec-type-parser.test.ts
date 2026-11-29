@@ -297,6 +297,10 @@ test("parseSpecType fails closed with descriptive errors on malformed input", ()
     "number & string",
     "Foo.",
     "() =>",
+    "[first: number, ...rest: string[]]",
+    "[number, ...string[]]",
+    "(x: number) => asserts x is 0",
+    "(x: unknown) => asserts x",
   ];
 
   for (const bad of malformed) {
