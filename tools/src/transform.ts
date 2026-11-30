@@ -10,12 +10,11 @@ import { isBigInt, optAbsent, tyEqual } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
-import { parseTsType } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { isFalsyCapableTy } from "./condition-facts.js";
-import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
+import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -229,6 +228,37 @@ let _opts: TransformOptions = DAFNY_OPTIONS;
 /** Type declarations — set once per module transform for discriminated union handling. */
 let _typeDecls: TypeDeclInfo[] = [];
 
+/** Class names declared in the current module (instances are always objects, hence truthy). */
+let _classNames: Set<string> = new Set();
+
+function isKnownAlwaysTruthy(ty: Ty): boolean {
+  return isAlwaysTruthyTy(ty, _typeDecls, _classNames);
+}
+
+function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
+  if (ty.kind === "fn") return true;
+  if (ty.kind !== "user") return false;
+  const base = tyBaseName(ty.name);
+  if (seen.has(base)) return false;
+  seen.add(base);
+  const decl = declOf(_typeDecls, base);
+  if (decl?.kind === "alias" && decl.aliasOfTy) {
+    return isFunctionTy(decl.aliasOfTy, seen);
+  }
+  return false;
+}
+
+/** Whether a non-optional expression can be constant-folded to `true` (or `!e`
+ *  to `false`). A function value is always truthy, but evaluating an arbitrary
+ *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
+ *  may produce `undefined` at runtime, so only fold function-typed operands
+ *  when they are already-bound variables. */
+function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
+  if (!isKnownAlwaysTruthy(e.ty)) return false;
+  if (isFunctionTy(e.ty)) return e.kind === "var";
+  return true;
+}
+
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
@@ -302,12 +332,14 @@ function isRecordType(ty: Ty): boolean {
 }
 
 /** Truthiness test for a *lowered* value of source type `ty`, used by `||`
- *  falsiness lowering. Which types need one is `isFalsyCapableTy` (shared with
- *  condition-facts' falsy gate); this adds the per-type test. Returns null for
- *  the always-truthy types so callers can unwrap directly instead of emitting
- *  a redundant guard. */
+ *  and optional/nullish truthiness lowering. Returns null only for known
+ *  always-truthy types (records, arrays, classes, etc.) so callers can unwrap
+ *  directly. Undeclared/opaque user types return `value` un-folded so the
+ *  backend rejects them with a type error (fail closed) instead of assuming
+ *  they are always truthy. */
 function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
-  if (!isFalsyCapableTy(ty)) return null;
+  if (isKnownAlwaysTruthy(ty)) return null;
+  if (!isFalsyCapableTy(ty)) return value;
   switch (ty.kind) {
     case "int": case "nat":
       return { kind: "binop", op: "≠", left: value, right: { kind: "num", value: 0 } };
@@ -316,7 +348,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
     case "bool":
       return value;
     default:
-      return null;
+      return value;
   }
 }
 
@@ -442,8 +474,10 @@ function asCondition(e: TExpr): TExpr {
   // falsy-capable inners (0, "", false) and always-truthy inners uniformly.
   if (e.ty.kind === "nullish")
     return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
-  // Arrays, objects, maps, sets, tuples are always truthy in JS (even `[]`/`{}`).
-  if (["array", "user", "map", "set", "tuple"].includes(e.ty.kind))
+  // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
+  // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
+  // Undeclared/opaque user types are left un-folded so verification fails closed.
+  if (canFoldAlwaysTruthyExpr(e))
     return { kind: "bool", value: true, ty: bool };
   return e;
 }
@@ -720,9 +754,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Number truthiness: !n → n == 0
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
-      // Object truthiness: arrays, objects, maps, and sets are always truthy in
-      // JS, so `!x` is always false.
-      if (e.op === "!" && ["array", "user", "map", "set", "tuple"].includes(e.expr.ty.kind)) {
+      // Object truthiness: known always-truthy types (arrays, records, classes,
+      // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
+      // or opaque user types stay un-folded so Dafny rejects them (fail closed).
+      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
         lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
         return { kind: "bool", value: false };
       }
@@ -2582,16 +2617,16 @@ function lookupFieldPathInfo(
     if (decl.kind === "record" && decl.fields) {
       unionsByDepth.push(undefined);
       const f = decl.fields.find(fi => fi.name === field);
-      if (!f) return { fieldTy: null, unionsByDepth };
-      cur = f.type ?? parseTsType(f.tsType);
+      if (!f?.type) return { fieldTy: null, unionsByDepth };
+      cur = f.type;
     } else if (decl.kind === "discriminated-union" && decl.variants) {
       const ov = ownerVariants?.[i];
       unionsByDepth.push({ ctor: ov, ctorOf: decl.name });
       const variant = (ov ? decl.variants.find(v => v.name === ov) : undefined)
         ?? decl.variants.find(v => v.fields.some(fi => fi.name === field));
       const f = variant?.fields.find(fi => fi.name === field);
-      if (!f) return { fieldTy: null, unionsByDepth };
-      cur = f.type ?? parseTsType(f.tsType);
+      if (!f?.type) return { fieldTy: null, unionsByDepth };
+      cur = f.type;
     } else {
       return { fieldTy: null, unionsByDepth };
     }
@@ -3465,6 +3500,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _inSpec = false;
   _writeBackFrames = [];
   _typeDecls = mod.typeDecls;
+  _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
