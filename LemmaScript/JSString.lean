@@ -59,7 +59,8 @@ theorem indexOf_le_length (s : String) (sub : String) (h : indexOf s sub ≠ -1)
     simp only [Nat.zero_add, String.length_toList] at this
     omega
 
-theorem indexOf_lt_length (s : String) (sub : String) (hsub : sub.toList ≠ []) (h : indexOf s sub ≠ -1) :
+theorem indexOf_lt_length (s : String) (sub : String) (h : indexOf s sub ≠ -1)
+    (hsub : sub.toList ≠ [] := by decide) :
     0 ≤ indexOf s sub ∧ indexOf s sub < ↑s.length := by
   unfold indexOf at *
   cases hlist : sub.toList with
