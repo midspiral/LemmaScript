@@ -384,7 +384,7 @@ export function missingNullishSpec(m: Map<string, number | null | undefined>, k:
   return 0;
 }`);
   assert.notEqual(outOfDomainSpec.status, 0, outOfDomainSpec.output);
-  assert.match(outOfDomainSpec.output, /element could not be proved to be in domain/, outOfDomainSpec.output);
+  assert.match(outOfDomainSpec.output, /element (?:might not|could not be proved to) be in domain/, outOfDomainSpec.output);
 
   // 2. Present-key lookup on Map<string, number | null> must typecheck against Option (not Nullish).
   const presentNullSpec = verifyDafny(`//@ verify
