@@ -1451,6 +1451,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = left.ty;
         }
       }
+      else if (["<<", ">>", ">>>", "&", "|", "^"].includes(e.op)) {
+        ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+      }
       return { kind: "binop", op: e.op, left, right, ty };
     }
 

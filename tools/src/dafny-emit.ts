@@ -699,6 +699,10 @@ function emitExpr(e: Expr): string {
       if (e.fn === "JSFloorDiv") needPreamble("JSFloorDiv");
       if (e.fn === "JSRem") needPreamble("JSRem");
       if (e.fn === "JSTruncDiv") needPreamble("JSTruncDiv");
+      if (e.fn === "JSBitShl") { needPreamble("ToInt32"); needPreamble("Pow2_32"); needPreamble("JSBitShl"); }
+      if (e.fn === "JSBitShr") { needPreamble("ToInt32"); needPreamble("Pow2_32"); needPreamble("JSBitShr"); }
+      if (e.fn === "JSBitAnd") { needPreamble("ToInt32"); needPreamble("BitAnd"); needPreamble("JSBitAnd"); }
+      if (e.fn === "JSBitOr") { needPreamble("ToInt32"); needPreamble("BitOr"); needPreamble("JSBitOr"); }
       if (e.fn === "JSStringLt") needPreamble("JSStringLt");
       if (e.fn === "CeilReal") needPreamble("CeilReal");
       if (e.fn === "FloorReal") needPreamble("FloorReal");
@@ -1165,6 +1169,42 @@ const BIT_OR = `function BitOr(x: int, y: int): int
   if x == 0 then y
   else if y == 0 then x
   else 2 * BitOr(x / 2, y / 2) + (if x % 2 == 1 || y % 2 == 1 then 1 else 0)
+}`;
+
+const TO_INT32 = `function ToInt32(x: int): int
+{
+  var u := x % 4294967296;
+  if u >= 2147483648 then u - 4294967296 else u
+}`;
+
+const POW2_32 = `function Pow2_32(n: int): int
+  requires 0 <= n < 32
+{
+  (if n / 16 == 1 then 65536 else 1) *
+  (if (n / 8) % 2 == 1 then 256 else 1) *
+  (if (n / 4) % 2 == 1 then 16 else 1) *
+  (if (n / 2) % 2 == 1 then 4 else 1) *
+  (if n % 2 == 1 then 2 else 1)
+}`;
+
+const JS_BIT_SHL = `function JSBitShl(a: int, b: int): int
+{
+  ToInt32(a * Pow2_32(b % 32))
+}`;
+
+const JS_BIT_SHR = `function JSBitShr(a: int, b: int): int
+{
+  ToInt32(a) / Pow2_32(b % 32)
+}`;
+
+const JS_BIT_AND = `function JSBitAnd(a: int, b: int): int
+{
+  ToInt32(BitAnd(a % 4294967296, b % 4294967296))
+}`;
+
+const JS_BIT_OR = `function JSBitOr(a: int, b: int): int
+{
+  ToInt32(BitOr(a % 4294967296, b % 4294967296))
 }`;
 
 const JS_FLOOR_DIV = `function JSFloorDiv(a: int, b: int): int
@@ -1762,6 +1802,12 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["Pow2", POW2],
   ["BitAnd", BIT_AND],
   ["BitOr", BIT_OR],
+  ["ToInt32", TO_INT32],
+  ["Pow2_32", POW2_32],
+  ["JSBitShl", JS_BIT_SHL],
+  ["JSBitShr", JS_BIT_SHR],
+  ["JSBitAnd", JS_BIT_AND],
+  ["JSBitOr", JS_BIT_OR],
   ["JSFloorDiv", JS_FLOOR_DIV],
   ["JSRem", JS_REM],
   ["JSTruncDiv", JS_TRUNC_DIV],
