@@ -66,7 +66,7 @@ export function tyEqual(a: Ty, b: Ty): boolean {
     }
     case "map": {
       const bm = b as typeof a;
-      return tyEqual(a.key, bm.key) && tyEqual(a.value, bm.value);
+      return tyEqual(a.key, bm.key) && tyEqual(a.value, bm.value) && !!a.record === !!bm.record;
     }
     case "optional": {
       const bo = b as typeof a;

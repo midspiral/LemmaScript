@@ -29,6 +29,7 @@ function specTyToTy(st: SpecTy): Ty {
     case "optionalNull": return { kind: "optional", inner: specTyToTy(st.inner), absent: "null" };
     case "nullish": return { kind: "nullish", inner: specTyToTy(st.inner) };
     case "map": return { kind: "map", key: specTyToTy(st.key), value: specTyToTy(st.value) };
+    case "recordMap": return { kind: "map", key: specTyToTy(st.key), value: specTyToTy(st.value), record: true };
     case "tuple": return { kind: "tuple", elems: st.elems.map(specTyToTy) };
     case "fn": return { kind: "fn", params: st.params.map(specTyToTy), result: specTyToTy(st.result) };
   }
