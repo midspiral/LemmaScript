@@ -142,3 +142,25 @@ for (const [helper, value] of [
     for (const name of scalar) assert.ok(DAFNY_HELPER_NAMES.has(name), name);
   });
 }
+
+test("Dafny rejects string.split with limit or missing separator (#430)", () => {
+  const splitCall = (args: Expr[]): Expr => ({
+    kind: "methodCall",
+    obj: { kind: "str", value: "a,b" },
+    objTy: { kind: "string" },
+    method: "split",
+    args,
+    monadic: false,
+  });
+  const ok = emitDafnyFile(moduleWith({
+    kind: "const", name: "parts", type: { kind: "array", elem: { kind: "string" } },
+    value: splitCall([{ kind: "str", value: "," }]),
+  }), "split.ts");
+  assert.match(ok, /StringSplit\("a,b", ","\)/);
+  for (const badArgs of [[], [{ kind: "str", value: "," }, { kind: "num", value: 0 }]] as Expr[][]) {
+    assert.throws(() => emitDafnyFile(moduleWith({
+      kind: "const", name: "parts", type: { kind: "array", elem: { kind: "string" } },
+      value: splitCall(badArgs),
+    }), "split.ts"), /string\.split\(\) requires exactly 1 argument/);
+  }
+});
