@@ -51,7 +51,7 @@ import { insertCheckedUnwraps } from "./checked-reads.js";
 
 function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
   const r = recurseExpr(e, ctx);
-  return ruleNullishIndex(r) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
+  return ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
@@ -389,12 +389,18 @@ function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
  *  → `(0 <= i && i < arr.length) ? arr[i] : right`. The guarded `then`
  *  keeps the seq index in bounds for the backend. (Map index is already
  *  optional-typed and handled by ruleNullish above.) */
-function ruleNullishIndex(e: TExpr): TExpr | null {
+function ruleNullishIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "nullish") return null;
   if (e.left.kind !== "index") return null;
   if (e.left.obj.ty.kind !== "array") return null;
   const cond = arrayBoundsCond(e.left.obj, e.left.idx);
-  return { kind: "conditional", cond, then: e.left, else: e.right, ty: e.ty };
+  // When the array's element type is itself optional or nullish (e.g.
+  // `(T | undefined)[]`), an in-bounds element can still be null/undefined, so
+  // compose the bounds check with inner nullish unwrapping (#422).
+  const thenExpr = (e.left.ty.kind === "optional" || e.left.ty.kind === "nullish")
+    ? (ruleNullish(e, ctx) ?? e)
+    : e.left;
+  return { kind: "conditional", cond, then: thenExpr, else: e.right, ty: e.ty };
 }
 
 /** Driver (expression): `arr[i]?.<chain>` — in-bounds fact in optChain
@@ -403,12 +409,14 @@ function ruleNullishIndex(e: TExpr): TExpr | null {
  *  conditional's optional type makes transform wrap the in-bounds chain
  *  result in Some and the OOB branch in None. (ruleOptChain itself bails
  *  here: an array index is typed as the non-optional element type.) */
-function ruleOptChainIndex(e: TExpr): TExpr | null {
+function ruleOptChainIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "optChain") return null;
   if (e.obj.kind !== "index") return null;
   if (e.obj.obj.ty.kind !== "array") return null;
   const cond = arrayBoundsCond(e.obj.obj, e.obj.idx);
-  const body = applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
+  const body = (e.obj.ty.kind === "optional" || e.obj.ty.kind === "nullish")
+    ? (ruleOptChain(e, ctx) ?? e)
+    : applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
   const undef: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return { kind: "conditional", cond, then: body, else: undef, ty: e.ty };
 }
