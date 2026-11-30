@@ -1832,7 +1832,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // an outer Optional/Nullish when looking at returnTy — `return {...} : null`
       // has ctx.returnTy = Option<T>/Nullish<T>, but the record literal's natural type is T.
       const returnTyUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
-      const recordTy = ty.kind === "user" ? ty : returnTyUnwrapped.kind === "user" ? returnTyUnwrapped : null;
+      const recordTy = ty.kind === "user" ? ty : (!spread && returnTyUnwrapped.kind === "user") ? returnTyUnwrapped : null;
       const decl = recordTy ? declOfKind(ctx.typeDecls, recordTy.name, "record") : undefined;
       // Union-variant literal or spread in union-typed context: contextual field
       // types come from the variant selected by the literal's discriminant field,

@@ -285,3 +285,29 @@ export function keepNarrowed(c: Cell | undefined): Cell | undefined {
   const narrowedRes = verifyDafny(narrowedDafny);
   assert.equal(narrowedRes.status, 0, `expected narrowed spread to verify:\n${narrowedDafny}\n${narrowedRes.output}`);
 });
+
+test("map spread with computed key inside a record-returning function keeps map type", () => {
+  const src = `
+export interface ClientState {
+  baseVersions: Record<string, number>;
+}
+
+export interface MultiClientState {
+  client: ClientState;
+}
+
+//@ ensures \\result.client.baseVersions[projectId] === version
+export function recordVersion(
+  state: MultiClientState,
+  projectId: string,
+  version: number,
+): MultiClientState {
+  const nextVersions = { ...state.client.baseVersions, [projectId]: version };
+  return { ...state, client: { ...state.client, baseVersions: nextVersions } };
+}
+`;
+  const dafny = compileDafny(src, "map_spread.ts", true);
+  assert.match(dafny, /baseVersions\[projectId := version\]/);
+  const res = verifyDafny(dafny);
+  assert.equal(res.status, 0, `expected map spread with computed key to verify:\n${dafny}\n${res.output}`);
+});
