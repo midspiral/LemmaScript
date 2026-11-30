@@ -17,7 +17,7 @@
  */
 
 import path from "path";
-import type { TExpr, TFunction, TModule, TParam, Ty } from "./typedir.js";
+import type { TExpr, TFunction, TModule, TParam, TStmt, Ty } from "./typedir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 
 interface UnionMeta {
@@ -573,6 +573,186 @@ class QuintEmitter {
     });
   }
 
+  /** Helper: extract `elem` from `[elem] arrayConcat <rhs>` where rhs satisfies predicate. */
+  private matchCons(e: TExpr, isTail: (rhs: TExpr) => boolean): TExpr | null {
+    if (
+      e.kind === "binop" &&
+      e.op === "arrayConcat" &&
+      e.left.kind === "arrayLiteral" &&
+      e.left.elems.length === 1 &&
+      isTail(e.right)
+    ) {
+      return e.left.elems[0];
+    }
+    return null;
+  }
+
+  /**
+   * Pattern 3: Repeat-list constructor (`makeFreeSeats`):
+   *   if (n === 0) return []
+   *   return [elem, ...fn(n - 1)]
+   */
+  private tryEmitRepeatList(fn: TFunction): string | null {
+    if (fn.returnTy.kind !== "array" || fn.params.length !== 1) return null;
+    const nName = fn.params[0].name;
+    if (fn.params[0].ty.kind !== "int" && fn.params[0].ty.kind !== "nat") return null;
+    if (fn.body.length !== 2) return null;
+    const [s0, s1] = fn.body;
+    if (
+      s0.kind !== "if" ||
+      s0.else.length !== 0 ||
+      s0.then.length !== 1 ||
+      s0.then[0].kind !== "return" ||
+      s0.then[0].value.kind !== "arrayLiteral" ||
+      s0.then[0].value.elems.length !== 0 ||
+      s0.cond.kind !== "binop" ||
+      (s0.cond.op !== "===" && s0.cond.op !== "==") ||
+      !this.isVarNamed(s0.cond.left, nName) ||
+      s0.cond.right.kind !== "num" ||
+      s0.cond.right.value !== 0
+    ) {
+      return null;
+    }
+    if (s1.kind !== "return") return null;
+    const elem = this.matchCons(
+      s1.value,
+      rhs => rhs.kind === "call" && rhs.fn.kind === "var" && rhs.fn.name === fn.name,
+    );
+    if (!elem || this.mentionsVar(elem, nName)) return null;
+    const nParam = safeParamName(nName);
+    return `range(0, ${nParam}).foldl([], (_acc, _i) => _acc.append(${this.emitExpr(elem)}))`;
+  }
+
+  /**
+   * Pattern 4: Structural list-map (`confirmSeats`, `releaseSeats`):
+   *   if (xs.length === 0) return []
+   *   const s = xs[0]; const rest = fn(xs.slice(1), ...)
+   *   [if (c) return [e1, ...rest]]*
+   *   return [e2, ...rest]
+   */
+  private tryEmitStructuralListMap(fn: TFunction): string | null {
+    if (fn.returnTy.kind !== "array" || fn.params.length === 0 || fn.params[0].ty.kind !== "array") return null;
+    const xsName = fn.params[0].name;
+    const stmts = fn.body;
+    if (stmts.length < 3) return null;
+    const s0 = stmts[0];
+    if (
+      s0.kind !== "if" ||
+      s0.else.length !== 0 ||
+      s0.then.length !== 1 ||
+      s0.then[0].kind !== "return" ||
+      s0.then[0].value.kind !== "arrayLiteral" ||
+      s0.then[0].value.elems.length !== 0 ||
+      s0.cond.kind !== "binop" ||
+      (s0.cond.op !== "===" && s0.cond.op !== "==") ||
+      s0.cond.left.kind !== "field" ||
+      s0.cond.left.field !== "length" ||
+      !this.isVarNamed(s0.cond.left.obj, xsName) ||
+      s0.cond.right.kind !== "num" ||
+      s0.cond.right.value !== 0
+    ) {
+      return null;
+    }
+
+    let headAlias: string | null = null;
+    let restAlias: string | null = null;
+    let i = 1;
+    while (i < stmts.length && stmts[i].kind === "let") {
+      const st = stmts[i] as Extract<TStmt, { kind: "let" }>;
+      if (st.init.kind === "index" && this.isVarNamed(st.init.obj, xsName) && st.init.idx.kind === "num" && st.init.idx.value === 0) {
+        headAlias = st.name;
+      } else if (st.init.kind === "call" && st.init.fn.kind === "var" && st.init.fn.name === fn.name) {
+        restAlias = st.name;
+      } else {
+        return null;
+      }
+      i++;
+    }
+    if (!headAlias || !restAlias) return null;
+
+    const isRest = (rhs: TExpr): boolean => this.isVarNamed(rhs, restAlias!);
+    const branches: { cond: TExpr; elem: TExpr }[] = [];
+    while (i < stmts.length - 1) {
+      const st = stmts[i];
+      if (st.kind !== "if" || st.else.length !== 0 || st.then.length !== 1 || st.then[0].kind !== "return") return null;
+      const elem = this.matchCons(st.then[0].value, isRest);
+      if (!elem) return null;
+      branches.push({ cond: st.cond, elem });
+      i++;
+    }
+    const last = stmts[stmts.length - 1];
+    if (last.kind !== "return") return null;
+    const defaultElem = this.matchCons(last.value, isRest);
+    if (!defaultElem) return null;
+
+    const paramRenames: Record<string, string> = {};
+    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    paramRenames[headAlias] = safeParamName(headAlias);
+
+    return this.withRenames(paramRenames, () => {
+      let exprStr = this.emitExpr(defaultElem);
+      for (let b = branches.length - 1; b >= 0; b--) {
+        exprStr = `(if (${this.emitExpr(branches[b].cond)}) ${this.emitExpr(branches[b].elem)} else ${exprStr})`;
+      }
+      const xsParam = safeParamName(xsName);
+      const elParam = safeParamName(headAlias!);
+      return `${xsParam}.foldl([], (_acc, ${elParam}) => _acc.append(${exprStr}))`;
+    });
+  }
+
+  /**
+   * Pattern 5: Slice/range update (`holdBlock`):
+   *   if (xs.length === 0) return []
+   *   if (start === 0) { if (k === 0) return xs; return [newElem, ...fn(xs.slice(1), 0, k - 1, ...)] }
+   *   return [xs[0], ...fn(xs.slice(1), start - 1, k, ...)]
+   */
+  private tryEmitSliceUpdate(fn: TFunction): string | null {
+    if (fn.returnTy.kind !== "array" || fn.params.length < 3) return null;
+    if (fn.params[0].ty.kind !== "array") return null;
+    const xsName = fn.params[0].name;
+    const startName = fn.params[1].name;
+    const kName = fn.params[2].name;
+    if (fn.body.length !== 3) return null;
+    const [s0, s1, s2] = fn.body;
+
+    if (
+      s0.kind !== "if" || s0.then.length !== 1 || s0.then[0].kind !== "return" ||
+      s0.then[0].value.kind !== "arrayLiteral" || s0.then[0].value.elems.length !== 0
+    ) return null;
+
+    if (
+      s1.kind !== "if" || s1.else.length !== 0 || s1.then.length !== 2 ||
+      s1.cond.kind !== "binop" || (s1.cond.op !== "===" && s1.cond.op !== "==") ||
+      !this.isVarNamed(s1.cond.left, startName) || s1.cond.right.kind !== "num" || s1.cond.right.value !== 0
+    ) return null;
+
+    const [s1a, s1b] = s1.then;
+    if (
+      s1a.kind !== "if" || s1a.then.length !== 1 || s1a.then[0].kind !== "return" ||
+      !this.isVarNamed(s1a.then[0].value, xsName) ||
+      s1a.cond.kind !== "binop" || (s1a.cond.op !== "===" && s1a.cond.op !== "==") ||
+      !this.isVarNamed(s1a.cond.left, kName) || s1a.cond.right.kind !== "num" || s1a.cond.right.value !== 0
+    ) return null;
+
+    if (s1b.kind !== "return" || s2.kind !== "return") return null;
+    const isRec = (rhs: TExpr) => rhs.kind === "call" && rhs.fn.kind === "var" && rhs.fn.name === fn.name;
+    const newElem = this.matchCons(s1b.value, isRec);
+    const keepElem = this.matchCons(s2.value, isRec);
+    if (!newElem || !keepElem) return null;
+    if (keepElem.kind !== "index" || !this.isVarNamed(keepElem.obj, xsName) || keepElem.idx.kind !== "num" || keepElem.idx.value !== 0) {
+      return null;
+    }
+
+    const paramRenames: Record<string, string> = {};
+    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    return this.withRenames(paramRenames, () => {
+      const xsP = safeParamName(xsName);
+      const stP = safeParamName(startName);
+      const kP = safeParamName(kName);
+      return `range(0, ${xsP}.length()).foldl([], (_acc, _i) => if (${stP} <= _i and _i < ${stP} + ${kP}) _acc.append(${this.emitExpr(newElem)}) else _acc.append(${xsP}[_i]))`;
+    });
+  }
+
   /** Try to extract a finite candidate set for `\result` from `fn.ensures`. */
   private extractResultDomain(fn: TFunction): string | null {
     if (fn.returnTy.kind === "bool") return "Set(true, false)";
@@ -630,7 +810,11 @@ class QuintEmitter {
           // fall through to ensures relation
         }
       } else {
-        const foldBody = this.tryEmitStructuralFold(fn);
+        const foldBody =
+          this.tryEmitStructuralFold(fn) ??
+          this.tryEmitRepeatList(fn) ??
+          this.tryEmitStructuralListMap(fn) ??
+          this.tryEmitSliceUpdate(fn);
         if (foldBody) {
           out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
           out.push(`    ${foldBody}`);
