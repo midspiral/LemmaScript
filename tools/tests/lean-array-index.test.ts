@@ -59,6 +59,31 @@ export function guardedRead(arr: number[], i: number): boolean {
   assert.match(lean, /let mut _branch0 : Bool := i ≥ 0 && i < arr\.size\n\s+if _branch0 then\n\s+assertGadget \(0 ≤ i ∧ i < arr\.size\)/, lean);
 });
 
+test("Lean propagates checked-method requirement through callers so Pure delegation cannot bypass bounds checks (#426)", () => {
+  const lean = compileLean(`//@ verify
+function read(xs: number[], i: number): number {
+  return xs[i]!;
+}
+//@ verify
+export function caller(xs: number[], i: number): number {
+  return read(xs, i);
+}
+//@ verify
+export function grandCaller(xs: number[], i: number): number {
+  return caller(xs, i);
+}
+//@ verify
+export function mapRead(xs: number[], idxs: number[]): number[] {
+  return idxs.map(i => read(xs, i));
+}`);
+  const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
+  assert.match(defOnly, /method read[\s\S]*?assertGadget \(0 ≤ i ∧ i < xs\.size\)/, defOnly);
+  assert.match(defOnly, /method caller[\s\S]*?let _t\d+ ← read xs i/, defOnly);
+  assert.match(defOnly, /method grandCaller[\s\S]*?let _t\d+ ← caller xs i/, defOnly);
+  assert.match(defOnly, /method mapRead[\s\S]*?idxs\.mapM/, defOnly);
+  assert.doesNotMatch(defOnly, /Pure\./, defOnly);
+});
+
 test("Lean keeps Nat-indexed array reads and spec reads direct (#426)", () => {
   const lean = compileLean(`//@ verify
 //@ requires 0 <= i && i < arr.length

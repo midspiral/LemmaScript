@@ -659,7 +659,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // "method" only for `fn.kind === "var"`). Receiver method calls have
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
-  if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
+  if (binds && e.kind === "call" && e.fn.kind === "var" &&
+      (e.callKind === "method" || (_opts.backend === "lean" && !_inSpec && !_inForcePure && _needsCheckedMethod.has(e.fn.name)))) {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map(a => lowerExpr(a, binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
@@ -2798,6 +2799,7 @@ let _inSpec = false;
 let _inDecreases = false;
 let _inForcePure = false;
 let _currentReturnTy: Ty | undefined = undefined;
+let _needsCheckedMethod = new Set<string>();
 
 /** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
  *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields). */
@@ -3752,6 +3754,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _inDecreases = false;
   _inForcePure = false;
   _currentReturnTy = undefined;
+  _needsCheckedMethod = new Set();
   _writeBackFrames = [];
   _allowedMutatingCall = null;
   _typeParams = new Set();
@@ -3909,6 +3912,74 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
     return false;
   };
+  const collectReferencedVars = (stmts: readonly TStmt[], out: Set<string>): void => {
+    const walkExpr = (e: TExpr): void => {
+      switch (e.kind) {
+        case "var": out.add(e.name); break;
+        case "binop": walkExpr(e.left); walkExpr(e.right); break;
+        case "unop": case "checkedUnwrap": walkExpr(e.expr); break;
+        case "call": walkExpr(e.fn); e.args.forEach(walkExpr); break;
+        case "index": walkExpr(e.obj); walkExpr(e.idx); break;
+        case "field": walkExpr(e.obj); break;
+        case "record": if (e.spread) walkExpr(e.spread); e.fields.forEach(f => walkExpr(f.value)); break;
+        case "arrayLiteral": e.elems.forEach(walkExpr); break;
+        case "conditional": walkExpr(e.cond); walkExpr(e.then); walkExpr(e.else); break;
+        case "nullish": walkExpr(e.left); walkExpr(e.right); break;
+        case "someMatch": walkExpr(e.scrutinee); walkExpr(e.someBody); walkExpr(e.noneBody); break;
+        case "tagMatch": walkExpr(e.scrutinee); e.cases.forEach(c => walkExpr(c.body)); if (e.fallthrough) walkExpr(e.fallthrough); break;
+        case "lambda": collectReferencedVars(e.body, out); break;
+      }
+    };
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "let": walkExpr(s.init); break;
+        case "assign": walkExpr(s.value); break;
+        case "return": walkExpr(s.value); break;
+        case "expr": walkExpr(s.expr); break;
+        case "if": walkExpr(s.cond); collectReferencedVars(s.then, out); collectReferencedVars(s.else, out); break;
+        case "while": walkExpr(s.cond); collectReferencedVars(s.body, out); break;
+        case "forof": walkExpr(s.iterable); collectReferencedVars(s.body, out); break;
+        case "switch": walkExpr(s.expr); s.cases.forEach(c => collectReferencedVars(c.body, out)); collectReferencedVars(s.defaultBody, out); break;
+        case "someMatch": walkExpr(s.scrutinee); collectReferencedVars(s.someBody, out); collectReferencedVars(s.noneBody, out); break;
+        case "tagMatch": walkExpr(s.scrutinee); s.cases.forEach(c => collectReferencedVars(c.body, out)); collectReferencedVars(s.fallthrough, out); break;
+      }
+    }
+  };
+  const needsCheckedMethod = new Set<string>();
+  if (_opts.backend === "lean") {
+    for (const fn of mod.functions) {
+      if (!fn.forcePure && hasSignedArrayAccess(fn.body)) {
+        needsCheckedMethod.add(fn.name);
+      }
+    }
+    // Propagate checked-method requirement transitively through callers so a
+    // caller cannot bypass a callee's Lean assertions by delegating to `Pure.*`.
+    const fnRefs = new Map<string, Set<string>>();
+    for (const fn of mod.functions) {
+      if (fn.forcePure) continue;
+      const refs = new Set<string>();
+      collectReferencedVars(fn.body, refs);
+      fnRefs.set(fn.name, refs);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, refs] of fnRefs) {
+        if (needsCheckedMethod.has(name)) continue;
+        for (const r of refs) {
+          if (needsCheckedMethod.has(r)) {
+            needsCheckedMethod.add(name);
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+    for (const name of needsCheckedMethod) {
+      _pureDefNames.delete(name);
+    }
+  }
+  _needsCheckedMethod = needsCheckedMethod;
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
   const methods: FnMethod[] = mod.functions.map(fn => {
     _typeParams = typeParamSet(fn.typeParams);
@@ -3929,8 +4000,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _writeBackFrames = [];
     _currentReturnTy = fn.returnTy;
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    const delegateToPure = pureDefNames.has(fn.name) &&
-      !(_opts.backend === "lean" && !fn.forcePure && hasSignedArrayAccess(fn.body));
+    const delegateToPure = pureDefNames.has(fn.name) && !needsCheckedMethod.has(fn.name);
     let body = delegateToPure
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
