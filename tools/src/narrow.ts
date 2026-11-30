@@ -729,10 +729,12 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
   if (!first) return null;
 
   const cases: { variant: string; body: TStmt[] }[] = [];
+  const seenVariants = new Set<string>();
 
   function collectElse(s: TStmt & { kind: "if" }): TStmt[] {
     const p = variantFact(s.cond, ctx);
-    if (!p || p.scrutinee.name !== first!.scrutinee.name) return [s];
+    if (!p || p.scrutinee.name !== first!.scrutinee.name || seenVariants.has(p.variant)) return [s];
+    seenVariants.add(p.variant);
     cases.push({ variant: p.variant, body: s.then });
     if (s.else.length === 0) return [];
     if (s.else.length === 1 && s.else[0].kind === "if") return collectElse(s.else[0]);
@@ -745,6 +747,19 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
     if (s.kind !== "if") break;
     const p = variantFact(s.cond, ctx);
     if (!p || p.scrutinee.name !== first.scrutinee.name) break;
+    if (i > 0) {
+      // Consecutive top-level `if`s can only share one `tagMatch` when:
+      // 1. No earlier variant is repeated (a second non-terminating check on the
+      //    same variant must still run in JS).
+      // 2. No earlier non-terminating arm reassigns the scrutinee (the next `if`
+      //    would observe the new tag in JS).
+      // 3. If this `if` has an `else`, every earlier arm must terminate — otherwise
+      //    an earlier matched arm falls through into this `if`'s `else` in JS (#433).
+      if (seenVariants.has(p.variant)) break;
+      if (cases.some(c => !isTerminating(c.body) && scrutineeMayBeReassigned(first.scrutinee, c.body))) break;
+      if (s.else.length > 0 && !cases.every(c => isTerminating(c.body))) break;
+    }
+    seenVariants.add(p.variant);
     cases.push({ variant: p.variant, body: s.then });
     consumed = i + 1;
     if (s.else.length > 0) {

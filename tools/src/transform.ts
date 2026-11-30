@@ -3125,7 +3125,7 @@ function emitMatchStmt(
   const armCases = cases.map(c => ({ name: c.variant, body: c.body }));
   const arms = buildMatchArms(armCases, undefined, typeName, typeDecls,
     (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  const allCovered = !!decl?.variants && cases.length >= decl.variants.length;
+  const allCovered = !!decl?.variants && new Set(cases.map(c => c.variant)).size >= decl.variants.length;
   if (!allCovered) {
     const remaining = remainingVariant(decl, cases.map(c => c.variant));
     if (remaining) {
@@ -3366,7 +3366,7 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
   // Idiomatic TS often has an unreachable fallthrough after exhaustive if-chains on
   // discriminated unions. Skip the catch-all arm when all variants are matched,
   // since Lean errors on redundant match arms.
-  const allCovered = decl?.variants && chain.cases.length >= decl.variants.length;
+  const allCovered = decl?.variants && new Set(chain.cases.map(c => c.variant)).size >= decl.variants.length;
   if (chain.fallthrough.length > 0 && !allCovered) {
     const remaining = remainingVariant(decl, chain.cases.map(c => c.variant));
     if (remaining) {

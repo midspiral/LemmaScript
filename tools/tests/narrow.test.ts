@@ -183,3 +183,74 @@ export function checkStrSound(s: string | undefined, limit: number): number {
   const lean = compileInline(falseBool, "lean");
   assert.match(lean, /match enabled with \| \.some _enabled_val => if _enabled_val then limit > 0 else true \| \.none => true/, lean);
 });
+
+test("ruleDiscriminantChain does not merge non-terminating if with a following else or scrutinee mutation (#433)", () => {
+  const trueSrc = `type Tag = { kind: "a" } | { kind: "b" } | { kind: "c" };
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 3
+export function fallthroughElse(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = 1;
+  }
+  if (x.kind === "b") {
+    r = 2;
+  } else {
+    r = 3;
+  }
+  return r;
+}
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 2
+export function reassignScrutinee(x: Tag): number {
+  let cur: Tag = x;
+  let r = 0;
+  if (cur.kind === "a") {
+    cur = { kind: "b" };
+  }
+  if (cur.kind === "b") {
+    r = 2;
+  }
+  return r;
+}
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 3
+export function repeatVariant(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = r + 1;
+  }
+  if (x.kind === "a") {
+    r = r + 2;
+  }
+  return r;
+}`;
+  const ok = verifyDafnyInline(trueSrc);
+  assert.equal(ok.status, 0, ok.output);
+
+  const falseSrc = `type Tag = { kind: "a" } | { kind: "b" } | { kind: "c" };
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 1
+export function badChain(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = 1;
+  }
+  if (x.kind === "b") {
+    r = 2;
+  } else {
+    r = 3;
+  }
+  return r;
+}`;
+  const bad = verifyDafnyInline(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const lean = compileInline(falseSrc, "lean");
+  assert.equal((lean.match(/match x with/g) ?? []).length, 2, lean);
+});
