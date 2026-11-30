@@ -31,8 +31,8 @@ import {
   type ErasedTypeParam,
   type ExtractTypeCtx,
 } from "./extract-types.js";
-import type { RawExpr, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
-import { normalizeBigIntLiteral } from "./rawir.js";
+import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
+import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
@@ -725,39 +725,28 @@ function extractExpr(node: Expression): RawExpr {
 
   // Object literal: { res: true, done: false } or { ...obj, res: true }
   if (Node.isObjectLiteralExpression(node)) {
-    // Fold properties in source order: a spread on top of existing content is a
-    // field-wise merge (resolve expands it against the result type), a named field
-    // is a record-update on the accumulator, a computed key is a map `.set`.
-    let acc: RawExpr | null = null;
-    const update = (name: string, value: RawExpr) => {
-      acc = acc && acc.kind === "record"
-        ? { kind: "record", spread: acc.spread, fields: [...acc.fields, { name, value }] }
-        : { kind: "record", spread: acc, fields: [{ name, value }] };
-    };
+    const entries: RawObjectEntry[] = [];
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
-        const s = extractExpr(prop.getExpression());
-        acc = acc === null ? markFreshClone(s) : { kind: "recordMerge", base: acc, override: s };
+        entries.push({ kind: "spread", expr: extractExpr(prop.getExpression()) });
       } else if (Node.isShorthandPropertyAssignment(prop)) {
         const name = prop.getName();
-        update(name, { kind: "var", name: sourceName(prop.getNameNode()) });
+        entries.push({ kind: "field", name, value: { kind: "var", name: sourceName(prop.getNameNode()) } });
       } else if (Node.isPropertyAssignment(prop)) {
         const nameNode = prop.getNameNode();
         const init = prop.getInitializer();
         if (!init) continue;
         if (Node.isComputedPropertyName(nameNode)) {
-          // { ...base, [k]: v } → base.set(k, v); { [k]: v } → {}.set(k, v)
-          const base: RawExpr = acc ?? { kind: "record", spread: null, fields: [] };
-          acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [extractExpr(nameNode.getExpression()), extractExpr(init)] };
+          entries.push({ kind: "computed", key: extractExpr(nameNode.getExpression()), value: extractExpr(init) });
         } else {
           // String-literal keys (e.g. `"bun run": 3`) — use the unquoted literal
           // value; otherwise `prop.getName()` may include surrounding quotes.
           const name = Node.isStringLiteral(nameNode) ? nameNode.getLiteralValue() : prop.getName();
-          update(name, extractExpr(init));
+          entries.push({ kind: "field", name, value: extractExpr(init) });
         }
       }
     }
-    return acc ?? { kind: "record", spread: null, fields: [] };
+    return foldObjectLiteral(entries);
   }
 
   // Ternary: cond ? then : else

@@ -1,14 +1,71 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Project } from "ts-morph";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Project, ScriptTarget } from "ts-morph";
 import { parseExpr, renameSpecVariables } from "../src/specparser.ts";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
 import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
+import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 import { DEFAULT_OPTIONS } from "../src/config.ts";
+
+function compileModule(src: string, fileName = "repro.ts", checkTs = false) {
+  const project = new Project({
+    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    useInMemoryFileSystem: true,
+  });
+  const sf = project.createSourceFile(fileName, src, { overwrite: true });
+  if (checkTs) {
+    const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
+    assert.deepEqual(diags, [], `invalid TS in ${fileName}: ${JSON.stringify(diags)}`);
+  }
+  return narrowModule(resolveModule(extractModule(sf, DEFAULT_OPTIONS, () => {})));
+}
+
+function compileDafny(src: string, fileName = "repro.ts", checkTs = false): string {
+  const typed = compileModule(src, fileName, checkTs);
+  const { typesFile, defFile } = transformModuleDafny(typed);
+  const optTypes = typesFile ? peepholeModule(typesFile, "dafny") : null;
+  const optDef = peepholeModule(defFile, "dafny");
+  return emitDafnyFile(
+    { ...optDef, decls: [...(optTypes?.decls ?? []), ...optDef.decls] },
+    fileName,
+  );
+}
+
+function compileLean(src: string, fileName = "repro.ts", checkTs = false): string {
+  const typed = compileModule(src, fileName, checkTs);
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(typed);
+  const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+  const optDef = peepholeModule(defFile, "lean");
+  return emitLeanFile(
+    { ...optDef, decls: [...(optTypes?.decls ?? []), ...optDef.decls] },
+    fileName,
+  );
+}
+
+function verifyDafny(dfyText: string): { status: number | null; output: string } {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-spec-spread-"));
+  try {
+    const file = join(dir, "repro.dfy");
+    writeFileSync(file, dfyText);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit:15", file], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    return { status: res.status, output: `${res.stdout ?? ""}\n${res.stderr ?? ""}` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 test("parseExpr supports record spreads, shorthand properties, recordMerge, and trailing commas", () => {
   assert.deepEqual(parseExpr("{ ...c, text, clock: n, }"), {
@@ -20,9 +77,11 @@ test("parseExpr supports record spreads, shorthand properties, recordMerge, and 
     ],
   });
 
+  // Preserve the spread operand until resolution knows its type.
   assert.deepEqual(parseExpr("{ ...c }"), {
-    kind: "var",
-    name: "c",
+    kind: "record",
+    spread: { kind: "var", name: "c" },
+    fields: [],
   });
 
   assert.deepEqual(parseExpr("{ ...a, ...b }"), {
@@ -37,6 +96,30 @@ test("parseExpr supports record spreads, shorthand properties, recordMerge, and 
     fields: [
       { name: "text", value: { kind: "var", name: "text" } },
       { name: "done", value: { kind: "bool", value: false } },
+    ],
+  });
+
+  // Preserve the update boundary when spreading a literal so outer fields win.
+  assert.deepEqual(parseExpr('{ ...{ kind: "a", x: 0 }, kind: "b" }'), {
+    kind: "record",
+    spread: {
+      kind: "record",
+      spread: null,
+      fields: [
+        { name: "kind", value: { kind: "str", value: "a" } },
+        { name: "x", value: { kind: "num", value: 0 } },
+      ],
+    },
+    fields: [{ name: "kind", value: { kind: "str", value: "b" } }],
+  });
+
+  // Later duplicate key in the same literal overrides the earlier one.
+  assert.deepEqual(parseExpr('{ kind: "a", x: 0, kind: "b" }'), {
+    kind: "record",
+    spread: null,
+    fields: [
+      { name: "x", value: { kind: "num", value: 0 } },
+      { name: "kind", value: { kind: "str", value: "b" } },
     ],
   });
 });
@@ -74,25 +157,131 @@ export function deleteCell(c: Cell): Cell {
   //@ ensures \\result === { ...c, deleted: true }
   return { ...c, deleted: true };
 }
-`;
-  const project = new Project({ useInMemoryFileSystem: true });
-  const sf = project.createSourceFile("cell.ts", src);
-  const typed = narrowModule(resolveModule(extractModule(sf, DEFAULT_OPTIONS, () => {})));
 
-  const { typesFile, defFile } = transformModuleDafny(typed);
-  const dafny = emitDafnyFile(
-    { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] },
-    "cell.ts",
-  );
+export function cloneCell(c: Cell): Cell {
+  //@ ensures \\result === { ...c }
+  return { ...c };
+}
+`;
+  const dafny = compileDafny(src, "cell.ts", true);
   assert.match(dafny, /ensures \(changeText\(c, text, clock\) == \(if c\.deleted then c else c\.\(text := text, clock := clock\)\)\)/);
   assert.match(dafny, /ensures \(deleteCell\(c\) == c\.\(deleted := true\)\)/);
+  assert.match(dafny, /ensures \(cloneCell\(c\) == c\)/);
 
-  resetLeanModule();
-  const leanRes = transformModuleLean(typed);
-  const lean = emitLeanFile(
-    { ...leanRes.defFile, decls: [...(leanRes.typesFile?.decls ?? []), ...leanRes.defFile.decls] },
-    "cell.ts",
-  );
+  const lean = compileLean(src, "cell.ts", true);
   assert.match(lean, /\{ c with text := text, clock := clock \}/);
   assert.match(lean, /\{ c with deleted := true \}/);
+  assert.doesNotMatch(lean, /\{ c with\s*\}/);
+});
+
+test("outer field wins over spread literal in both annotations and expressions", () => {
+  const wrongVariantSpecTs = `
+export type U = { kind: "a"; x: number } | { kind: "b"; x: number };
+
+//@ ensures \\result === { ...{ kind: "a", x: 0 }, kind: "b" }
+export function make(): U {
+  return { kind: "a", x: 0 };
+}
+`;
+  const wrongDafny = compileDafny(wrongVariantSpecTs, "wrong_variant.ts", true);
+  assert.match(wrongDafny, /ensures \(make\(\) == b\(/);
+  const wrongRes = verifyDafny(wrongDafny);
+  assert.notEqual(wrongRes.status, 0, `make() returning a(0) must fail verification!\n${wrongDafny}\n${wrongRes.output}`);
+  assert.match(wrongRes.output, /postcondition could not be proved|might not hold/);
+
+  const wrongLean = compileLean(wrongVariantSpecTs, "wrong_variant.ts", true);
+  assert.match(wrongLean, /U\.b /);
+
+  const rightVariantSpecTs = `
+export type U = { kind: "a"; x: number } | { kind: "b"; x: number };
+
+//@ ensures \\result === { ...{ kind: "a", x: 0 }, kind: "b" }
+export function make(): U {
+  return { kind: "b", x: 0 };
+}
+
+//@ ensures \\result.kind === "b" && \\result.x === 0
+export function makeFromExpr(): U {
+  return { ...{ kind: "a", x: 0 }, kind: "b" };
+}
+`;
+  const rightDafny = compileDafny(rightVariantSpecTs, "right_variant.ts", true);
+  const rightRes = verifyDafny(rightDafny);
+  assert.equal(rightRes.status, 0, `expected verification to pass:\n${rightDafny}\n${rightRes.output}`);
+
+  const wrongExprSpecTs = `
+export type U = { kind: "a"; x: number } | { kind: "b"; x: number };
+
+//@ ensures \\result.kind === "a"
+export function makeFromExpr(): U {
+  return { ...{ kind: "a", x: 0 }, kind: "b" };
+}
+`;
+  const wrongExprDafny = compileDafny(wrongExprSpecTs, "wrong_expr_variant.ts", true);
+  const wrongExprRes = verifyDafny(wrongExprDafny);
+  assert.notEqual(wrongExprRes.status, 0, `expression spread overriding kind must fail kind === "a"!\n${wrongExprDafny}\n${wrongExprRes.output}`);
+  assert.match(wrongExprRes.output, /postcondition could not be proved|might not hold/);
+});
+
+test("spreading optional, nullish, or non-object operands is rejected in annotations and expressions", () => {
+  const optSpecTs = `
+export interface Cell { id: string; text: string }
+//@ ensures \\result === { ...c }
+export function keep(c: Cell | undefined): Cell | undefined {
+  return c;
+}
+`;
+  assert.throws(
+    () => compileDafny(optSpecTs, "opt_spec.ts", true),
+    /object spread with an optional or nullish operand is not supported/,
+  );
+
+  const nullSpecTs = `
+export interface Cell { id: string; text: string }
+//@ ensures \\result === { ...c }
+export function keep(c: Cell | null): Cell | null {
+  return c;
+}
+`;
+  assert.throws(
+    () => compileDafny(nullSpecTs, "null_spec.ts", true),
+    /object spread with an optional or nullish operand is not supported/,
+  );
+
+  // Valid TS: spreading an optional all-optional record produces `{}` on undefined,
+  // not `undefined`, so extract+resolve must not erase `{ ...c }` to `c`.
+  const optExprTs = `
+export interface OptCell { id?: string; text?: string }
+//@ ensures \\result === c
+export function keepOpt(c: OptCell | undefined): OptCell | undefined {
+  return { ...c };
+}
+`;
+  assert.throws(
+    () => compileDafny(optExprTs, "opt_expr.ts", true),
+    /object spread with an optional or nullish operand is not supported/,
+  );
+
+  const primSpecTs = `
+//@ ensures \\result === { ...n }
+export function bad(n: number): number {
+  return n;
+}
+`;
+  assert.throws(
+    () => compileDafny(primSpecTs, "prim_spec.ts", true),
+    /object spread operand must be a known record, union, or map type/,
+  );
+
+  // Narrowed optional operand is known to be a Cell and lowers soundly.
+  const narrowedSpecTs = `
+export interface Cell { id: string; text: string }
+//@ ensures c !== undefined ==> \\result === { ...c }
+export function keepNarrowed(c: Cell | undefined): Cell | undefined {
+  return c;
+}
+`;
+  const narrowedDafny = compileDafny(narrowedSpecTs, "narrowed_spec.ts", true);
+  const narrowedRes = verifyDafny(narrowedDafny);
+  assert.equal(narrowedRes.status, 0, `expected narrowed spread to verify:\n${narrowedDafny}\n${narrowedRes.output}`);
 });

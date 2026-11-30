@@ -603,6 +603,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "record": {
+      if (e.spread && e.fields.length === 0) {
+        return emitExpr(e.spread);
+      }
       if (e.spread && e.ctorOf && _unionCtors.has(e.ctorOf)) {
         const ctors = _unionCtors.get(e.ctorOf)!;
         const hasAllFields = (c: CtorInfo) => e.fields.every(f => c.fields.some(cf => cf.name === f.name));
