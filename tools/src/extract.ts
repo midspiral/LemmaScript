@@ -791,9 +791,7 @@ function extractExpr(node: Expression): RawExpr {
       // new Map(source) — clone existing map or build from entries
       if (name === "Map" && args && args.length === 1) {
         const argType = (args[0] as Expression).getType();
-        const argSymbol = argType.getSymbol()?.getName() ?? argType.getAliasSymbol()?.getName();
-        const argTypeText = _eraseGenerics(typeToString(argType));
-        if (argSymbol === "Map" || argTypeText.startsWith("Record<")) {
+        if (extractTy(argType, undefined, colCtx).kind === "map") {
           // new Map(existingMap) or new Map(record) — identity (Dafny maps are value types),
           // marked freshClone so alias analysis knows JS allocates a fresh Map.
           return markFreshClone(extractExpr(args[0] as Expression));
@@ -807,9 +805,10 @@ function extractExpr(node: Expression): RawExpr {
         if (Node.isArrayLiteralExpression(arg)) {
           return { kind: "emptyCollection", collectionType: "Set", tsType, type: colTy, initElems: arg.getElements().map(e => extractExpr(e as Expression)) };
         }
-        const argSymbol = arg.getType().getSymbol()?.getName() ?? arg.getType().getAliasSymbol()?.getName();
         // new Set(existingSet) — identity (sets are value types), marked freshClone.
-        if (argSymbol === "Set") return markFreshClone(extractExpr(arg));
+        if (extractTy(arg.getType(), undefined, colCtx).kind === "set") {
+          return markFreshClone(extractExpr(arg));
+        }
         // new Set(arr) — build a deduplicated set from the array's elements
         return { kind: "call", fn: { kind: "var", name: "__setFromArray" }, args: [extractExpr(arg)] };
       }
@@ -1743,7 +1742,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             const varTy = extractTy(declType, annotationNode, stmtCtx);
             if (varTy.kind === "optional" || varTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
             else if (varTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
-            else if (varTy.kind === "map" && /^Map</.test(tsType)) init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: varTy };
+            else if (varTy.kind === "map") init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: varTy };
             else if (varTy.kind === "set") init = { kind: "emptyCollection" as const, collectionType: "Set", tsType, type: varTy };
             else if (varTy.kind === "int" && !varTy.big) init = { kind: "num" as const, value: 0 };
             else if (varTy.kind === "bool") init = { kind: "bool" as const, value: false };
