@@ -2572,9 +2572,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const nameTypes: Ty[] = [];
       let env = ctx.env;
       if (s.names.length === 1) {
-        // Single name: element type from array/set
+        // Single name: element type from array/set, or key type from map/Record (for..in)
         const elemTy: Ty = iterable.ty.kind === "array" ? iterable.ty.elem
           : iterable.ty.kind === "set" ? iterable.ty.elem
+          : iterable.ty.kind === "map" ? iterable.ty.key
           : { kind: "unknown" };
         nameTypes.push(elemTy);
       } else if (s.names.length >= 2 && iterable.ty.kind === "map") {

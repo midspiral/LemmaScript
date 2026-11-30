@@ -1419,6 +1419,22 @@ function typeToString(type: Type): string {
   return typeToTsString(type, currentTypeCtx());
 }
 
+/** True iff `t` is a plain Record/index-signature object whose own enumerable
+ *  properties match our `map` model (excluding `Map`, `ReadonlyMap`, `Set`,
+ *  arrays, tuples, and fixed interfaces). */
+function isPlainRecordObjectType(t: Type): boolean {
+  const symName = t.getSymbol()?.getName();
+  const aliasName = t.getAliasSymbol()?.getName();
+  for (const name of [symName, aliasName]) {
+    if (name === "Map" || name === "ReadonlyMap" || name === "Set" || name === "ReadonlySet" ||
+        name === "Array" || name === "ReadonlyArray") {
+      return false;
+    }
+  }
+  if (t.isArray() || t.isTuple()) return false;
+  return extractTy(t, undefined, currentTypeCtx({ eraseGenerics: true })).kind === "map";
+}
+
 function markFreshClone(e: RawExpr): RawExpr {
   if (e.kind === "nonNull") {
     return { ...e, expr: markFreshClone(e.expr) };
@@ -1931,7 +1947,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       continue;
     }
 
-    // for...in: for (const k in obj) → treat as forof with single key name
+    // for...in: for (const k in obj) — only valid for plain Record/index-signature
+    // objects; reject arrays, sets, Maps, etc. instead of iterating values (#423).
     if (Node.isForInStatement(s)) {
       const init = s.getInitializer();
       let name = "_";
@@ -1939,13 +1956,19 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         const decl = init.getDeclarations()[0];
         name = decl ? sourceName(decl.getNameNode()) : "_";
       }
+      const targetExpr = s.getExpression();
+      if (!isPlainRecordObjectType(targetExpr.getType())) {
+        throw new Error(
+          `Unsupported for..in at line ${line}: for..in is only supported on Record/index-signature objects (use for..of or an index loop for arrays, sets, and Maps).`,
+        );
+      }
       const bodyNode = s.getStatement();
       const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
       const annots = collectLoopAnnotations(bodyStmts);
       result.push({
         kind: "forof",
         names: [name],
-        iterable: extractExpr(s.getExpression()),
+        iterable: extractExpr(targetExpr),
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
         body: extractStmts(bodyStmts),
