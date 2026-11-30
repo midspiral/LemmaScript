@@ -168,11 +168,19 @@ function main() {
 
   // --typed (info only): print the machine-readable Typed IR contract to
   // stdout instead of writing the human-oriented foo.ts.json.
+  // --bodies (info --typed only): include resolved TStmt[] function bodies
+  // for satellites that analyze or lower pure bodies (e.g. lemmascript-quint).
   let typedInfo = false;
   const typedIdx = args.indexOf("--typed");
   if (typedIdx >= 0) {
     typedInfo = true;
     args.splice(typedIdx, 1);
+  }
+  let includeBodies = false;
+  const bodiesIdx = args.indexOf("--bodies");
+  if (bodiesIdx >= 0) {
+    includeBodies = true;
+    args.splice(bodiesIdx, 1);
   }
 
   // Anything flag-shaped left over is a typo or a space-separated form
@@ -188,7 +196,7 @@ function main() {
   if (!cmd) {
     console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
     console.error("       lsc config [--config=path] [<file.ts>]");
-    console.error("       lsc info --typed <file.ts>   (machine-readable Typed IR contract to stdout)");
+    console.error("       lsc info --typed [--bodies] <file.ts>   (machine-readable Typed IR contract to stdout)");
     console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
     console.error("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
     console.error("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
@@ -206,6 +214,10 @@ function main() {
     console.error(`--typed is only valid with the info command (got: ${cmd})`);
     process.exit(1);
   }
+  if (includeBodies && !(cmd === "info" && typedInfo)) {
+    console.error(`--bodies is only valid with \`lsc info --typed\` (got: ${cmd})`);
+    process.exit(1);
+  }
   if (cmd === "config") {
     runConfig(filePath, configPath);
     return;
@@ -214,7 +226,7 @@ function main() {
     runBatch(cmd, backend, slow, timeLimit, extraFlags, configPath);
     return;
   }
-  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath);
+  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, includeBodies);
 }
 
 // LemmaScript-files.txt, parsed: `filepath [timeout_in_seconds] [extra dafny
@@ -348,6 +360,7 @@ function runFile(
   typedInfo = false,
   configPath?: string,
   projects = new SourceProjects(),
+  includeBodies = false,
 ) {
   const absPath = path.resolve(filePath);
   if (!existsSync(absPath)) {
@@ -421,7 +434,7 @@ function runFile(
     } catch (err) {
       dafnyInfo = { error: err instanceof Error ? err.message : String(err) };
     }
-    runTypedInfo(raw, typed, lscVersion(), backendDirective ? backendDirective[1] : null, options, dafnyInfo);
+    runTypedInfo(raw, typed, lscVersion(), backendDirective ? backendDirective[1] : null, options, dafnyInfo, includeBodies);
     return;
   }
 

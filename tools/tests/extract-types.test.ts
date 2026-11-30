@@ -1898,6 +1898,19 @@ test("lsc info --typed preserves original tsType when //@ type overrides a param
     assert.equal(params[2].name, "k");
     assert.equal(params[2].tsType, "number");
     assert.deepEqual(params[2].ty, { kind: "nat" });
+    assert.equal("body" in typedJson.functions[0], false, "default --typed omits function bodies");
+
+    const rBodies = spawnSync("node", [lscBin, "info", "--typed", "--bodies", filePath], {
+      encoding: "utf8",
+    });
+    assert.equal(rBodies.status, 0, `lsc info --typed --bodies failed (stderr=${rBodies.stderr})`);
+    const withBodies = JSON.parse(rBodies.stdout);
+    assert.ok(Array.isArray(withBodies.functions[0].body), "--bodies includes resolved TStmt[]");
+    assert.equal(withBodies.functions[0].body[0].kind, "return");
+
+    const bad = spawnSync("node", [lscBin, "info", "--bodies", filePath], { encoding: "utf8" });
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--bodies is only valid with `lsc info --typed`/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
