@@ -1241,6 +1241,33 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           right: liftNat(e.right, false),
         };
       }
+      // Lean: short-circuit `&&`/`||` when lowering the RHS produces statement-level
+      // binds (e.g. `assertGadget` bounds checks on signed-Int array reads), so
+      // guards like `i >= 0 && arr[i] === x` do not assert before checking `i >= 0`.
+      if (_opts.backend === "lean" && binds && (e.op === "&&" || e.op === "||")) {
+        const left = lowerExpr(e.left, binds);
+        const rightBinds: Stmt[] = [];
+        const right = lowerExpr(e.right, rightBinds);
+        if (rightBinds.length > 0) {
+          const name = freshName(`_branch${_branchCounter++}`);
+          binds.push({ kind: "let", name, type: { kind: "bool" }, mutable: true, value: { kind: "bool", value: e.op === "||" } });
+          if (e.op === "&&") {
+            binds.push({
+              kind: "if", cond: left,
+              then: [...rightBinds, { kind: "assign", target: name, value: right }],
+              else: [{ kind: "assign", target: name, value: { kind: "bool", value: false } }],
+            });
+          } else {
+            binds.push({
+              kind: "if", cond: left,
+              then: [{ kind: "assign", target: name, value: { kind: "bool", value: true } }],
+              else: [...rightBinds, { kind: "assign", target: name, value: right }],
+            });
+          }
+          return { kind: "var", name };
+        }
+        return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left, right };
+      }
       return {
         kind: "binop",
         op: OP_MAP[e.op] ?? e.op,
@@ -1316,26 +1343,28 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
-        // Mirrors the .get() → .getDirect switch below: specs always use direct
-        // lookup (`m[k]`), and executable code uses direct access when resolve has
-        // narrowed the index type to non-optional/non-nullish (via `k in m`).
-        const method = (_inSpec || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
+        // Mirrors the .get() → .getDirect switch below: when resolve has
+        // narrowed the index type to non-optional/non-nullish (via `k in m`),
+        // emit direct access; otherwise keep the Option-producing `get`.
+        const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
-      // Lean: signed `Int` array indexing in executable code must not clamp
-      // negative indices to `0` via `Int.toNat` (#426). Route through the
-      // checked `LemmaScript.arrayGet` Option helper so Velvet enforces
-      // `0 ≤ i ∧ i < arr.size`. Specs (`_inSpec`) and `Nat` indices stay direct.
-      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
+      // Lean: signed `Int` array indexing in executable methods must not clamp
+      // negative indices to `0` via `Int.toNat` (#426). Emit an inline Velvet
+      // `assertGadget (0 ≤ i ∧ i < arr.size)` obligation before indexing so
+      // negative/OOB reads fail verification without shifting monadic bindings.
+      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && binds && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
         const arr = lowerExpr(e.obj, binds);
         const idxExpr = lowerExpr(e.idx, binds);
-        const value: Expr = { kind: "app", fn: "LemmaScript.arrayGet", args: [arr, idxExpr] };
-        if (binds) {
-          const name = freshName(`_t${_liftCounter++}`);
-          binds.push({ kind: "let-bind", name, value });
-          return { kind: "var", name };
-        }
-        return value;
+        binds.push({
+          kind: "assert",
+          expr: {
+            kind: "binop", op: "∧",
+            left: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: idxExpr },
+            right: { kind: "binop", op: "<", left: idxExpr, right: { kind: "field", obj: arr, field: "size" } },
+          },
+        });
+        return { kind: "index", arr, idx: { kind: "toNat", expr: idxExpr } };
       }
       const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
@@ -1504,20 +1533,22 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           );
         }
         // Lean: `arr[i] = v` (desugared via `arr.with` with `indexAssign`) on a
-        // signed `Int` index routes through checked `LemmaScript.arraySet` so
+        // signed `Int` index emits `assertGadget (0 ≤ i ∧ i < arr.size)` so
         // negative indices cannot clamp to `0` (#426).
-        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && e.fn.obj.ty.kind === "array" &&
+        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && binds && e.fn.obj.ty.kind === "array" &&
             method === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) {
           const recv = lowerExpr(e.fn.obj, binds);
           const idxArg = lowerExpr(e.args[0], binds);
           const valArg = lowerExpr(e.args[1], binds);
-          const value: Expr = { kind: "app", fn: "LemmaScript.arraySet", args: [recv, idxArg, valArg] };
-          if (binds) {
-            const name = freshName(`_t${_liftCounter++}`);
-            binds.push({ kind: "let-bind", name, value });
-            return { kind: "var", name };
-          }
-          return value;
+          binds.push({
+            kind: "assert",
+            expr: {
+              kind: "binop", op: "∧",
+              left: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: idxArg },
+              right: { kind: "binop", op: "<", left: idxArg, right: { kind: "field", obj: recv, field: "size" } },
+            },
+          });
+          return { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method: "with", args: [{ kind: "toNat", expr: idxArg }, valArg], monadic: false };
         }
         const recv = lowerExpr(e.fn.obj, binds);
         const spec = e.builtinId !== undefined ? builtinSpec(e.builtinId) : null;
@@ -2770,7 +2801,7 @@ let _currentReturnTy: Ty | undefined = undefined;
 
 /** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
  *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields). */
-function coerceToExpectedNat(expr: Expr, actualTy: Ty, expectedTy: Ty | undefined): Expr {
+function coerceToExpectedNat(expr: Expr, actualTy: Ty, expectedTy: Ty | null | undefined): Expr {
   if (_opts.backend === "lean" && expectedTy && isNat(expectedTy) && !isNat(actualTy)) {
     return { kind: "toNat", expr };
   }
@@ -3789,10 +3820,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.
-    const checked = new Set([
-      "LemmaScript.maxOfArray", "LemmaScript.minOfArray",
-      "LemmaScript.arrayGet", "LemmaScript.arraySet",
-    ]);
+    const checked = new Set(["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
     let changed = true;
     while (changed) {
       changed = false;
@@ -3844,6 +3872,43 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Pure functions get a thin wrapper. Lean keeps pure definitions in the
   // `Pure` namespace; Dafny flattens that namespace, so its call is unqualified.
   // def-by-method functions also skip their method wrappers
+  const hasSignedArrayAccess = (stmts: readonly TStmt[]): boolean => {
+    const checkExpr = (e: TExpr): boolean => {
+      if (e.kind === "index" && isArray(e.obj.ty) && !isNat(e.idx.ty)) return true;
+      if (e.kind === "call" && e.fn.kind === "field" && e.fn.obj.ty.kind === "array" &&
+          e.fn.field === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) return true;
+      switch (e.kind) {
+        case "binop": return checkExpr(e.left) || checkExpr(e.right);
+        case "unop": case "checkedUnwrap": return checkExpr(e.expr);
+        case "call": return checkExpr(e.fn) || e.args.some(checkExpr);
+        case "index": return checkExpr(e.obj) || checkExpr(e.idx);
+        case "field": return checkExpr(e.obj);
+        case "record": return (e.spread ? checkExpr(e.spread) : false) || e.fields.some(f => checkExpr(f.value));
+        case "arrayLiteral": return e.elems.some(checkExpr);
+        case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
+        case "nullish": return checkExpr(e.left) || checkExpr(e.right);
+        case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
+        case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
+        case "lambda": return hasSignedArrayAccess(e.body);
+        default: return false;
+      }
+    };
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "let": if (checkExpr(s.init)) return true; break;
+        case "assign": if (checkExpr(s.value)) return true; break;
+        case "return": if (checkExpr(s.value)) return true; break;
+        case "expr": if (checkExpr(s.expr)) return true; break;
+        case "if": if (checkExpr(s.cond) || hasSignedArrayAccess(s.then) || hasSignedArrayAccess(s.else)) return true; break;
+        case "while": if (checkExpr(s.cond) || hasSignedArrayAccess(s.body)) return true; break;
+        case "forof": if (checkExpr(s.iterable) || hasSignedArrayAccess(s.body)) return true; break;
+        case "switch": if (checkExpr(s.expr) || s.cases.some(c => hasSignedArrayAccess(c.body)) || hasSignedArrayAccess(s.defaultBody)) return true; break;
+        case "someMatch": if (checkExpr(s.scrutinee) || hasSignedArrayAccess(s.someBody) || hasSignedArrayAccess(s.noneBody)) return true; break;
+        case "tagMatch": if (checkExpr(s.scrutinee) || s.cases.some(c => hasSignedArrayAccess(c.body)) || hasSignedArrayAccess(s.fallthrough)) return true; break;
+      }
+    }
+    return false;
+  };
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
   const methods: FnMethod[] = mod.functions.map(fn => {
     _typeParams = typeParamSet(fn.typeParams);
@@ -3864,7 +3929,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _writeBackFrames = [];
     _currentReturnTy = fn.returnTy;
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    let body = pureDefNames.has(fn.name)
+    const delegateToPure = pureDefNames.has(fn.name) &&
+      !(_opts.backend === "lean" && !fn.forcePure && hasSignedArrayAccess(fn.body));
+    let body = delegateToPure
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
 
@@ -3875,7 +3942,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     // Dafny keeps the native forms. Breaking loops (including those synthesized
     // by rewrite 2) must carry a `//@ done_with` in the TS source — enforced here,
     // since loom's default loop-exit fact `¬guard` does not hold across a break.
-    if (_opts.backend === "lean" && !pureDefNames.has(fn.name)) {
+    if (_opts.backend === "lean" && !delegateToPure) {
       body = matchToIfChains(body);
       const ensuresExprs = fn.ensures.map(e => transformSpecExpr(e));
       body = eliminateReturnInLoops(body, fn.returnTy, ensuresExprs);

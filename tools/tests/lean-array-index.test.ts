@@ -44,11 +44,19 @@ export function negWrite(arr: number[], i: number): number[] {
   // Relative-index normalization on .with and .includes
   assert.match(lean, /let _idx : Int := if i < 0 then \(arr\.size : Int\) \+ i else i/, lean);
   assert.match(lean, /if fromIdx < 0 then max 0 \(\(arr\.size : Int\) \+ fromIdx\) else fromIdx/, lean);
-  // Checked Option helpers on signed Int arr[i] and arr[i] = v (never pure mirrors!)
-  assert.match(lean, /let _t0 ← LemmaScript\.arrayGet arr i/, lean);
-  assert.match(lean, /let _t1 ← LemmaScript\.arraySet a i 99/, lean);
-  assert.doesNotMatch(lean, /def negRead/, lean);
-  assert.doesNotMatch(lean, /def negWrite/, lean);
+  // Checked bounds assertions on signed Int arr[i] and arr[i] = v in Velvet methods
+  assert.match(lean, /assertGadget \(0 ≤ i ∧ i < arr\.size\)\n\s+return arr\[i\.toNat\]!/, lean);
+  assert.match(lean, /assertGadget \(0 ≤ i ∧ i < a\.size\)\n\s+a := a\.set! i\.toNat 99/, lean);
+  assert.doesNotMatch(lean, /return Pure\.negRead/, lean);
+  assert.doesNotMatch(lean, /return Pure\.negWrite/, lean);
+});
+
+test("Lean short-circuits && around signed Int array bounds assertions (#426)", () => {
+  const lean = compileLean(`//@ verify
+export function guardedRead(arr: number[], i: number): boolean {
+  return i >= 0 && i < arr.length && arr[i] === 10;
+}`);
+  assert.match(lean, /let mut _branch0 : Bool := i ≥ 0 && i < arr\.size\n\s+if _branch0 then\n\s+assertGadget \(0 ≤ i ∧ i < arr\.size\)/, lean);
 });
 
 test("Lean keeps Nat-indexed array reads and spec reads direct (#426)", () => {
@@ -60,5 +68,5 @@ export function readNat(arr: number[], i: number): number {
   return arr[i]!;
 }`);
   assert.match(lean, /arr\[i\]!/, lean);
-  assert.doesNotMatch(lean, /LemmaScript\.arrayGet/, lean);
+  assert.doesNotMatch(lean, /assertGadget/, lean);
 });
