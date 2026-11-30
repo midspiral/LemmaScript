@@ -357,6 +357,11 @@ function _tsTypeFromUnionNode(tn: Node): string {
 /** Generic bounds erasure map — set during extractFunction, applied in extractStmts. */
 let _typeParamTyMap: Map<string, ErasedTypeParam> = new Map();
 
+/** Effective `//@ type <name> <Type>` overrides for the function currently being
+ *  extracted, so local `let`/`const` declarations bypass eager TS type
+ *  extraction when explicitly overridden. */
+let _fnTypeOverrides: Map<string, string> = new Map();
+
 function currentTypeCtx(opts?: { eraseGenerics?: boolean }): ExtractTypeCtx {
   return {
     synthArrayUnions: _synthArrayUnions ?? undefined,
@@ -1092,6 +1097,44 @@ function isNumberType(type: Type): boolean {
   return members.every(m => (m.isNumber() || m.isNumberLiteral()) && !m.isEnumLiteral());
 }
 
+/** Collect string-literal union members in syntactic source order (following
+ *  direct alias references) so constructor ordering does not depend on the TS
+ *  checker's cross-file literal interning order in shared-Project batch runs. */
+function collectSyntacticStringLiterals(
+  tn: TypeNode,
+  out: string[],
+  seen: Set<string>,
+  visited: Set<TypeNode> = new Set(),
+): boolean {
+  let cur = tn;
+  while (Node.isParenthesizedTypeNode(cur)) cur = cur.getTypeNode();
+  if (visited.has(cur)) return false;
+  visited.add(cur);
+  if (Node.isUnionTypeNode(cur)) {
+    return cur.getTypeNodes().every(arm => collectSyntacticStringLiterals(arm, out, seen, visited));
+  }
+  if (Node.isLiteralTypeNode(cur)) {
+    const lit = cur.getLiteral();
+    if (Node.isStringLiteral(lit) || Node.isNoSubstitutionTemplateLiteral(lit)) {
+      const val = lit.getLiteralValue();
+      if (!seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
+      return true;
+    }
+  }
+  if (Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
+    const sym = unwrapAliasSymbol(cur.getTypeName().getSymbol());
+    const targetDecl = sym?.getDeclarations().find(Node.isTypeAliasDeclaration);
+    const targetNode = targetDecl?.getTypeNode();
+    if (targetNode) {
+      return collectSyntacticStringLiterals(targetNode, out, seen, visited);
+    }
+  }
+  return false;
+}
+
 function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
   const name = decl.getName();
   const type = decl.getType();
@@ -1118,7 +1161,17 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   if (type.isUnion()) {
     const members = type.getUnionTypes();
     if (members.every(m => m.isStringLiteral())) {
-      return { name, typeParams: tpField, kind: "string-union", values: members.map(m => m.getLiteralValue() as string) };
+      const declNode = decl.getTypeNode();
+      const syntacticValues: string[] = [];
+      const useSyntactic = declNode
+        && collectSyntacticStringLiterals(declNode, syntacticValues, new Set())
+        && syntacticValues.length === members.length;
+      return {
+        name,
+        typeParams: tpField,
+        kind: "string-union",
+        values: useSyntactic ? syntacticValues : members.map(m => m.getLiteralValue() as string),
+      };
     }
     if (members.every(m => m.isObject())) {
       const discriminant = findDiscriminant(members);
@@ -1186,7 +1239,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
     if (callSigs.some(isAssertionSignature)) {
       throw new Error(`Assertion function type alias '${name}' is not supported`);
     }
-    const sig = callSigs[0];
+    const sig = callSigs.length === 1 ? callSigs[0] : undefined;
     const hasProps = type.getProperties().length > 0;
     if (sig && !hasProps) {
       const paramTypes = sig.getParameters().map(p => p.getTypeAtLocation(decl));
@@ -1654,16 +1707,19 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             }
           }
         }
+        const varName = sourceName(d.getNameNode());
+        const localOverride = _fnTypeOverrides.get(varName) ?? null;
+        const explicitOverride = havocType ?? localOverride;
+        const parsedOverride = explicitOverride ? parseSpecType(explicitOverride) : undefined;
         const declType = d.getType();
         const stmtCtx = currentTypeCtx({ eraseGenerics: true });
         const annotationNode = d.getTypeNode();
-        const parsedHavoc = havocType ? parseSpecType(havocType) : undefined;
         let init: RawExpr;
         if (isHavoc && !havocKey) {
-          // Use explicit type from //@ havoc : Type, or initializer type (pre-cast), or declared type
+          // Use explicit type from //@ havoc : Type, or //@ type override, or initializer/declared type
           const initType = d.getInitializer()?.getType();
-          const havocTy = parsedHavoc ?? extractTy(initType ?? declType, undefined, stmtCtx);
-          init = { kind: "havoc", tsType: havocType ?? typeToString(initType ?? declType), type: havocTy };
+          const havocTy = parsedOverride ?? extractTy(initType ?? declType, undefined, stmtCtx);
+          init = { kind: "havoc", tsType: explicitOverride ?? typeToString(initType ?? declType), type: havocTy };
         } else {
           const initializer = d.getInitializer();
           _havocKey = havocKey;
@@ -1674,9 +1730,10 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             // Dafny binding `var x: T := <default>;` typechecks. The empty-
             // collection cases are picked up by dafny-emit's let case, which
             // adds an explicit `: T` annotation for inference.
-            const tsType = _eraseGenerics((annotationNode && annotationTypeText(annotationNode, declType))
-              ?? annotationNode?.getText() ?? typeToString(declType));
-            const varTy = extractTy(declType, annotationNode, stmtCtx);
+            const tsType = explicitOverride
+              ?? _eraseGenerics((annotationNode && annotationTypeText(annotationNode, declType))
+                ?? annotationNode?.getText() ?? typeToString(declType));
+            const varTy = parsedOverride ?? extractTy(declType, annotationNode, stmtCtx);
             if (varTy.kind === "optional" || varTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
             else if (varTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
             else if (varTy.kind === "map" && /^Map</.test(tsType)) init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: varTy };
@@ -1697,22 +1754,29 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         // where the imported declaration's shape is opaque to LS): in that
         // case leave null so resolve infers from the initializer's IR type
         // (which sees the declare-type stubs).
-        const annotatedText = annotationNode
-          ? annotationTypeText(annotationNode, declType)
-            ?? (Node.isUnionTypeNode(annotationNode)
-              ? _tsTypeFromUnionNode(annotationNode)
-              : annotationNode.getText())
-          : undefined;
-        const inferred = annotatedText ? null : _eraseGenerics(typeToString(declType));
-        const tsType: string | null = havocType
-          ?? (annotatedText ? _eraseGenerics(annotatedText) : (inferred === "any" ? null : inferred));
-        const letType: Ty | undefined = parsedHavoc
-          ?? (annotationNode
+        // Skip TS type extraction when overridden by `//@ havoc : Type` or
+        // `//@ type <local> <Override>`.
+        let tsType: string | null;
+        let letType: Ty | undefined;
+        if (explicitOverride && parsedOverride) {
+          tsType = explicitOverride;
+          letType = parsedOverride;
+        } else {
+          const annotatedText = annotationNode
+            ? annotationTypeText(annotationNode, declType)
+              ?? (Node.isUnionTypeNode(annotationNode)
+                ? _tsTypeFromUnionNode(annotationNode)
+                : annotationNode.getText())
+            : undefined;
+          const inferred = annotatedText ? null : _eraseGenerics(typeToString(declType));
+          tsType = annotatedText ? _eraseGenerics(annotatedText) : (inferred === "any" ? null : inferred);
+          letType = annotationNode
             ? extractTy(declType, annotationNode, stmtCtx)
-            : (inferred === "any" ? undefined : extractTy(declType, undefined, stmtCtx)));
+            : (inferred === "any" ? undefined : extractTy(declType, undefined, stmtCtx));
+        }
         result.push({
           kind: "let",
-          name: sourceName(d.getNameNode()),
+          name: varName,
           mutable: s.getDeclarationKind() === "let",
           tsType,
           ...(letType ? { type: letType } : {}),
@@ -2120,13 +2184,16 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
 function extractFunction(fn: FunctionDeclaration | MethodDeclaration, parentAnnotations?: Annotation[]): RawFunction {
   const prevInFn = _inFunctionExtraction;
   const prevNames = _lexicalNames;
+  const prevTypeOverrides = _fnTypeOverrides;
   _lexicalNames = new LexicalNames(fn);
+  _fnTypeOverrides = new Map();
   _inFunctionExtraction = true;
   try {
     return extractFunctionInner(fn, parentAnnotations);
   } finally {
     _inFunctionExtraction = prevInFn;
     _lexicalNames = prevNames;
+    _fnTypeOverrides = prevTypeOverrides;
   }
 }
 function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, parentAnnotations?: Annotation[]): RawFunction {
@@ -2149,20 +2216,13 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
   }
 
   const body = fn.getBody();
-
-  // Expression-body arrow: wrap in implicit return
-  let extractedBody: RawStmt[];
-  let annots: Annotation[];
-  if (body && !Node.isBlock(body)) {
-    const expr = extractExpr(body as Expression);
-    extractedBody = [{ kind: "return", value: expr, line: body.getStartLineNumber() }];
-    annots = parentAnnotations ?? collectFunctionAnnotations(fn);
-  } else if (body && Node.isBlock(body)) {
-    extractedBody = extractStmts(body.getStatements());
-    annots = collectFunctionAnnotations(fn);
-  } else {
+  if (!body) {
     throw new Error(`${(fn as any).getName?.() ?? "arrow"}: function has no body`);
   }
+
+  const annots: Annotation[] = !Node.isBlock(body)
+    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
+    : collectFunctionAnnotations(fn);
 
   const typeAnnotations: { name: string; type: string }[] = [];
   for (const a of annots) {
@@ -2180,6 +2240,12 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
   for (const a of typeAnnotations) {
     if (!a.type.startsWith("(")) typeOverrideMap.set(a.name, a.type);
   }
+  _fnTypeOverrides = typeOverrideMap;
+
+  // Expression-body arrow: wrap in implicit return
+  const extractedBody: RawStmt[] = !Node.isBlock(body)
+    ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
+    : extractStmts(body.getStatements());
 
   const retInfo = (() => {
     const retOverride = typeOverrideMap.get("\\result");

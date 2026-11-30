@@ -1962,6 +1962,189 @@ export function exposed(v: Validator): Validator { return v; }
   }
 });
 
+test("overloaded callables fail closed instead of keeping only the first signature", () => {
+  // Unit check: multi-signature callables do not lower to `fn`, while single-signature callables still do.
+  const overloaded = getVarType(
+    "interface R { n: number } declare const f: { (x: 1): R; (x: 2): undefined };",
+    "f",
+    { useTypeNode: false },
+  );
+  assert.notEqual(overloaded.ty.kind, "fn");
+  const single = getVarType(
+    "declare const f: { (x: number): number };",
+    "f",
+    { useTypeNode: false },
+  );
+  assert.deepEqual(single.ty, { kind: "fn", params: [{ kind: "int" }], result: { kind: "int" } });
+
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-overloaded-callable-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    for (const [name, code] of [
+      [
+        "overloaded-field.ts",
+        `interface R { n: number }
+interface Box { f: { (x: 1): R; (x: 2): undefined } }
+//@ ensures \\result
+export function present(box: Box): boolean {
+  return !!box.f(2);
+}
+`,
+      ],
+      [
+        "overloaded-method.ts",
+        `interface R { n: number }
+interface Box { f(x: 1): R; f(x: 2): undefined }
+//@ ensures \\result
+export function present(box: Box): boolean {
+  return !!box.f(2);
+}
+`,
+      ],
+      [
+        "overloaded-alias.ts",
+        `interface R { n: number }
+type Overloaded = { (x: 1): R; (x: 2): undefined };
+//@ ensures \\result
+export function present(f: Overloaded): boolean {
+  return !!f(2);
+}
+`,
+      ],
+    ] as const) {
+      const filePath = path.join(dir, name);
+      writeFileSync(filePath, code, "utf8");
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(
+        r.status,
+        0,
+        `${name} must fail closed instead of verifying false contract (stdout=${r.stdout}, stderr=${r.stderr})`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local //@ type overrides bypass eager TS extraction on overridden let/const bindings", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-local-override-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const passPath = path.join(dir, "pass.ts");
+    writeFileSync(
+      passPath,
+      `//@ ensures \\result === 2
+export function len(): number {
+  //@ type xs number[]
+  const xs: [number, ...number[]] = [1, 2];
+  return xs.length;
+}
+
+//@ ensures \\result === 0
+export function uninit(): number {
+  //@ type ys number[]
+  let ys: [number, ...number[]];
+  ys = [];
+  return ys.length;
+}
+`,
+      "utf8",
+    );
+    const passRes = spawnSync("node", [lscBin, "check", "--backend=dafny", passPath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      passRes.status,
+      0,
+      `local //@ type override on variadic tuple should verify (stdout=${passRes.stdout}, stderr=${passRes.stderr})`,
+    );
+
+    const failPath = path.join(dir, "fail.ts");
+    writeFileSync(
+      failPath,
+      `export function bad(): number {
+  const xs: [number, ...number[]] = [1, 2];
+  return xs.length;
+}
+`,
+      "utf8",
+    );
+    const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+    const sf = project.addSourceFileAtPath(failPath);
+    assert.throws(() => extractModule(sf), /Variadic\/rest tuple type/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("string-union constructor order follows source order across shared-Project batch and single-file runs", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-enum-order-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const aPath = path.join(dir, "a.ts");
+    const bPath = path.join(dir, "b.ts");
+    writeFileSync(
+      aPath,
+      `export type A = "b" | "a";
+export function fa(x: A): A { return x; }
+`,
+      "utf8",
+    );
+    writeFileSync(
+      bPath,
+      `export type B = "a" | "b";
+export type C = B | "c";
+export function fb(x: B, y: C): B { return x; }
+`,
+      "utf8",
+    );
+    writeFileSync(path.join(dir, "LemmaScript-files.txt"), "a.ts\nb.ts\n", "utf8");
+
+    // In-memory shared Project: extracting A ("b" | "a") before B ("a" | "b") keeps B's source order.
+    const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+    const sfA = project.addSourceFileAtPath(aPath);
+    const sfB = project.addSourceFileAtPath(bPath);
+    const modA = extractModule(sfA);
+    const modB = extractModule(sfB);
+    assert.deepEqual(modA.typeDecls.find(d => d.name === "A")?.values, ["b", "a"]);
+    assert.deepEqual(modB.typeDecls.find(d => d.name === "B")?.values, ["a", "b"]);
+    assert.deepEqual(modB.typeDecls.find(d => d.name === "C")?.values, ["a", "b", "c"]);
+
+    // End-to-end CLI: single-file gen followed by batch gen-check must produce identical b.dfy.gen.
+    const single = spawnSync("node", [lscBin, "gen", "--backend=dafny", bPath], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      encoding: "utf8",
+    });
+    assert.equal(single.status, 0, single.stdout + single.stderr);
+    const singleGen = readFileSync(path.join(dir, "b.dfy.gen"), "utf8");
+    assert.match(singleGen, /datatype B = a \| b/);
+
+    const batchGenA = spawnSync("node", [lscBin, "gen", "--backend=dafny", aPath], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      encoding: "utf8",
+    });
+    assert.equal(batchGenA.status, 0, batchGenA.stdout + batchGenA.stderr);
+
+    const batchCheck = spawnSync("node", [lscBin, "gen-check", "--backend=dafny"], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      encoding: "utf8",
+    });
+    assert.equal(
+      batchCheck.status,
+      0,
+      `batch gen-check must match single-file enum order (stdout=${batchCheck.stdout}, stderr=${batchCheck.stderr})`,
+    );
+    assert.equal(readFileSync(path.join(dir, "b.dfy.gen"), "utf8"), singleGen);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

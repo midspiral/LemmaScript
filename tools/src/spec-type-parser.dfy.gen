@@ -8,7 +8,7 @@ function StringFromCharCode(n: int): string
   [n as char]
 }
 
-datatype SpecTokenKind = number | bigint | ident | str | arrow | lt | gt | lbracket | rbracket | lparen | rparen | comma | pipe | colon | dot | minus | question
+datatype SpecTokenKind = ident | number | bigint | str | arrow | lt | gt | lbracket | rbracket | lparen | rparen | comma | pipe | colon | dot | minus | question
 
 datatype SpecTypeToken = SpecTypeToken(kind: SpecTokenKind, text: string, strVal: string)
 

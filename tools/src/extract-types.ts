@@ -957,15 +957,16 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
     return { kind: "array", elem: lowerCheckerType(elem, ctx, nextVisited) };
   }
 
-  // Anonymous pure callable type `(a: T, b: U) => R` (no properties, not a named
-  // interface). Named callable interfaces (`interface Fix { (x: Fix): void }`)
-  // fall through to the symbol branch so their identity is preserved and self-
-  // referential signatures cannot overflow the stack.
+  // Anonymous single-signature pure callable type `(a: T, b: U) => R` (no
+  // properties, not a named interface). Named callable interfaces (`interface
+  // Fix { (x: Fix): void }`) and overloaded callables (`callSigs.length > 1`,
+  // which cannot be modeled as one `(P) -> R` without silently dropping
+  // overload return types) fall through so verification fails closed.
   const callSigs = type.getCallSignatures();
   if (callSigs.some(isAssertionSignature)) {
     throw new Error(`Assertion function type '${type.getText()}' is not supported`);
   }
-  if (!type.isInterface() && callSigs.length > 0 && type.getProperties().length === 0) {
+  if (!type.isInterface() && callSigs.length === 1 && type.getProperties().length === 0) {
     if (visited.has(type)) return { kind: "unknown" };
     const nextVisited = new Set(visited);
     nextVisited.add(type);
