@@ -156,7 +156,37 @@ export function retNat(n: number): number {
   assert.match(lean, /def sumTo \(arr : Array Int\) \(n : Nat\) : Int :=/, lean);
   assert.match(lean, /sumTo arr \(\(n : Int\) - 1\)\.toNat \+ arr\[\(\(n : Int\) - 1\)\.toNat\]!/, lean);
   assert.doesNotMatch(lean, /LemmaScript\.arrayGet/, lean);
-  // Nat local assignment and Nat return coerced via .toNat
-  assert.match(lean, /x := \(\(x : Int\) - 1\)\.toNat/, lean);
-  assert.match(lean, /def retNat \(n : Nat\) : Nat :=\n  \(\(n : Int\) - 1\)\.toNat/, lean);
+  // Nat local assignment and Nat return coerced via .toNat with nonnegativity assertions
+  assert.match(lean, /assertGadget \(0 ≤ \(x : Int\) - 1\)\n\s+x := \(\(x : Int\) - 1\)\.toNat/, lean);
+  assert.match(lean, /method retNat \(n : Nat\) returns \(res : Nat\)[\s\S]*?assertGadget \(0 ≤ \(n : Int\) - 1\)\n\s+return \(\(n : Int\) - 1\)\.toNat/, lean);
+});
+
+test("Lean requires nonnegativity assertGadget at Int -> Nat call boundaries and blocks Pure bypass (#429)", () => {
+  const lean = compile(`//@ verify
+function idNat(n: number): number {
+  //@ type n nat
+  return n;
+}
+//@ verify
+export function badNegCall(): number {
+  return idNat(0 - 1);
+}
+//@ verify
+export function badNegCaller(): number {
+  return badNegCall();
+}
+//@ verify
+export function guardedPredCall(n: number): number {
+  //@ type n nat
+  if (n > 0) {
+    return idNat(n - 1);
+  }
+  return 0;
+}`, "lean");
+  const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
+  assert.match(defOnly, /method badNegCall[\s\S]*?assertGadget \(0 ≤ \(0 : Int\) - 1\)\n\s+let _t\d+ ← idNat \(\(0 : Int\) - 1\)\.toNat/, defOnly);
+  assert.match(defOnly, /method badNegCaller[\s\S]*?let _t\d+ ← badNegCall/, defOnly);
+  assert.match(defOnly, /method guardedPredCall[\s\S]*?if n > 0 then\n\s+assertGadget \(0 ≤ \(n : Int\) - 1\)\n\s+let _t\d+ ← idNat \(\(n : Int\) - 1\)\.toNat/, defOnly);
+  assert.doesNotMatch(defOnly, /return Pure\.badNegCall/, defOnly);
+  assert.doesNotMatch(defOnly, /return Pure\.badNegCaller/, defOnly);
 });

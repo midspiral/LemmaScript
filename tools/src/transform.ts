@@ -662,7 +662,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   if (binds && e.kind === "call" && e.fn.kind === "var" &&
       (e.callKind === "method" || (_opts.backend === "lean" && !_inSpec && !_inForcePure && _needsCheckedMethod.has(e.fn.name)))) {
     const name = freshName(`_t${_liftCounter++}`);
-    const args = e.args.map(a => lowerExpr(a, binds));
+    const args = e.args.map((a, i) => {
+      const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
+      return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy, binds);
+    });
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
     return { kind: "var", name };
   }
@@ -1572,7 +1575,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             ((method === "includes" && i === 1) || (method === "with" && i === 0));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
           if (isArrIdxArg && !isNat(a.ty) && !isRelativeIntArg) return { kind: "toNat" as const, expr: lowered };
-          if (!isRelativeIntArg) return coerceToExpectedNat(lowered, a.ty, e.paramTys?.[i]);
+          if (!isRelativeIntArg) return coerceToExpectedNat(lowered, a.ty, e.paramTys?.[i], binds);
           return lowered;
         });
         if (_opts.backend === "lean" && e.fn.obj.ty.kind === "array") {
@@ -1651,7 +1654,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
       const callArgs = e.args.map((a, i) => {
         const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
-        return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy);
+        return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy, binds);
       });
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
@@ -1676,7 +1679,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else if (declaredTy?.kind === "nullish") {
           value = wrapNullishBranch(value, rawVal);
         }
-        value = coerceToExpectedNat(value, rawVal.ty, declaredTy);
+        value = coerceToExpectedNat(value, rawVal.ty, declaredTy, binds);
         return value;
       };
       const buildVariantCtor = (
@@ -1712,7 +1715,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
               const nonDiscFields = e.fields.filter(f => f.name !== decl.discriminant);
               return buildVariantCtor(variantName, tyName, baseName, variant, vf => {
                 const ef = nonDiscFields.find(f => f.name === vf.name);
-                if (ef) return coerceToExpectedNat(lowerExpr(ef.value, binds), ef.value.ty, vf.type);
+                if (ef) return coerceToExpectedNat(lowerExpr(ef.value, binds), ef.value.ty, vf.type, binds);
                 if (vf.type?.kind === "nullish") {
                   return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
                 }
@@ -1881,7 +1884,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         ctor,
         fields: e.fields.map(f => {
           const declaredTy = recDecl?.fields?.find(sf => sf.name === f.name)?.type;
-          return { name: f.name, value: coerceToExpectedNat(lowerExpr(f.value, binds), f.value.ty, declaredTy) };
+          return { name: f.name, value: coerceToExpectedNat(lowerExpr(f.value, binds), f.value.ty, declaredTy, binds) };
         }),
       };
     }
@@ -2802,9 +2805,22 @@ let _currentReturnTy: Ty | undefined = undefined;
 let _needsCheckedMethod = new Set<string>();
 
 /** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
- *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields). */
-function coerceToExpectedNat(expr: Expr, actualTy: Ty, expectedTy: Ty | null | undefined): Expr {
+ *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields),
+ *  requiring `assertGadget (0 ≤ expr)` in executable methods so negative values
+ *  cannot silently clamp to `0` via `Int.toNat`. */
+function coerceToExpectedNat(
+  expr: Expr,
+  actualTy: Ty,
+  expectedTy: Ty | null | undefined,
+  binds: Stmt[] | null,
+): Expr {
   if (_opts.backend === "lean" && expectedTy && isNat(expectedTy) && !isNat(actualTy)) {
+    if (!_inSpec && !_inForcePure && binds) {
+      binds.push({
+        kind: "assert",
+        expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: expr },
+      });
+    }
     return { kind: "toNat", expr };
   }
   return expr;
@@ -3004,7 +3020,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: coerceToExpectedNat(expr, s.init.ty, s.ty) }];
+      const coerced = coerceToExpectedNat(expr, s.init.ty, s.ty, binds);
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: coerced }];
     }
 
     case "assign": {
@@ -3069,7 +3086,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
             ? wrapNullishBranch(expr, s.value)
             : fieldTy?.kind === "optional"
               ? wrapOptionalBranch(expr, s.value)
-              : coerceToExpectedNat(expr, s.value.ty, fieldTy);
+              : coerceToExpectedNat(expr, s.value.ty, fieldTy, binds);
           const rootExpr: Expr = { kind: "var", name: resolved.currentRoot };
           const isOptRoot = rootTy?.kind === "nullish" || rootTy?.kind === "optional";
           const baseExpr: Expr = isOptRoot ? { kind: "checkedUnwrap", expr: rootExpr } : rootExpr;
@@ -3109,17 +3126,31 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ];
         }
       }
-      // Top-level method call → direct monadic bind, no lifting needed
+      // Top-level method call → direct monadic bind, no lifting needed (still lift/assert args).
+      if (s.value.kind === "call" && s.value.callKind === "method" && s.value.fn.kind === "var") {
+        const argBinds: Stmt[] = [];
+        const args = s.value.args.map((a, i) => {
+          const expectedTy = s.value.paramTys?.[i] ?? (s.value.fn.ty.kind === "fn" ? s.value.fn.ty.params[i] : undefined);
+          return coerceToExpectedNat(lowerExpr(a, argBinds), a.ty, expectedTy, argBinds);
+        });
+        return [
+          ...argBinds,
+          { kind: "bind", target: s.target, value: { kind: "app", fn: s.value.fn.name, args } },
+          ...emitWriteBacksForTarget(s.target, _writeBackFrames),
+        ];
+      }
       if (s.value.kind === "call" && s.value.callKind === "method")
         return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
       const { binds, expr } = liftMethodCalls(s.value);
       const targetTy = !s.target.includes(".") ? _varTypes.get(s.target) : undefined;
-      return [...binds, { kind: "assign", target: s.target, value: coerceToExpectedNat(expr, s.value.ty, targetTy) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      const coercedAssign = coerceToExpectedNat(expr, s.value.ty, targetTy, binds);
+      return [...binds, { kind: "assign", target: s.target, value: coercedAssign }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {
       const { binds, expr } = liftMethodCalls(s.value);
-      return [...binds, { kind: "return", value: coerceToExpectedNat(expr, s.value.ty, _currentReturnTy) }];
+      const coercedRet = coerceToExpectedNat(expr, s.value.ty, _currentReturnTy, binds);
+      return [...binds, { kind: "return", value: coercedRet }];
     }
     case "break": return [{ kind: "break" }];
     case "continue": return [{ kind: "continue" }];
@@ -3478,7 +3509,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
     switch (s.kind) {
-      case "return": return coerceToExpectedNat(transformExpr(s.value), s.value.ty, _currentReturnTy);
+      case "return": return coerceToExpectedNat(transformExpr(s.value), s.value.ty, _currentReturnTy, null);
       case "let": {
         // Mutating array methods (`pop`, `shift`) update the receiver in place
         // and cannot be lowered as a pure expression.
@@ -3489,7 +3520,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         }
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        return { kind: "let", name: s.name, value: coerceToExpectedNat(transformExpr(s.init), s.init.ty, s.ty), body: restExpr };
+        return { kind: "let", name: s.name, value: coerceToExpectedNat(transformExpr(s.init), s.init.ty, s.ty, null), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3945,10 +3976,88 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       }
     }
   };
+  const hasIntToNatCoercion = (fn: TFunction): boolean => {
+    const varTys = new Map<string, Ty>(fn.params.map(p => [p.name, p.ty]));
+    const checkExpr = (e: TExpr): boolean => {
+      if (e.kind === "call") {
+        for (let i = 0; i < e.args.length; i++) {
+          const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
+          if (expectedTy && isNat(expectedTy) && !isNat(e.args[i].ty)) return true;
+        }
+      }
+      if (e.kind === "record") {
+        const recName = e.ty.kind === "user" ? tyBaseName(e.ty.name) : undefined;
+        const recDecl = recName ? declOfKind(mod.typeDecls, recName, "record") : undefined;
+        const unionDecl = recName ? declOfKind(mod.typeDecls, recName, "discriminated-union") : undefined;
+        for (const f of e.fields) {
+          let declaredTy = recDecl?.fields?.find(sf => sf.name === f.name)?.type;
+          if (!declaredTy && unionDecl?.variants) {
+            for (const v of unionDecl.variants) {
+              const vf = v.fields.find(vf2 => vf2.name === f.name);
+              if (vf) { declaredTy = vf.type; break; }
+            }
+          }
+          if (declaredTy && isNat(declaredTy) && !isNat(f.value.ty)) return true;
+        }
+      }
+      switch (e.kind) {
+        case "binop": return checkExpr(e.left) || checkExpr(e.right);
+        case "unop": case "checkedUnwrap": return checkExpr(e.expr);
+        case "call": return checkExpr(e.fn) || e.args.some(checkExpr);
+        case "index": return checkExpr(e.obj) || checkExpr(e.idx);
+        case "field": return checkExpr(e.obj);
+        case "record": return (e.spread ? checkExpr(e.spread) : false) || e.fields.some(f => checkExpr(f.value));
+        case "arrayLiteral": return e.elems.some(checkExpr);
+        case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
+        case "nullish": return checkExpr(e.left) || checkExpr(e.right);
+        case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
+        case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
+        case "lambda": return checkStmts(e.body, e.ty.kind === "fn" ? e.ty.result : undefined);
+        default: return false;
+      }
+    };
+    const checkStmts = (stmts: readonly TStmt[], retTy: Ty | undefined): boolean => {
+      for (const s of stmts) {
+        switch (s.kind) {
+          case "let":
+            varTys.set(s.name, s.ty);
+            if (isNat(s.ty) && !isNat(s.init.ty)) return true;
+            if (checkExpr(s.init)) return true;
+            break;
+          case "assign": {
+            if (!s.target.includes(".")) {
+              const tTy = varTys.get(s.target);
+              if (tTy && isNat(tTy) && !isNat(s.value.ty)) return true;
+            } else if (!s.target.startsWith("this.")) {
+              const parts = s.target.split(".");
+              const rootTy = varTys.get(parts[0]!);
+              const { fieldTy } = lookupFieldPathInfo(rootTy, parts.slice(1), mod.typeDecls, s.ownerVariants);
+              if (fieldTy && isNat(fieldTy) && !isNat(s.value.ty)) return true;
+            }
+            if (checkExpr(s.value)) return true;
+            break;
+          }
+          case "return":
+            if (retTy && isNat(retTy) && !isNat(s.value.ty)) return true;
+            if (checkExpr(s.value)) return true;
+            break;
+          case "expr": if (checkExpr(s.expr)) return true; break;
+          case "if": if (checkExpr(s.cond) || checkStmts(s.then, retTy) || checkStmts(s.else, retTy)) return true; break;
+          case "while": if (checkExpr(s.cond) || checkStmts(s.body, retTy)) return true; break;
+          case "forof": if (checkExpr(s.iterable) || checkStmts(s.body, retTy)) return true; break;
+          case "switch": if (checkExpr(s.expr) || s.cases.some(c => checkStmts(c.body, retTy)) || checkStmts(s.defaultBody, retTy)) return true; break;
+          case "someMatch": if (checkExpr(s.scrutinee) || checkStmts(s.someBody, retTy) || checkStmts(s.noneBody, retTy)) return true; break;
+          case "tagMatch": if (checkExpr(s.scrutinee) || s.cases.some(c => checkStmts(c.body, retTy)) || checkStmts(s.fallthrough, retTy)) return true; break;
+        }
+      }
+      return false;
+    };
+    return checkStmts(fn.body, fn.returnTy);
+  };
   const needsCheckedMethod = new Set<string>();
   if (_opts.backend === "lean") {
     for (const fn of mod.functions) {
-      if (!fn.forcePure && hasSignedArrayAccess(fn.body)) {
+      if (!fn.forcePure && (hasSignedArrayAccess(fn.body) || hasIntToNatCoercion(fn))) {
         needsCheckedMethod.add(fn.name);
       }
     }
