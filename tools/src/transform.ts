@@ -660,7 +660,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.fn.kind === "var" &&
-      (e.callKind === "method" || (_opts.backend === "lean" && !_inSpec && !_inForcePure && _needsCheckedMethod.has(e.fn.name)))) {
+      (e.callKind === "method" ||
+        (_opts.backend === "lean" && !_inSpec && !_inForcePure &&
+         e.callKind === "spec-pure" && e.fn.ty.kind !== "fn" &&
+         !_varTypes.has(e.fn.name) && _needsCheckedMethod.has(e.fn.name)))) {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => {
       const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
@@ -1584,7 +1587,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
           // method; redirect to its pure `Pure.` mirror.
           if (_opts.backend === "lean" && isHOF &&
-              lowered.kind === "var" && _pureDefNames.has(lowered.name)) {
+              lowered.kind === "var" && _pureDefNames.has(lowered.name) && !_varTypes.has(lowered.name)) {
             return { kind: "var" as const, name: `Pure.${lowered.name}` };
           }
           // Array index args must be nat in Lean, EXCEPT signed `Int` relative
@@ -1924,12 +1927,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
       const prevRetTy = _currentReturnTy;
+      const prevVarTypes = new Map(_varTypes);
       _currentReturnTy = e.ty.kind === "fn" ? e.ty.result : undefined;
+      for (const p of e.params) _varTypes.set(p.name, p.ty);
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);
       } finally {
         _currentReturnTy = prevRetTy;
+        _varTypes = prevVarTypes;
       }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
@@ -3539,7 +3545,14 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
             s.init.fn.obj.ty.kind === "array") {
           return null;
         }
-        const restExpr = transformPureBody(rest, typeDecls);
+        const prevVarTypes = new Map(_varTypes);
+        _varTypes.set(s.name, s.ty);
+        let restExpr: Expr | null;
+        try {
+          restExpr = transformPureBody(rest, typeDecls);
+        } finally {
+          _varTypes = prevVarTypes;
+        }
         if (!restExpr) return null;
         return { kind: "let", name: s.name, value: coerceToExpectedNat(transformExpr(s.init), s.init.ty, s.ty, null), body: restExpr };
       }
@@ -3831,6 +3844,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
     _currentReturnTy = fn.returnTy;
+    _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
     _inForcePure = !!fn.forcePure;
     let body: Expr | null;
     try {
@@ -3964,36 +3978,102 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
     return false;
   };
-  const collectReferencedVars = (stmts: readonly TStmt[], out: Set<string>): void => {
-    const walkExpr = (e: TExpr): void => {
+  const topLevelFnNames = new Set(mod.functions.map(f => f.name));
+  const collectTopLevelCallees = (
+    stmts: readonly TStmt[],
+    initialBound: ReadonlySet<string>,
+    out: Set<string>,
+  ): void => {
+    const walkExpr = (e: TExpr, bound: ReadonlySet<string>): void => {
       switch (e.kind) {
-        case "var": out.add(e.name); break;
-        case "binop": walkExpr(e.left); walkExpr(e.right); break;
-        case "unop": case "checkedUnwrap": walkExpr(e.expr); break;
-        case "call": walkExpr(e.fn); e.args.forEach(walkExpr); break;
-        case "index": walkExpr(e.obj); walkExpr(e.idx); break;
-        case "field": walkExpr(e.obj); break;
-        case "record": if (e.spread) walkExpr(e.spread); e.fields.forEach(f => walkExpr(f.value)); break;
-        case "arrayLiteral": e.elems.forEach(walkExpr); break;
-        case "conditional": walkExpr(e.cond); walkExpr(e.then); walkExpr(e.else); break;
-        case "nullish": walkExpr(e.left); walkExpr(e.right); break;
-        case "someMatch": walkExpr(e.scrutinee); walkExpr(e.someBody); walkExpr(e.noneBody); break;
-        case "tagMatch": walkExpr(e.scrutinee); e.cases.forEach(c => walkExpr(c.body)); if (e.fallthrough) walkExpr(e.fallthrough); break;
-        case "lambda": collectReferencedVars(e.body, out); break;
+        case "var":
+          if (!bound.has(e.name) && topLevelFnNames.has(e.name)) out.add(e.name);
+          break;
+        case "binop": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
+        case "unop": case "checkedUnwrap": walkExpr(e.expr, bound); break;
+        case "call": walkExpr(e.fn, bound); e.args.forEach(a => walkExpr(a, bound)); break;
+        case "index": walkExpr(e.obj, bound); walkExpr(e.idx, bound); break;
+        case "field": walkExpr(e.obj, bound); break;
+        case "record": if (e.spread) walkExpr(e.spread, bound); e.fields.forEach(f => walkExpr(f.value, bound)); break;
+        case "arrayLiteral": e.elems.forEach(el => walkExpr(el, bound)); break;
+        case "conditional": walkExpr(e.cond, bound); walkExpr(e.then, bound); walkExpr(e.else, bound); break;
+        case "nullish": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
+        case "optChain":
+          walkExpr(e.obj, bound);
+          for (const step of e.chain) {
+            if (step.kind === "index") walkExpr(step.idx, bound);
+            else if (step.kind === "call") step.args.forEach(a => walkExpr(a, bound));
+          }
+          break;
+        case "someMatch": {
+          walkExpr(e.scrutinee, bound);
+          const someBound = new Set(bound);
+          someBound.add(e.binder);
+          walkExpr(e.someBody, someBound);
+          walkExpr(e.noneBody, bound);
+          break;
+        }
+        case "tagMatch":
+          walkExpr(e.scrutinee, bound);
+          e.cases.forEach(c => walkExpr(c.body, bound));
+          if (e.fallthrough) walkExpr(e.fallthrough, bound);
+          break;
+        case "lambda": {
+          const lamBound = new Set(bound);
+          for (const p of e.params) lamBound.add(p.name);
+          collectTopLevelCallees(e.body, lamBound, out);
+          break;
+        }
       }
     };
+    const bound = new Set(initialBound);
     for (const s of stmts) {
       switch (s.kind) {
-        case "let": walkExpr(s.init); break;
-        case "assign": walkExpr(s.value); break;
-        case "return": walkExpr(s.value); break;
-        case "expr": walkExpr(s.expr); break;
-        case "if": walkExpr(s.cond); collectReferencedVars(s.then, out); collectReferencedVars(s.else, out); break;
-        case "while": walkExpr(s.cond); collectReferencedVars(s.body, out); break;
-        case "forof": walkExpr(s.iterable); collectReferencedVars(s.body, out); break;
-        case "switch": walkExpr(s.expr); s.cases.forEach(c => collectReferencedVars(c.body, out)); collectReferencedVars(s.defaultBody, out); break;
-        case "someMatch": walkExpr(s.scrutinee); collectReferencedVars(s.someBody, out); collectReferencedVars(s.noneBody, out); break;
-        case "tagMatch": walkExpr(s.scrutinee); s.cases.forEach(c => collectReferencedVars(c.body, out)); collectReferencedVars(s.fallthrough, out); break;
+        case "let":
+          walkExpr(s.init, bound);
+          bound.add(s.name);
+          break;
+        case "ghostLet":
+          bound.add(s.name);
+          break;
+        case "assign": walkExpr(s.value, bound); break;
+        case "return": walkExpr(s.value, bound); break;
+        case "expr": walkExpr(s.expr, bound); break;
+        case "if":
+          walkExpr(s.cond, bound);
+          collectTopLevelCallees(s.then, bound, out);
+          collectTopLevelCallees(s.else, bound, out);
+          break;
+        case "while":
+          walkExpr(s.cond, bound);
+          collectTopLevelCallees(s.body, bound, out);
+          break;
+        case "forof": {
+          walkExpr(s.iterable, bound);
+          const loopBound = new Set(bound);
+          for (const n of s.names) loopBound.add(n);
+          loopBound.add(s.idx);
+          collectTopLevelCallees(s.body, loopBound, out);
+          break;
+        }
+        case "switch":
+          walkExpr(s.expr, bound);
+          s.cases.forEach(c => collectTopLevelCallees(c.body, bound, out));
+          collectTopLevelCallees(s.defaultBody, bound, out);
+          break;
+        case "someMatch": {
+          walkExpr(s.scrutinee, bound);
+          const someBound = new Set(bound);
+          someBound.add(s.binder);
+          collectTopLevelCallees(s.someBody, someBound, out);
+          collectTopLevelCallees(s.noneBody, bound, out);
+          break;
+        }
+        case "tagMatch":
+          walkExpr(s.scrutinee, bound);
+          s.cases.forEach(c => collectTopLevelCallees(c.body, bound, out));
+          collectTopLevelCallees(s.fallthrough, bound, out);
+          break;
       }
     }
   };
@@ -4088,7 +4168,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     for (const fn of mod.functions) {
       if (fn.forcePure) continue;
       const refs = new Set<string>();
-      collectReferencedVars(fn.body, refs);
+      collectTopLevelCallees(fn.body, new Set(fn.params.map(p => p.name)), refs);
       fnRefs.set(fn.name, refs);
     }
     let changed = true;

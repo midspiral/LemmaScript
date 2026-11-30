@@ -84,6 +84,35 @@ export function mapRead(xs: number[], idxs: number[]): number[] {
   assert.doesNotMatch(defOnly, /Pure\./, defOnly);
 });
 
+test("Lean does not treat a shadowing callback parameter as a checked top-level function (#426)", () => {
+  const lean = compileLean(`//@ verify
+function read(xs: number[], i: number): number {
+  return xs[i]!;
+}
+//@ verify
+export function apply(read: (n: number) => number, x: number): number {
+  return read(x);
+}
+//@ verify
+export function applyWithArray(read: (n: number) => number, xs: number[]): number[] {
+  return xs.map(read);
+}
+//@ verify
+export function applyWithCheckedRead(read: (n: number) => number, xs: number[], i: number): number {
+  const v = xs[i]!;
+  return read(v);
+}`);
+  const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
+  // `apply` and `applyWithArray` shadow `read` — stay pure (no monadic `← read x` or `Pure.read`)
+  assert.match(lean, /def apply \(read : Int → Int\) \(x : Int\) : Int :=\n  read x/, lean);
+  assert.match(defOnly, /method apply \(read : Int → Int\) \(x : Int\) returns \(res : Int\)\n  do\n    return Pure\.apply read x/, defOnly);
+  assert.match(defOnly, /method applyWithArray \(read : Int → Int\) \(xs : Array Int\) returns \(res : Array Int\)\n  do\n    return Pure\.applyWithArray read xs/, defOnly);
+  assert.doesNotMatch(lean, /Pure\.read/, lean);
+  // Inside a checked method whose body also calls the shadowing callback `read(v)`, `read v` stays pure!
+  assert.match(defOnly, /method applyWithCheckedRead[\s\S]*?assertGadget \(0 ≤ i ∧ i < xs\.size\)[\s\S]*?return read v/, defOnly);
+  assert.doesNotMatch(defOnly, /← read v/, defOnly);
+});
+
 test("Lean keeps Nat-indexed array reads and spec reads direct (#426)", () => {
   const lean = compileLean(`//@ verify
 //@ requires 0 <= i && i < arr.length
