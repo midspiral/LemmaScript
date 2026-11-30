@@ -362,9 +362,11 @@ function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
   // Nullish<T> (and partially narrowed fromNullish) lowers via a 3-arm match in transform.ts.
   if (e.left.ty.kind === "nullish" || (e.left.ty.kind === "optional" && e.left.ty.fromNullish)) return null;
   // Non-optional left operand (#352): `undefined ?? r` / `null ?? r` -> `r`; plain `x ?? r` -> `x`.
+  // Never collapse when `e.left` may still be undefined/null (e.g. unconstrained generic `T`, #435).
   if (e.left.ty.kind !== "optional") {
     if (e.left.kind === "var" && (e.left.name === "undefined" || e.left.name === "null")) return e.right;
     if (e.left.ty.kind === "void" || e.left.ty.kind === "null") return e.right;
+    if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) return null;
     return e.left;
   }
   const innerTy = e.left.ty.inner;
@@ -445,11 +447,13 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
   // Nullish<T> (and partially narrowed fromNullish) lowers via a 3-arm match in transform.ts.
   if (e.obj.ty.kind === "nullish" || (e.obj.ty.kind === "optional" && e.obj.ty.fromNullish)) return null;
   // Non-optional receiver (#352): `undefined?.foo` / `null?.foo` -> `undefined`; plain `s?.length` -> `s.length`.
+  // Never strip `?.` when `e.obj` may still be undefined/null (e.g. unconstrained generic `T`, #435).
   if (e.obj.ty.kind !== "optional") {
     if ((e.obj.kind === "var" && (e.obj.name === "undefined" || e.obj.name === "null")) ||
         e.obj.ty.kind === "void" || e.obj.ty.kind === "null") {
       return { kind: "var", name: "undefined", ty: { kind: "void" } };
     }
+    if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) return null;
     return applyChain(e.obj, e.chain);
   }
   const innerTy = e.obj.ty.inner;

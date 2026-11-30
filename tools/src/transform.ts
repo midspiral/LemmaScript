@@ -13,7 +13,7 @@ import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
-import { isFalsyCapableTy } from "./condition-facts.js";
+import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
 import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
@@ -1026,9 +1026,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (["===", "!==", "==", "!="].includes(e.op)) {
         const isSentinel = (x: TExpr) => x.kind === "var" && (x.name === "null" || x.name === "undefined");
         if (isSentinel(e.left) !== isSentinel(e.right)) {
+          const sentinel = isSentinel(e.left) ? e.left : e.right;
           const other = isSentinel(e.left) ? e.right : e.left;
           const k = other.ty.kind;
-          if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null") {
+          if (k === "user" && _typeParams.has(tyBaseName(other.ty.name))) {
+            throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
+          }
+          if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
+              excludesUndefined(other, _typeDecls, _typeParams)) {
             lowerExpr(other, binds);
             return { kind: "bool", value: e.op === "!==" || e.op === "!=" };
           }
@@ -2624,6 +2629,10 @@ function transformDecreasesExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
+// Type parameters in scope for the currently lowered function/method/extern (#435).
+let _typeParams: ReadonlySet<string> = new Set();
+const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
+  new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
 
 /** Look up the declared field type and union-owner tags reached by walking
  *  `fields` from `rootTy`. */
@@ -3527,6 +3536,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _cmpCounter = 0;
   _inSpec = false;
   _writeBackFrames = [];
+  _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
@@ -3546,6 +3556,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const defByMethods: FnDefByMethod[] = [];
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
+    _typeParams = typeParamSet(fn.typeParams);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
@@ -3616,6 +3627,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Contracts come along in either case. A pure extern's `\result` denotes its
   // application; an impure extern keeps `\result` for the method out-parameter.
   const externDecls: Decl[] = (mod.externs ?? []).map(ext => {
+    _typeParams = typeParamSet(ext.typeParams);
     const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })) };
     return {
       kind: "extern" as const,
@@ -3637,6 +3649,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // def-by-method functions also skip their method wrappers
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
   const methods: FnMethod[] = mod.functions.map(fn => {
+    _typeParams = typeParamSet(fn.typeParams);
     const ensures: Expr[] = [];
     const prevInSpec = _inSpec;
     _inSpec = true;
@@ -3701,6 +3714,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Class declarations
   const classDecls: Decl[] = (mod.classes ?? []).map(cls => {
     const classMethods: FnMethod[] = cls.methods.map(fn => {
+      _typeParams = typeParamSet(fn.typeParams);
       const ensures: Expr[] = fn.ensures.map(transformSpecExpr);
       _forofCounters.clear();
       _writeBackFrames = [];
