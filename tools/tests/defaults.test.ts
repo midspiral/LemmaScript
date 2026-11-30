@@ -125,3 +125,43 @@ export function readLimitFalse(c: Cfg): number | undefined {
   const lean = compile(trueSrc, "lean");
   assert.match(lean, /match c\.limit with/, lean);
 });
+
+test("array destructuring default preserves in-bounds null on (T | null | undefined)[] (#436)", () => {
+  const trueSrc = `//@ verify
+//@ requires xs.length === 1 && xs[0] === null
+//@ ensures \\result === false
+export function nullishArrayPreservesNull(xs: (number | null | undefined)[]): boolean {
+  const [x = 42] = xs;
+  return x === 42;
+}
+//@ verify
+//@ requires xs.length === 1 && xs[0] === undefined
+//@ ensures \\result === true
+export function nullishArrayReplacesUndef(xs: (number | null | undefined)[]): boolean {
+  const [x = 42] = xs;
+  return x === 42;
+}
+//@ verify
+//@ requires xs.length === 0
+//@ ensures \\result === true
+export function nullishArrayReplacesOob(xs: (number | null | undefined)[]): boolean {
+  const [x = 42] = xs;
+  return x === 42;
+}`;
+  const ok = verifyDafny(trueSrc);
+  assert.equal(ok.status, 0, ok.output);
+
+  const falseSrc = `//@ verify
+//@ requires xs.length === 1 && xs[0] === null
+//@ ensures \\result === true
+export function nullishArrayFalseClaim(xs: (number | null | undefined)[]): boolean {
+  const [x = 42] = xs;
+  return x === 42;
+}`;
+  const bad = verifyDafny(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const lean = compile(trueSrc, "lean");
+  assert.match(lean, /isUndefined/, lean);
+});

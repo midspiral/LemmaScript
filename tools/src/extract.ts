@@ -1644,17 +1644,27 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 const elemAccess: RawExpr = { kind: "index", obj: initVar, idx: idxExpr };
                 if (elDefault) {
                   // Array destructuring default: triggers when out of bounds or element === undefined (#436).
+                  // Never trigger on an in-bounds `null` (unlike `??`).
                   const defExpr = extractExpr(elDefault);
                   const arrTy = extractTy(initializer.getType(), undefined, stmtCtx);
                   const elemTy = arrTy.kind === "array" ? arrTy.elem : undefined;
-                  if (elemTy?.kind === "optional" && elemTy.absent === "null") {
+                  const inBounds: RawExpr = {
+                    kind: "binop", op: "&&",
+                    left: { kind: "binop", op: "<=", left: { kind: "num", value: 0 }, right: idxExpr },
+                    right: { kind: "binop", op: "<", left: idxExpr, right: { kind: "field", obj: initVar, field: "length" } },
+                  };
+                  if ((elemTy?.kind === "optional" && elemTy.absent === "null") || elemTy?.kind === "null") {
                     // Element cannot be undefined (only null or T), so only OOB triggers the default.
-                    const inBounds: RawExpr = {
-                      kind: "binop", op: "&&",
-                      left: { kind: "binop", op: "<=", left: { kind: "num", value: 0 }, right: idxExpr },
-                      right: { kind: "binop", op: "<", left: idxExpr, right: { kind: "field", obj: initVar, field: "length" } },
-                    };
                     init = { kind: "conditional", cond: inBounds, then: elemAccess, else: defExpr };
+                  } else if (elemTy?.kind === "nullish") {
+                    // Element is T | null | undefined: preserve in-bounds null, apply default only on OOB or undefined.
+                    const inner: RawExpr = {
+                      kind: "conditional",
+                      cond: { kind: "binop", op: "===", left: elemAccess, right: { kind: "var", name: "undefined" } },
+                      then: defExpr,
+                      else: elemAccess,
+                    };
+                    init = { kind: "conditional", cond: inBounds, then: inner, else: defExpr };
                   } else {
                     init = { kind: "nullish", left: elemAccess, right: defExpr };
                   }
