@@ -17,6 +17,7 @@
  */
 
 import type { Ty, TExpr } from "./typedir.js";
+import { optAbsent } from "./typedir.js";
 
 export type RecvKind = "array" | "string" | "map" | "set";
 
@@ -132,8 +133,20 @@ export const BUILTINS = {
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,
-    ret: (objTy, _args, c) => objTy.kind !== "map" ? UNKNOWN
-      : c.inSpec ? objTy.value : { kind: "optional", inner: objTy.value } },
+    ret: (objTy, _args, c) => {
+      if (objTy.kind !== "map") return UNKNOWN;
+      if (c.inSpec) return objTy.value;
+      // Flatten when V already admits undefined/null so Map<K, V | undefined>.get(k)
+      // returns Option<V> (not Option<Option<V>>) and Map<K, V | null>.get(k)
+      // returns Nullish<V>, matching JS m.get(k) (#440).
+      if (objTy.value.kind === "optional") {
+        return optAbsent(objTy.value) === "null"
+          ? { kind: "nullish", inner: objTy.value.inner }
+          : objTy.value;
+      }
+      if (objTy.value.kind === "nullish") return objTy.value;
+      return { kind: "optional", inner: objTy.value };
+    } },
   "map.has": { ret: BOOL, pure: true, argIsKey: true, argSlot: mapKeyAt0 },
   "map.set": { ret: self, pure: false, argSlot: mapKeyVal },
   "map.delete": { ret: self, pure: false, argSlot: mapKeyAt0 },

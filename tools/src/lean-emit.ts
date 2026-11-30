@@ -8,6 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
+import { optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -263,7 +264,8 @@ function needsBoolConnectives(e: Expr): boolean {
   );
 }
 
-function emitMethodCall(tyKind: string, method: string, monadic: boolean, obj: string, args: string[]): string {
+function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string, args: string[]): string {
+  const tyKind = objTy.kind;
   // Nullish<T> discriminators (#304)
   if (tyKind === "nullish") {
     _needsNullish = true;
@@ -304,7 +306,21 @@ function emitMethodCall(tyKind: string, method: string, monadic: boolean, obj: s
   }
   // Map methods
   if (tyKind === "map") {
-    if (method === "get")       return `${obj}.get? ${args[0]}`;
+    if (method === "get") {
+      const valTy = objTy.kind === "map" ? objTy.value : undefined;
+      if (valTy?.kind === "optional" && optAbsent(valTy) === "undefined") {
+        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => none)`;
+      }
+      if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
+        _needsNullish = true;
+        return `(match ${obj}.get? ${args[0]} with | some (some _mv) => Nullish.value _mv | some none => Nullish.null | none => Nullish.undefined)`;
+      }
+      if (valTy?.kind === "nullish") {
+        _needsNullish = true;
+        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => Nullish.undefined)`;
+      }
+      return `${obj}.get? ${args[0]}`;
+    }
     if (method === "getDirect") return `${obj}.get! ${args[0]}`;
     if (method === "has")       return `${obj}.contains ${args[0]}`;
     if (method === "set")       return `${obj}.insert ${args[0]} ${args[1]}`;
@@ -400,7 +416,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
           ? `(${rendered})` : rendered;
       });
-      return emitMethodCall(e.objTy.kind, e.method, e.monadic, receiver, args);
+      return emitMethodCall(e.objTy, e.method, e.monadic, receiver, args);
     }
 
     case "lambda": {

@@ -5,6 +5,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import type { Ty } from "./typedir.js";
+import { optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
 import { DEFAULT_OPTIONS, resolveOptions, type LscOptions } from "./config.js";
 
@@ -568,6 +569,21 @@ function emitExpr(e: Expr): string {
       if (ty === "map") {
         if (e.method === "getDirect") return `${obj}[${args[0]}]`;
         if (e.method === "get") {
+          const valTy = e.objTy.kind === "map" ? e.objTy.value : undefined;
+          if (valTy?.kind === "optional" && optAbsent(valTy) === "undefined") {
+            needPreamble("OptionType");
+            return `(if ${args[0]} in ${obj} then ${obj}[${args[0]}] else None)`;
+          }
+          if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
+            needPreamble("OptionType");
+            needPreamble("NullishType");
+            const mv = freshBinder("mv", e.obj, e.args[0]);
+            return `(if ${args[0]} in ${obj} then (match ${obj}[${args[0]}] { case Some(${mv}) => Nullish.Value(${mv}) case None => Nullish.Null }) else Nullish.Undefined)`;
+          }
+          if (valTy?.kind === "nullish") {
+            needPreamble("NullishType");
+            return `(if ${args[0]} in ${obj} then ${obj}[${args[0]}] else Nullish.Undefined)`;
+          }
           needPreamble("OptionType");
           return `(if ${args[0]} in ${obj} then Some(${obj}[${args[0]}]) else None)`;
         }
