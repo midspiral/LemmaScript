@@ -6,7 +6,7 @@
  */
 
 import type { SourceFile } from "ts-morph";
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { createRequire } from "module";
 import path from "path";
@@ -19,10 +19,9 @@ import { transformModuleLean, transformModuleDafny } from "./transform.js";
 import { peepholeModule } from "./peephole.js";
 import { emitLeanFile, resetLeanModule } from "./lean-emit.js";
 import { emitDafnyFile, emittedNameMap } from "./dafny-emit.js";
-import { emitQuintFile } from "./quint-emit.js";
+import { emitQuintFile, QuintEmitError } from "./quint-emit.js";
 import { dafnyGen, dafnyCheckDiff, dafnyVerify, dafnyRegen, readDafnyProofFiles } from "./dafny-commands.js";
 import { leanGen, leanCheck } from "./lean-commands.js";
-import { writeFileSync } from "fs";
 import { runInfo, runTypedInfo, type TypedInfoDafny } from "./info-command.js";
 import { RunLog, resolveLogDir, runLogEnabled, safely } from "./run-log.js";
 import { runRuns } from "./runs-command.js";
@@ -177,6 +176,15 @@ function main() {
     args.splice(typedIdx, 1);
   }
 
+  // --allow-omitted (--backend=quint only): emit comments for unsupported
+  // clauses instead of failing closed. Default is strict.
+  let allowOmitted = false;
+  const allowOmittedIdx = args.indexOf("--allow-omitted");
+  if (allowOmittedIdx >= 0) {
+    allowOmitted = true;
+    args.splice(allowOmittedIdx, 1);
+  }
+
   // Anything flag-shaped left over is a typo or a space-separated form
   // (`--backend lean`): reject it rather than let it become a positional arg
   // or be silently ignored (which would e.g. verify with the wrong backend).
@@ -188,7 +196,7 @@ function main() {
 
   const [cmd, filePath] = args;
   if (!cmd) {
-    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
+    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny|quint] [--config=path] <file.ts>");
     console.error("       lsc config [--config=path] [<file.ts>]");
     console.error("       lsc info --typed <file.ts>   (machine-readable Typed IR contract to stdout)");
     console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
@@ -208,15 +216,19 @@ function main() {
     console.error(`--typed is only valid with the info command (got: ${cmd})`);
     process.exit(1);
   }
+  if (allowOmitted && backend !== "quint") {
+    console.error(`--allow-omitted is only valid with --backend=quint (got: --backend=${backend})`);
+    process.exit(1);
+  }
   if (cmd === "config") {
     runConfig(filePath, configPath);
     return;
   }
   if (!filePath) {
-    runBatch(cmd, backend, slow, timeLimit, extraFlags, configPath);
+    runBatch(cmd, backend, slow, timeLimit, extraFlags, configPath, allowOmitted);
     return;
   }
-  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath);
+  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, allowOmitted);
 }
 
 // LemmaScript-files.txt, parsed: `filepath [timeout_in_seconds] [extra dafny
@@ -300,6 +312,7 @@ function runBatch(
   timeLimit?: number,
   extraFlags?: string,
   configPath?: string,
+  allowOmitted = false,
 ) {
   if (cmd !== "gen" && cmd !== "gen-check" && cmd !== "check") {
     console.error(`No file given, and batch mode supports gen|gen-check|check (not ${cmd}).`);
@@ -312,9 +325,9 @@ function runBatch(
     const flags = extraFlags ?? e.flags;
     if (cmd === "check" && backend === "dafny" && !verifySlow && timeout !== undefined && timeout > 60) {
       console.log(`=== ${path.basename(e.file)} (timeout ${timeout}s > 60s, gen-check only) ===`);
-      runFile("gen-check", e.file, backend, undefined, undefined, false, false, configPath, projects);
+      runFile("gen-check", e.file, backend, undefined, undefined, false, false, configPath, projects, allowOmitted);
     } else {
-      runFile(cmd, e.file, backend, timeout, flags, false, false, configPath, projects);
+      runFile(cmd, e.file, backend, timeout, flags, false, false, configPath, projects, allowOmitted);
     }
   }
 }
@@ -350,6 +363,7 @@ function runFile(
   typedInfo = false,
   configPath?: string,
   projects = new SourceProjects(),
+  allowOmitted = false,
 ) {
   const absPath = path.resolve(filePath);
   if (!existsSync(absPath)) {
@@ -432,26 +446,39 @@ function runFile(
 
   // ── Quint contract-export backend ─────────────────────────
   if (backend === "quint") {
-    const qntText = emitQuintFile(typed, path.basename(filePath));
+    if (cmd !== "gen" && cmd !== "gen-check" && cmd !== "check") {
+      console.error(`Unknown command for --backend=quint: ${cmd} (use gen or check)`);
+      process.exit(1);
+    }
     const qntPath = path.join(dir, `${base}.contracts.qnt`);
+    let qntText: string;
+    try {
+      qntText = emitQuintFile(typed, path.basename(filePath), { strict: !allowOmitted });
+    } catch (err) {
+      // Never leave a stale artifact behind after a failed contract export.
+      if (existsSync(qntPath)) unlinkSync(qntPath);
+      if (err instanceof QuintEmitError) {
+        console.error(err.message);
+      } else {
+        console.error(err instanceof Error ? err.message : String(err));
+      }
+      process.exit(1);
+    }
     if (cmd === "gen" || cmd === "gen-check") {
       writeFileSync(qntPath, qntText);
       console.log(`Generated: ${qntPath}`);
       return;
     }
-    if (cmd === "check") {
-      writeFileSync(qntPath, qntText);
-      console.log(`Generated: ${qntPath}`);
-      console.log("Running quint typecheck...");
-      try {
-        execFileSync("quint", ["typecheck", qntPath], { stdio: "inherit" });
-      } catch {
-        process.exit(1);
-      }
-      return;
+    writeFileSync(qntPath, qntText);
+    console.log(`Generated: ${qntPath}`);
+    console.log("Running quint typecheck...");
+    try {
+      execFileSync("quint", ["typecheck", qntPath], { stdio: "inherit" });
+    } catch {
+      if (existsSync(qntPath)) unlinkSync(qntPath);
+      process.exit(1);
     }
-    console.error(`Unknown command for --backend=quint: ${cmd} (use gen or check)`);
-    process.exit(1);
+    return;
   }
 
   // ── Dafny backend ─────────────────────────────────────────
