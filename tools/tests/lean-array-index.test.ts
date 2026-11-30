@@ -113,6 +113,39 @@ export function applyWithCheckedRead(read: (n: number) => number, xs: number[], 
   assert.doesNotMatch(defOnly, /← read v/, defOnly);
 });
 
+test("Lean checks optional array indexing xs?.[i] on Nullish and Option arrays and checked calls in index (#426)", () => {
+  const lean = compileLean(`//@ verify
+function read(ys: number[], j: number): number {
+  return ys[j]!;
+}
+//@ verify
+export function optIdxNullish(xs: number[] | null | undefined, i: number): number | undefined {
+  return xs?.[i];
+}
+//@ verify
+export function optIdxOption(xs: number[] | undefined, i: number): number | undefined {
+  return xs?.[i];
+}
+//@ verify
+export function optIdxCheckedIndex(xs: number[] | null | undefined, ys: number[], j: number): number | undefined {
+  return xs?.[read(ys, j)];
+}
+//@ verify
+export function optIdxCaller(xs: number[] | null | undefined, i: number): number | undefined {
+  return optIdxNullish(xs, i);
+}`);
+  const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
+  // Nullish optional indexing checks bounds inside the .isValue branch
+  assert.match(defOnly, /method optIdxNullish[\s\S]*?if h_xs : \(xs\)\.isValue = true then\n\s+let (_oc\d+_val) := \(xs\)\.get h_xs\n\s+assertGadget \(0 ≤ i ∧ i < \1\.size\)\n\s+_branch\d+ := Option\.some \1\[i\.toNat\]!/, defOnly);
+  // Option optional indexing checks bounds inside the .isSome branch
+  assert.match(defOnly, /method optIdxOption[\s\S]*?if h_xs : \(xs\)\.isSome = true then\n\s+let (_oc\d+_val) := \(xs\)\.get h_xs\n\s+assertGadget \(0 ≤ i ∧ i < \1\.size\)\n\s+_branch\d+ := Option\.some \1\[i\.toNat\]!/, defOnly);
+  // Checked call inside optChain index expression is lifted inside the .isValue branch
+  assert.match(defOnly, /method optIdxCheckedIndex[\s\S]*?if h_xs : \(xs\)\.isValue = true then[\s\S]*?let (_t\d+) ← read ys j\n\s+assertGadget \(0 ≤ \1 ∧ \1 < _oc\d+_val\.size\)/, defOnly);
+  // Caller delegates through checked Velvet method, never Pure
+  assert.match(defOnly, /method optIdxCaller[\s\S]*?let _t\d+ ← optIdxNullish xs i/, defOnly);
+  assert.doesNotMatch(defOnly, /Pure\./, defOnly);
+});
+
 test("Lean keeps Nat-indexed array reads and spec reads direct (#426)", () => {
   const lean = compileLean(`//@ verify
 //@ requires 0 <= i && i < arr.length

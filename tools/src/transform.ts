@@ -1997,7 +1997,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           else bodyT = { kind: "call", fn: bodyT, args: step.args, ty: step.ty, callKind: step.callKind,
             ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
         }
-        let valBody = lowerExpr(bodyT, binds);
+        const valBinds: Stmt[] | null = binds ? [] : null;
+        const prevVarTypes = new Map(_varTypes);
+        _varTypes.set(binder, e.obj.ty.inner);
+        let valBody: Expr;
+        try {
+          valBody = lowerExpr(bodyT, valBinds);
+        } finally {
+          _varTypes = prevVarTypes;
+        }
         let absentBody: Expr;
         if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, bodyT);
@@ -2005,6 +2013,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else {
           valBody = wrapOptionalBranch(valBody, bodyT);
           absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
+        }
+        if (binds && valBinds && valBinds.length > 0) {
+          const name = freshName(`_branch${_branchCounter++}`);
+          binds.push({ kind: "let", name, type: e.ty, mutable: true,
+            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+          binds.push({
+            kind: "match", scrutinee,
+            arms: [
+              { pattern: pCtor("nullishValue", binder), body: [...valBinds, { kind: "assign", target: name, value: valBody }] },
+              { pattern: pCtor("nullishNull"), body: [{ kind: "assign", target: name, value: absentBody }] },
+              { pattern: pCtor("nullishUndefined"), body: [{ kind: "assign", target: name, value: absentBody }] },
+            ],
+          });
+          return { kind: "var", name };
         }
         return {
           kind: "match", scrutinee,
@@ -2025,13 +2047,28 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const binder = freshName(`_oc${_liftCounter++}_val`);
         const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
         let valBody: Expr = { kind: "var", name: binder };
-        let rightBody = lowerExpr(e.right, binds);
+        const rightBinds: Stmt[] | null = binds ? [] : null;
+        let rightBody = lowerExpr(e.right, rightBinds);
         if (e.ty.kind === "optional") {
           valBody = wrapOptionalBranch(valBody, rawBinder);
           rightBody = wrapOptionalBranch(rightBody, e.right);
         } else if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, rawBinder);
           rightBody = wrapNullishBranch(rightBody, e.right);
+        }
+        if (binds && rightBinds && rightBinds.length > 0) {
+          const name = freshName(`_branch${_branchCounter++}`);
+          binds.push({ kind: "let", name, type: e.ty, mutable: true,
+            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+          binds.push({
+            kind: "match", scrutinee,
+            arms: [
+              { pattern: pCtor("nullishValue", binder), body: [{ kind: "assign", target: name, value: valBody }] },
+              { pattern: pCtor("nullishNull"), body: [...rightBinds, { kind: "assign", target: name, value: rightBody }] },
+              { pattern: pCtor("nullishUndefined"), body: [...rightBinds, { kind: "assign", target: name, value: rightBody }] },
+            ],
+          });
+          return { kind: "var", name };
         }
         return {
           kind: "match", scrutinee,
@@ -2060,31 +2097,52 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "someMatch": {
       let someBody: Expr;
-      let scrutinee: Expr | string;
+      let scrutinee: Expr;
+      const someBinds: Stmt[] | null = binds ? [] : null;
+      const noneBinds: Stmt[] | null = binds ? [] : null;
       const path = asTAccessPath(e.scrutinee);
-      if (path) {
-        // Pure access path (var or any depth of obj.f.g.h) — substitute the
-        // path with the binder pre-lowering.
-        const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
-        someBody = lowerExpr(replaced, binds);
-        // Bare-var shortcut, but route \result through lowerExpr so the
-        // lemma-side replaceVar pass can substitute it with the function call.
-        scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
-          ? varE(path.rootVar)
-          : lowerExpr(e.scrutinee, binds);
-      } else {
-        // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
-        // so no substitution needed. Used by optChain rewrites.
-        someBody = lowerExpr(e.someBody, binds);
-        scrutinee = lowerExpr(e.scrutinee, binds);
+      const prevVarTypes = new Map(_varTypes);
+      _varTypes.set(e.binder, e.binderTy);
+      try {
+        if (path) {
+          // Bare-var shortcut, but route \result through lowerExpr so the
+          // lemma-side replaceVar pass can substitute it with the function call.
+          scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
+            ? varE(path.rootVar)
+            : lowerExpr(e.scrutinee, binds);
+          // Pure access path (var or any depth of obj.f.g.h) — substitute the
+          // path with the binder pre-lowering.
+          const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
+          someBody = lowerExpr(replaced, someBinds);
+        } else {
+          // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
+          // so no substitution needed. Used by optChain rewrites.
+          scrutinee = lowerExpr(e.scrutinee, binds);
+          someBody = lowerExpr(e.someBody, someBinds);
+        }
+      } finally {
+        _varTypes = prevVarTypes;
       }
-      let noneBody = lowerExpr(e.noneBody, binds);
+      let noneBody = lowerExpr(e.noneBody, noneBinds);
       if (e.ty.kind === "optional") {
         someBody = wrapOptionalBranch(someBody, e.someBody);
         noneBody = wrapOptionalBranch(noneBody, e.noneBody);
       } else if (e.ty.kind === "nullish") {
         someBody = wrapNullishBranch(someBody, e.someBody);
         noneBody = wrapNullishBranch(noneBody, e.noneBody);
+      }
+      if (binds && ((someBinds?.length ?? 0) > 0 || (noneBinds?.length ?? 0) > 0)) {
+        const name = freshName(`_branch${_branchCounter++}`);
+        binds.push({ kind: "let", name, type: e.ty, mutable: true,
+          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+        binds.push({
+          kind: "match", scrutinee,
+          arms: [
+            { pattern: pCtor("some", e.binder), body: [...(someBinds ?? []), { kind: "assign", target: name, value: someBody }] },
+            { pattern: pCtor("none"), body: [...(noneBinds ?? []), { kind: "assign", target: name, value: noneBody }] },
+          ],
+        });
+        return { kind: "var", name };
       }
       return {
         kind: "match", scrutinee,
@@ -3956,6 +4014,20 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         case "arrayLiteral": return e.elems.some(checkExpr);
         case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
         case "nullish": return checkExpr(e.left) || checkExpr(e.right);
+        case "optChain": {
+          if (checkExpr(e.obj)) return true;
+          let curTy: Ty = (e.obj.ty.kind === "nullish" || e.obj.ty.kind === "optional") ? e.obj.ty.inner : e.obj.ty;
+          for (const step of e.chain) {
+            if (step.kind === "index") {
+              if (isArray(curTy) && !isNat(step.idx.ty)) return true;
+              if (checkExpr(step.idx)) return true;
+            } else if (step.kind === "call") {
+              if (step.args.some(checkExpr)) return true;
+            }
+            curTy = step.ty;
+          }
+          return false;
+        }
         case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
         case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
         case "lambda": return hasSignedArrayAccess(e.body);
@@ -4111,6 +4183,24 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         case "arrayLiteral": return e.elems.some(checkExpr);
         case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
         case "nullish": return checkExpr(e.left) || checkExpr(e.right);
+        case "optChain": {
+          if (checkExpr(e.obj)) return true;
+          let curTy: Ty = (e.obj.ty.kind === "nullish" || e.obj.ty.kind === "optional") ? e.obj.ty.inner : e.obj.ty;
+          for (const step of e.chain) {
+            if (step.kind === "index") {
+              if (checkExpr(step.idx)) return true;
+            } else if (step.kind === "call") {
+              if (curTy.kind === "fn") {
+                for (let i = 0; i < step.args.length; i++) {
+                  if (curTy.params[i] && isNat(curTy.params[i]) && !isNat(step.args[i].ty)) return true;
+                }
+              }
+              if (step.args.some(checkExpr)) return true;
+            }
+            curTy = step.ty;
+          }
+          return false;
+        }
         case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
         case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
         case "lambda": return checkStmts(e.body, e.ty.kind === "fn" ? e.ty.result : undefined);

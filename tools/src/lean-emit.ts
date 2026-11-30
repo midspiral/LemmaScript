@@ -841,6 +841,30 @@ function emitStmt(s: Stmt, indent: number): string {
           return lines.join("\n");
         }
       }
+      // Nullish match (.value/.null/.undefined) → emit as if/let for WPGen.if compatibility
+      if (s.arms.length === 3) {
+        const valArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishValue");
+        const nullArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishNull");
+        const undefArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishUndefined");
+        if (valArm && nullArm && undefArm) {
+          const boundVar = patternBinders(valArm.pattern)[0];
+          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
+          const valBody = valArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(valArm.body, indent + 1);
+          const nullBody = nullArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(nullArm.body, indent + 1);
+          const undefBody = undefArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(undefArm.body, indent + 1);
+          const lines = [
+            `${pad}if ${hName} : (${scrut}).isValue = true then`,
+            `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
+            valBody,
+          ];
+          if (nullBody === undefBody) {
+            lines.push(`${pad}else`, nullBody);
+          } else {
+            lines.push(`${pad}else if (${scrut}).isNull = true then`, nullBody, `${pad}else`, undefBody);
+          }
+          return lines.join("\n");
+        }
+      }
       // General match
       const lines = [`${pad}match ${scrut} with`];
       for (const arm of s.arms) {
