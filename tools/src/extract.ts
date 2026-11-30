@@ -1104,35 +1104,39 @@ function collectSyntacticStringLiterals(
   tn: TypeNode,
   out: string[],
   seen: Set<string>,
-  visited: Set<TypeNode> = new Set(),
+  visiting: Set<TypeNode> = new Set(),
 ): boolean {
   let cur = tn;
   while (Node.isParenthesizedTypeNode(cur)) cur = cur.getTypeNode();
-  if (visited.has(cur)) return false;
-  visited.add(cur);
-  if (Node.isUnionTypeNode(cur)) {
-    return cur.getTypeNodes().every(arm => collectSyntacticStringLiterals(arm, out, seen, visited));
-  }
-  if (Node.isLiteralTypeNode(cur)) {
-    const lit = cur.getLiteral();
-    if (Node.isStringLiteral(lit) || Node.isNoSubstitutionTemplateLiteral(lit)) {
-      const val = lit.getLiteralValue();
-      if (!seen.has(val)) {
-        seen.add(val);
-        out.push(val);
+  if (visiting.has(cur)) return false;
+  visiting.add(cur);
+  try {
+    if (Node.isUnionTypeNode(cur)) {
+      return cur.getTypeNodes().every(arm => collectSyntacticStringLiterals(arm, out, seen, visiting));
+    }
+    if (Node.isLiteralTypeNode(cur)) {
+      const lit = cur.getLiteral();
+      if (Node.isStringLiteral(lit) || Node.isNoSubstitutionTemplateLiteral(lit)) {
+        const val = lit.getLiteralValue();
+        if (!seen.has(val)) {
+          seen.add(val);
+          out.push(val);
+        }
+        return true;
       }
-      return true;
     }
-  }
-  if (Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
-    const sym = unwrapAliasSymbol(cur.getTypeName().getSymbol());
-    const targetDecl = sym?.getDeclarations().find(Node.isTypeAliasDeclaration);
-    const targetNode = targetDecl?.getTypeNode();
-    if (targetNode) {
-      return collectSyntacticStringLiterals(targetNode, out, seen, visited);
+    if (Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
+      const sym = unwrapAliasSymbol(cur.getTypeName().getSymbol());
+      const targetDecl = sym?.getDeclarations().find(Node.isTypeAliasDeclaration);
+      const targetNode = targetDecl?.getTypeNode();
+      if (targetNode) {
+        return collectSyntacticStringLiterals(targetNode, out, seen, visiting);
+      }
     }
+    return false;
+  } finally {
+    visiting.delete(cur);
   }
-  return false;
 }
 
 function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
@@ -1708,20 +1712,24 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
           }
         }
         const varName = sourceName(d.getNameNode());
-        const localOverride = _fnTypeOverrides.get(varName) ?? null;
+        const initializer = d.getInitializer();
+        const isPlainHavoc = isHavoc && !havocKey;
+        // Apply local `//@ type` overrides early only when the binding has an
+        // initializer or explicit havoc — never synthesize a default value for
+        // an uninitialized declaration (which is `undefined` until assigned).
+        const localOverride = (initializer || isPlainHavoc) ? (_fnTypeOverrides.get(varName) ?? null) : null;
         const explicitOverride = havocType ?? localOverride;
         const parsedOverride = explicitOverride ? parseSpecType(explicitOverride) : undefined;
         const declType = d.getType();
         const stmtCtx = currentTypeCtx({ eraseGenerics: true });
         const annotationNode = d.getTypeNode();
         let init: RawExpr;
-        if (isHavoc && !havocKey) {
+        if (isPlainHavoc) {
           // Use explicit type from //@ havoc : Type, or //@ type override, or initializer/declared type
-          const initType = d.getInitializer()?.getType();
+          const initType = initializer?.getType();
           const havocTy = parsedOverride ?? extractTy(initType ?? declType, undefined, stmtCtx);
           init = { kind: "havoc", tsType: explicitOverride ?? typeToString(initType ?? declType), type: havocTy };
         } else {
-          const initializer = d.getInitializer();
           _havocKey = havocKey;
           if (initializer) {
             init = extractExpr(initializer);
@@ -1730,10 +1738,9 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             // Dafny binding `var x: T := <default>;` typechecks. The empty-
             // collection cases are picked up by dafny-emit's let case, which
             // adds an explicit `: T` annotation for inference.
-            const tsType = explicitOverride
-              ?? _eraseGenerics((annotationNode && annotationTypeText(annotationNode, declType))
-                ?? annotationNode?.getText() ?? typeToString(declType));
-            const varTy = parsedOverride ?? extractTy(declType, annotationNode, stmtCtx);
+            const tsType = _eraseGenerics((annotationNode && annotationTypeText(annotationNode, declType))
+              ?? annotationNode?.getText() ?? typeToString(declType));
+            const varTy = extractTy(declType, annotationNode, stmtCtx);
             if (varTy.kind === "optional" || varTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
             else if (varTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
             else if (varTy.kind === "map" && /^Map</.test(tsType)) init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: varTy };

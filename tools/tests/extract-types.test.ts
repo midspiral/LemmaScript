@@ -2028,7 +2028,7 @@ export function present(f: Overloaded): boolean {
   }
 });
 
-test("local //@ type overrides bypass eager TS extraction on overridden let/const bindings", () => {
+test("local //@ type overrides bypass eager TS extraction for initialized bindings without fabricating defaults for uninitialized ones", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-local-override-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
   try {
@@ -2041,14 +2041,6 @@ export function len(): number {
   const xs: [number, ...number[]] = [1, 2];
   return xs.length;
 }
-
-//@ ensures \\result === 0
-export function uninit(): number {
-  //@ type ys number[]
-  let ys: [number, ...number[]];
-  ys = [];
-  return ys.length;
-}
 `,
       "utf8",
     );
@@ -2058,7 +2050,32 @@ export function uninit(): number {
     assert.equal(
       passRes.status,
       0,
-      `local //@ type override on variadic tuple should verify (stdout=${passRes.stdout}, stderr=${passRes.stderr})`,
+      `local //@ type override on initialized variadic tuple should verify (stdout=${passRes.stdout}, stderr=${passRes.stderr})`,
+    );
+
+    // An uninitialized overridden local must NOT synthesize `ys := []` before a read.
+    const uninitFalsePath = path.join(dir, "uninit-false.ts");
+    writeFileSync(
+      uninitFalsePath,
+      `//@ ensures \\result
+export function initialized(): boolean {
+  //@ type ys number[]
+  let ys: [number, ...number[]];
+  const hasValues = () => ys !== undefined;
+  const result = hasValues();
+  ys = [0];
+  return result;
+}
+`,
+      "utf8",
+    );
+    const uninitRes = spawnSync("node", [lscBin, "check", "--backend=dafny", uninitFalsePath], {
+      encoding: "utf8",
+    });
+    assert.notEqual(
+      uninitRes.status,
+      0,
+      `uninitialized overridden local must fail closed rather than verify false contract (stdout=${uninitRes.stdout}, stderr=${uninitRes.stderr})`,
     );
 
     const failPath = path.join(dir, "fail.ts");
@@ -2079,40 +2096,49 @@ export function uninit(): number {
   }
 });
 
-test("string-union constructor order follows source order across shared-Project batch and single-file runs", () => {
+test("string-union constructor order follows source order across shared-Project batch and single-file runs, including shared alias diamonds", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-enum-order-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
   try {
     const aPath = path.join(dir, "a.ts");
     const bPath = path.join(dir, "b.ts");
     writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { strict: true, target: "ES2022", module: "ESNext", moduleResolution: "bundler" },
+        include: ["*.ts"],
+      }),
+      "utf8",
+    );
+    writeFileSync(
       aPath,
-      `export type A = "b" | "a";
+      `export type A = "d" | "c" | "b" | "a";
 export function fa(x: A): A { return x; }
 `,
       "utf8",
     );
     writeFileSync(
       bPath,
-      `export type B = "a" | "b";
-export type C = B | "c";
-export function fb(x: B, y: C): B { return x; }
+      `export type Base = "a" | "b";
+export type Left = Base | "c";
+export type Right = Base | "d";
+export type B = Left | Right;
+export function fb(x: B): B { return x; }
 `,
       "utf8",
     );
     writeFileSync(path.join(dir, "LemmaScript-files.txt"), "a.ts\nb.ts\n", "utf8");
 
-    // In-memory shared Project: extracting A ("b" | "a") before B ("a" | "b") keeps B's source order.
+    // In-memory shared Project: extracting A ("d" | "c" | "b" | "a") before B keeps diamond source order.
     const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
     const sfA = project.addSourceFileAtPath(aPath);
     const sfB = project.addSourceFileAtPath(bPath);
     const modA = extractModule(sfA);
     const modB = extractModule(sfB);
-    assert.deepEqual(modA.typeDecls.find(d => d.name === "A")?.values, ["b", "a"]);
-    assert.deepEqual(modB.typeDecls.find(d => d.name === "B")?.values, ["a", "b"]);
-    assert.deepEqual(modB.typeDecls.find(d => d.name === "C")?.values, ["a", "b", "c"]);
+    assert.deepEqual(modA.typeDecls.find(d => d.name === "A")?.values, ["d", "c", "b", "a"]);
+    assert.deepEqual(modB.typeDecls.find(d => d.name === "B")?.values, ["a", "b", "c", "d"]);
 
-    // End-to-end CLI: single-file gen followed by batch gen-check must produce identical b.dfy.gen.
+    // End-to-end CLI with tsconfig.json so batch check shares one TS checker across a.ts and b.ts.
     const single = spawnSync("node", [lscBin, "gen", "--backend=dafny", bPath], {
       cwd: dir,
       env: { ...process.env, LSC_RUN_LOG: "false" },
@@ -2120,7 +2146,7 @@ export function fb(x: B, y: C): B { return x; }
     });
     assert.equal(single.status, 0, single.stdout + single.stderr);
     const singleGen = readFileSync(path.join(dir, "b.dfy.gen"), "utf8");
-    assert.match(singleGen, /datatype B = a \| b/);
+    assert.match(singleGen, /datatype B = a \| b \| c \| d/);
 
     const batchGenA = spawnSync("node", [lscBin, "gen", "--backend=dafny", aPath], {
       cwd: dir,
