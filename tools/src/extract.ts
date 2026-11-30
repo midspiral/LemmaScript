@@ -1461,18 +1461,19 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
       const target = sourceName(left);
       return {
         kind: "assign", target,
-        value: { kind: "binop", op: compound, left: { kind: "var", name: target }, right: extractExpr(expr.getRight()) },
+        value: { kind: "binop", op: compound, left: extractExpr(left), right: extractExpr(expr.getRight()) },
         line,
       };
     }
   }
   if ((Node.isPostfixUnaryExpression(expr) || Node.isPrefixUnaryExpression(expr)) &&
       (expr.getOperatorToken() === SyntaxKind.PlusPlusToken || expr.getOperatorToken() === SyntaxKind.MinusMinusToken)) {
-    const target = sourceName(unwrapParens(expr.getOperand()));
+    const operand = unwrapParens(expr.getOperand());
+    const target = sourceName(operand);
     const op = expr.getOperatorToken() === SyntaxKind.PlusPlusToken ? "+" : "-";
     return {
       kind: "assign", target,
-      value: { kind: "binop", op, left: { kind: "var", name: target }, right: { kind: "num", value: 1 } },
+      value: { kind: "binop", op, left: extractExpr(operand), right: { kind: "num", value: 1 } },
       line,
     };
   }
