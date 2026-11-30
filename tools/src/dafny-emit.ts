@@ -493,7 +493,13 @@ function emitExpr(e: Expr): string {
           }
           return `StringLastIndexOf(${obj}, ${args[0]})`;
         }
-        if (e.method === "split")   { needPreamble("StringSplit"); return `StringSplit(${obj}, ${args[0]})`; }
+        if (e.method === "split") {
+          if (args.length !== 1) {
+            throw new Error(`Dafny string.split() requires exactly 1 argument (optional limit argument is not supported), got ${args.length}`);
+          }
+          needPreamble("StringSplit");
+          return `StringSplit(${obj}, ${args[0]})`;
+        }
         if (e.method === "slice") {
           // JS negative index: arr.slice(0, -N) → arr[0..|arr|-N]. Transform
           // folds unary minus on a numeric literal into a negative `num` node,
