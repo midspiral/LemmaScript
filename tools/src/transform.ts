@@ -1212,17 +1212,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
         return { kind: "binop", op: "arrayConcat", left: strify(e.left), right: strify(e.right) };
       }
-      // JS bitwise operators on `number` (not `bigint`) use 32-bit signed ToInt32
-      // wraparound and `shift & 31` masking (#425). BigInt bitwise ops remain
-      // unbounded and fall through to dafny-emit's Pow2/BitAnd/BitOr.
-      if (_opts.backend === "dafny" && ["<<", ">>", "&", "|"].includes(e.op) &&
-          !isBigInt(e.left.ty) && !isBigInt(e.right.ty)) {
-        const fn = e.op === "<<" ? "JSBitShl"
-          : e.op === ">>" ? "JSBitShr"
-          : e.op === "&" ? "JSBitAnd"
-          : "JSBitOr";
-        return { kind: "app", fn, args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)] };
-      }
       // JS `%` is truncated (sign of the dividend); a signed `int` differs from the
       // Euclidean `%` of Dafny/Lean, so route it through JSRem (Lean: `Int.tmod`).
       if (e.op === "%" && e.left.ty.kind === "int") {
