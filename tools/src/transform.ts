@@ -1208,6 +1208,23 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left: lift(e.left), right: lift(e.right) };
         }
       }
+      // Lean's `-` on `Nat` saturates at 0 (`Nat.sub`), so any non-decreases
+      // subtraction with `Nat` operands must coerce them to `Int` (#429).
+      if (_opts.backend === "lean" && !_inDecreases && e.op === "-" && e.ty.kind === "int") {
+        const isNumLit = (x: TExpr) => x.kind === "num" || x.kind === "bigint";
+        const bothLits = isNumLit(e.left) && isNumLit(e.right);
+        const liftNat = (operand: TExpr, forceLit: boolean): Expr => {
+          const lowered = lowerExpr(operand, binds);
+          if (!isNat(operand.ty)) return lowered;
+          return (!isNumLit(operand) || forceLit) ? { kind: "toInt", expr: lowered } : lowered;
+        };
+        return {
+          kind: "binop",
+          op: "-",
+          left: liftNat(e.left, bothLits),
+          right: liftNat(e.right, false),
+        };
+      }
       return {
         kind: "binop",
         op: OP_MAP[e.op] ?? e.op,
@@ -2582,6 +2599,7 @@ let _cmpCounter = 0;
 // `decreases`, `doneWith`). Prevents executable-only rewrites like `#349` `let _cmp`
 // from firing inside specifications.
 let _inSpec = false;
+let _inDecreases = false;
 
 function transformSpecExpr(e: TExpr): Expr {
   const prev = _inSpec;
@@ -2590,6 +2608,16 @@ function transformSpecExpr(e: TExpr): Expr {
     return transformExpr(e);
   } finally {
     _inSpec = prev;
+  }
+}
+
+function transformDecreasesExpr(e: TExpr): Expr {
+  const prev = _inDecreases;
+  _inDecreases = true;
+  try {
+    return transformSpecExpr(e);
+  } finally {
+    _inDecreases = prev;
   }
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
@@ -2971,7 +2999,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         kind: "while",
         cond: transformExpr(asCondition(s.cond)),
         invariants: s.invariants.map(transformSpecExpr),
-        decreasing: s.decreases ? transformSpecExpr(s.decreases) : null,
+        decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
         body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
       }];
@@ -3531,7 +3559,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       });
     } else if (fn.forcePure) {
@@ -3547,7 +3575,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures: fn.ensures.map(transformSpecExpr),
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         methodBody,
       });
     }
@@ -3665,7 +3693,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       returnType: fn.returnTy,
       requires: fn.requires.map(transformSpecExpr),
       ensures,
-      decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+      decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
       body,
     };
   });
@@ -3697,7 +3725,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       };
     });

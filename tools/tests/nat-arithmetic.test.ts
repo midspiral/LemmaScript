@@ -99,3 +99,32 @@ export function negFloorDiv(a: number, b: number): number {
 }`, "lean");
   assert.match(leanFloor, /Int\.fdiv a \(0 - b\)/, leanFloor);
 });
+
+test("Lean coerces Nat operands of subtraction to Int so .length/.size - k does not saturate at 0 (#429)", () => {
+  const lean = compile(`//@ verify
+//@ ensures \\result === false
+export function isEmptyViaSub(arr: number[]): boolean {
+  return arr.length - 1 < 0;
+}
+//@ verify
+export function sizeDiff(a: number[], b: number[]): number {
+  return a.length - b.length;
+}
+//@ verify
+export function litSub(): boolean {
+  return 1 - 2 < 0;
+}
+//@ verify
+export function sumWithDecreases(arr: number[]): number {
+  let i = 0;
+  while (i < arr.length) {
+    //@ decreases arr.length - i
+    i = i + 1;
+  }
+  return i;
+}`, "lean");
+  assert.match(lean, /\(Int\.ofNat \(arr\.size\)\) - 1 < 0/, lean);
+  assert.match(lean, /\(Int\.ofNat \(a\.size\)\) - \(Int\.ofNat \(b\.size\)\)/, lean);
+  assert.match(lean, /\(Int\.ofNat \(1\)\) - 2 < 0/, lean);
+  assert.match(lean, /decreasing arr\.size - i/, lean);
+});
