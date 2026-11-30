@@ -1324,9 +1324,6 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   if (e.kind === "call" && e.pureUpdate && out.kind === "call") {
     out = { ...out, pureUpdate: true };
   }
-  if (e.kind === "call" && e.indexAssign && out.kind === "call") {
-    out = { ...out, indexAssign: true };
-  }
   return out;
 }
 

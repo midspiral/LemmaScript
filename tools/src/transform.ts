@@ -355,7 +355,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
 /** Check if transformed lambda body contains monadic binds. */
 function isMonadicBody(stmts: Stmt[]): boolean {
   for (const s of stmts) {
-    if (s.kind === "let-bind" || s.kind === "bind" || s.kind === "assert") return true;
+    if (s.kind === "let-bind" || s.kind === "bind") return true;
     if (s.kind === "if" && (isMonadicBody(s.then) || isMonadicBody(s.else))) return true;
     if (s.kind === "while" && isMonadicBody(s.body)) return true;
     if (s.kind === "forin" && isMonadicBody(s.body)) return true;
@@ -659,40 +659,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // "method" only for `fn.kind === "var"`). Receiver method calls have
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
-  if (binds && e.kind === "call" && e.fn.kind === "var" &&
-      e.fn.name !== "NullishValue" &&
-      e.fn.name !== "__optUndefToNullish" &&
-      e.fn.name !== "__optNullToNullish" &&
-      e.fn.name !== "__nullishToOption") {
-    const isTopLevelCallee = !_varTypes.has(e.fn.name) && _topLevelFnNames.has(e.fn.name);
-    const alreadyMonadic =
-      e.callKind === "method" ||
-      (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-        (_monadicFnVars.has(e.fn.name) ||
-         (e.callKind === "spec-pure" && e.fn.ty.kind !== "fn" &&
-          !_varTypes.has(e.fn.name) && _needsCheckedMethod.has(e.fn.name))));
-    const mayUseCompanion =
-      _opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-      isTopLevelCallee && _monadicCompanionNames.has(e.fn.name);
-    if (alreadyMonadic || mayUseCompanion) {
-      // Reserve `_liftCounter` before lowering arguments when already monadic so
-      // existing nested-call temporary numbering (`_t0`, `_t1`, …) is preserved.
-      const preName = alreadyMonadic ? freshName(`_t${_liftCounter++}`) : null;
-      const rawArgs = e.args.map((a, i) => {
-        const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
-        return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy, binds);
-      });
-      const resolved = resolveLeanCallTarget(e.fn.name, e.fn.ty, e.paramTys, e.callKind, rawArgs, isTopLevelCallee);
-      if (resolved.isMonadicCall) {
-        const name = preName ?? freshName(`_t${_liftCounter++}`);
-        binds.push({ kind: "let-bind", name, value: { kind: "app", fn: resolved.fnName, args: resolved.args } });
-        if (resolved.returnsMonadicFn) _monadicFnVars.add(name);
-        return { kind: "var", name };
-      }
-      // `mayUseCompanion` was true, but all callback arguments turned out pure:
-      // emit the ordinary pure call without lifting.
-      return { kind: "app", fn: resolved.fnName, args: resolved.args };
-    }
+  if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
+    const name = freshName(`_t${_liftCounter++}`);
+    const args = e.args.map(a => lowerExpr(a, binds));
+    binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
+    return { kind: "var", name };
   }
 
   switch (e.kind) {
@@ -704,11 +675,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.name === "null") {
         if (e.ty.kind === "nullish") return { kind: "constructor", name: "nullishNull", type: "Nullish", args: [] };
         return { kind: "var", name: "undefined" };
-      }
-      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-          !_varTypes.has(e.name) && _pureDefNames.has(e.name) &&
-          (_fnParamTypes.get(e.name)?.length ?? 0) > 0) {
-        return { kind: "var", name: `Pure.${e.name}` };
       }
       return { kind: "var", name: e.name };
     case "num": {
@@ -1247,50 +1213,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left: lift(e.left), right: lift(e.right) };
         }
       }
-      // Lean's `-` on `Nat` saturates at 0 (`Nat.sub`), so any non-decreases
-      // subtraction with `Nat` operands must coerce them to `Int` (#429).
-      if (_opts.backend === "lean" && !_inDecreases && e.op === "-" && e.ty.kind === "int") {
-        const isNumLit = (x: TExpr) => x.kind === "num" || x.kind === "bigint";
-        const bothLits = isNumLit(e.left) && isNumLit(e.right);
-        const liftNat = (operand: TExpr, forceLit: boolean): Expr => {
-          const lowered = lowerExpr(operand, binds);
-          if (!isNat(operand.ty)) return lowered;
-          return (!isNumLit(operand) || forceLit) ? { kind: "toInt", expr: lowered } : lowered;
-        };
-        return {
-          kind: "binop",
-          op: "-",
-          left: liftNat(e.left, bothLits),
-          right: liftNat(e.right, false),
-        };
-      }
-      // Lean: short-circuit `&&`/`||` when lowering the RHS produces statement-level
-      // binds (e.g. `assertGadget` bounds checks on signed-Int array reads), so
-      // guards like `i >= 0 && arr[i] === x` do not assert before checking `i >= 0`.
-      if (_opts.backend === "lean" && binds && (e.op === "&&" || e.op === "||")) {
-        const left = lowerExpr(e.left, binds);
-        const rightBinds: Stmt[] = [];
-        const right = lowerExpr(e.right, rightBinds);
-        if (rightBinds.length > 0) {
-          const name = freshName(`_branch${_branchCounter++}`);
-          binds.push({ kind: "let", name, type: { kind: "bool" }, mutable: true, value: { kind: "bool", value: e.op === "||" } });
-          if (e.op === "&&") {
-            binds.push({
-              kind: "if", cond: left,
-              then: [...rightBinds, { kind: "assign", target: name, value: right }],
-              else: [{ kind: "assign", target: name, value: { kind: "bool", value: false } }],
-            });
-          } else {
-            binds.push({
-              kind: "if", cond: left,
-              then: [{ kind: "assign", target: name, value: { kind: "bool", value: true } }],
-              else: [...rightBinds, { kind: "assign", target: name, value: right }],
-            });
-          }
-          return { kind: "var", name };
-        }
-        return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left, right };
-      }
       return {
         kind: "binop",
         op: OP_MAP[e.op] ?? e.op,
@@ -1372,24 +1294,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
-      // Lean: signed `Int` array indexing in executable methods must not clamp
-      // negative indices to `0` via `Int.toNat` (#426). Emit an inline Velvet
-      // `assertGadget (0 ≤ i ∧ i < arr.size)` obligation before indexing so
-      // negative/OOB reads fail verification without shifting monadic bindings.
-      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && binds && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
-        const arr = lowerExpr(e.obj, binds);
-        const idxExpr = lowerExpr(e.idx, binds);
-        binds.push({
-          kind: "assert",
-          expr: {
-            kind: "binop", op: "∧",
-            left: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: idxExpr },
-            right: { kind: "binop", op: "<", left: idxExpr, right: { kind: "field", obj: arr, field: "size" } },
-          },
-        });
-        return { kind: "index", arr, idx: { kind: "toNat", expr: idxExpr } };
-      }
-      const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
+      const isLeanNatExpr = (x: TExpr): boolean =>
+        isNat(x.ty) ||
+        (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+         isLeanNatExpr(x.left) && isLeanNatExpr(x.right));
+      const wrappedIdx = isArray(e.obj.ty) && !isLeanNatExpr(e.idx) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
     }
 
@@ -1574,52 +1483,29 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             `Unsupported mutating collection call \`${describeReceiver(e.fn.obj)}.${method}(...)\` in expression or optional-chaining position: use a separate statement so receiver mutation is preserved.`,
           );
         }
-        // Lean: `arr[i] = v` (desugared via `arr.with` with `indexAssign`) on a
-        // signed `Int` index emits `assertGadget (0 ≤ i ∧ i < arr.size)` so
-        // negative indices cannot clamp to `0` (#426).
-        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && binds && e.fn.obj.ty.kind === "array" &&
-            method === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) {
-          const recv = lowerExpr(e.fn.obj, binds);
-          const idxArg = lowerExpr(e.args[0], binds);
-          const valArg = lowerExpr(e.args[1], binds);
-          binds.push({
-            kind: "assert",
-            expr: {
-              kind: "binop", op: "∧",
-              left: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: idxArg },
-              right: { kind: "binop", op: "<", left: idxArg, right: { kind: "field", obj: recv, field: "size" } },
-            },
-          });
-          return { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method: "with", args: [{ kind: "toNat", expr: idxArg }, valArg], monadic: false };
-        }
         const recv = lowerExpr(e.fn.obj, binds);
         const spec = e.builtinId !== undefined ? builtinSpec(e.builtinId) : null;
         // Lambda-taking array builtins (registry `hof`, comparator excluded —
         // mirrors the historical HOF_METHODS set).
         const isHOF = spec?.hof !== undefined && spec.hof.shape !== "comparator";
-        const recvObjTy = e.fn.obj.ty;
         const args = e.args.map((a, i) => {
           const lowered = lowerExpr(a, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
           // method; redirect to its pure `Pure.` mirror.
           if (_opts.backend === "lean" && isHOF &&
-              lowered.kind === "var" && _pureDefNames.has(lowered.name) && !_varTypes.has(lowered.name)) {
+              lowered.kind === "var" && _pureDefNames.has(lowered.name)) {
             return { kind: "var" as const, name: `Pure.${lowered.name}` };
           }
-          // Array index args must be nat in Lean, EXCEPT signed `Int` relative
-          // indices for `includes(_, from)` and `with(i, v)` which normalize
-          // negative indices in Lean emission instead of clamping via `.toNat` (#426).
-          const isRelativeIntArg = _opts.backend === "lean" && recvObjTy.kind === "array" && !isNat(a.ty) &&
-            ((method === "includes" && i === 1) || (method === "with" && i === 0));
+          // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
+          // — registry `intArgPositions`.
+          const isLeanNatArg = (x: TExpr): boolean =>
+            isNat(x.ty) ||
+            (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+             isLeanNatArg(x.left) && isLeanNatArg(x.right));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
-          if (isArrIdxArg && !isNat(a.ty) && !isRelativeIntArg) return { kind: "toNat" as const, expr: lowered };
-          if (!isRelativeIntArg) return coerceToExpectedNat(lowered, a.ty, e.paramTys?.[i], binds);
+          if (isArrIdxArg && !isLeanNatArg(a)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
-        if (_opts.backend === "lean" && e.fn.obj.ty.kind === "array") {
-          if (method === "includes" && e.args.length > 1 && !isNat(e.args[1].ty)) method = "includesInt";
-          else if (method === "with" && e.args.length === 2 && !isNat(e.args[0].ty)) method = "withInt";
-        }
         // arr.concat(...args): each array arg is spread, each value arg appended.
         if (method === "concat" && e.fn.obj.ty.kind === "array") {
           let acc = recv;
@@ -1648,11 +1534,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             args[1] = { ...val, method: "getDirect" };
           }
         }
-        // Check if any lambda arg has monadic body or evaluates to a monadic function
-        const needsMonadic = _opts.monadic && args.some(a =>
-          (a.kind === "lambda" && isMonadicBody(a.body)) ||
-          isMonadicFnExpr(a, _varTypes)
-        );
+        // Check if any lambda arg has monadic body
+        const needsMonadic = _opts.monadic && args.some(a => a.kind === "lambda" && isMonadicBody(a.body));
         const indexed = spec?.hof ? lowerIndexedCallback(recv, e.fn.obj.ty, method, args,
           spec.hof.shape, needsMonadic, _callbackCounter++) : null;
         const result: Expr = indexed ?? { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method, args, monadic: needsMonadic };
@@ -1692,13 +1575,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
-      const isTopLevelCallee = !_varTypes.has(e.fn.name) && _topLevelFnNames.has(e.fn.name);
-      const rawArgs = e.args.map((a, i) => {
-        const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
-        return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy, binds);
-      });
-      const resolved = resolveLeanCallTarget(e.fn.name, e.fn.ty, e.paramTys, e.callKind, rawArgs, isTopLevelCallee);
-      return { kind: "app", fn: resolved.fnName, args: resolved.args };
+      const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      const callArgs = e.args.map(a => lowerExpr(a, binds));
+      // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
+      // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
+      // a `fn` variable type and stay bare names.
+      if (_opts.backend === "lean" && callArgs.length === 0 && e.fn.ty.kind === "fn" && e.fn.ty.params.length === 0) {
+        callArgs.push({ kind: "var", name: "()" });
+      }
+      return { kind: "app", fn: prefix + e.fn.name, args: callArgs };
     }
 
     case "record": {
@@ -1715,7 +1600,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else if (declaredTy?.kind === "nullish") {
           value = wrapNullishBranch(value, rawVal);
         }
-        value = coerceToExpectedNat(value, rawVal.ty, declaredTy, binds);
         return value;
       };
       const buildVariantCtor = (
@@ -1751,7 +1635,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
               const nonDiscFields = e.fields.filter(f => f.name !== decl.discriminant);
               return buildVariantCtor(variantName, tyName, baseName, variant, vf => {
                 const ef = nonDiscFields.find(f => f.name === vf.name);
-                if (ef) return coerceToExpectedNat(lowerExpr(ef.value, binds), ef.value.ty, vf.type, binds);
+                if (ef) return lowerExpr(ef.value, binds);
                 if (vf.type?.kind === "nullish") {
                   return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
                 }
@@ -1912,17 +1796,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // constructor when two datatypes share a field-name set (Event vs
       // SparseEvent) — structural matching alone would take the first-declared.
       const recName = e.ty.kind === "user" ? tyBaseName(e.ty.name) : undefined;
-      const recDecl = recName ? declOfKind(_typeDecls, recName, "record") : undefined;
-      const ctor = recDecl ? recName : undefined;
-      return {
-        kind: "record",
-        spread: null,
-        ctor,
-        fields: e.fields.map(f => {
-          const declaredTy = recDecl?.fields?.find(sf => sf.name === f.name)?.type;
-          return { name: f.name, value: coerceToExpectedNat(lowerExpr(f.value, binds), f.value.ty, declaredTy, binds) };
-        }),
-      };
+      const ctor = recName && declOfKind(_typeDecls, recName, "record") ? recName : undefined;
+      return { kind: "record", spread: null, ctor, fields: e.fields.map(f => ({ name: f.name, value: lowerExpr(f.value, binds) })) };
     }
 
     case "arrayLiteral":
@@ -1940,22 +1815,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Pass the module typeDecls (not []), so type lookups inside the lambda
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
-      const prevRetTy = _currentReturnTy;
-      const prevVarTypes = new Map(_varTypes);
-      const prevMonadicFnVars = new Set(_monadicFnVars);
-      _currentReturnTy = e.ty.kind === "fn" ? e.ty.result : undefined;
-      for (const p of e.params) {
-        _varTypes.set(p.name, p.ty);
-        _monadicFnVars.delete(p.name);
-      }
-      let body: Stmt[];
-      try {
-        body = transformStmts(e.body, _typeDecls);
-      } finally {
-        _currentReturnTy = prevRetTy;
-        _varTypes = prevVarTypes;
-        _monadicFnVars = prevMonadicFnVars;
-      }
+      const body = transformStmts(e.body, _typeDecls);
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
       // it (Dafny lambdas are expression-only; Lean prefers the expression form
@@ -1984,27 +1844,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const elseBinds: Stmt[] | null = binds ? [] : null;
       let thenExpr = lowerExpr(e.then, thenBinds);
       let elseExpr = lowerExpr(e.else, elseBinds);
-      let monadicBranchFn = false;
       if (e.ty.kind === "optional") {
         thenExpr = wrapOptionalBranch(thenExpr, e.then);
         elseExpr = wrapOptionalBranch(elseExpr, e.else);
       } else if (e.ty.kind === "nullish") {
         thenExpr = wrapNullishBranch(thenExpr, e.then);
         elseExpr = wrapNullishBranch(elseExpr, e.else);
-      } else if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && resolveFnTy(e.ty) &&
-          (isMonadicFnExpr(thenExpr, _varTypes) || isMonadicFnExpr(elseExpr, _varTypes))) {
-        thenExpr = liftPureFnToMonadic(thenExpr, e.ty, _varTypes);
-        elseExpr = liftPureFnToMonadic(elseExpr, e.ty, _varTypes);
-        monadicBranchFn = true;
       }
       if (binds && (thenBinds?.length || elseBinds?.length)) {
         const name = freshName(`_branch${_branchCounter++}`);
-        const branchTy = monadicBranchFn ? monadicFnType(e.ty) : e.ty;
-        if (monadicBranchFn) _monadicFnVars.add(name);
         // Both arms assign before the result is read. This initializer is not
         // observable and supplies no assumption about the selected result.
-        binds.push({ kind: "let", name, type: branchTy, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: branchTy } });
+        binds.push({ kind: "let", name, type: e.ty, mutable: true,
+          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
         binds.push({ kind: "if", cond,
           then: [...(thenBinds ?? []), { kind: "assign", target: name, value: thenExpr }],
           else: [...(elseBinds ?? []), { kind: "assign", target: name, value: elseExpr }] });
@@ -2024,15 +1876,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           else bodyT = { kind: "call", fn: bodyT, args: step.args, ty: step.ty, callKind: step.callKind,
             ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
         }
-        const valBinds: Stmt[] | null = binds ? [] : null;
-        const prevVarTypes = new Map(_varTypes);
-        _varTypes.set(binder, e.obj.ty.inner);
-        let valBody: Expr;
-        try {
-          valBody = lowerExpr(bodyT, valBinds);
-        } finally {
-          _varTypes = prevVarTypes;
-        }
+        let valBody = lowerExpr(bodyT, binds);
         let absentBody: Expr;
         if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, bodyT);
@@ -2040,20 +1884,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else {
           valBody = wrapOptionalBranch(valBody, bodyT);
           absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
-        }
-        if (binds && valBinds && valBinds.length > 0) {
-          const name = freshName(`_branch${_branchCounter++}`);
-          binds.push({ kind: "let", name, type: e.ty, mutable: true,
-            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-          binds.push({
-            kind: "match", scrutinee,
-            arms: [
-              { pattern: pCtor("nullishValue", binder), body: [...valBinds, { kind: "assign", target: name, value: valBody }] },
-              { pattern: pCtor("nullishNull"), body: [{ kind: "assign", target: name, value: absentBody }] },
-              { pattern: pCtor("nullishUndefined"), body: [{ kind: "assign", target: name, value: absentBody }] },
-            ],
-          });
-          return { kind: "var", name };
         }
         return {
           kind: "match", scrutinee,
@@ -2074,36 +1904,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const binder = freshName(`_oc${_liftCounter++}_val`);
         const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
         let valBody: Expr = { kind: "var", name: binder };
-        const rightBinds: Stmt[] | null = binds ? [] : null;
-        let rightBody = lowerExpr(e.right, rightBinds);
-        let monadicBranchFn = false;
+        let rightBody = lowerExpr(e.right, binds);
         if (e.ty.kind === "optional") {
           valBody = wrapOptionalBranch(valBody, rawBinder);
           rightBody = wrapOptionalBranch(rightBody, e.right);
         } else if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, rawBinder);
           rightBody = wrapNullishBranch(rightBody, e.right);
-        } else if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && resolveFnTy(e.ty) &&
-            (isMonadicFnExpr(valBody, _varTypes) || isMonadicFnExpr(rightBody, _varTypes))) {
-          valBody = liftPureFnToMonadic(valBody, e.ty, _varTypes);
-          rightBody = liftPureFnToMonadic(rightBody, e.ty, _varTypes);
-          monadicBranchFn = true;
-        }
-        if (binds && rightBinds && rightBinds.length > 0) {
-          const name = freshName(`_branch${_branchCounter++}`);
-          const branchTy = monadicBranchFn ? monadicFnType(e.ty) : e.ty;
-          if (monadicBranchFn) _monadicFnVars.add(name);
-          binds.push({ kind: "let", name, type: branchTy, mutable: true,
-            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: branchTy } });
-          binds.push({
-            kind: "match", scrutinee,
-            arms: [
-              { pattern: pCtor("nullishValue", binder), body: [{ kind: "assign", target: name, value: valBody }] },
-              { pattern: pCtor("nullishNull"), body: [...rightBinds, { kind: "assign", target: name, value: rightBody }] },
-              { pattern: pCtor("nullishUndefined"), body: [...rightBinds, { kind: "assign", target: name, value: rightBody }] },
-            ],
-          });
-          return { kind: "var", name };
         }
         return {
           kind: "match", scrutinee,
@@ -2132,60 +1939,31 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "someMatch": {
       let someBody: Expr;
-      let scrutinee: Expr;
-      const someBinds: Stmt[] | null = binds ? [] : null;
-      const noneBinds: Stmt[] | null = binds ? [] : null;
+      let scrutinee: Expr | string;
       const path = asTAccessPath(e.scrutinee);
-      const prevVarTypes = new Map(_varTypes);
-      _varTypes.set(e.binder, e.binderTy);
-      try {
-        if (path) {
-          // Bare-var shortcut, but route \result through lowerExpr so the
-          // lemma-side replaceVar pass can substitute it with the function call.
-          scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
-            ? varE(path.rootVar)
-            : lowerExpr(e.scrutinee, binds);
-          // Pure access path (var or any depth of obj.f.g.h) — substitute the
-          // path with the binder pre-lowering.
-          const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
-          someBody = lowerExpr(replaced, someBinds);
-        } else {
-          // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
-          // so no substitution needed. Used by optChain rewrites.
-          scrutinee = lowerExpr(e.scrutinee, binds);
-          someBody = lowerExpr(e.someBody, someBinds);
-        }
-      } finally {
-        _varTypes = prevVarTypes;
+      if (path) {
+        // Pure access path (var or any depth of obj.f.g.h) — substitute the
+        // path with the binder pre-lowering.
+        const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
+        someBody = lowerExpr(replaced, binds);
+        // Bare-var shortcut, but route \result through lowerExpr so the
+        // lemma-side replaceVar pass can substitute it with the function call.
+        scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
+          ? varE(path.rootVar)
+          : lowerExpr(e.scrutinee, binds);
+      } else {
+        // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
+        // so no substitution needed. Used by optChain rewrites.
+        someBody = lowerExpr(e.someBody, binds);
+        scrutinee = lowerExpr(e.scrutinee, binds);
       }
-      let noneBody = lowerExpr(e.noneBody, noneBinds);
-      let monadicBranchFn = false;
+      let noneBody = lowerExpr(e.noneBody, binds);
       if (e.ty.kind === "optional") {
         someBody = wrapOptionalBranch(someBody, e.someBody);
         noneBody = wrapOptionalBranch(noneBody, e.noneBody);
       } else if (e.ty.kind === "nullish") {
         someBody = wrapNullishBranch(someBody, e.someBody);
         noneBody = wrapNullishBranch(noneBody, e.noneBody);
-      } else if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && resolveFnTy(e.ty) &&
-          (isMonadicFnExpr(someBody, _varTypes) || isMonadicFnExpr(noneBody, _varTypes))) {
-        someBody = liftPureFnToMonadic(someBody, e.ty, _varTypes);
-        noneBody = liftPureFnToMonadic(noneBody, e.ty, _varTypes);
-        monadicBranchFn = true;
-      }
-      if (binds && ((someBinds?.length ?? 0) > 0 || (noneBinds?.length ?? 0) > 0)) {
-        const name = freshName(`_branch${_branchCounter++}`);
-        const branchTy = monadicBranchFn ? monadicFnType(e.ty) : e.ty;
-        if (monadicBranchFn) _monadicFnVars.add(name);
-        binds.push({ kind: "let", name, type: branchTy, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: branchTy } });
-        binds.push({
-          kind: "match", scrutinee,
-          arms: [
-            { pattern: pCtor("some", e.binder), body: [...(someBinds ?? []), { kind: "assign", target: name, value: someBody }] },
-            { pattern: pCtor("none"), body: [...(noneBinds ?? []), { kind: "assign", target: name, value: noneBody }] },
-          ],
-        });
-        return { kind: "var", name };
       }
       return {
         kind: "match", scrutinee,
@@ -2925,199 +2703,6 @@ let _cmpCounter = 0;
 // `decreases`, `doneWith`). Prevents executable-only rewrites like `#349` `let _cmp`
 // from firing inside specifications.
 let _inSpec = false;
-let _inDecreases = false;
-let _inForcePure = false;
-let _inPureBody = false;
-let _currentReturnTy: Ty | undefined = undefined;
-let _currentFnReturnsMonadic = false;
-let _needsCheckedMethod = new Set<string>();
-let _topLevelFnNames = new Set<string>();
-let _fnParamTypes = new Map<string, readonly Ty[]>();
-let _monadicFnParams = new Map<string, Set<number>>();
-let _monadicCompanionNames = new Map<string, string>();
-let _monadicReturnFns = new Set<string>();
-let _monadicCompanionReturnFns = new Set<string>();
-let _monadicFnVars = new Set<string>();
-
-/** True when a lowered Lean expression evaluates to a Velvet monadic function
- *  (`... → Option R`), e.g. a bare top-level method reference, a local alias of
- *  one, or a monadic lambda. Calling such a binding in an executable method must
- *  use monadic `←` binding instead of pure application. */
-function isMonadicFnExpr(expr: Expr, preBindVarTypes: ReadonlyMap<string, Ty>): boolean {
-  if (_opts.backend !== "lean" || _inSpec || _inForcePure || _inPureBody) return false;
-  switch (expr.kind) {
-    case "var":
-      return _monadicFnVars.has(expr.name) ||
-        (!preBindVarTypes.has(expr.name) && _topLevelFnNames.has(expr.name) && !_pureDefNames.has(expr.name));
-    case "lambda":
-      return isMonadicBody(expr.body) ||
-        (expr.body.length === 1 && expr.body[0].kind === "return" &&
-         expr.body[0].value.kind === "app" && expr.body[0].value.fn === "pure");
-    case "if":
-      return isMonadicFnExpr(expr.then, preBindVarTypes) || isMonadicFnExpr(expr.else, preBindVarTypes);
-    case "match":
-      return expr.arms.some(a => isMonadicFnExpr(a.body, preBindVarTypes));
-    case "let":
-      return isMonadicFnExpr(expr.body, preBindVarTypes);
-    default:
-      return false;
-  }
-}
-
-function resolveFnTy(ty: Ty | undefined, typeDecls: readonly TypeDeclInfo[] = _typeDecls): Extract<Ty, { kind: "fn" }> | null {
-  let cur = ty;
-  const seen = new Set<string>();
-  while (cur?.kind === "user") {
-    const base = tyBaseName(cur.name);
-    if (seen.has(base)) return null;
-    seen.add(base);
-    const decl = declOfKind(typeDecls, base, "alias");
-    if (!decl?.aliasOfTy) return null;
-    cur = decl.aliasOfTy;
-  }
-  return cur?.kind === "fn" ? cur : null;
-}
-
-/** Lift a pure Lean function expression to a monadic one (`... → Option R`) by
- *  wrapping pure return values in `pure`, so mixed pure/checked conditionals
- *  and mutable function bindings share one consistent Lean function type. */
-function liftPureFnToMonadic(expr: Expr, fnTy: Ty | undefined, preBindVarTypes: ReadonlyMap<string, Ty>): Expr {
-  if (_opts.backend !== "lean" || _inSpec || _inForcePure || _inPureBody) return expr;
-  if (expr.kind === "if") {
-    return {
-      ...expr,
-      then: liftPureFnToMonadic(expr.then, fnTy, preBindVarTypes),
-      else: liftPureFnToMonadic(expr.else, fnTy, preBindVarTypes),
-    };
-  }
-  if (expr.kind === "match") {
-    return {
-      ...expr,
-      arms: expr.arms.map(a => ({ ...a, body: liftPureFnToMonadic(a.body, fnTy, preBindVarTypes) })),
-    };
-  }
-  if (expr.kind === "let") {
-    return { ...expr, body: liftPureFnToMonadic(expr.body, fnTy, preBindVarTypes) };
-  }
-  if (isMonadicFnExpr(expr, preBindVarTypes)) return expr;
-  if (expr.kind === "lambda") {
-    if (expr.body.length === 1 && expr.body[0].kind === "return") {
-      return {
-        ...expr,
-        body: [{ kind: "return", value: { kind: "app", fn: "pure", args: [expr.body[0].value] } }],
-      };
-    }
-    // Multi-statement `do` lambdas already return inside the monad via `return`.
-    return expr;
-  }
-  // Pure callback variable/expression: eta-expand to `(fun _a0 ... => pure (fn _a0 ...))`.
-  const resolvedFn = resolveFnTy(fnTy);
-  if (resolvedFn) {
-    const params = resolvedFn.params.map((p, idx) => ({ name: freshName(`_a${idx}`), type: p }));
-    const callArgs: Expr[] = params.length === 0
-      ? [{ kind: "var", name: "()" }]
-      : params.map(p => ({ kind: "var", name: p.name }));
-    const callExpr: Expr = expr.kind === "var"
-      ? { kind: "app", fn: expr.name, args: callArgs }
-      : { kind: "let", name: "_fn", value: expr, body: { kind: "app", fn: "_fn", args: callArgs } };
-    return {
-      kind: "lambda",
-      params,
-      body: [{ kind: "return", value: { kind: "app", fn: "pure", args: [callExpr] } }],
-    };
-  }
-  return expr;
-}
-
-function monadicFnType(ty: Ty): Ty {
-  const fnTy = resolveFnTy(ty);
-  return fnTy
-    ? { kind: "fn", params: fnTy.params, result: { kind: "optional", inner: fnTy.result } }
-    : ty;
-}
-
-/** Resolve a Lean call's target name, lifted arguments, and monadic-call flag.
- *  When a top-level helper receives a monadic/checked function argument at a
- *  function-typed parameter, dispatch to its monadic companion (`callee__m`)
- *  and lift any pure sibling callbacks at that companion's monadic parameter
- *  positions with `pure` so the call elaborates without changing the helper's
- *  original pure signature. */
-function resolveLeanCallTarget(
-  calleeName: string,
-  calleeTy: Ty,
-  paramTys: readonly Ty[] | undefined,
-  callKind: string | undefined,
-  rawArgs: Expr[],
-  isTopLevelCallee: boolean,
-): { fnName: string; args: Expr[]; isMonadicCall: boolean; returnsMonadicFn: boolean } {
-  if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody) {
-    const companionName = isTopLevelCallee ? _monadicCompanionNames.get(calleeName) : undefined;
-    const mParams = isTopLevelCallee ? _monadicFnParams.get(calleeName) : undefined;
-    if (companionName && mParams && rawArgs.some((arg, i) => mParams.has(i) && isMonadicFnExpr(arg, _varTypes))) {
-      const fnParamTys = _fnParamTypes.get(calleeName);
-      const args = rawArgs.map((arg, i) =>
-        mParams.has(i) ? liftPureFnToMonadic(arg, fnParamTys?.[i] ?? paramTys?.[i], _varTypes) : arg
-      );
-      return {
-        fnName: companionName,
-        args,
-        isMonadicCall: true,
-        returnsMonadicFn: _monadicCompanionReturnFns.has(calleeName),
-      };
-    }
-    const fnParamTys = isTopLevelCallee ? _fnParamTypes.get(calleeName) : resolveFnTy(calleeTy)?.params;
-    for (let i = 0; i < rawArgs.length; i++) {
-      const expectedTy = fnParamTys?.[i] ?? paramTys?.[i];
-      if (resolveFnTy(expectedTy) && isMonadicFnExpr(rawArgs[i], _varTypes)) {
-        throw new Error(
-          `Lean backend cannot pass a bounds-checked/monadic function to '${calleeName}' (parameter ${i + 1} expects a pure function)`,
-        );
-      }
-    }
-  }
-  const isMonadicCall =
-    callKind === "method" ||
-    (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-      (_monadicFnVars.has(calleeName) ||
-       (callKind === "spec-pure" && calleeTy.kind !== "fn" &&
-        !_varTypes.has(calleeName) && _needsCheckedMethod.has(calleeName))));
-  const prefix = !isMonadicCall && callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-  const args = [...rawArgs];
-  // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
-  // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
-  // a `fn` variable type and stay bare names.
-  if (_opts.backend === "lean" && args.length === 0 && calleeTy.kind === "fn" && calleeTy.params.length === 0) {
-    args.push({ kind: "var", name: "()" });
-  }
-  return {
-    fnName: prefix + calleeName,
-    args,
-    isMonadicCall,
-    returnsMonadicFn: isTopLevelCallee && _monadicReturnFns.has(calleeName),
-  };
-}
-
-/** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
- *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields),
- *  requiring `assertGadget (0 ≤ expr)` in executable methods so negative values
- *  cannot silently clamp to `0` via `Int.toNat`. */
-function coerceToExpectedNat(
-  expr: Expr,
-  actualTy: Ty,
-  expectedTy: Ty | null | undefined,
-  binds: Stmt[] | null,
-): Expr {
-  if (_opts.backend === "lean" && expectedTy && isNat(expectedTy) && !isNat(actualTy)) {
-    if (!_inSpec && !_inForcePure && !_inPureBody && binds) {
-      binds.push({
-        kind: "assert",
-        expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: expr },
-      });
-    }
-    return { kind: "toNat", expr };
-  }
-  return expr;
-}
 
 function transformSpecExpr(e: TExpr): Expr {
   const prev = _inSpec;
@@ -3126,16 +2711,6 @@ function transformSpecExpr(e: TExpr): Expr {
     return transformExpr(e);
   } finally {
     _inSpec = prev;
-  }
-}
-
-function transformDecreasesExpr(e: TExpr): Expr {
-  const prev = _inDecreases;
-  _inDecreases = true;
-  try {
-    return transformSpecExpr(e);
-  } finally {
-    _inDecreases = prev;
   }
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
@@ -3250,11 +2825,9 @@ function liftMethodCalls(e: TExpr): { binds: Stmt[]; expr: Expr } {
 function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
   switch (s.kind) {
     case "let": {
-      const preBindVarTypes = new Map(_varTypes);
       _varTypes.set(s.name, s.ty);
       // Whole-init havoc: emit directly, no lifting
       if (s.init.kind === "havoc") {
-        _monadicFnVars.delete(s.name);
         return [{ kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: { kind: "havoc", type: s.init.ty } }];
       }
       // let x = recv.shift() / recv.pop(): bind removed element from original receiver,
@@ -3315,19 +2888,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      let coerced = coerceToExpectedNat(expr, s.init.ty, s.ty, binds);
-      let letType = s.ty;
-      const isMonadicBinding = _monadicFnVars.has(s.name) || isMonadicFnExpr(coerced, preBindVarTypes);
-      if (isMonadicBinding) {
-        _monadicFnVars.add(s.name);
-        coerced = liftPureFnToMonadic(coerced, s.ty, preBindVarTypes);
-        if (_opts.backend === "lean" && s.mutable && resolveFnTy(s.ty)) {
-          letType = monadicFnType(s.ty);
-        }
-      } else {
-        _monadicFnVars.delete(s.name);
-      }
-      return [...binds, { kind: "let", name: s.name, type: letType, mutable: s.mutable, value: coerced }];
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr }];
     }
 
     case "assign": {
@@ -3392,7 +2953,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
             ? wrapNullishBranch(expr, s.value)
             : fieldTy?.kind === "optional"
               ? wrapOptionalBranch(expr, s.value)
-              : coerceToExpectedNat(expr, s.value.ty, fieldTy, binds);
+              : expr;
           const rootExpr: Expr = { kind: "var", name: resolved.currentRoot };
           const isOptRoot = rootTy?.kind === "nullish" || rootTy?.kind === "optional";
           const baseExpr: Expr = isOptRoot ? { kind: "checkedUnwrap", expr: rootExpr } : rootExpr;
@@ -3432,67 +2993,16 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ];
         }
       }
-      // Top-level method call, monadic local fn alias, or monadic companion call → direct monadic bind (still lift/assert args).
-      if (s.value.kind === "call" && s.value.fn.kind === "var" &&
-          s.value.fn.name !== "NullishValue" &&
-          s.value.fn.name !== "__optUndefToNullish" &&
-          s.value.fn.name !== "__optNullToNullish" &&
-          s.value.fn.name !== "__nullishToOption") {
-        const callVal = s.value;
-        const callFn = s.value.fn;
-        const isTopLevelCallee = !_varTypes.has(callFn.name) && _topLevelFnNames.has(callFn.name);
-        const alreadyMonadic =
-          callVal.callKind === "method" ||
-          (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-            (_monadicFnVars.has(callFn.name) ||
-             (callVal.callKind === "spec-pure" && callFn.ty.kind !== "fn" &&
-              !_varTypes.has(callFn.name) && _needsCheckedMethod.has(callFn.name))));
-        const mayUseCompanion =
-          _opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody &&
-          isTopLevelCallee && _monadicCompanionNames.has(callFn.name);
-        if (alreadyMonadic || mayUseCompanion) {
-          const argBinds: Stmt[] = [];
-          const rawArgs = callVal.args.map((a, i) => {
-            const expectedTy = callVal.paramTys?.[i] ?? (callFn.ty.kind === "fn" ? callFn.ty.params[i] : undefined);
-            return coerceToExpectedNat(lowerExpr(a, argBinds), a.ty, expectedTy, argBinds);
-          });
-          const resolved = resolveLeanCallTarget(callFn.name, callFn.ty, callVal.paramTys, callVal.callKind, rawArgs, isTopLevelCallee);
-          if (resolved.isMonadicCall) {
-            if (resolved.returnsMonadicFn && !s.target.includes(".")) _monadicFnVars.add(s.target);
-            return [
-              ...argBinds,
-              { kind: "bind", target: s.target, value: { kind: "app", fn: resolved.fnName, args: resolved.args } },
-              ...emitWriteBacksForTarget(s.target, _writeBackFrames),
-            ];
-          }
-          const targetTy = !s.target.includes(".") ? _varTypes.get(s.target) : undefined;
-          let coercedCall = coerceToExpectedNat({ kind: "app", fn: resolved.fnName, args: resolved.args }, callVal.ty, targetTy, argBinds);
-          if (!s.target.includes(".") && (_monadicFnVars.has(s.target) || isMonadicFnExpr(coercedCall, _varTypes))) {
-            _monadicFnVars.add(s.target);
-            coercedCall = liftPureFnToMonadic(coercedCall, targetTy, _varTypes);
-          }
-          return [...argBinds, { kind: "assign", target: s.target, value: coercedCall }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
-        }
-      }
+      // Top-level method call → direct monadic bind, no lifting needed
       if (s.value.kind === "call" && s.value.callKind === "method")
         return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
       const { binds, expr } = liftMethodCalls(s.value);
-      const targetTy = !s.target.includes(".") ? _varTypes.get(s.target) : undefined;
-      let coercedAssign = coerceToExpectedNat(expr, s.value.ty, targetTy, binds);
-      if (!s.target.includes(".") && (_monadicFnVars.has(s.target) || isMonadicFnExpr(coercedAssign, _varTypes))) {
-        _monadicFnVars.add(s.target);
-        coercedAssign = liftPureFnToMonadic(coercedAssign, targetTy, _varTypes);
-      }
-      return [...binds, { kind: "assign", target: s.target, value: coercedAssign }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {
       const { binds, expr } = liftMethodCalls(s.value);
-      let coercedRet = coerceToExpectedNat(expr, s.value.ty, _currentReturnTy, binds);
-      if (_currentFnReturnsMonadic && resolveFnTy(_currentReturnTy)) {
-        coercedRet = liftPureFnToMonadic(coercedRet, _currentReturnTy, _varTypes);
-      }
-      return [...binds, { kind: "return", value: coercedRet }];
+      return [...binds, { kind: "return", value: expr }];
     }
     case "break": return [{ kind: "break" }];
     case "continue": return [{ kind: "continue" }];
@@ -3597,7 +3107,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         kind: "while",
         cond: transformExpr(asCondition(s.cond)),
         invariants: s.invariants.map(transformSpecExpr),
-        decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
+        decreasing: s.decreases ? transformSpecExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
         body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
       }];
@@ -3851,7 +3361,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
     switch (s.kind) {
-      case "return": return coerceToExpectedNat(transformExpr(s.value), s.value.ty, _currentReturnTy, null);
+      case "return": return transformExpr(s.value);
       case "let": {
         // Mutating array methods (`pop`, `shift`) update the receiver in place
         // and cannot be lowered as a pure expression.
@@ -3860,16 +3370,9 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
             s.init.fn.obj.ty.kind === "array") {
           return null;
         }
-        const prevVarTypes = new Map(_varTypes);
-        _varTypes.set(s.name, s.ty);
-        let restExpr: Expr | null;
-        try {
-          restExpr = transformPureBody(rest, typeDecls);
-        } finally {
-          _varTypes = prevVarTypes;
-        }
+        const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        return { kind: "let", name: s.name, value: coerceToExpectedNat(transformExpr(s.init), s.init.ty, s.ty, null), body: restExpr };
+        return { kind: "let", name: s.name, value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -4131,19 +3634,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
-  _inDecreases = false;
-  _inForcePure = false;
-  _inPureBody = false;
-  _currentReturnTy = undefined;
-  _currentFnReturnsMonadic = false;
-  _needsCheckedMethod = new Set();
-  _topLevelFnNames = new Set(mod.functions.map(f => f.name));
-  _fnParamTypes = new Map(mod.functions.map(f => [f.name, f.params.map(p => p.ty)]));
-  _monadicFnParams = new Map();
-  _monadicCompanionNames = new Map();
-  _monadicReturnFns = new Set();
-  _monadicCompanionReturnFns = new Set();
-  _monadicFnVars = new Set();
   _writeBackFrames = [];
   _allowedMutatingCall = null;
   _typeParams = new Set();
@@ -4167,17 +3657,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
-    _currentReturnTy = fn.returnTy;
-    _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    _inForcePure = !!fn.forcePure;
-    _inPureBody = true;
-    let body: Expr | null;
-    try {
-      body = transformPureBody(fn.body, mod.typeDecls);
-    } finally {
-      _inForcePure = false;
-      _inPureBody = false;
-    }
+    const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
       const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
@@ -4190,15 +3670,13 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
         body,
       });
     } else if (fn.forcePure) {
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
-      _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-      _monadicFnVars = new Set();
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       defByMethods.push({
         kind: "def-by-method",
@@ -4208,12 +3686,11 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures: fn.ensures.map(transformSpecExpr),
-        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
         methodBody,
       });
     }
   }
-  _pureDefNames = new Set(pureDefs.map(d => d.name));
 
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
@@ -4270,705 +3747,17 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Pure functions get a thin wrapper. Lean keeps pure definitions in the
   // `Pure` namespace; Dafny flattens that namespace, so its call is unqualified.
   // def-by-method functions also skip their method wrappers
-  const hasSignedArrayAccess = (stmts: readonly TStmt[]): boolean => {
-    const checkExpr = (e: TExpr): boolean => {
-      if (e.kind === "index" && isArray(e.obj.ty) && !isNat(e.idx.ty)) return true;
-      if (e.kind === "call" && e.fn.kind === "field" && e.fn.obj.ty.kind === "array" &&
-          e.fn.field === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) return true;
-      switch (e.kind) {
-        case "binop": return checkExpr(e.left) || checkExpr(e.right);
-        case "unop": case "checkedUnwrap": return checkExpr(e.expr);
-        case "call": return checkExpr(e.fn) || e.args.some(checkExpr);
-        case "index": return checkExpr(e.obj) || checkExpr(e.idx);
-        case "field": return checkExpr(e.obj);
-        case "record": return (e.spread ? checkExpr(e.spread) : false) || e.fields.some(f => checkExpr(f.value));
-        case "arrayLiteral": return e.elems.some(checkExpr);
-        case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
-        case "nullish": return checkExpr(e.left) || checkExpr(e.right);
-        case "optChain": {
-          if (checkExpr(e.obj)) return true;
-          let curTy: Ty = (e.obj.ty.kind === "nullish" || e.obj.ty.kind === "optional") ? e.obj.ty.inner : e.obj.ty;
-          for (const step of e.chain) {
-            if (step.kind === "index") {
-              if (isArray(curTy) && !isNat(step.idx.ty)) return true;
-              if (checkExpr(step.idx)) return true;
-            } else if (step.kind === "call") {
-              if (step.args.some(checkExpr)) return true;
-            }
-            curTy = step.ty;
-          }
-          return false;
-        }
-        case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
-        case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
-        case "lambda": return hasSignedArrayAccess(e.body);
-        default: return false;
-      }
-    };
-    for (const s of stmts) {
-      switch (s.kind) {
-        case "let": if (checkExpr(s.init)) return true; break;
-        case "assign": if (checkExpr(s.value)) return true; break;
-        case "return": if (checkExpr(s.value)) return true; break;
-        case "expr": if (checkExpr(s.expr)) return true; break;
-        case "if": if (checkExpr(s.cond) || hasSignedArrayAccess(s.then) || hasSignedArrayAccess(s.else)) return true; break;
-        case "while": if (checkExpr(s.cond) || hasSignedArrayAccess(s.body)) return true; break;
-        case "forof": if (checkExpr(s.iterable) || hasSignedArrayAccess(s.body)) return true; break;
-        case "switch": if (checkExpr(s.expr) || s.cases.some(c => hasSignedArrayAccess(c.body)) || hasSignedArrayAccess(s.defaultBody)) return true; break;
-        case "someMatch": if (checkExpr(s.scrutinee) || hasSignedArrayAccess(s.someBody) || hasSignedArrayAccess(s.noneBody)) return true; break;
-        case "tagMatch": if (checkExpr(s.scrutinee) || s.cases.some(c => hasSignedArrayAccess(c.body)) || hasSignedArrayAccess(s.fallthrough)) return true; break;
-      }
-    }
-    return false;
-  };
-  const topLevelFnNames = new Set(mod.functions.map(f => f.name));
-  const collectTopLevelCallees = (
-    stmts: readonly TStmt[],
-    initialBound: ReadonlySet<string>,
-    out: Set<string>,
-  ): void => {
-    const walkExpr = (e: TExpr, bound: ReadonlySet<string>): void => {
-      switch (e.kind) {
-        case "var":
-          if (!bound.has(e.name) && topLevelFnNames.has(e.name)) out.add(e.name);
-          break;
-        case "binop": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
-        case "unop": case "checkedUnwrap": walkExpr(e.expr, bound); break;
-        case "call": walkExpr(e.fn, bound); e.args.forEach(a => walkExpr(a, bound)); break;
-        case "index": walkExpr(e.obj, bound); walkExpr(e.idx, bound); break;
-        case "field": walkExpr(e.obj, bound); break;
-        case "record": if (e.spread) walkExpr(e.spread, bound); e.fields.forEach(f => walkExpr(f.value, bound)); break;
-        case "arrayLiteral": e.elems.forEach(el => walkExpr(el, bound)); break;
-        case "conditional": walkExpr(e.cond, bound); walkExpr(e.then, bound); walkExpr(e.else, bound); break;
-        case "nullish": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
-        case "optChain":
-          walkExpr(e.obj, bound);
-          for (const step of e.chain) {
-            if (step.kind === "index") walkExpr(step.idx, bound);
-            else if (step.kind === "call") step.args.forEach(a => walkExpr(a, bound));
-          }
-          break;
-        case "someMatch": {
-          walkExpr(e.scrutinee, bound);
-          const someBound = new Set(bound);
-          someBound.add(e.binder);
-          walkExpr(e.someBody, someBound);
-          walkExpr(e.noneBody, bound);
-          break;
-        }
-        case "tagMatch":
-          walkExpr(e.scrutinee, bound);
-          e.cases.forEach(c => walkExpr(c.body, bound));
-          if (e.fallthrough) walkExpr(e.fallthrough, bound);
-          break;
-        case "lambda": {
-          const lamBound = new Set(bound);
-          for (const p of e.params) lamBound.add(p.name);
-          collectTopLevelCallees(e.body, lamBound, out);
-          break;
-        }
-      }
-    };
-    const bound = new Set(initialBound);
-    for (const s of stmts) {
-      switch (s.kind) {
-        case "let":
-          walkExpr(s.init, bound);
-          bound.add(s.name);
-          break;
-        case "ghostLet":
-          bound.add(s.name);
-          break;
-        case "assign": walkExpr(s.value, bound); break;
-        case "return": walkExpr(s.value, bound); break;
-        case "expr": walkExpr(s.expr, bound); break;
-        case "if":
-          walkExpr(s.cond, bound);
-          collectTopLevelCallees(s.then, bound, out);
-          collectTopLevelCallees(s.else, bound, out);
-          break;
-        case "while":
-          walkExpr(s.cond, bound);
-          collectTopLevelCallees(s.body, bound, out);
-          break;
-        case "forof": {
-          walkExpr(s.iterable, bound);
-          const loopBound = new Set(bound);
-          for (const n of s.names) loopBound.add(n);
-          loopBound.add(s.idx);
-          collectTopLevelCallees(s.body, loopBound, out);
-          break;
-        }
-        case "switch":
-          walkExpr(s.expr, bound);
-          s.cases.forEach(c => collectTopLevelCallees(c.body, bound, out));
-          collectTopLevelCallees(s.defaultBody, bound, out);
-          break;
-        case "someMatch": {
-          walkExpr(s.scrutinee, bound);
-          const someBound = new Set(bound);
-          someBound.add(s.binder);
-          collectTopLevelCallees(s.someBody, someBound, out);
-          collectTopLevelCallees(s.noneBody, bound, out);
-          break;
-        }
-        case "tagMatch":
-          walkExpr(s.scrutinee, bound);
-          s.cases.forEach(c => collectTopLevelCallees(c.body, bound, out));
-          collectTopLevelCallees(s.fallthrough, bound, out);
-          break;
-      }
-    }
-  };
-  const hasIntToNatCoercion = (fn: (typeof mod.functions)[number]): boolean => {
-    const varTys = new Map<string, Ty>(fn.params.map(p => [p.name, p.ty]));
-    const checkExpr = (e: TExpr): boolean => {
-      if (e.kind === "call") {
-        for (let i = 0; i < e.args.length; i++) {
-          const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
-          if (expectedTy && isNat(expectedTy) && !isNat(e.args[i].ty)) return true;
-        }
-      }
-      if (e.kind === "record") {
-        const recName = e.ty.kind === "user" ? tyBaseName(e.ty.name) : undefined;
-        const recDecl = recName ? declOfKind(mod.typeDecls, recName, "record") : undefined;
-        const unionDecl = recName ? declOfKind(mod.typeDecls, recName, "discriminated-union") : undefined;
-        for (const f of e.fields) {
-          let declaredTy = recDecl?.fields?.find(sf => sf.name === f.name)?.type;
-          if (!declaredTy && unionDecl?.variants) {
-            for (const v of unionDecl.variants) {
-              const vf = v.fields.find(vf2 => vf2.name === f.name);
-              if (vf) { declaredTy = vf.type; break; }
-            }
-          }
-          if (declaredTy && isNat(declaredTy) && !isNat(f.value.ty)) return true;
-        }
-      }
-      switch (e.kind) {
-        case "binop": return checkExpr(e.left) || checkExpr(e.right);
-        case "unop": case "checkedUnwrap": return checkExpr(e.expr);
-        case "call": return checkExpr(e.fn) || e.args.some(checkExpr);
-        case "index": return checkExpr(e.obj) || checkExpr(e.idx);
-        case "field": return checkExpr(e.obj);
-        case "record": return (e.spread ? checkExpr(e.spread) : false) || e.fields.some(f => checkExpr(f.value));
-        case "arrayLiteral": return e.elems.some(checkExpr);
-        case "conditional": return checkExpr(e.cond) || checkExpr(e.then) || checkExpr(e.else);
-        case "nullish": return checkExpr(e.left) || checkExpr(e.right);
-        case "optChain": {
-          if (checkExpr(e.obj)) return true;
-          let curTy: Ty = (e.obj.ty.kind === "nullish" || e.obj.ty.kind === "optional") ? e.obj.ty.inner : e.obj.ty;
-          for (const step of e.chain) {
-            if (step.kind === "index") {
-              if (checkExpr(step.idx)) return true;
-            } else if (step.kind === "call") {
-              if (curTy.kind === "fn") {
-                for (let i = 0; i < step.args.length; i++) {
-                  if (curTy.params[i] && isNat(curTy.params[i]) && !isNat(step.args[i].ty)) return true;
-                }
-              }
-              if (step.args.some(checkExpr)) return true;
-            }
-            curTy = step.ty;
-          }
-          return false;
-        }
-        case "someMatch": return checkExpr(e.scrutinee) || checkExpr(e.someBody) || checkExpr(e.noneBody);
-        case "tagMatch": return checkExpr(e.scrutinee) || e.cases.some(c => checkExpr(c.body)) || (e.fallthrough ? checkExpr(e.fallthrough) : false);
-        case "lambda": return checkStmts(e.body, e.ty.kind === "fn" ? e.ty.result : undefined);
-        default: return false;
-      }
-    };
-    const checkStmts = (stmts: readonly TStmt[], retTy: Ty | undefined): boolean => {
-      for (const s of stmts) {
-        switch (s.kind) {
-          case "let":
-            varTys.set(s.name, s.ty);
-            if (isNat(s.ty) && !isNat(s.init.ty)) return true;
-            if (checkExpr(s.init)) return true;
-            break;
-          case "assign": {
-            if (!s.target.includes(".")) {
-              const tTy = varTys.get(s.target);
-              if (tTy && isNat(tTy) && !isNat(s.value.ty)) return true;
-            } else if (!s.target.startsWith("this.")) {
-              const parts = s.target.split(".");
-              const rootTy = varTys.get(parts[0]!);
-              const { fieldTy } = lookupFieldPathInfo(rootTy, parts.slice(1), mod.typeDecls, s.ownerVariants);
-              if (fieldTy && isNat(fieldTy) && !isNat(s.value.ty)) return true;
-            }
-            if (checkExpr(s.value)) return true;
-            break;
-          }
-          case "return":
-            if (retTy && isNat(retTy) && !isNat(s.value.ty)) return true;
-            if (checkExpr(s.value)) return true;
-            break;
-          case "expr": if (checkExpr(s.expr)) return true; break;
-          case "if": if (checkExpr(s.cond) || checkStmts(s.then, retTy) || checkStmts(s.else, retTy)) return true; break;
-          case "while": if (checkExpr(s.cond) || checkStmts(s.body, retTy)) return true; break;
-          case "forof": if (checkExpr(s.iterable) || checkStmts(s.body, retTy)) return true; break;
-          case "switch": if (checkExpr(s.expr) || s.cases.some(c => checkStmts(c.body, retTy)) || checkStmts(s.defaultBody, retTy)) return true; break;
-          case "someMatch": if (checkExpr(s.scrutinee) || checkStmts(s.someBody, retTy) || checkStmts(s.noneBody, retTy)) return true; break;
-          case "tagMatch": if (checkExpr(s.scrutinee) || s.cases.some(c => checkStmts(c.body, retTy)) || checkStmts(s.fallthrough, retTy)) return true; break;
-        }
-      }
-      return false;
-    };
-    return checkStmts(fn.body, fn.returnTy);
-  };
-  const needsCheckedMethod = new Set<string>();
-  if (_opts.backend === "lean") {
-    for (const fn of mod.functions) {
-      if (!fn.forcePure && (hasSignedArrayAccess(fn.body) || hasIntToNatCoercion(fn))) {
-        needsCheckedMethod.add(fn.name);
-      }
-    }
-    // Propagate checked-method requirement transitively through callers so a
-    // caller cannot bypass a callee's Lean assertions by delegating to `Pure.*`.
-    const fnRefs = new Map<string, Set<string>>();
-    for (const fn of mod.functions) {
-      if (fn.forcePure) continue;
-      const refs = new Set<string>();
-      collectTopLevelCallees(fn.body, new Set(fn.params.map(p => p.name)), refs);
-      fnRefs.set(fn.name, refs);
-    }
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const [name, refs] of fnRefs) {
-        if (needsCheckedMethod.has(name)) continue;
-        for (const r of refs) {
-          if (needsCheckedMethod.has(r)) {
-            needsCheckedMethod.add(name);
-            changed = true;
-            break;
-          }
-        }
-      }
-    }
-    for (const name of needsCheckedMethod) {
-      _pureDefNames.delete(name);
-    }
-  }
-  _needsCheckedMethod = needsCheckedMethod;
-  const fnByName = new Map(mod.functions.map(f => [f.name, f]));
-  const isPureTopLevelValue = (name: string): boolean =>
-    _pureDefNames.has(name) && (_fnParamTypes.get(name)?.length ?? 0) > 0;
-  const collectMonadicFnVarsForFn = (
-    fn: (typeof mod.functions)[number],
-    seedMonadicParamNames: ReadonlySet<string> = new Set(),
-  ): Set<string> => {
-    const monadic = new Set<string>(seedMonadicParamNames);
-    if (_opts.backend !== "lean" || fn.forcePure) return monadic;
-    const callDispatchesToCompanion = (
-      e: Extract<TExpr, { kind: "call" }>,
-      b: ReadonlySet<string>,
-    ): boolean => {
-      if (e.fn.kind !== "var" || b.has(e.fn.name)) return false;
-      const callee = fnByName.get(e.fn.name);
-      if (!callee || callee.forcePure) return false;
-      return e.args.some((arg, i) => Boolean(resolveFnTy(callee.params[i]?.ty, mod.typeDecls)) && exprCanBeMonadicFn(arg, b));
-    };
-    const isMonadicLambdaBody = (stmts: readonly TStmt[], bound: ReadonlySet<string>): boolean => {
-      if (hasSignedArrayAccess(stmts)) return true;
-      const checkExpr = (e: TExpr, b: ReadonlySet<string>): boolean => {
-        if (e.kind === "call" && e.fn.kind === "var") {
-          if (e.callKind === "method") return true;
-          if (monadic.has(e.fn.name)) return true;
-          if (!b.has(e.fn.name) && needsCheckedMethod.has(e.fn.name)) return true;
-          if (callDispatchesToCompanion(e, b)) return true;
-        }
-        if (e.kind === "call" && e.fn.kind === "field" && e.args.some(a => exprCanBeMonadicFn(a, b))) {
-          return true;
-        }
-        switch (e.kind) {
-          case "binop": return checkExpr(e.left, b) || checkExpr(e.right, b);
-          case "unop": case "checkedUnwrap": return checkExpr(e.expr, b);
-          case "call": return checkExpr(e.fn, b) || e.args.some(a => checkExpr(a, b));
-          case "index": return checkExpr(e.obj, b) || checkExpr(e.idx, b);
-          case "field": return checkExpr(e.obj, b);
-          case "record": return (e.spread ? checkExpr(e.spread, b) : false) || e.fields.some(f => checkExpr(f.value, b));
-          case "arrayLiteral": return e.elems.some(el => checkExpr(el, b));
-          case "conditional": return checkExpr(e.cond, b) || checkExpr(e.then, b) || checkExpr(e.else, b);
-          case "nullish": return checkExpr(e.left, b) || checkExpr(e.right, b);
-          case "optChain":
-            if (checkExpr(e.obj, b)) return true;
-            return e.chain.some(step => step.kind === "index" ? checkExpr(step.idx, b) : step.kind === "call" ? step.args.some(a => checkExpr(a, b)) : false);
-          case "someMatch": {
-            if (checkExpr(e.scrutinee, b) || checkExpr(e.noneBody, b)) return true;
-            const sb = new Set(b); sb.add(e.binder);
-            return checkExpr(e.someBody, sb);
-          }
-          case "tagMatch":
-            return checkExpr(e.scrutinee, b) || e.cases.some(c => checkExpr(c.body, b)) || (e.fallthrough ? checkExpr(e.fallthrough, b) : false);
-          default: return false;
-        }
-      };
-      const curBound = new Set(bound);
-      for (const s of stmts) {
-        switch (s.kind) {
-          case "let":
-            if (checkExpr(s.init, curBound)) return true;
-            curBound.add(s.name);
-            break;
-          case "assign": if (checkExpr(s.value, curBound)) return true; break;
-          case "return": if (checkExpr(s.value, curBound)) return true; break;
-          case "expr": if (checkExpr(s.expr, curBound)) return true; break;
-          case "assert": return true;
-          case "if": if (checkExpr(s.cond, curBound) || isMonadicLambdaBody(s.then, curBound) || isMonadicLambdaBody(s.else, curBound)) return true; break;
-          case "while": if (checkExpr(s.cond, curBound) || isMonadicLambdaBody(s.body, curBound)) return true; break;
-          case "forof": {
-            if (checkExpr(s.iterable, curBound)) return true;
-            const lb = new Set(curBound);
-            s.names.forEach(n => lb.add(n)); lb.add(s.idx);
-            if (isMonadicLambdaBody(s.body, lb)) return true;
-            break;
-          }
-          case "switch": if (checkExpr(s.expr, curBound) || s.cases.some(c => isMonadicLambdaBody(c.body, curBound)) || isMonadicLambdaBody(s.defaultBody, curBound)) return true; break;
-          case "someMatch": {
-            if (checkExpr(s.scrutinee, curBound) || isMonadicLambdaBody(s.noneBody, curBound)) return true;
-            const sb = new Set(curBound); sb.add(s.binder);
-            if (isMonadicLambdaBody(s.someBody, sb)) return true;
-            break;
-          }
-          case "tagMatch": if (checkExpr(s.scrutinee, curBound) || s.cases.some(c => isMonadicLambdaBody(c.body, curBound)) || isMonadicLambdaBody(s.fallthrough, curBound)) return true; break;
-        }
-      }
-      return false;
-    };
-    const exprCanBeMonadicFn = (e: TExpr, bound: ReadonlySet<string>): boolean => {
-      switch (e.kind) {
-        case "var":
-          return monadic.has(e.name) || (!bound.has(e.name) && _topLevelFnNames.has(e.name) && !isPureTopLevelValue(e.name));
-        case "call":
-          if (e.fn.kind === "var" && !bound.has(e.fn.name)) {
-            if (_monadicReturnFns.has(e.fn.name)) return true;
-            if (_monadicCompanionReturnFns.has(e.fn.name) && callDispatchesToCompanion(e, bound)) return true;
-          }
-          return false;
-        case "lambda": {
-          const lb = new Set(bound);
-          for (const p of e.params) lb.add(p.name);
-          return isMonadicLambdaBody(e.body, lb);
-        }
-        case "conditional":
-          return exprCanBeMonadicFn(e.then, bound) || exprCanBeMonadicFn(e.else, bound);
-        case "someMatch": {
-          const sb = new Set(bound); sb.add(e.binder);
-          return exprCanBeMonadicFn(e.someBody, sb) || exprCanBeMonadicFn(e.noneBody, bound);
-        }
-        case "tagMatch":
-          return e.cases.some(c => exprCanBeMonadicFn(c.body, bound)) ||
-            (e.fallthrough !== null && exprCanBeMonadicFn(e.fallthrough, bound));
-        case "nullish":
-          return exprCanBeMonadicFn(e.left, bound) || exprCanBeMonadicFn(e.right, bound);
-        default:
-          return false;
-      }
-    };
-    const scan = (stmts: readonly TStmt[], initialBound: ReadonlySet<string>): boolean => {
-      let grew = false;
-      const bound = new Set(initialBound);
-      for (const s of stmts) {
-        switch (s.kind) {
-          case "let":
-            if (resolveFnTy(s.ty, mod.typeDecls) && !monadic.has(s.name) && exprCanBeMonadicFn(s.init, bound)) {
-              monadic.add(s.name);
-              grew = true;
-            }
-            bound.add(s.name);
-            break;
-          case "assign":
-            if (!s.target.includes(".") && !monadic.has(s.target) && exprCanBeMonadicFn(s.value, bound)) {
-              monadic.add(s.target);
-              grew = true;
-            }
-            break;
-          case "if":
-            if (scan(s.then, bound)) grew = true;
-            if (scan(s.else, bound)) grew = true;
-            break;
-          case "while":
-            if (scan(s.body, bound)) grew = true;
-            break;
-          case "forof": {
-            const lb = new Set(bound);
-            s.names.forEach(n => lb.add(n)); lb.add(s.idx);
-            if (scan(s.body, lb)) grew = true;
-            break;
-          }
-          case "switch":
-            for (const c of s.cases) if (scan(c.body, bound)) grew = true;
-            if (scan(s.defaultBody, bound)) grew = true;
-            break;
-          case "someMatch": {
-            const sb = new Set(bound); sb.add(s.binder);
-            if (scan(s.someBody, sb)) grew = true;
-            if (scan(s.noneBody, bound)) grew = true;
-            break;
-          }
-          case "tagMatch":
-            for (const c of s.cases) if (scan(c.body, bound)) grew = true;
-            if (scan(s.fallthrough, bound)) grew = true;
-            break;
-        }
-      }
-      return grew;
-    };
-    const paramBound = new Set(fn.params.map(p => p.name));
-    while (scan(fn.body, paramBound)) { /* fixed point */ }
-    return monadic;
-  };
-  if (_opts.backend === "lean") {
-    // Whole-module fixed point: discover every top-level helper parameter that
-    // receives a monadic/checked function argument (so we emit a monadic
-    // companion `helper__m` without altering `helper`'s original pure signature)
-    // and every function whose return value can be a monadic function.
-    const fnRefsForCheck = new Map<string, Set<string>>();
-    for (const fn of mod.functions) {
-      if (fn.forcePure) continue;
-      const refs = new Set<string>();
-      collectTopLevelCallees(fn.body, new Set(fn.params.map(p => p.name)), refs);
-      fnRefsForCheck.set(fn.name, refs);
-    }
-    const propagateChecked = (): boolean => {
-      let grew = false;
-      let step = true;
-      while (step) {
-        step = false;
-        for (const [name, refs] of fnRefsForCheck) {
-          if (needsCheckedMethod.has(name)) continue;
-          for (const r of refs) {
-            if (needsCheckedMethod.has(r)) {
-              needsCheckedMethod.add(name);
-              _pureDefNames.delete(name);
-              step = true;
-              grew = true;
-              break;
-            }
-          }
-        }
-      }
-      return grew;
-    };
-    let fpChanged = true;
-    while (fpChanged) {
-      fpChanged = false;
-      for (const fn of mod.functions) {
-        if (fn.forcePure) continue;
-        const seedIndices = _monadicFnParams.get(fn.name);
-        const variants: ReadonlySet<string>[] = [new Set()];
-        if (seedIndices && seedIndices.size > 0) {
-          variants.push(new Set([...seedIndices].map(i => fn.params[i].name)));
-        }
-        for (let vIdx = 0; vIdx < variants.length; vIdx++) {
-          const isSpecializedVariant = vIdx > 0;
-          const monadic = collectMonadicFnVarsForFn(fn, variants[vIdx]);
-          const exprIsMonadic = (e: TExpr, bound: ReadonlySet<string>): boolean => {
-            switch (e.kind) {
-              case "var":
-                return monadic.has(e.name) || (!bound.has(e.name) && _topLevelFnNames.has(e.name) && !isPureTopLevelValue(e.name));
-              case "call":
-                if (e.fn.kind === "var" && !bound.has(e.fn.name)) {
-                  if (_monadicReturnFns.has(e.fn.name)) return true;
-                  if (_monadicCompanionReturnFns.has(e.fn.name)) {
-                    const callee = fnByName.get(e.fn.name);
-                    if (callee && !callee.forcePure && e.args.some((a, i) => Boolean(resolveFnTy(callee.params[i]?.ty, mod.typeDecls)) && exprIsMonadic(a, bound))) {
-                      return true;
-                    }
-                  }
-                }
-                return false;
-              case "lambda": {
-                const subFn = { ...fn, params: [...fn.params, ...e.params], body: e.body };
-                const tmp = collectMonadicFnVarsForFn({ ...subFn, body: [{ kind: "let", name: "__lam_probe", ty: e.ty, mutable: false, init: e }] }, monadic);
-                return tmp.has("__lam_probe");
-              }
-              case "conditional":
-                return exprIsMonadic(e.then, bound) || exprIsMonadic(e.else, bound);
-              case "someMatch": {
-                const sb = new Set(bound); sb.add(e.binder);
-                return exprIsMonadic(e.someBody, sb) || exprIsMonadic(e.noneBody, bound);
-              }
-              case "tagMatch":
-                return e.cases.some(c => exprIsMonadic(c.body, bound)) ||
-                  (e.fallthrough !== null && exprIsMonadic(e.fallthrough, bound));
-              case "nullish":
-                return exprIsMonadic(e.left, bound) || exprIsMonadic(e.right, bound);
-              default:
-                return false;
-            }
-          };
-          const walkExpr = (e: TExpr, bound: ReadonlySet<string>): void => {
-            if (e.kind === "call" && e.fn.kind === "var" && !bound.has(e.fn.name)) {
-              const callee = fnByName.get(e.fn.name);
-              if (callee && !callee.forcePure) {
-                for (let i = 0; i < e.args.length; i++) {
-                  if (resolveFnTy(callee.params[i]?.ty, mod.typeDecls) && exprIsMonadic(e.args[i], bound)) {
-                    let set = _monadicFnParams.get(callee.name);
-                    if (!set) { set = new Set(); _monadicFnParams.set(callee.name, set); }
-                    if (!set.has(i)) { set.add(i); fpChanged = true; }
-                    if (!isSpecializedVariant && !needsCheckedMethod.has(fn.name)) {
-                      needsCheckedMethod.add(fn.name);
-                      _pureDefNames.delete(fn.name);
-                      fpChanged = true;
-                    }
-                  }
-                }
-              }
-            }
-            switch (e.kind) {
-              case "binop": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
-              case "unop": case "checkedUnwrap": walkExpr(e.expr, bound); break;
-              case "call": walkExpr(e.fn, bound); e.args.forEach(a => walkExpr(a, bound)); break;
-              case "index": walkExpr(e.obj, bound); walkExpr(e.idx, bound); break;
-              case "field": walkExpr(e.obj, bound); break;
-              case "record": if (e.spread) walkExpr(e.spread, bound); e.fields.forEach(f => walkExpr(f.value, bound)); break;
-              case "arrayLiteral": e.elems.forEach(el => walkExpr(el, bound)); break;
-              case "conditional": walkExpr(e.cond, bound); walkExpr(e.then, bound); walkExpr(e.else, bound); break;
-              case "nullish": walkExpr(e.left, bound); walkExpr(e.right, bound); break;
-              case "optChain":
-                walkExpr(e.obj, bound);
-                for (const step of e.chain) {
-                  if (step.kind === "index") walkExpr(step.idx, bound);
-                  else if (step.kind === "call") step.args.forEach(a => walkExpr(a, bound));
-                }
-                break;
-              case "someMatch": {
-                walkExpr(e.scrutinee, bound);
-                const sb = new Set(bound); sb.add(e.binder);
-                walkExpr(e.someBody, sb);
-                walkExpr(e.noneBody, bound);
-                break;
-              }
-              case "tagMatch":
-                walkExpr(e.scrutinee, bound);
-                e.cases.forEach(c => walkExpr(c.body, bound));
-                if (e.fallthrough) walkExpr(e.fallthrough, bound);
-                break;
-              case "lambda": {
-                const lb = new Set(bound);
-                for (const p of e.params) lb.add(p.name);
-                walkStmts(e.body, lb, true);
-                break;
-              }
-            }
-          };
-          const walkStmts = (stmts: readonly TStmt[], initialBound: ReadonlySet<string>, inLambda: boolean): void => {
-            const bound = new Set(initialBound);
-            for (const s of stmts) {
-              switch (s.kind) {
-                case "let":
-                  walkExpr(s.init, bound);
-                  bound.add(s.name);
-                  break;
-                case "ghostLet":
-                  bound.add(s.name);
-                  break;
-                case "assign": walkExpr(s.value, bound); break;
-                case "return":
-                  walkExpr(s.value, bound);
-                  if (!inLambda && resolveFnTy(fn.returnTy, mod.typeDecls) && exprIsMonadic(s.value, bound)) {
-                    if (!isSpecializedVariant) {
-                      if (!_monadicReturnFns.has(fn.name)) {
-                        _monadicReturnFns.add(fn.name);
-                        needsCheckedMethod.add(fn.name);
-                        _pureDefNames.delete(fn.name);
-                        fpChanged = true;
-                      }
-                    } else if (!_monadicCompanionReturnFns.has(fn.name)) {
-                      _monadicCompanionReturnFns.add(fn.name);
-                      fpChanged = true;
-                    }
-                  }
-                  break;
-                case "expr": walkExpr(s.expr, bound); break;
-                case "if":
-                  walkExpr(s.cond, bound);
-                  walkStmts(s.then, bound, inLambda);
-                  walkStmts(s.else, bound, inLambda);
-                  break;
-                case "while":
-                  walkExpr(s.cond, bound);
-                  walkStmts(s.body, bound, inLambda);
-                  break;
-                case "forof": {
-                  walkExpr(s.iterable, bound);
-                  const lb = new Set(bound);
-                  s.names.forEach(n => lb.add(n)); lb.add(s.idx);
-                  walkStmts(s.body, lb, inLambda);
-                  break;
-                }
-                case "switch":
-                  walkExpr(s.expr, bound);
-                  s.cases.forEach(c => walkStmts(c.body, bound, inLambda));
-                  walkStmts(s.defaultBody, bound, inLambda);
-                  break;
-                case "someMatch": {
-                  walkExpr(s.scrutinee, bound);
-                  const sb = new Set(bound); sb.add(s.binder);
-                  walkStmts(s.someBody, sb, inLambda);
-                  walkStmts(s.noneBody, bound, inLambda);
-                  break;
-                }
-                case "tagMatch":
-                  walkExpr(s.scrutinee, bound);
-                  s.cases.forEach(c => walkStmts(c.body, bound, inLambda));
-                  walkStmts(s.fallthrough, bound, inLambda);
-                  break;
-              }
-            }
-          };
-          walkStmts(fn.body, new Set(fn.params.map(p => p.name)), false);
-        }
-      }
-      if (propagateChecked()) fpChanged = true;
-    }
-    const usedDeclNames = new Set<string>([
-      ...mod.functions.map(f => f.name),
-      ...(mod.constants ?? []).map(c => c.name),
-      ...(mod.classes ?? []).map(c => c.name),
-      ...(mod.externs ?? []).map(e => e.flat),
-      ...mod.typeDecls.map(d => d.name),
-    ]);
-    for (const [fnName, paramIdxs] of _monadicFnParams) {
-      if (paramIdxs.size === 0) continue;
-      const companionName = freshNameWhere(`${fnName}__m`, n => usedDeclNames.has(n));
-      usedDeclNames.add(companionName);
-      _monadicCompanionNames.set(fnName, companionName);
-    }
-  }
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
-  const exprUsesAnyName = (expr: Expr, names: ReadonlySet<string>): boolean =>
-    anyExpr(expr, e => (e.kind === "var" && names.has(e.name)) || (e.kind === "app" && names.has(e.fn)));
-  const buildMethod = (
-    fn: (typeof mod.functions)[number],
-    companion: { name: string; paramIndices: ReadonlySet<number> } | null,
-  ): FnMethod => {
+  const methods: FnMethod[] = mod.functions.map(fn => {
     _typeParams = typeParamSet(fn.typeParams);
-    const seedParamNames = companion
-      ? new Set([...companion.paramIndices].map(i => fn.params[i].name))
-      : new Set<string>();
-    const rawRequires = fn.requires.map(transformSpecExpr);
-    if (companion) {
-      for (const req of rawRequires) {
-        if (exprUsesAnyName(req, seedParamNames)) {
-          throw new Error(
-            `Lean backend cannot specialize '${fn.name}' for a monadic/checked callback because its requires clause references the callback parameter`,
-          );
-        }
-      }
-    }
     const ensures: Expr[] = [];
     const prevInSpec = _inSpec;
     _inSpec = true;
     try {
       for (const e of fn.ensures) {
         const m = ensuresToMatch(e, mod.typeDecls);
-        const clause = m ?? transformExpr(e);
-        if (!companion || !exprUsesAnyName(clause, seedParamNames)) {
-          ensures.push(clause);
-        }
+        if (m) ensures.push(m);
+        else ensures.push(transformExpr(e));
       }
     } finally {
       _inSpec = prevInSpec;
@@ -4976,14 +3765,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
 
     _forofCounters.clear();
     _writeBackFrames = [];
-    _currentReturnTy = fn.returnTy;
-    _currentFnReturnsMonadic = companion
-      ? _monadicCompanionReturnFns.has(fn.name)
-      : _monadicReturnFns.has(fn.name);
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    _monadicFnVars = collectMonadicFnVarsForFn(fn, seedParamNames);
-    const delegateToPure = !companion && pureDefNames.has(fn.name) && !needsCheckedMethod.has(fn.name);
-    let body = delegateToPure
+    let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
 
@@ -4994,13 +3777,11 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     // Dafny keeps the native forms. Breaking loops (including those synthesized
     // by rewrite 2) must carry a `//@ done_with` in the TS source — enforced here,
     // since loom's default loop-exit fact `¬guard` does not hold across a break.
-    const retTy = _currentFnReturnsMonadic ? monadicFnType(fn.returnTy) : fn.returnTy;
-    if (_opts.backend === "lean" && !delegateToPure) {
+    if (_opts.backend === "lean" && !pureDefNames.has(fn.name)) {
       body = matchToIfChains(body);
-      const ensuresExprs = fn.ensures.map(e => transformSpecExpr(e))
-        .filter(cl => !companion || !exprUsesAnyName(cl, seedParamNames));
-      body = eliminateReturnInLoops(body, retTy, ensuresExprs);
-      requireDoneWithForBreaks(body, companion ? companion.name : fn.name);
+      const ensuresExprs = fn.ensures.map(e => transformSpecExpr(e));
+      body = eliminateReturnInLoops(body, fn.returnTy, ensuresExprs);
+      requireDoneWithForBreaks(body, fn.name);
     }
 
     // Shadow reassigned parameters with mutable locals (including parameters
@@ -5012,95 +3793,23 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
     if (reassigned.size > 0) {
       const shadows: Stmt[] = fn.params
-        .map((p, idx) => ({ p, idx }))
-        .filter(({ p }) => reassigned.has(p.name))
-        .map(({ p, idx }) => {
-          const alreadyMonadicParam = Boolean(companion?.paramIndices.has(idx));
-          const paramIsMonadic = _opts.backend === "lean" && _monadicFnVars.has(p.name) && Boolean(resolveFnTy(p.ty, mod.typeDecls));
-          let initVal: Expr = { kind: "var", name: p.name };
-          if (paramIsMonadic && !alreadyMonadicParam) {
-            const prevMonadic = _monadicFnVars;
-            _monadicFnVars = new Set();
-            try {
-              // The incoming parameter is pure; lift it to match the monadic shadow binding.
-              initVal = liftPureFnToMonadic(initVal, p.ty, new Map([[p.name, p.ty]]));
-            } finally {
-              _monadicFnVars = prevMonadic;
-            }
-          }
-          return {
-            kind: "let" as const,
-            name: p.name,
-            type: paramIsMonadic ? monadicFnType(p.ty) : p.ty,
-            mutable: true,
-            value: initVal,
-          };
-        });
+        .filter(p => reassigned.has(p.name))
+        .map(p => ({ kind: "let" as const, name: p.name, type: p.ty, mutable: true, value: { kind: "var" as const, name: p.name } }));
       body = [...shadows, ...body];
     }
 
     return {
       kind: "method" as const,
-      name: companion ? companion.name : fn.name,
+      name: fn.name,
       typeParams: fn.typeParams,
-      params: fn.params.map((p, idx) => ({
-        name: p.name,
-        type: companion?.paramIndices.has(idx) ? monadicFnType(p.ty) : p.ty,
-      })),
-      returnType: retTy,
-      requires: rawRequires,
+      params: fn.params.map(p => ({ name: p.name, type: p.ty })),
+      returnType: fn.returnTy,
+      requires: fn.requires.map(transformSpecExpr),
       ensures,
-      decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
+      decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
       body,
     };
-  };
-  let methods: FnMethod[] = [];
-  for (const fn of mod.functions) {
-    methods.push(buildMethod(fn, null));
-    const companionName = _monadicCompanionNames.get(fn.name);
-    const paramIndices = _monadicFnParams.get(fn.name);
-    if (companionName && paramIndices && paramIndices.size > 0) {
-      methods.push(buildMethod(fn, { name: companionName, paramIndices }));
-    }
-  }
-  if (_opts.backend === "lean" && methods.length > 1) {
-    // Lean requires definition-before-use. Only reorder when a method body
-    // actually references a sibling method declared later (e.g. a monadic
-    // companion or checked helper declared after its caller in TS).
-    const idxByName = new Map(methods.map((m, i) => [m.name, i]));
-    const deps = new Map<string, string[]>();
-    let hasForwardRef = false;
-    for (let i = 0; i < methods.length; i++) {
-      const m = methods[i];
-      const refs = new Set<string>();
-      anyExprInStmts(m.body, e => {
-        const ref = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
-        if (ref && ref !== m.name && idxByName.has(ref)) {
-          refs.add(ref);
-          if ((idxByName.get(ref) ?? -1) > i) hasForwardRef = true;
-        }
-        return false;
-      });
-      deps.set(m.name, [...refs]);
-    }
-    if (hasForwardRef) {
-      const byName = new Map(methods.map(m => [m.name, m]));
-      const sorted: FnMethod[] = [];
-      const done = new Set<string>();
-      const onStack = new Set<string>();
-      const visit = (name: string) => {
-        if (done.has(name) || onStack.has(name)) return;
-        onStack.add(name);
-        for (const dep of deps.get(name) ?? []) visit(dep);
-        onStack.delete(name);
-        done.add(name);
-        const m = byName.get(name);
-        if (m) sorted.push(m);
-      };
-      for (const m of methods) visit(m.name);
-      methods = sorted;
-    }
-  }
+  });
 
   // Class declarations
   const classDecls: Decl[] = (mod.classes ?? []).map(cls => {
@@ -5109,9 +3818,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       const ensures: Expr[] = fn.ensures.map(transformSpecExpr);
       _forofCounters.clear();
       _writeBackFrames = [];
-      _currentReturnTy = fn.returnTy;
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-      _monadicFnVars = collectMonadicFnVarsForFn(fn);
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);
@@ -5132,7 +3839,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
         body,
       };
     });

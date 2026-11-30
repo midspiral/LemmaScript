@@ -75,14 +75,13 @@ method carryScan (digits : Array Int) returns (res : Int)
   ensures ensures_1: (res ≥ -1 : Prop)
   ensures ensures_2: (res < digits.size : Prop)
   do
-    let mut i : Int := (digits.size : Int) - 1
+    let mut i : Int := digits.size - 1
     let mut carry : Int := 1
     while i ≥ 0 && carry ≠ 0
       invariant invariant_1: (i ≥ -1 : Prop)
       invariant invariant_2: (i < digits.size : Prop)
       decreasing (i + 1).toNat
     do
-      assertGadget (0 ≤ i ∧ i < digits.size)
       if digits[i.toNat]! = 0 then
         carry := 0
       i := i - 1

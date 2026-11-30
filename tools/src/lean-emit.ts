@@ -281,11 +281,9 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
     if (method === "some")     return `${obj}.${monadic ? "anyM" : "any"} ${args[0]}`;
     if (method === "reduce" && args.length === 2) return `(${obj}.foldl ${args[0]} ${args[1]})`;
     if (method === "includes") return args.length > 1 ? `(${obj}.extract ${args[1]} ${obj}.size).contains ${args[0]}` : `${obj}.contains ${args[0]}`;
-    if (method === "includesInt") return `(${obj}.extract (if ${args[1]} < 0 then max 0 ((${obj}.size : Int) + ${args[1]}) else ${args[1]}).toNat ${obj}.size).contains ${args[0]}`;
     if (method === "find")     return `${obj}.find? ${args[0]}`;
     if (method === "join")     return `(String.intercalate ${args[0]} ${obj}.toList)`;
     if (method === "with")     return `${obj}.set! ${args[0]} ${args[1]}`;
-    if (method === "withInt")  return `(let _idx : Int := if ${args[0]} < 0 then (${obj}.size : Int) + ${args[0]} else ${args[0]}; if 0 ≤ _idx then ${obj}.set! _idx.toNat ${args[1]} else ${obj})`;
     if (method === "push")     return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
     if (method === "unshift")  return `(#[${args.join(", ")}] ++ ${obj})`;
     if (method === "concat")   return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
@@ -605,7 +603,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
+    case "toInt": return `(Int.ofNat (${emitExpr(e.expr)}))`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;
@@ -837,30 +835,6 @@ function emitStmt(s: Stmt, indent: number): string {
             lines.push(`${pad}  pure ()`);
           } else {
             lines.push(emitStmts(noneArm.body, indent + 1));
-          }
-          return lines.join("\n");
-        }
-      }
-      // Nullish match (.value/.null/.undefined) → emit as if/let for WPGen.if compatibility
-      if (s.arms.length === 3) {
-        const valArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishValue");
-        const nullArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishNull");
-        const undefArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishUndefined");
-        if (valArm && nullArm && undefArm) {
-          const boundVar = patternBinders(valArm.pattern)[0];
-          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
-          const valBody = valArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(valArm.body, indent + 1);
-          const nullBody = nullArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(nullArm.body, indent + 1);
-          const undefBody = undefArm.body.length === 0 ? `${pad}  pure ()` : emitStmts(undefArm.body, indent + 1);
-          const lines = [
-            `${pad}if ${hName} : (${scrut}).isValue = true then`,
-            `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
-            valBody,
-          ];
-          if (nullBody === undefBody) {
-            lines.push(`${pad}else`, nullBody);
-          } else {
-            lines.push(`${pad}else if (${scrut}).isNull = true then`, nullBody, `${pad}else`, undefBody);
           }
           return lines.join("\n");
         }

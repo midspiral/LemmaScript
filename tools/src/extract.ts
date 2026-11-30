@@ -1466,7 +1466,7 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
       const idx = extractExpr(left.getArgumentExpression()!);
       const val = extractExpr(expr.getRight());
       const target = sourceName(receiver);
-      const withCall: RawExpr = { kind: "call", fn: { kind: "field", obj, field: "with" }, args: [idx, val], indexAssign: true };
+      const withCall: RawExpr = { kind: "call", fn: { kind: "field", obj, field: "with" }, args: [idx, val] };
       return { kind: "assign", target, value: withCall, line };
     }
     if (opText === "=") {
@@ -3511,8 +3511,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     let wrapNull = false;
     let wrapUndef = false;
     const sym = retType.getSymbol();
-    if ((sym?.getName() === "__type" || sym?.getName() === "__object") && retType.isObject() &&
-        !isBuiltinArrayType(retType) && retType.getCallSignatures().length === 0) {
+    if ((sym?.getName() === "__type" || sym?.getName() === "__object") && retType.isObject() && !isBuiltinArrayType(retType)) {
       innerType = retType;
       wrapNull = sourceHasNull;
       wrapUndef = sourceHasUndef;
@@ -3523,8 +3522,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (nullish.length >= 1 && others.length === 1) {
         const onlyOther = others[0];
         const otherSym = onlyOther.getSymbol();
-        if ((otherSym?.getName() === "__type" || otherSym?.getName() === "__object") && onlyOther.isObject() &&
-            !isBuiltinArrayType(onlyOther) && onlyOther.getCallSignatures().length === 0) {
+        if ((otherSym?.getName() === "__type" || otherSym?.getName() === "__object") && onlyOther.isObject() && !isBuiltinArrayType(onlyOther)) {
           innerType = onlyOther;
           wrapNull = nullish.some(t => t.isNull());
           wrapUndef = nullish.some(t => t.isUndefined());

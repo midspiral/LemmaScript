@@ -6,7 +6,7 @@ import «majority.spec»
 
 set_option velvet.semantics.termination "total"
 
-method occOf (arr : Array Int) (x : Int) (n : Int) returns (res : Int)
+method occOf (arr : Array Int) (x : Int) (n : Nat) returns (res : Int)
   requires require_1: (0 ≤ n : Prop)
   requires require_2: (n ≤ arr.size : Prop)
   do
@@ -26,7 +26,7 @@ method majority (arr : Array Int) returns (res : Int)
       invariant invariant_3: (cnt ≥ 0 : Prop)
       invariant invariant_4: (cand ≥ 0 : Prop)
       invariant invariant_5: (2 * Pure.occOf arr cand i ≤ i + cnt : Prop)
-      invariant invariant_6: (∀ y : Int, y ≠ cand → 2 * Pure.occOf arr y i ≤ (i : Int) - cnt : Prop)
+      invariant invariant_6: (∀ y : Int, y ≠ cand → 2 * Pure.occOf arr y i ≤ i - cnt : Prop)
       decreasing arr.size - i
     do
       if cnt = 0 then

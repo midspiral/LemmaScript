@@ -17,8 +17,9 @@
 //@ pure
 function occOf(arr: number[], x: number, n: number): number {
   //@ requires 0 <= n && n <= arr.length
-  //@ decreases n.toNat
-  return n <= 0 ? 0 : occOf(arr, x, n - 1) + (arr[n - 1] === x ? 1 : 0);
+  //@ decreases n
+  //@ type n nat
+  return n === 0 ? 0 : occOf(arr, x, n - 1) + (arr[n - 1] === x ? 1 : 0);
 }
 
 export function majority(arr: number[]): number {

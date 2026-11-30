@@ -117,8 +117,7 @@ export type TExpr =
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];
       freshClone?: true;
-      pureUpdate?: true;
-      indexAssign?: true }
+      pureUpdate?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access

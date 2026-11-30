@@ -133,7 +133,6 @@ export function getNullishOrFallback(
   assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
 
   const lean = compileInline(src, "lean");
-  assert.match(lean, /assertGadget \(0 ≤ i ∧ i < arr\.size\)/, lean);
   assert.match(lean, /match arr\[i\.toNat\]! with/, lean);
 });
 
