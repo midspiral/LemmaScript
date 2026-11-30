@@ -1419,22 +1419,6 @@ function typeToString(type: Type): string {
   return typeToTsString(type, currentTypeCtx());
 }
 
-/** True iff `t` is a plain Record/index-signature object whose own enumerable
- *  properties match our `map` model (excluding `Map`, `ReadonlyMap`, `Set`,
- *  arrays, tuples, and fixed interfaces). */
-function isPlainRecordObjectType(t: Type): boolean {
-  const symName = t.getSymbol()?.getName();
-  const aliasName = t.getAliasSymbol()?.getName();
-  for (const name of [symName, aliasName]) {
-    if (name === "Map" || name === "ReadonlyMap" || name === "Set" || name === "ReadonlySet" ||
-        name === "Array" || name === "ReadonlyArray") {
-      return false;
-    }
-  }
-  if (t.isArray() || t.isTuple()) return false;
-  return extractTy(t, undefined, currentTypeCtx({ eraseGenerics: true })).kind === "map";
-}
-
 function markFreshClone(e: RawExpr): RawExpr {
   if (e.kind === "nonNull") {
     return { ...e, expr: markFreshClone(e.expr) };
@@ -1893,22 +1877,18 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       } else {
         names.push("_");
       }
-      // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration
-      // only for plain Record/index-signature objects (not Map/Set/Array, #424).
+      // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration;
+      // `resolve` validates that the argument is a `Record<K, V>` (`map.record`, #424).
       let iterableExpr = s.getExpression();
+      let sourceForm: "objectEntries" | "objectValues" | undefined;
       if (Node.isCallExpression(iterableExpr)) {
         const callee = iterableExpr.getExpression();
         if (Node.isPropertyAccessExpression(callee) &&
             callee.getExpression().getText() === "Object") {
           const method = callee.getName();
           if ((method === "entries" || method === "values") && iterableExpr.getArguments().length === 1) {
-            const arg = iterableExpr.getArguments()[0] as Expression;
-            if (!isPlainRecordObjectType(arg.getType())) {
-              throw new Error(
-                `Unsupported Object.${method}() in for..of at line ${line}: only supported on Record/index-signature objects (for Map/Array, iterate directly or use Map methods).`,
-              );
-            }
-            iterableExpr = arg;
+            sourceForm = method === "entries" ? "objectEntries" : "objectValues";
+            iterableExpr = iterableExpr.getArguments()[0] as Expression;
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
               names.unshift("_");
@@ -1924,6 +1904,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         kind: "forof",
         names,
         iterable: extractExpr(iterableExpr),
+        ...(sourceForm ? { sourceForm } : {}),
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
         body: extractStmts(bodyStmts),
@@ -2001,8 +1982,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       continue;
     }
 
-    // for...in: for (const k in obj) — only valid for plain Record/index-signature
-    // objects; reject arrays, sets, Maps, etc. instead of iterating values (#423).
+    // for...in: for (const k in obj) — `resolve` validates that `obj` is a
+    // `Record<K, V>` (`map.record`) rather than an array, Set, or Map (#423).
     if (Node.isForInStatement(s)) {
       const init = s.getInitializer();
       let name = "_";
@@ -2011,11 +1992,6 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         name = decl ? sourceName(decl.getNameNode()) : "_";
       }
       const targetExpr = s.getExpression();
-      if (!isPlainRecordObjectType(targetExpr.getType())) {
-        throw new Error(
-          `Unsupported for..in at line ${line}: for..in is only supported on Record/index-signature objects (use for..of or an index loop for arrays, sets, and Maps).`,
-        );
-      }
       const bodyNode = s.getStatement();
       const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
       const annots = collectLoopAnnotations(bodyStmts);
@@ -2023,6 +1999,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         kind: "forof",
         names: [name],
         iterable: extractExpr(targetExpr),
+        sourceForm: "forIn",
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
         body: extractStmts(bodyStmts),

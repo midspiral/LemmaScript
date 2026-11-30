@@ -361,6 +361,7 @@ export function eraseGenericTy(ty: Ty, typeParamMap: ReadonlyMap<string, ErasedT
         kind: "map",
         key: eraseGenericTy(ty.key, typeParamMap),
         value: eraseGenericTy(ty.value, typeParamMap),
+        ...(ty.record ? { record: true as const } : {}),
       };
     case "optional":
       return ty.absent === "null"
@@ -439,8 +440,11 @@ function lowerBuiltinCollection(name: string, args: Ty[]): Ty | null {
   if ((name === "Set" || name === "ReadonlySet") && args.length === 1) {
     return { kind: "set", elem: args[0] };
   }
-  if ((name === "Map" || name === "ReadonlyMap" || name === "Record") && args.length === 2) {
+  if ((name === "Map" || name === "ReadonlyMap") && args.length === 2) {
     return { kind: "map", key: args[0], value: args[1] };
+  }
+  if (name === "Record" && args.length === 2) {
+    return { kind: "map", key: args[0], value: args[1], record: true };
   }
   return null;
 }

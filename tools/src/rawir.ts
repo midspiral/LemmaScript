@@ -152,6 +152,8 @@ export interface RawForOf {
   kind: "forof";
   names: string[];        // single name or destructured: [k, v, ...]
   iterable: RawExpr;
+  /** Non-direct source form validated in `resolve` against `Record<K, V>` (`map.record`). */
+  sourceForm?: "forIn" | "objectEntries" | "objectValues";
   invariants: string[];  doneWith: string | null;
   body: RawStmt[];
   line: number;

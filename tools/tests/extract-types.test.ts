@@ -80,7 +80,7 @@ test("built-in collection aliases (Record, ReadonlyArray, ReadonlySet, ReadonlyM
   for (const useTypeNode of [false, true]) {
     assert.deepEqual(
       getVarType("declare const x: Record<string, number>;", "x", { useTypeNode }).ty,
-      { kind: "map", key: { kind: "string" }, value: { kind: "int" } },
+      { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true },
     );
     assert.deepEqual(
       getVarType("declare const x: Map<string, bigint>;", "x", { useTypeNode }).ty,
@@ -356,7 +356,7 @@ test("extractModule populates structured Ty while lsc info --typed preserves Map
   const fn = raw.functions.find(f => f.name === "lookup");
   assert.ok(fn);
   assert.deepEqual(fn.params[0].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
-  assert.deepEqual(fn.params[1].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(fn.params[1].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   assert.deepEqual(fn.returnTy, { kind: "int" });
   assert.equal(fn.params[0].tsType, "Map<string, number>");
   assert.equal(fn.params[1].tsType, "Record<string, number>");
@@ -383,7 +383,7 @@ test("extractModule populates structured Ty while lsc info --typed preserves Map
     assert.equal(typedJson.functions[0].params[0].tsType, "Map<string, number>");
     assert.equal(typedJson.functions[0].params[1].tsType, "Record<string, number>");
     assert.deepEqual(typedJson.functions[0].params[0].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
-    assert.deepEqual(typedJson.functions[0].params[1].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+    assert.deepEqual(typedJson.functions[0].params[1].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

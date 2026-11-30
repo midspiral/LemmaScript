@@ -24,7 +24,7 @@ export type Ty =
   | { kind: "null" }
   | { kind: "array"; elem: Ty }
   | { kind: "tuple"; elems: Ty[] }           // heterogeneous fixed-arity tuple (`[A, B]`); homogeneous tuples lower to `array`
-  | { kind: "map"; key: Ty; value: Ty }
+  | { kind: "map"; key: Ty; value: Ty; record?: true }
   | { kind: "set"; elem: Ty }
   | { kind: "optional"; inner: Ty; absent?: "undefined" | "null"; fromNullish?: true }
   | { kind: "nullish"; inner: Ty }

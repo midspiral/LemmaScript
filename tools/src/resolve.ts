@@ -681,7 +681,14 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
   if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen) };
   if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen)) };
   if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
+  if (ty.kind === "map") {
+    return {
+      kind: "map",
+      key: expandAlias(ty.key, typeDecls, seen),
+      value: expandAlias(ty.value, typeDecls, seen),
+      ...(ty.record ? { record: true as const } : {}),
+    };
+  }
   return ty;
 }
 
@@ -2571,22 +2578,36 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "forof": {
       const iterable = resolveExpr(s.iterable, ctx);
+      const iterTy = expandAlias(iterable.ty, ctx.typeDecls);
+      if (s.sourceForm) {
+        if (iterTy.kind !== "map" || !iterTy.record) {
+          const what = s.sourceForm === "forIn" ? "for..in"
+            : s.sourceForm === "objectEntries" ? "Object.entries()" : "Object.values()";
+          const target = iterTy.kind === "map" ? "Map"
+            : iterTy.kind === "array" ? "Array"
+            : iterTy.kind === "set" ? "Set"
+            : tyToCanonical(iterable.ty);
+          throw new Error(
+            `Unsupported ${what} on ${target} at line ${s.line}: only supported on Record<K, V> objects; use for..of instead.`,
+          );
+        }
+      }
       // Determine element types for each destructured name
       const nameTypes: Ty[] = [];
       let env = ctx.env;
       if (s.names.length === 1) {
         // Single name: element type from array/set, or key type from map/Record (for..in)
-        const elemTy: Ty = iterable.ty.kind === "array" ? iterable.ty.elem
-          : iterable.ty.kind === "set" ? iterable.ty.elem
-          : iterable.ty.kind === "map" ? iterable.ty.key
+        const elemTy: Ty = iterTy.kind === "array" ? iterTy.elem
+          : iterTy.kind === "set" ? iterTy.elem
+          : iterTy.kind === "map" ? iterTy.key
           : { kind: "unknown" };
         nameTypes.push(elemTy);
-      } else if (s.names.length >= 2 && iterable.ty.kind === "map") {
+      } else if (s.names.length >= 2 && iterTy.kind === "map") {
         // Map destructuring: [key, value]
-        nameTypes.push(iterable.ty.key, iterable.ty.value);
-      } else if (s.names.length >= 2 && iterable.ty.kind === "array" && iterable.ty.elem.kind === "tuple") {
+        nameTypes.push(iterTy.key, iterTy.value);
+      } else if (s.names.length >= 2 && iterTy.kind === "array" && iterTy.elem.kind === "tuple") {
         // Array of tuples: bind each name to its slot type.
-        const elems = iterable.ty.elem.elems;
+        const elems = iterTy.elem.elems;
         for (let i = 0; i < s.names.length; i++) nameTypes.push(elems[i] ?? { kind: "unknown" });
       } else {
         // General tuple destructuring: all unknown
