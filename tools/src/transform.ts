@@ -1316,10 +1316,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
-        // Mirrors the .get() → .getDirect switch at line ~453: when resolve has
-        // narrowed the index type to non-optional (via `k in m` atoms in scope),
-        // emit direct access; otherwise keep the Option-producing `get`.
-        const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
+        // Mirrors the .get() → .getDirect switch below: specs always use direct
+        // lookup (`m[k]`), and executable code uses direct access when resolve has
+        // narrowed the index type to non-optional/non-nullish (via `k in m`).
+        const method = (_inSpec || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       // Lean: signed `Int` array indexing in executable code must not clamp
@@ -1556,8 +1556,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           return acc;
         }
-        // Spec-context map get: result type is non-optional/non-nullish → direct access
-        if (method === "get" && e.fn.obj.ty.kind === "map" && e.ty.kind !== "optional" && e.ty.kind !== "nullish") {
+        // Spec-context map get always uses direct lookup (`m[k]`, SPEC.md) even
+        // when the map's value type is itself optional or nullish; in executable
+        // code, non-optional/non-nullish result types (e.g. `m.get(k)!`) also
+        // select direct access.
+        if (method === "get" && e.fn.obj.ty.kind === "map" &&
+            (_inSpec || (e.ty.kind !== "optional" && e.ty.kind !== "nullish"))) {
           method = "getDirect";
         }
         // map.set(k, v): if v is an Optional-wrapped map get, unwrap to getDirect

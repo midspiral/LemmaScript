@@ -374,4 +374,29 @@ export function mapUndefinedValueFalse(): number {
   const lean = compile(trueSrc, "lean");
   assert.match(lean, /match m\.get\? "a" with \| some _mv => _mv \| none => none/, lean);
   assert.match(lean, /match m\.get\? "a" with \| some \(some _mv\) => Nullish\.value _mv \| some none => Nullish\.null \| none => Nullish\.undefined/, lean);
+
+  // Spec-context Map.get must select direct lookup (m[k]) even for nullable value types:
+  // 1. Out-of-domain lookup on Map<string, number | null | undefined> must be rejected by Dafny.
+  const outOfDomainSpec = verifyDafny(`//@ verify
+//@ requires !m.has(k)
+//@ ensures m.get(k) === undefined
+export function missingNullishSpec(m: Map<string, number | null | undefined>, k: string): number {
+  return 0;
+}`);
+  assert.notEqual(outOfDomainSpec.status, 0, outOfDomainSpec.output);
+  assert.match(outOfDomainSpec.output, /element could not be proved to be in domain/, outOfDomainSpec.output);
+
+  // 2. Present-key lookup on Map<string, number | null> must typecheck against Option (not Nullish).
+  const presentNullSpec = verifyDafny(`//@ verify
+//@ requires m.has(k)
+//@ requires m.get(k) === 7
+//@ ensures m.get(k) !== null
+export function presentNullSpecOk(m: Map<string, number | null>, k: string): number {
+  const v = m.get(k);
+  if (v !== null && v !== undefined) {
+    return v;
+  }
+  return 0;
+}`);
+  assert.equal(presentNullSpec.status, 0, presentNullSpec.output);
 });
