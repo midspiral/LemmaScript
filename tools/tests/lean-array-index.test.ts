@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Project, ScriptTarget } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
@@ -144,6 +148,101 @@ export function optIdxCaller(xs: number[] | null | undefined, i: number): number
   // Caller delegates through checked Velvet method, never Pure
   assert.match(defOnly, /method optIdxCaller[\s\S]*?let _t\d+ ← optIdxNullish xs i/, defOnly);
   assert.doesNotMatch(defOnly, /Pure\./, defOnly);
+});
+
+test("Lean carries checked-method monadic calls through local aliases and elaborates in Lean (#426)", () => {
+  const lean = compileLean(`//@ verify
+function read(xs: number[], i: number): number {
+  return xs[i]!;
+}
+//@ verify
+export function viaAlias(xs: number[], i: number): number {
+  const f = read;
+  return f(xs, i);
+}
+//@ verify
+export function viaMultiAlias(xs: number[], i: number): number {
+  const f = read;
+  const g = f;
+  return g(xs, i);
+}
+//@ verify
+export function viaMutAlias(xs: number[], i: number): number {
+  let f = read;
+  f = read;
+  return f(xs, i);
+}
+//@ verify
+export function viaLambdaAlias(xs: number[], i: number): number {
+  const f = (a: number[], k: number) => a[k]!;
+  return f(xs, i);
+}
+//@ verify
+export function viaAssignAlias(xs: number[], i: number): number {
+  const f = read;
+  let r = 0;
+  r = f(xs, i);
+  return r;
+}
+//@ verify
+export function viaMapAlias(xs: number[], idxs: number[]): number[] {
+  const f = read;
+  return idxs.map(i => f(xs, i));
+}
+//@ verify
+export function applyPureAlias(read: (n: number) => number, x: number): number {
+  const f = read;
+  return f(x);
+}`);
+  const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
+  assert.match(defOnly, /method viaAlias[\s\S]*?let f := read\n\s+let (_t\d+) ← f xs i\n\s+return \1/, defOnly);
+  assert.match(defOnly, /method viaMultiAlias[\s\S]*?let f := read\n\s+let g := f\n\s+let (_t\d+) ← g xs i\n\s+return \1/, defOnly);
+  assert.match(defOnly, /method viaMutAlias[\s\S]*?let mut f : \(Array Int\) → Int → \(Option Int\) := read[\s\S]*?let (_t\d+) ← f xs i\n\s+return \1/, defOnly);
+  assert.match(defOnly, /method viaLambdaAlias[\s\S]*?let (_t\d+) ← f xs i\n\s+return \1/, defOnly);
+  assert.match(defOnly, /method viaAssignAlias[\s\S]*?r ← f xs i/, defOnly);
+  assert.match(defOnly, /method viaMapAlias[\s\S]*?idxs\.mapM/, defOnly);
+  // Shadowing pure callback aliased locally stays pure
+  assert.match(defOnly, /method applyPureAlias[\s\S]*?return Pure\.applyPureAlias read x/, defOnly);
+
+  // Elaborate and execute the generated Velvet methods directly in Lean when installed.
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const pureSection = lean.match(/namespace Pure[\s\S]*?end Pure/)?.[0] ?? "";
+    const methodsOnly = defOnly
+      .replace(/^set_option velvet\.semantics\.termination.*\n+/m, "")
+      .replace(/^method (\w+)(.*?) returns \(\w+ : ([^\n]+)\)\n  do/gm, "def $1$2 : Option ($3) := do");
+    const checkSrc = `def assertGadget (p : Prop) [Decidable p] : Option Unit :=
+  if p then some () else none
+
+${pureSection}
+
+${methodsOnly}
+
+example : viaAlias #[13] (-1) = none := by decide
+example : viaAlias #[13] 0 = some 13 := by decide
+example : viaMultiAlias #[13] (-1) = none := by decide
+example : viaMultiAlias #[13] 0 = some 13 := by decide
+example : viaMutAlias #[13] (-1) = none := by decide
+example : viaMutAlias #[13] 0 = some 13 := by decide
+example : viaLambdaAlias #[13] (-1) = none := by decide
+example : viaLambdaAlias #[13] 0 = some 13 := by decide
+example : viaAssignAlias #[13] (-1) = none := by decide
+example : viaAssignAlias #[13] 0 = some 13 := by decide
+example : viaMapAlias #[13] #[0] = some #[13] := by simp [viaMapAlias, _root_.read, assertGadget]
+example : viaMapAlias #[13] #[-1] = none := by simp [viaMapAlias, _root_.read, assertGadget]
+example : applyPureAlias (fun x => x + 1) 4 = some 5 := by decide
+`;
+    const dir = mkdtempSync(join(tmpdir(), "lsc-lean-alias-"));
+    try {
+      const p = join(dir, "AliasCheck.lean");
+      writeFileSync(p, checkSrc);
+      const res = spawnSync("lean", [p], { encoding: "utf8", timeout: 30_000 });
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, `Lean elaboration failed:\n${checkSrc}\n${res.stdout}\n${res.stderr}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("Lean keeps Nat-indexed array reads and spec reads direct (#426)", () => {

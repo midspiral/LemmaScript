@@ -355,7 +355,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
 /** Check if transformed lambda body contains monadic binds. */
 function isMonadicBody(stmts: Stmt[]): boolean {
   for (const s of stmts) {
-    if (s.kind === "let-bind" || s.kind === "bind") return true;
+    if (s.kind === "let-bind" || s.kind === "bind" || s.kind === "assert") return true;
     if (s.kind === "if" && (isMonadicBody(s.then) || isMonadicBody(s.else))) return true;
     if (s.kind === "while" && isMonadicBody(s.body)) return true;
     if (s.kind === "forin" && isMonadicBody(s.body)) return true;
@@ -662,8 +662,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   if (binds && e.kind === "call" && e.fn.kind === "var" &&
       (e.callKind === "method" ||
         (_opts.backend === "lean" && !_inSpec && !_inForcePure &&
-         e.callKind === "spec-pure" && e.fn.ty.kind !== "fn" &&
-         !_varTypes.has(e.fn.name) && _needsCheckedMethod.has(e.fn.name)))) {
+         (_monadicFnVars.has(e.fn.name) ||
+          (e.callKind === "spec-pure" && e.fn.ty.kind !== "fn" &&
+           !_varTypes.has(e.fn.name) && _needsCheckedMethod.has(e.fn.name)))))) {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => {
       const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
@@ -1360,7 +1361,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // negative indices to `0` via `Int.toNat` (#426). Emit an inline Velvet
       // `assertGadget (0 ≤ i ∧ i < arr.size)` obligation before indexing so
       // negative/OOB reads fail verification without shifting monadic bindings.
-      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && binds && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
+      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && binds && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
         const arr = lowerExpr(e.obj, binds);
         const idxExpr = lowerExpr(e.idx, binds);
         binds.push({
@@ -1561,7 +1562,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // Lean: `arr[i] = v` (desugared via `arr.with` with `indexAssign`) on a
         // signed `Int` index emits `assertGadget (0 ≤ i ∧ i < arr.size)` so
         // negative indices cannot clamp to `0` (#426).
-        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && binds && e.fn.obj.ty.kind === "array" &&
+        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && !_inPureBody && binds && e.fn.obj.ty.kind === "array" &&
             method === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) {
           const recv = lowerExpr(e.fn.obj, binds);
           const idxArg = lowerExpr(e.args[0], binds);
@@ -1632,8 +1633,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             args[1] = { ...val, method: "getDirect" };
           }
         }
-        // Check if any lambda arg has monadic body
-        const needsMonadic = _opts.monadic && args.some(a => a.kind === "lambda" && isMonadicBody(a.body));
+        // Check if any lambda arg has monadic body or references a monadic function alias/checked method
+        const needsMonadic = _opts.monadic && args.some(a =>
+          (a.kind === "lambda" && isMonadicBody(a.body)) ||
+          (_opts.backend === "lean" && !_inSpec && !_inForcePure && a.kind === "var" &&
+            (_monadicFnVars.has(a.name) || (!_varTypes.has(a.name) && _needsCheckedMethod.has(a.name))))
+        );
         const indexed = spec?.hof ? lowerIndexedCallback(recv, e.fn.obj.ty, method, args,
           spec.hof.shape, needsMonadic, _callbackCounter++) : null;
         const result: Expr = indexed ?? { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method, args, monadic: needsMonadic };
@@ -1928,14 +1933,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // discriminated-union switch in a lambda with binderless patterns.
       const prevRetTy = _currentReturnTy;
       const prevVarTypes = new Map(_varTypes);
+      const prevMonadicFnVars = new Set(_monadicFnVars);
       _currentReturnTy = e.ty.kind === "fn" ? e.ty.result : undefined;
-      for (const p of e.params) _varTypes.set(p.name, p.ty);
+      for (const p of e.params) {
+        _varTypes.set(p.name, p.ty);
+        _monadicFnVars.delete(p.name);
+      }
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);
       } finally {
         _currentReturnTy = prevRetTy;
         _varTypes = prevVarTypes;
+        _monadicFnVars = prevMonadicFnVars;
       }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
@@ -2884,8 +2894,34 @@ let _cmpCounter = 0;
 let _inSpec = false;
 let _inDecreases = false;
 let _inForcePure = false;
+let _inPureBody = false;
 let _currentReturnTy: Ty | undefined = undefined;
 let _needsCheckedMethod = new Set<string>();
+let _topLevelFnNames = new Set<string>();
+let _monadicFnVars = new Set<string>();
+
+/** True when a lowered Lean expression evaluates to a Velvet monadic function
+ *  (`... → Option R`), e.g. a bare top-level method reference, a local alias of
+ *  one, or a monadic lambda. Calling such a binding in an executable method must
+ *  use monadic `←` binding instead of pure application. */
+function isMonadicFnExpr(expr: Expr, preBindVarTypes: ReadonlyMap<string, Ty>): boolean {
+  if (_opts.backend !== "lean" || _inSpec || _inForcePure || _inPureBody) return false;
+  switch (expr.kind) {
+    case "var":
+      return _monadicFnVars.has(expr.name) ||
+        (!preBindVarTypes.has(expr.name) && _topLevelFnNames.has(expr.name));
+    case "lambda":
+      return isMonadicBody(expr.body);
+    case "if":
+      return isMonadicFnExpr(expr.then, preBindVarTypes) || isMonadicFnExpr(expr.else, preBindVarTypes);
+    case "match":
+      return expr.arms.some(a => isMonadicFnExpr(a.body, preBindVarTypes));
+    case "let":
+      return isMonadicFnExpr(expr.body, preBindVarTypes);
+    default:
+      return false;
+  }
+}
 
 /** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
  *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields),
@@ -2898,7 +2934,7 @@ function coerceToExpectedNat(
   binds: Stmt[] | null,
 ): Expr {
   if (_opts.backend === "lean" && expectedTy && isNat(expectedTy) && !isNat(actualTy)) {
-    if (!_inSpec && !_inForcePure && binds) {
+    if (!_inSpec && !_inForcePure && !_inPureBody && binds) {
       binds.push({
         kind: "assert",
         expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: expr },
@@ -3040,9 +3076,11 @@ function liftMethodCalls(e: TExpr): { binds: Stmt[]; expr: Expr } {
 function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
   switch (s.kind) {
     case "let": {
+      const preBindVarTypes = new Map(_varTypes);
       _varTypes.set(s.name, s.ty);
       // Whole-init havoc: emit directly, no lifting
       if (s.init.kind === "havoc") {
+        _monadicFnVars.delete(s.name);
         return [{ kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: { kind: "havoc", type: s.init.ty } }];
       }
       // let x = recv.shift() / recv.pop(): bind removed element from original receiver,
@@ -3104,7 +3142,16 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       }
       const { binds, expr } = liftMethodCalls(s.init);
       const coerced = coerceToExpectedNat(expr, s.init.ty, s.ty, binds);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: coerced }];
+      let letType = s.ty;
+      if (isMonadicFnExpr(coerced, preBindVarTypes)) {
+        _monadicFnVars.add(s.name);
+        if (_opts.backend === "lean" && s.mutable && s.ty.kind === "fn") {
+          letType = { kind: "fn", params: s.ty.params, result: { kind: "optional", inner: s.ty.result } };
+        }
+      } else {
+        _monadicFnVars.delete(s.name);
+      }
+      return [...binds, { kind: "let", name: s.name, type: letType, mutable: s.mutable, value: coerced }];
     }
 
     case "assign": {
@@ -3209,8 +3256,10 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ];
         }
       }
-      // Top-level method call → direct monadic bind, no lifting needed (still lift/assert args).
-      if (s.value.kind === "call" && s.value.callKind === "method" && s.value.fn.kind === "var") {
+      // Top-level method call or monadic local fn alias → direct monadic bind (still lift/assert args).
+      if (s.value.kind === "call" && s.value.fn.kind === "var" &&
+          (s.value.callKind === "method" ||
+            (_opts.backend === "lean" && !_inSpec && !_inForcePure && _monadicFnVars.has(s.value.fn.name)))) {
         const callVal = s.value;
         const callFn = s.value.fn;
         const argBinds: Stmt[] = [];
@@ -3229,6 +3278,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const { binds, expr } = liftMethodCalls(s.value);
       const targetTy = !s.target.includes(".") ? _varTypes.get(s.target) : undefined;
       const coercedAssign = coerceToExpectedNat(expr, s.value.ty, targetTy, binds);
+      if (!s.target.includes(".") && isMonadicFnExpr(coercedAssign, _varTypes)) {
+        _monadicFnVars.add(s.target);
+      }
       return [...binds, { kind: "assign", target: s.target, value: coercedAssign }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
@@ -3876,8 +3928,11 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _inSpec = false;
   _inDecreases = false;
   _inForcePure = false;
+  _inPureBody = false;
   _currentReturnTy = undefined;
   _needsCheckedMethod = new Set();
+  _topLevelFnNames = new Set(mod.functions.map(f => f.name));
+  _monadicFnVars = new Set();
   _writeBackFrames = [];
   _allowedMutatingCall = null;
   _typeParams = new Set();
@@ -3904,11 +3959,13 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _currentReturnTy = fn.returnTy;
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
     _inForcePure = !!fn.forcePure;
+    _inPureBody = true;
     let body: Expr | null;
     try {
       body = transformPureBody(fn.body, mod.typeDecls);
     } finally {
       _inForcePure = false;
+      _inPureBody = false;
     }
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
@@ -3929,6 +3986,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
+      _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      _monadicFnVars = new Set();
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       defByMethods.push({
         kind: "def-by-method",
@@ -4300,6 +4359,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _writeBackFrames = [];
     _currentReturnTy = fn.returnTy;
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+    _monadicFnVars = new Set();
     const delegateToPure = pureDefNames.has(fn.name) && !needsCheckedMethod.has(fn.name);
     let body = delegateToPure
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
@@ -4355,6 +4415,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _writeBackFrames = [];
       _currentReturnTy = fn.returnTy;
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      _monadicFnVars = new Set();
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);
