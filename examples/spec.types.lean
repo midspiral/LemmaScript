@@ -156,7 +156,7 @@ def replaceAt (arr : Array Int) (i : Nat) (v : Int) : Array Int :=
   arr.set! i v
 
 def replaceAtInt (arr : Array Int) (i : Int) (v : Int) : Array Int :=
-  arr.set! i.toNat v
+  (let _idx : Int := if i < 0 then (arr.size : Int) + i else i; if 0 ≤ _idx then arr.set! _idx.toNat v else arr)
 
 def findSubstr (s : String) (sub : String) : Int :=
   JSString.indexOf s sub

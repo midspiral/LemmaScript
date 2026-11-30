@@ -93,6 +93,7 @@ _value == 0 else false then
       invariant invariant_34: (∀ k : String, adjacency.contains k → ∀ v : String, (adjacency.get! k).contains v → nodeIdSet.contains v : Prop)
       decreasing nodeIds.size - sorted.size
     do
+      assertGadget (0 ≤ qHead ∧ qHead < queue.size)
       let id := queue[qHead.toNat]!
       sorted := sorted ++ #[id]
       qHead := qHead + 1

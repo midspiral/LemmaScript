@@ -11,7 +11,7 @@ deriving Repr, Inhabited, DecidableEq
 namespace Pure
 
 def hasTagFrom (tags : Array String) (tag : String) («from» : Int) : Bool :=
-  (tags.extract «from».toNat tags.size).contains tag
+  (tags.extract (if «from» < 0 then max 0 ((tags.size : Int) + «from») else «from»).toNat tags.size).contains tag
 
 def visibility (post : Post) : String :=
   match post.tags with

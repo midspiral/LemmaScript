@@ -54,7 +54,7 @@ method lowestOrZero (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res ≤ 0 : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → res ≤ xs[i]! : Prop)
   do
-    let _t2 ← LemmaScript.minOfArray (#[] ++ xs ++ #[(Int.ofNat (0))])
+    let _t2 ← LemmaScript.minOfArray (#[] ++ xs ++ #[(0 : Int)])
     return _t2
 
 method highestMixedArrays (ns : Array Nat) (xs : Array Int) returns (res : Int)
@@ -69,7 +69,7 @@ method highestWithNatural (xs : Array Int) (n : Nat) returns (res : Int)
   ensures ensures_1: (res ≥ n : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → xs[i]! ≤ res : Prop)
   do
-    let _t4 ← LemmaScript.maxOfArray (xs ++ #[(Int.ofNat (n))])
+    let _t4 ← LemmaScript.maxOfArray (xs ++ #[(n : Int)])
     return _t4
 
 method arrayRange (xs : Array Int) returns (res : Int)

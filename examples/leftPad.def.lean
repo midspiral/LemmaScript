@@ -14,7 +14,7 @@ method leftPad (str : String) (len : Int) (ch : String) returns (res : String)
   do
     let mut len : Int := len
     let mut result : String := str
-    len := len - (Int.ofNat (str.length))
+    len := len - (str.length : Int)
     let mut i : Nat := 0
     while i < len
       invariant invariant_1: (result.length = str.length + i : Prop)
