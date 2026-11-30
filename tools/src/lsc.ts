@@ -19,8 +19,10 @@ import { transformModuleLean, transformModuleDafny } from "./transform.js";
 import { peepholeModule } from "./peephole.js";
 import { emitLeanFile, resetLeanModule } from "./lean-emit.js";
 import { emitDafnyFile, emittedNameMap } from "./dafny-emit.js";
+import { emitQuintFile } from "./quint-emit.js";
 import { dafnyGen, dafnyCheckDiff, dafnyVerify, dafnyRegen, readDafnyProofFiles } from "./dafny-commands.js";
 import { leanGen, leanCheck } from "./lean-commands.js";
+import { writeFileSync } from "fs";
 import { runInfo, runTypedInfo, type TypedInfoDafny } from "./info-command.js";
 import { RunLog, resolveLogDir, runLogEnabled, safely } from "./run-log.js";
 import { runRuns } from "./runs-command.js";
@@ -105,11 +107,11 @@ function main() {
   }
 
   const backendIdx = args.findIndex(a => a.startsWith("--backend="));
-  let backend: "lean" | "dafny" = "dafny";
+  let backend: "lean" | "dafny" | "quint" = "dafny";
   if (backendIdx >= 0) {
     const val = args[backendIdx].split("=")[1];
-    if (val !== "lean" && val !== "dafny") {
-      console.error(`Unknown backend: ${val}. Use --backend=lean or --backend=dafny`);
+    if (val !== "lean" && val !== "dafny" && val !== "quint") {
+      console.error(`Unknown backend: ${val}. Use --backend=lean, --backend=dafny, or --backend=quint`);
       process.exit(1);
     }
     backend = val;
@@ -293,7 +295,7 @@ function runConfig(filePath: string | undefined, configPath?: string): void {
 // Fail-fast: the first failing entry exits.
 function runBatch(
   cmd: string,
-  backend: "lean" | "dafny",
+  backend: "lean" | "dafny" | "quint",
   slow: boolean,
   timeLimit?: number,
   extraFlags?: string,
@@ -341,7 +343,7 @@ function guardRelocatedDafnyProof(
 function runFile(
   cmd: string,
   filePath: string,
-  backend: "lean" | "dafny",
+  backend: "lean" | "dafny" | "quint",
   timeLimit: number | undefined,
   extraFlags: string | undefined,
   noVerify = false,
@@ -363,9 +365,9 @@ function runFile(
   const runLogOn = runLogEnabled(options["run-log"], process.env.LSC_RUN_LOG);
 
   // Check //@ backend directive — skip if backend doesn't match.
-  // `extract` and `info` are backend-neutral and always run.
+  // `extract`, `info`, and `--backend=quint` (contract export) always run.
   const backendDirective = fullText.match(/\/\/@ backend (\w+)/);
-  if (cmd !== "extract" && cmd !== "info" && backendDirective && backendDirective[1] !== backend) {
+  if (cmd !== "extract" && cmd !== "info" && backend !== "quint" && backendDirective && backendDirective[1] !== backend) {
     console.log(`Skipped: ${path.basename(filePath)} (//@ backend ${backendDirective[1]}, current: ${backend})`);
     return;
   }
@@ -427,6 +429,30 @@ function runFile(
 
   const dir = path.dirname(absPath);
   const base = path.basename(filePath, ".ts");
+
+  // ── Quint contract-export backend ─────────────────────────
+  if (backend === "quint") {
+    const qntText = emitQuintFile(typed, path.basename(filePath));
+    const qntPath = path.join(dir, `${base}.contracts.qnt`);
+    if (cmd === "gen" || cmd === "gen-check") {
+      writeFileSync(qntPath, qntText);
+      console.log(`Generated: ${qntPath}`);
+      return;
+    }
+    if (cmd === "check") {
+      writeFileSync(qntPath, qntText);
+      console.log(`Generated: ${qntPath}`);
+      console.log("Running quint typecheck...");
+      try {
+        execFileSync("quint", ["typecheck", qntPath], { stdio: "inherit" });
+      } catch {
+        process.exit(1);
+      }
+      return;
+    }
+    console.error(`Unknown command for --backend=quint: ${cmd} (use gen or check)`);
+    process.exit(1);
+  }
 
   // ── Dafny backend ─────────────────────────────────────────
   if (backend === "dafny") {
