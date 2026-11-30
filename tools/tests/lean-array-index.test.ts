@@ -193,6 +193,37 @@ export function viaMapAlias(xs: number[], idxs: number[]): number[] {
 export function applyPureAlias(read: (n: number) => number, x: number): number {
   const f = read;
   return f(x);
+}
+//@ verify
+export function mixedTernary(useRead: boolean, xs: number[], i: number): number {
+  const f = useRead ? read : (_xs: number[], _i: number) => 7;
+  return f(xs, i);
+}
+//@ verify
+export function mixedTernaryPureFirst(useRead: boolean, xs: number[], i: number): number {
+  const f = useRead ? (_xs: number[], _i: number) => 7 : read;
+  return f(xs, i);
+}
+//@ verify
+export function mixedMutPureThenChecked(useRead: boolean, xs: number[], i: number): number {
+  let f = (_xs: number[], _i: number) => 7;
+  if (useRead) {
+    f = read;
+  }
+  return f(xs, i);
+}
+//@ verify
+export function mixedMutCheckedThenPure(useRead: boolean, xs: number[], i: number): number {
+  let f = read;
+  if (!useRead) {
+    f = (_xs: number[], _i: number) => 7;
+  }
+  return f(xs, i);
+}
+//@ verify
+export function mixedTernaryCallback(useRead: boolean, cb: (xs: number[], i: number) => number, xs: number[], i: number): number {
+  const f = useRead ? read : cb;
+  return f(xs, i);
 }`);
   const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
   assert.match(defOnly, /method viaAlias[\s\S]*?let f := read\n\s+let (_t\d+) ← f xs i\n\s+return \1/, defOnly);
@@ -203,6 +234,12 @@ export function applyPureAlias(read: (n: number) => number, x: number): number {
   assert.match(defOnly, /method viaMapAlias[\s\S]*?idxs\.mapM/, defOnly);
   // Shadowing pure callback aliased locally stays pure
   assert.match(defOnly, /method applyPureAlias[\s\S]*?return Pure\.applyPureAlias read x/, defOnly);
+  // Mixed pure/checked local bindings lift pure alternatives with `pure`
+  assert.match(defOnly, /method mixedTernary[\s\S]*?if useRead then read else \(fun _xs _i => pure 7\)[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
+  assert.match(defOnly, /method mixedTernaryPureFirst[\s\S]*?if useRead then \(fun _xs _i => pure 7\) else read[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
+  assert.match(defOnly, /method mixedMutPureThenChecked[\s\S]*?let mut f : \(Array Int\) → Int → \(Option Int\) := \(fun _xs _i => pure 7\)[\s\S]*?f := read[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
+  assert.match(defOnly, /method mixedMutCheckedThenPure[\s\S]*?let mut f : \(Array Int\) → Int → \(Option Int\) := read[\s\S]*?f := \(fun _xs _i => pure 7\)[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
+  assert.match(defOnly, /method mixedTernaryCallback[\s\S]*?pure \(cb _a0 _a1\)[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
 
   // Elaborate and execute the generated Velvet methods directly in Lean when installed.
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -231,6 +268,18 @@ example : viaAssignAlias #[13] 0 = some 13 := by decide
 example : viaMapAlias #[13] #[0] = some #[13] := by simp [viaMapAlias, _root_.read, assertGadget]
 example : viaMapAlias #[13] #[-1] = none := by simp [viaMapAlias, _root_.read, assertGadget]
 example : applyPureAlias (fun x => x + 1) 4 = some 5 := by decide
+example : mixedTernary true #[13] (-1) = none := by decide
+example : mixedTernary true #[13] 0 = some 13 := by decide
+example : mixedTernary false #[13] (-1) = some 7 := by decide
+example : mixedTernaryPureFirst false #[13] (-1) = none := by decide
+example : mixedTernaryPureFirst true #[13] (-1) = some 7 := by decide
+example : mixedMutPureThenChecked true #[13] (-1) = none := by decide
+example : mixedMutPureThenChecked true #[13] 0 = some 13 := by decide
+example : mixedMutPureThenChecked false #[13] (-1) = some 7 := by decide
+example : mixedMutCheckedThenPure true #[13] (-1) = none := by decide
+example : mixedMutCheckedThenPure false #[13] (-1) = some 7 := by decide
+example : mixedTernaryCallback true (fun _ _ => 9) #[13] (-1) = none := by decide
+example : mixedTernaryCallback false (fun _ _ => 9) #[13] (-1) = some 9 := by decide
 `;
     const dir = mkdtempSync(join(tmpdir(), "lsc-lean-alias-"));
     try {
