@@ -1469,8 +1469,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       }
       // Method call: receiver.method(args) → methodCall node
       if (e.fn.kind === "field") {
-        const recv = lowerExpr(e.fn.obj, binds);
         let method = e.fn.field;
+        if (!_inSpec && !e.pureUpdate && e !== _allowedMutatingCall &&
+            (isMutatingCollectionMethod(e.fn.obj.ty, method) ||
+             (e.fn.obj.ty.kind === "array" && (method === "pop" || method === "shift")))) {
+          throw new Error(
+            `Unsupported mutating collection call \`${describeReceiver(e.fn.obj)}.${method}(...)\` in expression or optional-chaining position: use a separate statement so receiver mutation is preserved.`,
+          );
+        }
+        const recv = lowerExpr(e.fn.obj, binds);
         const spec = e.builtinId !== undefined ? builtinSpec(e.builtinId) : null;
         // Lambda-taking array builtins (registry `hof`, comparator excluded —
         // mirrors the historical HOF_METHODS set).
@@ -2629,6 +2636,17 @@ function transformDecreasesExpr(e: TExpr): Expr {
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
+// Top-level statement mutating collection call currently being lowered with write-back (#431).
+let _allowedMutatingCall: TExpr | null = null;
+function liftMutatingCall(callExpr: TExpr): { binds: Stmt[]; expr: Expr } {
+  const prev = _allowedMutatingCall;
+  _allowedMutatingCall = callExpr;
+  try {
+    return liftMethodCalls(callExpr);
+  } finally {
+    _allowedMutatingCall = prev;
+  }
+}
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
 // Type parameters in scope for the currently lowered function/method/extern (#435).
@@ -2923,7 +2941,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const f = s.expr.fn.field;
         if (isMutatingCollectionMethod(recv.ty, f)) {
           if (recv.kind === "var") {
-            const { binds, expr } = liftMethodCalls(s.expr);
+            const { binds, expr } = liftMutatingCall(s.expr);
             return [
               ...binds,
               { kind: "assign", target: recv.name, value: expr },
@@ -2931,7 +2949,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
             ];
           }
           if (recv.kind === "field") {
-            const { binds, expr } = liftMethodCalls(s.expr);
+            const { binds, expr } = liftMutatingCall(s.expr);
             const upd = buildNestedFieldUpdate(recv, expr);
             if (upd) {
               return [
@@ -2942,7 +2960,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
             }
           }
           if (recv.kind === "checkedUnwrap") {
-            const { binds, expr } = liftMethodCalls(s.expr);
+            const { binds, expr } = liftMutatingCall(s.expr);
             const wrapped: Expr = wrapCheckedUnwrapValue(expr, recv.expr.ty);
             if (recv.expr.kind === "var") {
               return [
@@ -3538,6 +3556,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _cmpCounter = 0;
   _inSpec = false;
   _writeBackFrames = [];
+  _allowedMutatingCall = null;
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));

@@ -748,7 +748,7 @@ function extractExpr(node: Expression): RawExpr {
         if (Node.isComputedPropertyName(nameNode)) {
           // { ...base, [k]: v } → base.set(k, v); { [k]: v } → {}.set(k, v)
           const base: RawExpr = acc ?? { kind: "record", spread: null, fields: [] };
-          acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [extractExpr(nameNode.getExpression()), extractExpr(init)] };
+          acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [extractExpr(nameNode.getExpression()), extractExpr(init)], pureUpdate: true };
         } else {
           // String-literal keys (e.g. `"bun run": 3`) — use the unquoted literal
           // value; otherwise `prop.getName()` may include surrounding quotes.
@@ -1711,7 +1711,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 const keyExpr = extractExpr((pn as any).getExpression());
                 deleteInit = { kind: "call",
                   fn: { kind: "field", obj: deleteInit, field: "delete" },
-                  args: [keyExpr] };
+                  args: [keyExpr], pureUpdate: true };
               }
               const declType = d.getType();
               const stmtCtx = currentTypeCtx({ eraseGenerics: true });

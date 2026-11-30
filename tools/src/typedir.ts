@@ -116,7 +116,8 @@ export type TExpr =
       /** Resolved parameter types for a named callee. Kept so nominal
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];
-      freshClone?: true }
+      freshClone?: true;
+      pureUpdate?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access

@@ -1317,9 +1317,12 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
-  const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
+  let out: TExpr = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
-    return { ...out, freshClone: true };
+    out = { ...out, freshClone: true };
+  }
+  if (e.kind === "call" && e.pureUpdate && out.kind === "call") {
+    out = { ...out, pureUpdate: true };
   }
   return out;
 }
