@@ -123,8 +123,40 @@ export function sumWithDecreases(arr: number[]): number {
   }
   return i;
 }`, "lean");
-  assert.match(lean, /\(Int\.ofNat \(arr\.size\)\) - 1 < 0/, lean);
-  assert.match(lean, /\(Int\.ofNat \(a\.size\)\) - \(Int\.ofNat \(b\.size\)\)/, lean);
-  assert.match(lean, /\(Int\.ofNat \(1\)\) - 2 < 0/, lean);
+  assert.match(lean, /\(arr\.size : Int\) - 1 < 0/, lean);
+  assert.match(lean, /\(a\.size : Int\) - \(b\.size : Int\)/, lean);
+  assert.match(lean, /\(1 : Int\) - 2 < 0/, lean);
   assert.match(lean, /decreasing arr\.size - i/, lean);
+});
+
+test("Lean coerces signed subtraction back to Nat at Nat call, var, and return boundaries (#429)", () => {
+  const lean = compile(`//@ pure
+function sumTo(arr: number[], n: number): number {
+  //@ type n nat
+  //@ requires n <= arr.length
+  if (n === 0) return 0;
+  return sumTo(arr, n - 1) + arr[n - 1]!;
+}
+export function decNat(n: number): number {
+  //@ type n nat
+  //@ type x nat
+  //@ type \\result nat
+  //@ requires n > 0
+  let x = n;
+  x = x - 1;
+  return x;
+}
+export function retNat(n: number): number {
+  //@ type n nat
+  //@ type \\result nat
+  //@ requires n > 0
+  return n - 1;
+}`, "lean");
+  // Pure mirror preserved and Nat call arg coerced via .toNat
+  assert.match(lean, /def sumTo \(arr : Array Int\) \(n : Nat\) : Int :=/, lean);
+  assert.match(lean, /sumTo arr \(\(n : Int\) - 1\)\.toNat \+ arr\[\(\(n : Int\) - 1\)\.toNat\]!/, lean);
+  assert.doesNotMatch(lean, /LemmaScript\.arrayGet/, lean);
+  // Nat local assignment and Nat return coerced via .toNat
+  assert.match(lean, /x := \(\(x : Int\) - 1\)\.toNat/, lean);
+  assert.match(lean, /def retNat \(n : Nat\) : Nat :=\n  \(\(n : Int\) - 1\)\.toNat/, lean);
 });

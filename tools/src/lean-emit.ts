@@ -605,7 +605,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(Int.ofNat (${emitExpr(e.expr)}))`;
+    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;

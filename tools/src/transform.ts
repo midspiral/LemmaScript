@@ -1326,7 +1326,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // negative indices to `0` via `Int.toNat` (#426). Route through the
       // checked `LemmaScript.arrayGet` Option helper so Velvet enforces
       // `0 ≤ i ∧ i < arr.size`. Specs (`_inSpec`) and `Nat` indices stay direct.
-      if (_opts.backend === "lean" && !_inSpec && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
+      if (_opts.backend === "lean" && !_inSpec && !_inForcePure && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
         const arr = lowerExpr(e.obj, binds);
         const idxExpr = lowerExpr(e.idx, binds);
         const value: Expr = { kind: "app", fn: "LemmaScript.arrayGet", args: [arr, idxExpr] };
@@ -1506,7 +1506,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // Lean: `arr[i] = v` (desugared via `arr.with` with `indexAssign`) on a
         // signed `Int` index routes through checked `LemmaScript.arraySet` so
         // negative indices cannot clamp to `0` (#426).
-        if (_opts.backend === "lean" && !_inSpec && e.fn.obj.ty.kind === "array" &&
+        if (_opts.backend === "lean" && !_inSpec && !_inForcePure && e.fn.obj.ty.kind === "array" &&
             method === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) {
           const recv = lowerExpr(e.fn.obj, binds);
           const idxArg = lowerExpr(e.args[0], binds);
@@ -1540,6 +1540,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             ((method === "includes" && i === 1) || (method === "with" && i === 0));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
           if (isArrIdxArg && !isNat(a.ty) && !isRelativeIntArg) return { kind: "toNat" as const, expr: lowered };
+          if (!isRelativeIntArg) return coerceToExpectedNat(lowered, a.ty, e.paramTys?.[i]);
           return lowered;
         });
         if (_opts.backend === "lean" && e.fn.obj.ty.kind === "array") {
@@ -1612,7 +1613,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      const callArgs = e.args.map(a => lowerExpr(a, binds));
+      const callArgs = e.args.map((a, i) => {
+        const expectedTy = e.paramTys?.[i] ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params[i] : undefined);
+        return coerceToExpectedNat(lowerExpr(a, binds), a.ty, expectedTy);
+      });
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
       // a `fn` variable type and stay bare names.
@@ -1636,6 +1640,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else if (declaredTy?.kind === "nullish") {
           value = wrapNullishBranch(value, rawVal);
         }
+        value = coerceToExpectedNat(value, rawVal.ty, declaredTy);
         return value;
       };
       const buildVariantCtor = (
@@ -1671,7 +1676,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
               const nonDiscFields = e.fields.filter(f => f.name !== decl.discriminant);
               return buildVariantCtor(variantName, tyName, baseName, variant, vf => {
                 const ef = nonDiscFields.find(f => f.name === vf.name);
-                if (ef) return lowerExpr(ef.value, binds);
+                if (ef) return coerceToExpectedNat(lowerExpr(ef.value, binds), ef.value.ty, vf.type);
                 if (vf.type?.kind === "nullish") {
                   return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
                 }
@@ -1832,8 +1837,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // constructor when two datatypes share a field-name set (Event vs
       // SparseEvent) — structural matching alone would take the first-declared.
       const recName = e.ty.kind === "user" ? tyBaseName(e.ty.name) : undefined;
-      const ctor = recName && declOfKind(_typeDecls, recName, "record") ? recName : undefined;
-      return { kind: "record", spread: null, ctor, fields: e.fields.map(f => ({ name: f.name, value: lowerExpr(f.value, binds) })) };
+      const recDecl = recName ? declOfKind(_typeDecls, recName, "record") : undefined;
+      const ctor = recDecl ? recName : undefined;
+      return {
+        kind: "record",
+        spread: null,
+        ctor,
+        fields: e.fields.map(f => {
+          const declaredTy = recDecl?.fields?.find(sf => sf.name === f.name)?.type;
+          return { name: f.name, value: coerceToExpectedNat(lowerExpr(f.value, binds), f.value.ty, declaredTy) };
+        }),
+      };
     }
 
     case "arrayLiteral":
@@ -1851,7 +1865,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Pass the module typeDecls (not []), so type lookups inside the lambda
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
-      const body = transformStmts(e.body, _typeDecls);
+      const prevRetTy = _currentReturnTy;
+      _currentReturnTy = e.ty.kind === "fn" ? e.ty.result : undefined;
+      let body: Stmt[];
+      try {
+        body = transformStmts(e.body, _typeDecls);
+      } finally {
+        _currentReturnTy = prevRetTy;
+      }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
       // it (Dafny lambdas are expression-only; Lean prefers the expression form
@@ -2740,6 +2761,17 @@ let _cmpCounter = 0;
 // from firing inside specifications.
 let _inSpec = false;
 let _inDecreases = false;
+let _inForcePure = false;
+let _currentReturnTy: Ty | undefined = undefined;
+
+/** Coerce signed `Int` expressions (e.g. `n - 1` widened by #427/#429) back to
+ *  `Nat` at Lean `Nat`-expected boundaries (parameters, vars, returns, fields). */
+function coerceToExpectedNat(expr: Expr, actualTy: Ty, expectedTy: Ty | undefined): Expr {
+  if (_opts.backend === "lean" && expectedTy && isNat(expectedTy) && !isNat(actualTy)) {
+    return { kind: "toNat", expr };
+  }
+  return expr;
+}
 
 function transformSpecExpr(e: TExpr): Expr {
   const prev = _inSpec;
@@ -2935,7 +2967,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr }];
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: coerceToExpectedNat(expr, s.init.ty, s.ty) }];
     }
 
     case "assign": {
@@ -3000,7 +3032,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
             ? wrapNullishBranch(expr, s.value)
             : fieldTy?.kind === "optional"
               ? wrapOptionalBranch(expr, s.value)
-              : expr;
+              : coerceToExpectedNat(expr, s.value.ty, fieldTy);
           const rootExpr: Expr = { kind: "var", name: resolved.currentRoot };
           const isOptRoot = rootTy?.kind === "nullish" || rootTy?.kind === "optional";
           const baseExpr: Expr = isOptRoot ? { kind: "checkedUnwrap", expr: rootExpr } : rootExpr;
@@ -3044,12 +3076,13 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (s.value.kind === "call" && s.value.callKind === "method")
         return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
       const { binds, expr } = liftMethodCalls(s.value);
-      return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      const targetTy = !s.target.includes(".") ? _varTypes.get(s.target) : undefined;
+      return [...binds, { kind: "assign", target: s.target, value: coerceToExpectedNat(expr, s.value.ty, targetTy) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {
       const { binds, expr } = liftMethodCalls(s.value);
-      return [...binds, { kind: "return", value: expr }];
+      return [...binds, { kind: "return", value: coerceToExpectedNat(expr, s.value.ty, _currentReturnTy) }];
     }
     case "break": return [{ kind: "break" }];
     case "continue": return [{ kind: "continue" }];
@@ -3408,7 +3441,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
     switch (s.kind) {
-      case "return": return transformExpr(s.value);
+      case "return": return coerceToExpectedNat(transformExpr(s.value), s.value.ty, _currentReturnTy);
       case "let": {
         // Mutating array methods (`pop`, `shift`) update the receiver in place
         // and cannot be lowered as a pure expression.
@@ -3419,7 +3452,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         }
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        return { kind: "let", name: s.name, value: transformExpr(s.init), body: restExpr };
+        return { kind: "let", name: s.name, value: coerceToExpectedNat(transformExpr(s.init), s.init.ty, s.ty), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3681,6 +3714,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
+  _inDecreases = false;
+  _inForcePure = false;
+  _currentReturnTy = undefined;
   _writeBackFrames = [];
   _allowedMutatingCall = null;
   _typeParams = new Set();
@@ -3704,7 +3740,14 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
-    const body = transformPureBody(fn.body, mod.typeDecls);
+    _currentReturnTy = fn.returnTy;
+    _inForcePure = !!fn.forcePure;
+    let body: Expr | null;
+    try {
+      body = transformPureBody(fn.body, mod.typeDecls);
+    } finally {
+      _inForcePure = false;
+    }
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
       const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
@@ -3815,6 +3858,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
 
     _forofCounters.clear();
     _writeBackFrames = [];
+    _currentReturnTy = fn.returnTy;
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
@@ -3868,6 +3912,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       const ensures: Expr[] = fn.ensures.map(transformSpecExpr);
       _forofCounters.clear();
       _writeBackFrames = [];
+      _currentReturnTy = fn.returnTy;
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
