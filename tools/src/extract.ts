@@ -2275,11 +2275,20 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
           };
         });
       }
-      // Skip TS type extraction when overridden by `//@ type <param> <Override>`.
+      // Skip TS type extraction when overridden by `//@ type <param> <Override>`,
+      // while preserving the original TypeScript type text in `tsType` for
+      // `lsc info --typed` consumers (e.g. Map vs Record runtime distinction).
       const paramName = p.getName();
       const paramOverride = typeOverrideMap.get(paramName);
       if (paramOverride) {
-        return [{ name: paramName, tsType: paramOverride, type: parseSpecType(paramOverride) }];
+        const tn = p.getTypeNode();
+        let origTsType = tn
+          ? _eraseGenerics(tn.getText())
+          : _eraseGenerics(typeToString(p.getType()));
+        if (p.hasQuestionToken()) {
+          origTsType = `${origTsType} | undefined`;
+        }
+        return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
       }
       // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
       // and aliases are preserved. Non-union nodes use the syntactic text;
@@ -2935,8 +2944,15 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       return;
     }
   }
+  const effectiveTypeOverrides = (fn: RawFunction): Map<string, string> => {
+    const map = new Map<string, string>();
+    for (const a of fn.typeAnnotations) {
+      if (!a.type.startsWith("(")) map.set(a.name, a.type);
+    }
+    return map;
+  };
   for (const f of selected) {
-    const overriddenNames = new Set(f.fn.typeAnnotations.map(a => a.name));
+    const overriddenNames = effectiveTypeOverrides(f.fn);
     for (const p of f.node.getParameters()) {
       if (overriddenNames.has(p.getName())) continue;
       resolveTypeNodeRefs(p.getTypeNode());
@@ -2947,7 +2963,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Resolve union param types: A | B → intersection of fields
   const typeDeclMap = new Map(typeDecls.map(d => [d.name, d]));
   for (const { fn } of selected) {
+    const paramOverrides = effectiveTypeOverrides(fn);
     for (const p of fn.params) {
+      if (paramOverrides.has(p.name)) continue;
       if (!p.tsType.includes(" | ")) continue;
       const arms = p.tsType.split(" | ").map(a => a.trim());
       const armDecls = arms.map(a => typeDeclMap.get(a)).filter((d): d is TypeDeclInfo => !!d && d.kind === "record");
@@ -3036,7 +3054,12 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // `Hunk` into the filter early and reorder output that resolveType re-adds).
     const sigTypes = new Set<string>();
     for (const { fn } of selected) {
-      for (const p of fn.params) { referencedNames.add(p.tsType); sigTypes.add(p.tsType); }
+      const paramOverrides = effectiveTypeOverrides(fn);
+      for (const p of fn.params) {
+        const modeledTsType = paramOverrides.get(p.name) ?? p.tsType;
+        referencedNames.add(modeledTsType);
+        sigTypes.add(modeledTsType);
+      }
       referencedNames.add(fn.returnType); sigTypes.add(fn.returnType);
       collectNames(fn.body);
       // Also scan spec annotations for identifier references
@@ -3251,7 +3274,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // — the verification works against the override, so cross-file resolving
     // the original type pulls in unused datatypes (often with unsupported
     // shapes the override exists precisely to avoid).
-    const overriddenNames = new Set(fn.typeAnnotations.map(a => a.name));
+    const overriddenNames = effectiveTypeOverrides(fn);
     for (const p of f.node.getParameters()) {
       if (overriddenNames.has(p.getName())) continue;
       resolveType(p.getType(), p);
@@ -3266,6 +3289,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Resolve anonymous object return types into synthetic named types
   for (const f of selected) {
     const fn = f.fn;
+    if (effectiveTypeOverrides(fn).has("\\result")) continue;
     const retType = f.node.getReturnType();
     // Preserve the source's local enum binding or member type. Restoring the
     // checker's canonical name here loses renamed imports.

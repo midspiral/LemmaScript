@@ -78,17 +78,18 @@ export function declWithVariant(decls: TypeDecls, ctorOrValue: string): TypeDecl
 }
 
 /** Whether values of `ty` are guaranteed truthy in JS (collections, tuples,
- *  records, discriminated unions, classes, or non-empty string-literal unions).
- *  Undeclared or opaque user types return `false` because they may alias
- *  falsy-capable runtime values such as `T | number`; truthiness lowering must
- *  fail closed rather than constant-folding them to `true`. */
+ *  functions, records, discriminated unions, classes, or non-empty
+ *  string-literal unions). Undeclared or opaque user types return `false`
+ *  because they may alias falsy-capable runtime values such as `T | number`;
+ *  truthiness lowering must fail closed rather than constant-folding them to
+ *  `true`. */
 export function isAlwaysTruthyTy(
   ty: Ty,
   decls: TypeDecls,
   classNames?: ReadonlySet<string>,
   seen: Set<string> = new Set(),
 ): boolean {
-  if (ty.kind === "array" || ty.kind === "map" || ty.kind === "set" || ty.kind === "tuple") {
+  if (ty.kind === "array" || ty.kind === "map" || ty.kind === "set" || ty.kind === "tuple" || ty.kind === "fn") {
     return true;
   }
   if (ty.kind !== "user") return false;

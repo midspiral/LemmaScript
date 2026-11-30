@@ -1591,6 +1591,336 @@ export function takeShadowed(s: Shadowed): Shadowed {
   }
 });
 
+test("double-underscore named declarations participate in type-name collision checking", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-dunder-collision-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    writeFileSync(
+      path.join(dir, "one.ts"),
+      `export interface __Entity { value: Box }
+export type __Alias = { value: Box };
+export interface Box { n: number }
+`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(dir, "two.ts"),
+      `export interface Local { value: string }
+export function read(): Local { return { value: "" }; }
+`,
+      "utf8",
+    );
+
+    const cases: { name: string; code: string }[] = [
+      {
+        name: "dunder-interface-import-collision.ts",
+        code: `import type { __Entity as Local } from "./one";
+import { read } from "./two";
+
+//@ verify
+//@ ensures \\result
+export function check(x: Local): boolean { return !!read().value; }
+`,
+      },
+      {
+        name: "dunder-alias-import-collision.ts",
+        code: `import type { __Alias as Local } from "./one";
+import { read } from "./two";
+
+//@ verify
+//@ ensures \\result
+export function check(x: Local): boolean { return !!read().value; }
+`,
+      },
+    ];
+
+    for (const tc of cases) {
+      const filePath = path.join(dir, tc.name);
+      writeFileSync(filePath, tc.code, "utf8");
+
+      const project = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ES2022 } });
+      project.addSourceFileAtPath(path.join(dir, "one.ts"));
+      project.addSourceFileAtPath(path.join(dir, "two.ts"));
+      const sf = project.addSourceFileAtPath(filePath);
+      assert.throws(() => extractModule(sf), /Type name collision/, `${tc.name} must throw collision error`);
+
+      const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(
+        r.status,
+        0,
+        `${tc.name} must fail closed in lsc check (stdout=${r.stdout}, stderr=${r.stderr})`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Array.isArray union synthesis skips non-array arms that can admit runtime arrays", () => {
+  // Both syntactic (useTypeNode: true) and checker-based (useTypeNode: false) extraction
+  // must skip ArrayOf_* synthesis when the other arm can hold runtime JS arrays.
+  for (const useTypeNode of [false, true]) {
+    for (const [label, decls, typeExpr] of [
+      [
+        "local Array interface",
+        "export {}; interface Array<T = string> { length: number; [n: number]: T } interface Box { value: number }",
+        "Box[] | Array",
+      ],
+      [
+        "array-like interface",
+        "export {}; interface ArrayLikeShape<T = string> { length: number; [n: number]: T } interface Box { value: number }",
+        "Box[] | ArrayLikeShape",
+      ],
+      [
+        "tuple arm",
+        "export {}; interface Box { value: number }",
+        "Box[] | [string]",
+      ],
+      [
+        "length-only interface",
+        "export {}; interface HasLength { length: number } interface Box { value: number }",
+        "Box[] | HasLength",
+      ],
+      [
+        "Record<string, any>",
+        "export {}; interface Box { value: number }",
+        "Box[] | Record<string, any>",
+      ],
+    ] as const) {
+      const synthDecls: TypeDeclInfo[] = [];
+      const res = getVarType(`${decls}\ndeclare const x: ${typeExpr};`, "x", {
+        useTypeNode,
+        ctx: { synthArrayUnions: synthDecls },
+      });
+      assert.equal(
+        synthDecls.some(d => d.discriminant === "__isArray__"),
+        false,
+        `${label} (useTypeNode=${useTypeNode}) must not synthesize __isArray__ union (got ${JSON.stringify(res.ty)})`,
+      );
+    }
+
+    // Genuine non-array arms still synthesize ArrayOf_* unions.
+    for (const [label, decls, typeExpr, expectedName] of [
+      [
+        "primitive string arm",
+        "export {}; interface Box { value: number }",
+        "Box[] | string",
+        "ArrayOf_Box_Or_string",
+      ],
+      [
+        "disjoint record arm",
+        "export {}; interface Box { value: number } interface Tag { label: string }",
+        "Box[] | Tag",
+        "ArrayOf_Box_Or_Tag",
+      ],
+      [
+        "Record<string, number> arm",
+        "export {}; interface Box { value: number }",
+        "Box[] | Record<string, number>",
+        "ArrayOf_Box_Or_Record_string_number",
+      ],
+    ] as const) {
+      const synthDecls: TypeDeclInfo[] = [];
+      const res = getVarType(`${decls}\ndeclare const x: ${typeExpr};`, "x", {
+        useTypeNode,
+        ctx: { synthArrayUnions: synthDecls },
+      });
+      assert.deepEqual(
+        res.ty,
+        { kind: "user", name: expectedName },
+        `${label} (useTypeNode=${useTypeNode}) should still synthesize ${expectedName}`,
+      );
+      assert.equal(synthDecls.some(d => d.name === expectedName && d.discriminant === "__isArray__"), true);
+    }
+  }
+
+  // End-to-end: Box[] | Array (local Array interface) must fail closed rather than verify false contract.
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-array-union-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const filePath = path.join(dir, "check.ts");
+    writeFileSync(
+      filePath,
+      `interface Array<T = string> { length: number; [n: number]: T }
+interface Box { value: number }
+
+//@ ensures \\result
+export function good(xs: Box[] | Array): boolean {
+  if (Array.isArray(xs)) {
+    return xs.length === 0 || !!xs[0];
+  }
+  return true;
+}
+`,
+      "utf8",
+    );
+    const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+      encoding: "utf8",
+    });
+    assert.notEqual(
+      r.status,
+      0,
+      `local Array interface in Box[] | Array must not verify false contract (stdout=${r.stdout}, stderr=${r.stderr})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("optional callback truthiness guards verify in Dafny for direct callbacks, aliases, and double negation", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-opt-cb-truthy-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const filePath = path.join(dir, "sample.ts");
+    writeFileSync(
+      filePath,
+      `type Cb = (x: number) => number;
+
+//@ ensures (f === undefined) ==> \\result === 0
+export function run(f: ((x: number) => number) | undefined): number {
+  if (f) return f(1);
+  return 0;
+}
+
+//@ ensures \\result === 0
+export function runAbsent(): number {
+  return run(undefined);
+}
+
+//@ ensures \\result === 42
+export function runPresent(): number {
+  return run((x: number) => x + 41);
+}
+
+//@ ensures (f === undefined) ==> \\result === 0
+export function runAlias(f: Cb | undefined): number {
+  if (f) return f(1);
+  return 0;
+}
+
+//@ ensures \\result === 42
+export function runAliasPresent(): number {
+  return runAlias((x: number) => x + 41);
+}
+
+//@ ensures \\result === (f !== undefined)
+export function hasCb(f: ((x: number) => number) | undefined): boolean {
+  return !!f;
+}
+`,
+      "utf8",
+    );
+    const r = spawnSync("node", [lscBin, "check", "--backend=dafny", filePath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      r.status,
+      0,
+      `optional callback truthiness should verify in Dafny (stdout=${r.stdout}, stderr=${r.stderr})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lsc info --typed preserves original tsType when //@ type overrides a parameter", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-info-override-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const filePath = path.join(dir, "sample.ts");
+    writeFileSync(
+      filePath,
+      `export function f(m: Record<string, number>, i: number, k = 0): number {
+  //@ type m Map<string,number>
+  //@ type i nat
+  //@ type k nat
+  return i + k;
+}
+`,
+      "utf8",
+    );
+    const r = spawnSync("node", [lscBin, "info", "--typed", filePath], {
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, `lsc info --typed failed (stdout=${r.stdout}, stderr=${r.stderr})`);
+    const typedJson = JSON.parse(r.stdout);
+    const params = typedJson.functions[0].params;
+    assert.equal(params[0].name, "m");
+    assert.equal(params[0].tsType, "Record<string, number>");
+    assert.deepEqual(params[0].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+    assert.equal(params[1].name, "i");
+    assert.equal(params[1].tsType, "number");
+    assert.deepEqual(params[1].ty, { kind: "nat" });
+    assert.equal(params[2].name, "k");
+    assert.equal(params[2].tsType, "number");
+    assert.deepEqual(params[2].ty, { kind: "nat" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("//@ type \\result override bypasses return-type synthesis for hidden unsupported aliases", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-result-override-"));
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  try {
+    const passPath = path.join(dir, "pass.ts");
+    writeFileSync(
+      passPath,
+      `type Validator = (v: number) => asserts v is 0;
+
+//@ verify
+//@ type v unknown
+//@ type \\result unknown
+//@ ensures \\result === v
+export function id(v: Validator): Validator { return v; }
+
+export class Holder {
+  //@ verify
+  //@ type v unknown
+  //@ type \\result unknown
+  //@ ensures \\result === v
+  pass(v: Validator): Validator { return v; }
+}
+`,
+      "utf8",
+    );
+    const passRes = spawnSync("node", [lscBin, "check", "--backend=dafny", passPath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      passRes.status,
+      0,
+      `result override should verify without resolving hidden Validator alias (stdout=${passRes.stdout}, stderr=${passRes.stderr})`,
+    );
+
+    const failPath = path.join(dir, "fail.ts");
+    writeFileSync(
+      failPath,
+      `type Validator = (v: number) => asserts v is 0;
+
+//@ verify
+//@ type v unknown
+export function exposed(v: Validator): Validator { return v; }
+`,
+      "utf8",
+    );
+    const failRes = spawnSync("node", [lscBin, "check", "--backend=dafny", failPath], {
+      encoding: "utf8",
+    });
+    assert.notEqual(
+      failRes.status,
+      0,
+      `unoverridden Validator return type must still fail closed (stdout=${failRes.stdout}, stderr=${failRes.stderr})`,
+    );
+    assert.match(failRes.stdout + failRes.stderr, /Assertion function type alias 'Validator' is not supported/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

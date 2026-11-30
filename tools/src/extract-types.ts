@@ -96,19 +96,94 @@ export function isBuiltinArrayType(type: Type): boolean {
   return isDefaultLibSymbol(target);
 }
 
+/** Property names present on JS Array instances (own `length` plus
+ *  `Array.prototype` / `Object.prototype`). Used to detect structural object
+ *  types that can admit runtime arrays (`Array.isArray(v) === true`). */
+const ARRAY_INSTANCE_PROPS = new Set([
+  "length",
+  // Array.prototype
+  "at", "concat", "copyWithin", "entries", "every", "fill", "filter",
+  "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap",
+  "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map",
+  "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice",
+  "some", "sort", "splice", "toLocaleString", "toReversed", "toSorted",
+  "toSpliced", "toString", "unshift", "values", "with",
+  // Object.prototype
+  "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+  "valueOf",
+]);
+
+/** True when `type` can admit a runtime JavaScript array (`Array.isArray(v) === true`),
+ *  such as another array, tuple, `any`/`unknown`, unconstrained type parameter,
+ *  empty/all-optional object, or structural array-like interface (e.g. a locally
+ *  declared `interface Array<T> { length: number; [n: number]: T }`). */
+export function canContainRuntimeArray(type: Type, seen: Set<Type> = new Set()): boolean {
+  if (seen.has(type)) return false;
+  if (
+    type.isString() || type.isStringLiteral()
+    || type.isNumber() || type.isNumberLiteral()
+    || type.isBigInt() || type.isBigIntLiteral()
+    || type.isBoolean() || type.isBooleanLiteral()
+    || type.isUndefined() || type.isNull() || type.isVoid() || type.isNever()
+    || type.isEnum() || type.isEnumLiteral()
+  ) {
+    return false;
+  }
+  if (type.isAny() || type.isUnknown()) return true;
+  if (isBuiltinArrayType(type) || type.isTuple()) return true;
+  if (type.isTypeParameter()) {
+    const constraint = type.getConstraint();
+    if (!constraint) return true;
+    const next = new Set(seen);
+    next.add(type);
+    return canContainRuntimeArray(constraint, next);
+  }
+  if (type.isUnion()) {
+    const next = new Set(seen);
+    next.add(type);
+    return type.getUnionTypes().some(u => canContainRuntimeArray(u, next));
+  }
+  if (type.isIntersection()) {
+    const next = new Set(seen);
+    next.add(type);
+    const parts = type.getIntersectionTypes();
+    if (parts.some(p => isBuiltinArrayType(p) || p.isTuple())) return true;
+    return parts.every(p => canContainRuntimeArray(p, next));
+  }
+  if (type.isObject()) {
+    if (type.getCallSignatures().length > 0 || type.getConstructSignatures().length > 0) {
+      return false;
+    }
+    const stringIndex = type.getStringIndexType();
+    if (stringIndex && !stringIndex.isAny()) {
+      return false;
+    }
+    const requiredProps = type.getProperties().filter(p => !p.isOptional());
+    return requiredProps.every(p => {
+      const name = p.getName();
+      return ARRAY_INSTANCE_PROPS.has(name)
+        || name.startsWith("__@iterator@")
+        || name.startsWith("__@unscopables@");
+    });
+  }
+  return false;
+}
+
 /** True when `sym` denotes a named user/external type whose emitted name must be collision-checked. */
 export function isTrackableTypeSymbol(sym: MorphSymbol | undefined): boolean {
   const target = unwrapAliasSymbol(sym);
   if (!target) return false;
   const rawName = target.getName();
-  if (rawName.startsWith("__") || rawName === "unknown") return false;
+  if (rawName === "unknown") return false;
   if (isDefaultLibCollectionSymbol(target)) return false;
   const decls = target.getDeclarations();
   if (decls.some(Node.isTypeParameterDeclaration)) return false;
-  if (decls.length === 0) return true;
+  if (decls.length === 0) return !rawName.startsWith("__");
   // Only track actual named type declarations (and unresolved import/export
-  // bindings) — never method/property signatures (e.g. `String.toString` vs
-  // `Object.toString` in `lib.es5.d.ts`) or enum members.
+  // bindings) — including legal user declarations whose names start with `__` —
+  // never compiler-generated anonymous symbols (`__type`, `__object`),
+  // method/property signatures (e.g. `String.toString` vs `Object.toString` in
+  // `lib.es5.d.ts`), or enum members.
   return decls.some(d =>
     Node.isTypeAliasDeclaration(d)
     || Node.isInterfaceDeclaration(d)
@@ -380,7 +455,7 @@ export function trySynthArrayUnionFromNodes(arms: TypeNode[], ctx: ExtractTypeCt
   if (arrIdx === -1) return null;
   const other = arms[1 - arrIdx];
   const ot = other.getType();
-  if (isBuiltinArrayType(ot) || ot.isUndefined() || ot.isNull()) return null;
+  if (isBuiltinArrayType(ot) || ot.isUndefined() || ot.isNull() || canContainRuntimeArray(ot)) return null;
   const arrNode = arms[arrIdx];
   const elemNode = Node.isArrayTypeNode(arrNode) ? arrNode.getElementTypeNode() : undefined;
   const rawElemName = elemNode
@@ -414,7 +489,8 @@ function trySynthArrayUnionFromTypes(
   const arrayMember = isBuiltinArrayType(m0) ? m0 : (isBuiltinArrayType(m1) ? m1 : null);
   const otherMember = arrayMember === m0 ? m1 : m0;
   if (!arrayMember || !otherMember || isBuiltinArrayType(otherMember)
-      || otherMember.isUndefined() || otherMember.isNull()) {
+      || otherMember.isUndefined() || otherMember.isNull()
+      || canContainRuntimeArray(otherMember)) {
     return null;
   }
   const elemType = arrayMember.getArrayElementTypeOrThrow();
