@@ -95,7 +95,7 @@ function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
   // array rule fires; independent narrows commute, so the order is harmless.)
   // && rules fire before the simple rule because they produce nested ifs whose
   // inner shape doesn't match the simple rule directly.
-  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r) ?? r;
+  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
 }
 
 function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
@@ -394,9 +394,17 @@ function ruleNullishIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   // When the array's element type is itself optional or nullish (e.g.
   // `(T | undefined)[]`), an in-bounds element can still be null/undefined, so
   // compose the bounds check with inner nullish unwrapping (#422).
-  const thenExpr = (e.left.ty.kind === "optional" || e.left.ty.kind === "nullish")
-    ? (ruleNullish(e, ctx) ?? e)
-    : e.left;
+  // When the element type may still admit undefined/null (e.g. unconstrained
+  // generic `T[]`), fail closed rather than collapsing the in-bounds branch to
+  // `arr[i]` (#435).
+  let thenExpr: TExpr;
+  if (e.left.ty.kind === "optional" || e.left.ty.kind === "nullish") {
+    thenExpr = ruleNullish(e, ctx) ?? e;
+  } else if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) {
+    return null;
+  } else {
+    thenExpr = e.left;
+  }
   return { kind: "conditional", cond, then: thenExpr, else: e.right, ty: e.ty };
 }
 
@@ -411,9 +419,14 @@ function ruleOptChainIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.obj.kind !== "index") return null;
   if (e.obj.obj.ty.kind !== "array") return null;
   const cond = arrayBoundsCond(e.obj.obj, e.obj.idx);
-  const body = (e.obj.ty.kind === "optional" || e.obj.ty.kind === "nullish")
-    ? (ruleOptChain(e, ctx) ?? e)
-    : applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
+  let body: TExpr;
+  if (e.obj.ty.kind === "optional" || e.obj.ty.kind === "nullish") {
+    body = ruleOptChain(e, ctx) ?? e;
+  } else if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) {
+    return null;
+  } else {
+    body = applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
+  }
   const undef: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return { kind: "conditional", cond, then: body, else: undef, ty: e.ty };
 }
@@ -425,13 +438,18 @@ function ruleOptChainIndex(e: TExpr, ctx: CondCtx): TExpr | null {
  *  `Option<T>` and a later `e?.f` someMatch is well-typed; an in-bounds proof
  *  makes the None branch dead. Skipped when the element type is already
  *  optional: no mismatch. */
-function ruleOptionalIndexBinding(s: TStmt): TStmt | null {
+function ruleOptionalIndexBinding(s: TStmt, ctx: CondCtx): TStmt | null {
   if (s.kind !== "let") return null;
   if (s.ty.kind !== "optional") return null;
   const init = s.init;
   if (init.kind !== "index") return null;
   if (init.obj.ty.kind !== "array") return null;
   if (init.ty.kind === "optional") return null;  // array-of-optionals: not a flag artifact
+  if (!excludesUndefined(init, ctx.decls, ctx.typeParams)) {
+    throw new Error(
+      `Cannot bind array index of unconstrained generic element to optional variable '${s.name}': in-bounds elements may themselves be undefined`,
+    );
+  }
   const cond = arrayBoundsCond(init.obj, init.idx);
   const undef: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   const guarded: TExpr = { kind: "conditional", cond, then: init, else: undef, ty: s.ty };

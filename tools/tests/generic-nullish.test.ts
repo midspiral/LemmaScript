@@ -54,3 +54,23 @@ export function unwrapOr<T>(x: T | undefined, d: T): T {
   const lean = compile(src, "lean");
   assert.match(lean, /\| \.some /, lean);
 });
+
+test("unconstrained generic array indexing through ?? and optional binding fails closed instead of verifying a false claim (#422, #435)", () => {
+  const pickIndex = `//@ verify
+//@ requires xs.length === 1
+//@ ensures \\result === xs[0]
+export function pick<T>(xs: T[], fallback: T): T {
+  return xs[0] ?? fallback;
+}`;
+  const pickViaBinding = `//@ verify
+//@ requires xs.length === 1
+//@ ensures \\result === xs[0]
+export function pickBound<T>(xs: T[], fallback: T): T {
+  const first: T | undefined = xs[0];
+  return first ?? fallback;
+}`;
+  for (const backend of ["dafny", "lean"] as const) {
+    assert.throws(() => compile(pickIndex, backend), /nullish reached transform/);
+    assert.throws(() => compile(pickViaBinding, backend), /unconstrained generic element/);
+  }
+});
