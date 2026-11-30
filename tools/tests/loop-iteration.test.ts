@@ -62,9 +62,20 @@ export function mapKeys(m: Map<string, number>): number {
   }
   return n;
 }`;
+  const numRecForIn = `//@ verify
+//@ ensures \\result === false
+export function findsZero(r: Record<number, number>): boolean {
+  for (const k in r) {
+    if (k) {
+      if (-k === 0) return true;
+    }
+  }
+  return false;
+}`;
   for (const backend of ["dafny", "lean"] as const) {
     assert.throws(() => compile(arrForIn, backend), /Unsupported for\.\.in/);
     assert.throws(() => compile(mapForIn, backend), /Unsupported for\.\.in/);
+    assert.throws(() => compile(numRecForIn, backend), /Unsupported for\.\.in.*string keys/);
   }
 
   const recForIn = `//@ verify
@@ -72,6 +83,19 @@ export function mapKeys(m: Map<string, number>): number {
 export function countKeys(rec: Record<string, number>): number {
   let n = 0;
   for (const k in rec) {
+    //@ invariant n >= 0
+    if (k.length >= 0) {
+      n = n + 1;
+    }
+  }
+  return n;
+}
+//@ verify
+//@ ensures \\result >= 0
+export function countAnnotatedKeys(r: Record<string, number>): number {
+  //@ type r Record<string,int>
+  let n = 0;
+  for (const k in r) {
     //@ invariant n >= 0
     if (k.length >= 0) {
       n = n + 1;
@@ -108,10 +132,19 @@ export function sumArrValues(arr: number[]): number {
   }
   return sum;
 }`;
+  const numRecEntries = `//@ verify
+export function sumNumRecEntries(r: Record<number, number>): number {
+  let sum = 0;
+  for (const [, v] of Object.entries(r)) {
+    sum = sum + v;
+  }
+  return sum;
+}`;
   for (const backend of ["dafny", "lean"] as const) {
     assert.throws(() => compile(mapValues, backend), /Unsupported Object\.values\(\)/);
     assert.throws(() => compile(mapEntries, backend), /Unsupported Object\.entries\(\)/);
     assert.throws(() => compile(arrValues, backend), /Unsupported Object\.values\(\)/);
+    assert.throws(() => compile(numRecEntries, backend), /Unsupported Object\.entries\(\).*string keys/);
   }
 
   const recValues = `//@ verify
@@ -120,6 +153,16 @@ export function sumArrValues(arr: number[]): number {
 export function sumRecValues(rec: Record<string, number>): number {
   let sum = 0;
   for (const v of Object.values(rec)) {
+    //@ invariant sum >= 0
+    if (v >= 0) sum = sum + v;
+  }
+  return sum;
+}
+//@ verify
+//@ ensures \\result >= 0
+export function sumNumRecValues(r: Record<number, number>): number {
+  let sum = 0;
+  for (const v of Object.values(r)) {
     //@ invariant sum >= 0
     if (v >= 0) sum = sum + v;
   }

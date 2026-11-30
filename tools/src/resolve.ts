@@ -2580,9 +2580,9 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const iterable = resolveExpr(s.iterable, ctx);
       const iterTy = expandAlias(iterable.ty, ctx.typeDecls);
       if (s.sourceForm) {
+        const what = s.sourceForm === "forIn" ? "for..in"
+          : s.sourceForm === "objectEntries" ? "Object.entries()" : "Object.values()";
         if (iterTy.kind !== "map" || !iterTy.record) {
-          const what = s.sourceForm === "forIn" ? "for..in"
-            : s.sourceForm === "objectEntries" ? "Object.entries()" : "Object.values()";
           const target = iterTy.kind === "map" ? "Map"
             : iterTy.kind === "array" ? "Array"
             : iterTy.kind === "set" ? "Set"
@@ -2590,6 +2590,18 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
           throw new Error(
             `Unsupported ${what} on ${target} at line ${s.line}: only supported on Record<K, V> objects; use for..of instead.`,
           );
+        }
+        // In JS, `for..in` and `Object.entries()` always yield string keys (even
+        // for `Record<number, V>`, where key `0` becomes truthy `"0"`). Reject
+        // non-string key records until string keys are modeled; `Object.values()`
+        // yields only stored values and stays sound.
+        if (s.sourceForm === "forIn" || s.sourceForm === "objectEntries") {
+          const keyTy = primitiveValueType(iterTy.key, ctx.typeDecls);
+          if (keyTy.kind !== "string") {
+            throw new Error(
+              `Unsupported ${what} on Record<${tyToCanonical(iterTy.key)}, ${tyToCanonical(iterTy.value)}> at line ${s.line}: JavaScript yields string keys (use Object.values() or Map instead).`,
+            );
+          }
         }
       }
       // Determine element types for each destructured name
