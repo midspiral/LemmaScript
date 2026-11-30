@@ -109,3 +109,29 @@ theorem LemmaScript.arrayAnyM (f : α → Option Bool) (xs : Array α) (pre : Pr
   obtain ⟨b, hb⟩ := listAnyM_some f xs.toList (callback_some f xs pre hf hp)
   rw [← Array.anyM_toList]
   simp [hb, WP.wp, WP.wpTrans]
+
+/-- Checked signed-`Int` array read: requires `0 ≤ i < xs.size` so negative
+    indices cannot silently clamp to `0` via `Int.toNat` (#426). -/
+def LemmaScript.arrayGet [Inhabited α] (xs : Array α) (i : Int) : Option α :=
+  if 0 ≤ i ∧ i < xs.size then some xs[i.toNat]! else none
+
+@[spec]
+theorem LemmaScript.arrayGet_spec [Inhabited α] (xs : Array α) (i : Int) :
+    Triple (LemmaScript.arrayGet xs i) (0 ≤ i ∧ i < xs.size)
+      (fun r => r = xs[i.toNat]!) False := by
+  constructor
+  intro h
+  simp [LemmaScript.arrayGet, h, WP.wp, WP.wpTrans]
+
+/-- Checked signed-`Int` array element assignment (`arr[i] = v`): requires
+    `0 ≤ i < xs.size` so negative indices are rejected (#426). -/
+def LemmaScript.arraySet (xs : Array α) (i : Int) (v : α) : Option (Array α) :=
+  if 0 ≤ i ∧ i < xs.size then some (xs.set! i.toNat v) else none
+
+@[spec]
+theorem LemmaScript.arraySet_spec (xs : Array α) (i : Int) (v : α) :
+    Triple (LemmaScript.arraySet xs i v) (0 ≤ i ∧ i < xs.size)
+      (fun r => r = xs.set! i.toNat v) False := by
+  constructor
+  intro h
+  simp [LemmaScript.arraySet, h, WP.wp, WP.wpTrans]

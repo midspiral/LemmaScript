@@ -281,9 +281,11 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
     if (method === "some")     return `${obj}.${monadic ? "anyM" : "any"} ${args[0]}`;
     if (method === "reduce" && args.length === 2) return `(${obj}.foldl ${args[0]} ${args[1]})`;
     if (method === "includes") return args.length > 1 ? `(${obj}.extract ${args[1]} ${obj}.size).contains ${args[0]}` : `${obj}.contains ${args[0]}`;
+    if (method === "includesInt") return `(${obj}.extract (if ${args[1]} < 0 then max 0 ((${obj}.size : Int) + ${args[1]}) else ${args[1]}).toNat ${obj}.size).contains ${args[0]}`;
     if (method === "find")     return `${obj}.find? ${args[0]}`;
     if (method === "join")     return `(String.intercalate ${args[0]} ${obj}.toList)`;
     if (method === "with")     return `${obj}.set! ${args[0]} ${args[1]}`;
+    if (method === "withInt")  return `(let _idx : Int := if ${args[0]} < 0 then (${obj}.size : Int) + ${args[0]} else ${args[0]}; if 0 ≤ _idx then ${obj}.set! _idx.toNat ${args[1]} else ${obj})`;
     if (method === "push")     return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
     if (method === "unshift")  return `(#[${args.join(", ")}] ++ ${obj})`;
     if (method === "concat")   return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;

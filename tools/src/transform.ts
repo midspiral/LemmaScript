@@ -1322,6 +1322,21 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
+      // Lean: signed `Int` array indexing in executable code must not clamp
+      // negative indices to `0` via `Int.toNat` (#426). Route through the
+      // checked `LemmaScript.arrayGet` Option helper so Velvet enforces
+      // `0 ≤ i ∧ i < arr.size`. Specs (`_inSpec`) and `Nat` indices stay direct.
+      if (_opts.backend === "lean" && !_inSpec && isArray(e.obj.ty) && !isNat(e.idx.ty)) {
+        const arr = lowerExpr(e.obj, binds);
+        const idxExpr = lowerExpr(e.idx, binds);
+        const value: Expr = { kind: "app", fn: "LemmaScript.arrayGet", args: [arr, idxExpr] };
+        if (binds) {
+          const name = freshName(`_t${_liftCounter++}`);
+          binds.push({ kind: "let-bind", name, value });
+          return { kind: "var", name };
+        }
+        return value;
+      }
       const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
     }
@@ -1488,11 +1503,28 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             `Unsupported mutating collection call \`${describeReceiver(e.fn.obj)}.${method}(...)\` in expression or optional-chaining position: use a separate statement so receiver mutation is preserved.`,
           );
         }
+        // Lean: `arr[i] = v` (desugared via `arr.with` with `indexAssign`) on a
+        // signed `Int` index routes through checked `LemmaScript.arraySet` so
+        // negative indices cannot clamp to `0` (#426).
+        if (_opts.backend === "lean" && !_inSpec && e.fn.obj.ty.kind === "array" &&
+            method === "with" && e.indexAssign && e.args.length === 2 && !isNat(e.args[0].ty)) {
+          const recv = lowerExpr(e.fn.obj, binds);
+          const idxArg = lowerExpr(e.args[0], binds);
+          const valArg = lowerExpr(e.args[1], binds);
+          const value: Expr = { kind: "app", fn: "LemmaScript.arraySet", args: [recv, idxArg, valArg] };
+          if (binds) {
+            const name = freshName(`_t${_liftCounter++}`);
+            binds.push({ kind: "let-bind", name, value });
+            return { kind: "var", name };
+          }
+          return value;
+        }
         const recv = lowerExpr(e.fn.obj, binds);
         const spec = e.builtinId !== undefined ? builtinSpec(e.builtinId) : null;
         // Lambda-taking array builtins (registry `hof`, comparator excluded —
         // mirrors the historical HOF_METHODS set).
         const isHOF = spec?.hof !== undefined && spec.hof.shape !== "comparator";
+        const recvObjTy = e.fn.obj.ty;
         const args = e.args.map((a, i) => {
           const lowered = lowerExpr(a, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
@@ -1501,12 +1533,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
               lowered.kind === "var" && _pureDefNames.has(lowered.name)) {
             return { kind: "var" as const, name: `Pure.${lowered.name}` };
           }
-          // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
-          // — registry `intArgPositions`.
+          // Array index args must be nat in Lean, EXCEPT signed `Int` relative
+          // indices for `includes(_, from)` and `with(i, v)` which normalize
+          // negative indices in Lean emission instead of clamping via `.toNat` (#426).
+          const isRelativeIntArg = _opts.backend === "lean" && recvObjTy.kind === "array" && !isNat(a.ty) &&
+            ((method === "includes" && i === 1) || (method === "with" && i === 0));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
-          if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
+          if (isArrIdxArg && !isNat(a.ty) && !isRelativeIntArg) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
+        if (_opts.backend === "lean" && e.fn.obj.ty.kind === "array") {
+          if (method === "includes" && e.args.length > 1 && !isNat(e.args[1].ty)) method = "includesInt";
+          else if (method === "with" && e.args.length === 2 && !isNat(e.args[0].ty)) method = "withInt";
+        }
         // arr.concat(...args): each array arg is spread, each value arg appended.
         if (method === "concat" && e.fn.obj.ty.kind === "array") {
           let acc = recv;
@@ -3703,7 +3742,10 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.
-    const checked = new Set(["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
+    const checked = new Set([
+      "LemmaScript.maxOfArray", "LemmaScript.minOfArray",
+      "LemmaScript.arrayGet", "LemmaScript.arraySet",
+    ]);
     let changed = true;
     while (changed) {
       changed = false;

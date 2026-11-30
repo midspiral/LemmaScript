@@ -1466,7 +1466,7 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
       const idx = extractExpr(left.getArgumentExpression()!);
       const val = extractExpr(expr.getRight());
       const target = sourceName(receiver);
-      const withCall: RawExpr = { kind: "call", fn: { kind: "field", obj, field: "with" }, args: [idx, val] };
+      const withCall: RawExpr = { kind: "call", fn: { kind: "field", obj, field: "with" }, args: [idx, val], indexAssign: true };
       return { kind: "assign", target, value: withCall, line };
     }
     if (opText === "=") {

@@ -133,7 +133,8 @@ export function getNullishOrFallback(
   assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
 
   const lean = compileInline(src, "lean");
-  assert.match(lean, /match arr\[i\.toNat\]! with/, lean);
+  assert.match(lean, /LemmaScript\.arrayGet arr i/, lean);
+  assert.match(lean, /match _t\d+ with/, lean);
 });
 
 test("ruleImplOptional checks value truthiness for falsy-capable bare optional premises (#438)", () => {
