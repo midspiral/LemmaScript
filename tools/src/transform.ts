@@ -2518,6 +2518,62 @@ function eliminateTopLevelContinue(stmts: Stmt[]): Stmt[] {
   return out;
 }
 
+/** Inspect a `for..of` body for in-place mutations vs. binding reassignments
+ *  of the iterated collection path (#439). */
+function analyzeForOfIterableEffects(
+  iterablePath: string,
+  stmts: readonly TStmt[],
+): { mutated: boolean; reassigned: boolean } {
+  let mutated = false;
+  let reassigned = false;
+  const pathStrOf = (e: TExpr): string | null => {
+    const p = asTAccessPath(e);
+    return p ? (p.fields.length === 0 ? p.rootVar : `${p.rootVar}.${p.fields.join(".")}`) : null;
+  };
+  const checkMutCall = (e: TExpr): boolean =>
+    e.kind === "call" && e.fn.kind === "field" &&
+    (isMutatingCollectionMethod(e.fn.obj.ty, e.fn.field) ||
+      (e.fn.obj.ty.kind === "array" && (e.fn.field === "pop" || e.fn.field === "shift"))) &&
+    pathStrOf(e.fn.obj) === iterablePath;
+  const walk = (list: readonly TStmt[]) => {
+    for (const st of list) {
+      if (st.kind === "expr") {
+        if (checkMutCall(st.expr)) mutated = true;
+      } else if (st.kind === "let") {
+        if (checkMutCall(st.init)) mutated = true;
+      } else if (st.kind === "assign") {
+        if (checkMutCall(st.value)) mutated = true;
+        // `arr[i] = v` desugars to `arr = arr.with(i, v)` — an in-place element mutation.
+        const isInPlaceIndexWrite = st.target === iterablePath &&
+          st.value.kind === "call" && st.value.fn.kind === "field" &&
+          st.value.fn.field === "with" && st.value.fn.obj.ty.kind === "array" &&
+          pathStrOf(st.value.fn.obj) === iterablePath;
+        if (isInPlaceIndexWrite) {
+          mutated = true;
+        } else if (st.target === iterablePath || iterablePath.startsWith(`${st.target}.`)) {
+          reassigned = true;
+        }
+      } else if (st.kind === "if") {
+        walk(st.then);
+        walk(st.else);
+      } else if (st.kind === "while" || st.kind === "forof") {
+        walk(st.body);
+      } else if (st.kind === "switch") {
+        for (const c of st.cases) walk(c.body);
+        walk(st.defaultBody);
+      } else if (st.kind === "someMatch") {
+        walk(st.someBody);
+        walk(st.noneBody);
+      } else if (st.kind === "tagMatch") {
+        for (const c of st.cases) walk(c.body);
+        walk(st.fallthrough);
+      }
+    }
+  };
+  walk(stmts);
+  return { mutated, reassigned };
+}
+
 function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
   const result: Stmt[] = [];
   let i = 0;
@@ -2527,7 +2583,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
     if (s.kind === "forof") {
       const headName = s.names[0];
       const headTy = s.nameTypes[0] ?? { kind: "unknown" as const };
-      const iterExpr = transformExpr(s.iterable);
+      let iterExpr = transformExpr(s.iterable);
 
       // All for-of shapes lower to the same range loop `for idx in 0..seq.size`;
       // they differ only in (a) which indexable `seq` is iterated and (b) the
@@ -2539,6 +2595,26 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
       const suffix = count === 0 ? "" : `${count + 1}`;
       const idxName = s.idx;
       const idxVar: Expr = { kind: "var", name: idxName };
+
+      const iterPath = asTAccessPath(s.iterable);
+      const iterPathStr = iterPath
+        ? (iterPath.fields.length === 0 ? iterPath.rootVar : `${iterPath.rootVar}.${iterPath.fields.join(".")}`)
+        : null;
+      if (iterPathStr !== null) {
+        const { mutated, reassigned } = analyzeForOfIterableEffects(iterPathStr, s.body);
+        if (mutated) {
+          throw new Error(
+            `Cannot mutate iterated collection '${iterPathStr}' inside a for..of loop: JavaScript for..of observes in-place updates; use a while or indexed for loop instead.`,
+          );
+        }
+        if (reassigned) {
+          const snapName = freshName(`_${headName}_iter${suffix}`);
+          result.push({
+            kind: "let", name: snapName, type: s.iterable.ty, mutable: false, value: iterExpr,
+          });
+          iterExpr = { kind: "var", name: snapName };
+        }
+      }
 
       let seq: Expr;
       let perIter: Stmt[];

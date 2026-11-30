@@ -128,3 +128,77 @@ export function sumRecValues(rec: Record<string, number>): number {
   const ok = verifyDafny(recValues);
   assert.equal(ok.status, 0, ok.output);
 });
+
+test("for..of snapshots reassigned collection and rejects in-loop mutation (#439)", () => {
+  const reassignTrue = `//@ verify
+//@ ensures \\result === 3
+export function sumAfterReassign(): number {
+  let arr = [1, 2];
+  let sum = 0;
+  for (const x of arr) {
+    //@ invariant _x_idx === 0 ==> sum === 0
+    //@ invariant _x_idx === 1 ==> sum === 1
+    //@ invariant _x_idx === 2 ==> sum === 3
+    sum += x;
+    arr = [100, 100];
+  }
+  return sum;
+}`;
+  const ok = verifyDafny(reassignTrue);
+  assert.equal(ok.status, 0, ok.output);
+
+  const reassignFalse = `//@ verify
+//@ ensures \\result === 101
+export function sumAfterReassignFalse(): number {
+  let arr = [1, 2];
+  let sum = 0;
+  for (const x of arr) {
+    //@ invariant arr.length === 2
+    sum += x;
+    arr = [100, 100];
+  }
+  return sum;
+}`;
+  const bad = verifyDafny(reassignFalse);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const leanSnap = compile(reassignTrue, "lean");
+  assert.match(leanSnap, /let _x_iter := arr/, leanSnap);
+
+  const pushInLoop = `//@ verify
+export function pushInForOf(): number {
+  const arr = [10];
+  let count = 0;
+  for (const x of arr) {
+    count += 1;
+    if (x === 10) arr.push(20);
+  }
+  return count;
+}`;
+  const setAddInLoop = `//@ verify
+export function addInForOfSet(): number {
+  const s = new Set<number>([1]);
+  let count = 0;
+  for (const x of s) {
+    count += 1;
+    if (x === 1) s.add(2);
+  }
+  return count;
+}`;
+  const indexWriteInLoop = `//@ verify
+export function mutateElemInForOf(): number {
+  const arr = [1, 2];
+  let sum = 0;
+  for (const x of arr) {
+    sum += x;
+    arr[1] = 100;
+  }
+  return sum;
+}`;
+  for (const backend of ["dafny", "lean"] as const) {
+    assert.throws(() => compile(pushInLoop, backend), /Cannot mutate iterated collection 'arr' inside a for\.\.of loop/);
+    assert.throws(() => compile(setAddInLoop, backend), /Cannot mutate iterated collection 's' inside a for\.\.of loop/);
+    assert.throws(() => compile(indexWriteInLoop, backend), /Cannot mutate iterated collection 'arr' inside a for\.\.of loop/);
+  }
+});
