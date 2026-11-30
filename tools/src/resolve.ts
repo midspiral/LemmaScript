@@ -685,17 +685,22 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
   return ty;
 }
 
-/** Numeric aliases keep their names in declarations but use their underlying
- *  types in expressions. Optional/nullish payloads need the same treatment for
- *  zero's falsiness; collection elements are resolved when read. */
-function numericValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
-  if (ty.kind === "optional") return { ...ty, inner: numericValueType(ty.inner, typeDecls, seen) };
-  if (ty.kind === "nullish") return { kind: "nullish", inner: numericValueType(ty.inner, typeDecls, seen) };
+/** Primitive aliases (number/boolean/string) keep their names in declarations
+ *  but use their underlying primitive types in expressions so truthiness,
+ *  negation, string comparison, and arithmetic lower with full primitive
+ *  semantics (#434). Optional/nullish payloads need the same treatment for
+ *  falsy-value checks; collection elements are resolved when read. */
+function primitiveValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+  if (ty.kind === "optional") return { ...ty, inner: primitiveValueType(ty.inner, typeDecls, seen) };
+  if (ty.kind === "nullish") return { kind: "nullish", inner: primitiveValueType(ty.inner, typeDecls, seen) };
   if (ty.kind !== "user" || seen.has(ty.name)) return ty;
   const decl = declOfDotted(typeDecls, ty.name);
   if (decl?.kind === "alias" && decl.aliasOfTy) {
-    const target = numericValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
-    if (target.kind === "int" || target.kind === "nat" || target.kind === "real") return target;
+    const target = primitiveValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+    if (target.kind === "int" || target.kind === "nat" || target.kind === "real" ||
+        target.kind === "bool" || target.kind === "string") {
+      return target;
+    }
   }
   return ty;
 }
@@ -1312,7 +1317,7 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
-  const out = { ...expr, ty: numericValueType(expr.ty, ctx.typeDecls) };
+  const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
     return { ...out, freshClone: true };
   }
