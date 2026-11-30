@@ -77,3 +77,20 @@ export function validMutations(m: Record<string, number>, k: string): number {
   const lean = compile(okSrc, "lean");
   assert.match(lean, /s := s\.insert 1/, lean);
 });
+
+test("ghost statements lower in spec context so functional set updates like ghost s = s.add(x) succeed (#431)", () => {
+  const ghostSrc = `//@ verify
+export function ghostSetUpdate(ids: number[]): number {
+  //@ ghost let seen = new Set<number>()
+  let count = 0;
+  for (const id of ids) {
+    count = count + 1;
+    //@ ghost seen = seen.add(id)
+  }
+  return count;
+}`;
+  const dafny = compile(ghostSrc, "dafny");
+  assert.match(dafny, /seen := \(seen \+ \{id\}\)/, dafny);
+  const lean = compile(ghostSrc, "lean");
+  assert.match(lean, /seen := seen\.insert id/, lean);
+});

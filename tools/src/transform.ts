@@ -3169,13 +3169,13 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [emitSwitchStmt(s, typeDecls)];
 
     case "ghostLet":
-      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformExpr(s.init) }];
+      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
 
     case "ghostAssign":
-      return [{ kind: "ghostAssign", target: s.target, value: transformExpr(s.value) }];
+      return [{ kind: "ghostAssign", target: s.target, value: transformSpecExpr(s.value) }];
 
     case "assert":
-      return [{ kind: "assert", expr: transformExpr(s.expr), assumed: s.assumed }];
+      return [{ kind: "assert", expr: transformSpecExpr(s.expr), assumed: s.assumed }];
 
     case "someMatch": {
       const path = asTAccessPath(s.scrutinee);
