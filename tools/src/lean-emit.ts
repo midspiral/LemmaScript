@@ -117,7 +117,7 @@ function escapeName(name: string): string {
 const PREC: Record<string, number> = {
   "↔": 0,  // Lean: Iff (20) binds looser than → (25)
   "→": 1, "∨": 2, "∧": 3,
-  "=": 4, "≠": 4, "≥": 4, "≤": 4, ">": 4, "<": 4,
+  "=": 4, "≠": 4, "==": 4, "!=": 4, "≥": 4, "≤": 4, ">": 4, "<": 4,
   "+": 5, "-": 5, "++": 5, "arrayConcat": 5, "*": 6, "/": 6, "%": 6,
 };
 
@@ -442,6 +442,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const recv = emitExpr(e.right);
         const wrap = e.right.kind === "binop" || e.right.kind === "app" || e.right.kind === "methodCall";
         return `${wrap ? `(${recv})` : recv}.contains ${emitExpr(e.left)}`;
+      }
+      if (!(e.op in PREC)) {
+        throw new Error(`Unsupported Lean binary operator: ${e.op}`);
       }
       const op = e.op === "arrayConcat" ? "++"
         : _boolCtx && e.op === "∧" ? "&&"
