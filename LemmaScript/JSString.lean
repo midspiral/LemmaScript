@@ -11,9 +11,12 @@ namespace JSString
 def index (s : String) (i : Int) : String :=
   String.singleton (s.toList[i.toNat]!)
 
-/-- JS `String.indexOf(sub)`: character index of first occurrence, or -1. -/
+/-- JS `String.indexOf(sub)`: character index of first occurrence, or -1.
+    An empty needle is found at index 0 even in an empty string (`"".indexOf("") === 0`). -/
 def indexOf (s : String) (sub : String) : Int :=
-  go s.toList sub.toList 0
+  match sub.toList with
+  | [] => 0
+  | _ :: _ => go s.toList sub.toList 0
 where
   go : List Char → List Char → Nat → Int
   | [], _, _ => -1
@@ -22,9 +25,13 @@ where
     else go cs sub (idx + 1)
 
 /-- JS `String.slice(start, end)`: substring from character index `start`
-    up to (but not including) `end`. -/
+    up to (but not including) `end`, normalizing negative indices relative
+    to `s.length` (`max 0 (s.length + idx)`). -/
 def slice (s : String) (start stop : Int) : String :=
-  String.ofList ((s.toList.drop start.toNat).take (stop.toNat - start.toNat))
+  let len : Int := s.length
+  let lo : Nat := (if start < 0 then max 0 (len + start) else min len start).toNat
+  let hi : Nat := (if stop < 0 then max 0 (len + stop) else min len stop).toNat
+  String.ofList ((s.toList.drop lo).take (hi - lo))
 
 private theorem go_bound (chars : List Char) (sub : List Char) (idx : Nat) :
     indexOf.go chars sub idx = -1 ∨
@@ -39,11 +46,29 @@ private theorem go_bound (chars : List Char) (sub : List Char) (idx : Nat) :
       simp [Nat.add_right_comm] at this
       exact this
 
-theorem indexOf_lt_length (s : String) (sub : String) (h : indexOf s sub ≠ -1) :
+theorem indexOf_le_length (s : String) (sub : String) (h : indexOf s sub ≠ -1) :
+    0 ≤ indexOf s sub ∧ indexOf s sub ≤ ↑s.length := by
+  unfold indexOf at *
+  cases hsub : sub.toList with
+  | nil =>
+    dsimp only
+    exact ⟨by omega, Int.natCast_nonneg _⟩
+  | cons c cs =>
+    simp only [hsub] at h ⊢
+    have := go_bound s.toList (c :: cs) 0
+    simp only [Nat.zero_add, String.length_toList] at this
+    omega
+
+theorem indexOf_lt_length (s : String) (sub : String) (h : indexOf s sub ≠ -1)
+    (hsub : sub.toList ≠ [] := by decide) :
     0 ≤ indexOf s sub ∧ indexOf s sub < ↑s.length := by
   unfold indexOf at *
-  have := go_bound s.toList sub.toList 0
-  simp only [Nat.zero_add, String.length_toList] at this
-  omega
+  cases hlist : sub.toList with
+  | nil => exact absurd hlist hsub
+  | cons c cs =>
+    simp only [hlist] at h ⊢
+    have := go_bound s.toList (c :: cs) 0
+    simp only [Nat.zero_add, String.length_toList] at this
+    omega
 
 end JSString
