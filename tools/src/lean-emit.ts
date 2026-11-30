@@ -302,7 +302,11 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
       if (args.length !== 1) throw new Error("Lean string.indexOf does not support a position argument");
       return `JSString.indexOf ${obj} ${args[0]}`;
     }
-    if (method === "slice")   return `JSString.slice ${obj} ${args[0]} ${args[1]}`;
+    if (method === "slice") {
+      return args.length === 1
+        ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
+        : `JSString.slice ${obj} ${args[0]} ${args[1]}`;
+    }
   }
   // Map methods
   if (tyKind === "map") {
@@ -413,7 +417,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         } finally {
           _boolCtx = prevBoolCtx;
         }
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || rendered.startsWith("-"))
           ? `(${rendered})` : rendered;
       });
       return emitMethodCall(e.objTy, e.method, e.monadic, receiver, args);

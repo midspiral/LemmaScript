@@ -143,6 +143,22 @@ test("Lean emits string indexing through its scalar helper", () => {
   assert.doesNotMatch(output, /Unknown|\bs\[i\]/);
 });
 
+test("Lean parenthesizes negative literal arguments to JSString.slice and supports 1-arg slice (#432)", () => {
+  const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+    strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+  } });
+  const sf = project.createSourceFile("/slice.ts", `//@ verify
+export function dropLast(s: string): string { return s.slice(0, -1); }
+//@ verify
+export function tail(s: string): string { return s.slice(-2); }`);
+  assert.deepEqual(project.getPreEmitDiagnostics(), []);
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(narrowModule(resolveModule(extractModule(sf))));
+  const out = [typesFile ? emitLeanFile(typesFile) : "", emitLeanFile(defFile)].filter(Boolean).join("\n");
+  assert.match(out, /JSString\.slice s 0 \(-1\)/, out);
+  assert.match(out, /JSString\.slice s \(-2\) \(s\.length : Int\)/, out);
+});
+
 const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
 test("Lean proves emitted string-index examples and index-to-index equivalence", { skip: leanProbe.status !== 0 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "lsc-string-index-lean-"));
@@ -175,6 +191,26 @@ example : Pure.nestedIndex "ab" 1 = "b" := by decide
 example : Pure.arrayElement #["ab"] 0 1 = "b" := by decide
 example : Pure.stringAt "😀x" 0 = "😀" := by decide
 example : Pure.stringAt "😀x" 1 = "x" := by decide
+example : JSString.indexOf "" "" = 0 := by decide
+example : JSString.indexOf "abc" "" = 0 := by decide
+example : JSString.indexOf "" "a" = -1 := by decide
+example : JSString.slice "hello" 0 (-1) = "hell" := by decide
+example : JSString.slice "hello" (-2) 5 = "lo" := by decide
+example : JSString.slice "hello" (-10) (-1) = "hell" := by decide
+example : JSString.slice "hello" 3 1 = "" := by decide
+theorem index_eq_slice_check (s : String) (i : Int) (hlo : 0 ≤ i) (hhi : i < s.length) :
+    JSString.index s i = JSString.slice s i (i + 1) := by
+  have hbound : i.toNat < s.toList.length := by
+    simp only [String.length_toList]
+    omega
+  have hlo_norm : (if i < 0 then max 0 ((s.length : Int) + i) else min (s.length : Int) i).toNat = i.toNat := by omega
+  have hhi_norm : (if i + 1 < 0 then max 0 ((s.length : Int) + (i + 1)) else min (s.length : Int) (i + 1)).toNat = (i + 1).toNat := by omega
+  have hlen : (i + 1).toNat - i.toNat = 1 := by omega
+  unfold JSString.index JSString.slice
+  dsimp only
+  rw [hlo_norm, hhi_norm, hlen, List.drop_eq_getElem_cons hbound]
+  rw [getElem!_pos s.toList i.toNat hbound, String.singleton_eq_ofList]
+  simp only [List.take_succ_cons, List.take_zero]
 example (s t : String) (i j : Int) :
     (JSString.index s i = JSString.index t j) ↔ (s.toList[i.toNat]! = t.toList[j.toNat]!) := by
   simp [JSString.index, String.singleton_inj]
