@@ -1847,6 +1847,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         names.push("_");
       }
       // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration
+      // only for plain Record/index-signature objects (not Map/Set/Array, #424).
       let iterableExpr = s.getExpression();
       if (Node.isCallExpression(iterableExpr)) {
         const callee = iterableExpr.getExpression();
@@ -1854,7 +1855,13 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             callee.getExpression().getText() === "Object") {
           const method = callee.getName();
           if ((method === "entries" || method === "values") && iterableExpr.getArguments().length === 1) {
-            iterableExpr = iterableExpr.getArguments()[0] as Expression;
+            const arg = iterableExpr.getArguments()[0] as Expression;
+            if (!isPlainRecordObjectType(arg.getType())) {
+              throw new Error(
+                `Unsupported Object.${method}() in for..of at line ${line}: only supported on Record/index-signature objects (for Map/Array, iterate directly or use Map methods).`,
+              );
+            }
+            iterableExpr = arg;
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
               names.unshift("_");

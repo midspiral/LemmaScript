@@ -82,3 +82,49 @@ export function countKeys(rec: Record<string, number>): number {
   const ok = verifyDafny(recForIn);
   assert.equal(ok.status, 0, ok.output);
 });
+
+test("Object.values and Object.entries in for..of reject Map and Array while allowing Record (#424)", () => {
+  const mapValues = `//@ verify
+export function sumObjValues(m: Map<string, number>): number {
+  let sum = 0;
+  for (const v of Object.values(m)) {
+    sum = sum + (v as number);
+  }
+  return sum;
+}`;
+  const mapEntries = `//@ verify
+export function sumObjEntries(m: Map<string, number>): number {
+  let sum = 0;
+  for (const [, v] of Object.entries(m)) {
+    sum = sum + (v as number);
+  }
+  return sum;
+}`;
+  const arrValues = `//@ verify
+export function sumArrValues(arr: number[]): number {
+  let sum = 0;
+  for (const v of Object.values(arr)) {
+    sum = sum + v;
+  }
+  return sum;
+}`;
+  for (const backend of ["dafny", "lean"] as const) {
+    assert.throws(() => compile(mapValues, backend), /Unsupported Object\.values\(\)/);
+    assert.throws(() => compile(mapEntries, backend), /Unsupported Object\.entries\(\)/);
+    assert.throws(() => compile(arrValues, backend), /Unsupported Object\.values\(\)/);
+  }
+
+  const recValues = `//@ verify
+//@ requires rec["a"] === 10
+//@ ensures \\result >= 0
+export function sumRecValues(rec: Record<string, number>): number {
+  let sum = 0;
+  for (const v of Object.values(rec)) {
+    //@ invariant sum >= 0
+    if (v >= 0) sum = sum + v;
+  }
+  return sum;
+}`;
+  const ok = verifyDafny(recValues);
+  assert.equal(ok.status, 0, ok.output);
+});
