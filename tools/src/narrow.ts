@@ -40,7 +40,7 @@ import { builtinSpec } from "./builtins.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
   optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
-  excludesUndefined, bindPresentFact, freshPathBinder, binderHintForMapAccess, freshOcBinder,
+  excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
   presentMatchStmts, presentMatchExpr,
@@ -324,13 +324,15 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
   return presentMatchExpr(check, someBody, noneBody, e.ty, ctx);
 }
 
-/** Driver (expression): `(path !== undefined [&& rest]) ==> B` — presence
- *  fact in implication position (spec premises). The premise's optional
- *  checks bind narrowed values that the conclusion can use.
+/** Driver (expression): `(path !== undefined [&& rest]) ==> B` or
+ *  `(path [&& rest]) ==> B` — presence fact in implication position (spec
+ *  premises). The premise's optional checks bind narrowed values that the
+ *  conclusion can use.
  *  → `someMatch path { Some(_p_val) => (rest ==> B), None => true }`.
  *  Walks the inner ==> recursively so chained checks become nested
- *  someMatches. Spec form: no falsy gate (historical shape — presence
- *  suffices in the premise). */
+ *  someMatches. Uses `presentMatchExpr` so bare truthiness premises over
+ *  falsy-capable optionals (`boolean | undefined`, `number | undefined`,
+ *  `string | undefined`) still guard on value truthiness (#438). */
 function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "binop" || e.op !== "==>") return null;
   let check: PresentFact;
@@ -347,15 +349,8 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   const innerBody: TExpr = restCond
     ? { kind: "binop", op: "==>", left: restCond, right: e.right, ty: { kind: "bool" } }
     : e.right;
-  check = bindPresentFact(check, ctx);
-  return {
-    kind: "someMatch",
-    scrutinee: check.scrutinee, binderTy: check.innerTy,
-    binder: check.binder,
-    someBody: walkExpr(innerBody, ctx),
-    noneBody: { kind: "bool", value: true, ty: { kind: "bool" } },
-    ty: { kind: "bool" },
-  };
+  const boolTy = { kind: "bool" as const };
+  return presentMatchExpr(check, walkExpr(innerBody, ctx), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
 /** Driver (expression): `left ?? right` — nullish coalescing.
