@@ -235,6 +235,30 @@ function isKnownAlwaysTruthy(ty: Ty): boolean {
   return isAlwaysTruthyTy(ty, _typeDecls, _classNames);
 }
 
+function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
+  if (ty.kind === "fn") return true;
+  if (ty.kind !== "user") return false;
+  const base = tyBaseName(ty.name);
+  if (seen.has(base)) return false;
+  seen.add(base);
+  const decl = declOf(_typeDecls, base);
+  if (decl?.kind === "alias" && decl.aliasOfTy) {
+    return isFunctionTy(decl.aliasOfTy, seen);
+  }
+  return false;
+}
+
+/** Whether a non-optional expression can be constant-folded to `true` (or `!e`
+ *  to `false`). A function value is always truthy, but evaluating an arbitrary
+ *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
+ *  may produce `undefined` at runtime, so only fold function-typed operands
+ *  when they are already-bound variables. */
+function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
+  if (!isKnownAlwaysTruthy(e.ty)) return false;
+  if (isFunctionTy(e.ty)) return e.kind === "var";
+  return true;
+}
+
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
@@ -453,7 +477,7 @@ function asCondition(e: TExpr): TExpr {
   // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
   // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
   // Undeclared/opaque user types are left un-folded so verification fails closed.
-  if (isKnownAlwaysTruthy(e.ty))
+  if (canFoldAlwaysTruthyExpr(e))
     return { kind: "bool", value: true, ty: bool };
   return e;
 }
@@ -733,7 +757,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Object truthiness: known always-truthy types (arrays, records, classes,
       // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
       // or opaque user types stay un-folded so Dafny rejects them (fail closed).
-      if (e.op === "!" && isKnownAlwaysTruthy(e.expr.ty)) {
+      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
         lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
         return { kind: "bool", value: false };
       }

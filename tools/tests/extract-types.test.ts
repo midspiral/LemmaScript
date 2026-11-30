@@ -1820,6 +1820,48 @@ export function hasCb(f: ((x: number) => number) | undefined): boolean {
       0,
       `optional callback truthiness should verify in Dafny (stdout=${r.stdout}, stderr=${r.stderr})`,
     );
+
+    // Non-variable function expressions (e.g. unchecked `fs[0]`) must NOT fold
+    // truthiness to constant true and erase the indexing obligation.
+    for (const [name, code] of [
+      [
+        "indexed-callback-double-bang.ts",
+        `//@ ensures \\result
+export function present(fs: ((x: number) => number)[]): boolean {
+  return !!fs[0];
+}
+`,
+      ],
+      [
+        "indexed-callback-if.ts",
+        `//@ ensures \\result
+export function present(fs: ((x: number) => number)[]): boolean {
+  if (fs[0]) return true;
+  return false;
+}
+`,
+      ],
+      [
+        "indexed-callback-alias-double-bang.ts",
+        `type Cb = (x: number) => number;
+//@ ensures \\result
+export function present(fs: Cb[]): boolean {
+  return !!fs[0];
+}
+`,
+      ],
+    ] as const) {
+      const badPath = path.join(dir, name);
+      writeFileSync(badPath, code, "utf8");
+      const badRes = spawnSync("node", [lscBin, "check", "--backend=dafny", badPath], {
+        encoding: "utf8",
+      });
+      assert.notEqual(
+        badRes.status,
+        0,
+        `${name} must not fold unchecked function element truthiness to true (stdout=${badRes.stdout}, stderr=${badRes.stderr})`,
+      );
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
