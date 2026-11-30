@@ -1289,7 +1289,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const method = e.ty.kind !== "optional" ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
-      const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
+      const isLeanNatExpr = (x: TExpr): boolean =>
+        isNat(x.ty) ||
+        (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+         isLeanNatExpr(x.left) && isLeanNatExpr(x.right));
+      const wrappedIdx = isArray(e.obj.ty) && !isLeanNatExpr(e.idx) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
     }
 
@@ -1463,8 +1467,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
           // — registry `intArgPositions`.
+          const isLeanNatArg = (x: TExpr): boolean =>
+            isNat(x.ty) ||
+            (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+             isLeanNatArg(x.left) && isLeanNatArg(x.right));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
-          if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
+          if (isArrIdxArg && !isLeanNatArg(a)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
         // arr.concat(...args): each array arg is spread, each value arg appended.

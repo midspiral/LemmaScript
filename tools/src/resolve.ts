@@ -1433,7 +1433,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
       else if (["+", "-", "*", "%"].includes(e.op)) {
-        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
+        if (e.op === "+" && (left.ty.kind === "string" || right.ty.kind === "string")) {
+          ty = { kind: "string" };
+        } else if (left.ty.kind === "real" || right.ty.kind === "real") {
+          ty = { kind: "real" };
+        } else if (e.op === "-" || left.ty.kind === "int" || right.ty.kind === "int") {
+          ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+        } else {
+          ty = left.ty;
+        }
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
