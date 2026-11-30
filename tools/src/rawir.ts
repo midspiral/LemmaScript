@@ -27,6 +27,47 @@ export function normalizeBigIntLiteral(text: string): string {
   return BigInt(withoutSuffix.replace(/_/g, "")).toString(10);
 }
 
+export type RawObjectEntry =
+  | { kind: "spread"; expr: RawExpr }
+  | { kind: "field"; name: string; value: RawExpr }
+  | { kind: "computed"; key: RawExpr; value: RawExpr };
+
+/** Fold an object literal's entries in source order into Raw IR. Shared by the
+ *  body extractor and the spec parser so code and `//@` annotations agree:
+ *  - `{ ...c }` stays `{ kind: "record", spread: c, fields: [] }` until resolve
+ *    checks `c`'s type (so an optional/nullish spread isn't erased to `c`).
+ *  - `{ ...{ kind: "a", x: 0 }, kind: "b" }` preserves the spread boundary
+ *    instead of flattening outer fields into the spread literal.
+ *  - `{ ...a, ...b }` folds to `recordMerge`; later keys of the same literal
+ *    override earlier ones. */
+export function foldObjectLiteral(entries: RawObjectEntry[]): RawExpr {
+  let acc: RawExpr | null = null;
+  for (const entry of entries) {
+    if (entry.kind === "spread") {
+      if (acc === null) {
+        acc = { kind: "record", spread: entry.expr, fields: [] };
+      } else {
+        const base: RawExpr = acc.kind === "record" && acc.spread !== null && acc.fields.length === 0
+          ? acc.spread
+          : acc;
+        acc = { kind: "recordMerge", base, override: entry.expr };
+      }
+    } else if (entry.kind === "field") {
+      acc = acc && acc.kind === "record"
+        ? {
+            kind: "record",
+            spread: acc.spread,
+            fields: [...acc.fields.filter(f => f.name !== entry.name), { name: entry.name, value: entry.value }],
+          }
+        : { kind: "record", spread: acc, fields: [{ name: entry.name, value: entry.value }] };
+    } else {
+      const base: RawExpr = acc ?? { kind: "record", spread: null, fields: [] };
+      acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [entry.key, entry.value] };
+    }
+  }
+  return acc ?? { kind: "record", spread: null, fields: [] };
+}
+
 /** A step in an optional chain — what to do with the binder after `?.`.
  *  field: `?.foo` or `.foo` after `?.`.
  *  call:  `?.foo()` or `.foo()` / `()` after `?.`.

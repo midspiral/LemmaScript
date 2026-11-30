@@ -3,8 +3,8 @@
  * Parses //@ annotation expressions into RawExpr AST nodes.
  */
 
-import type { RawExpr } from "./rawir.js";
-import { normalizeBigIntLiteral } from "./rawir.js";
+import type { RawExpr, RawObjectEntry } from "./rawir.js";
+import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { parseSpecType } from "./spec-type.js";
 
 export type Expr = RawExpr;
@@ -343,29 +343,20 @@ class Parser {
       if (this.match("punc", "}")) {
         return { kind: "record", spread: null, fields: [] };
       }
-      // Fold properties in source order (matching extract.ts):
-      // `{ ...c, text, textClock: clock }` → record with spread,
-      // `{ ...a, ...b }` → recordMerge, `{ ...c }` → spread record.
-      let acc: Expr | null = null;
-      const update = (name: string, value: Expr) => {
-        acc = acc && acc.kind === "record"
-          ? { kind: "record", spread: acc.spread, fields: [...acc.fields, { name, value }] }
-          : { kind: "record", spread: acc, fields: [{ name, value }] };
-      };
+      const entries: RawObjectEntry[] = [];
       const parseEntry = () => {
         if (this.match("punc", "...")) {
-          const s = this.parseIff();
-          acc = acc === null ? s : { kind: "recordMerge", base: acc, override: s };
+          entries.push({ kind: "spread", expr: this.parseIff() });
           return;
         }
         const namePos = this.pos;
         const name = this.expect("ident").value as string;
         if (this.match("punc", ":")) {
-          update(name, this.parseIff());
+          entries.push({ kind: "field", name, value: this.parseIff() });
         } else {
           // Shorthand property: `{ text }` means `{ text: text }`.
           if (!this.bound.has(name)) this.onFreeVariable?.(name, namePos, true);
-          update(name, { kind: "var", name });
+          entries.push({ kind: "field", name, value: { kind: "var", name } });
         }
       };
       parseEntry();
@@ -374,7 +365,7 @@ class Parser {
         parseEntry();
       }
       this.expect("punc", "}");
-      return acc ?? { kind: "record", spread: null, fields: [] };
+      return foldObjectLiteral(entries);
     }
     throw new Error(`Unexpected: ${JSON.stringify(t)}`);
   }

@@ -819,6 +819,9 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
     if (body.spread) { const r = inferQuantVarType(varName, body.spread, ctx); if (r) return r; }
     for (const f of body.fields) { const r = inferQuantVarType(varName, f.value, ctx); if (r) return r; }
   }
+  if (body.kind === "recordMerge") {
+    return inferQuantVarType(varName, body.base, ctx) ?? inferQuantVarType(varName, body.override, ctx);
+  }
   return null;
 }
 
@@ -1390,6 +1393,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           rightCtx = orCtx;
         }
       }
+      if ((e.op === "===" || e.op === "!==" || e.op === "==" || e.op === "!=") &&
+          (rawRight.kind === "record" || rawRight.kind === "recordMerge")) {
+        const leftUnwrapped = (left.ty.kind === "optional" || left.ty.kind === "nullish") ? left.ty.inner : left.ty;
+        if (leftUnwrapped.kind === "user" || leftUnwrapped.kind === "map") {
+          rightCtx = { ...rightCtx, returnTy: left.ty };
+        }
+      }
       let right = resolveExpr(rawRight, rightCtx);
       if (e.op === "===" || e.op === "!==" || e.op === "==" || e.op === "!=") {
         left = coerceStr(left, right.ty, ctx.typeDecls);
@@ -1790,6 +1800,21 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "record": {
       const spread = e.spread ? resolveExpr(e.spread, ctx) : null;
+      if (spread) {
+        const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
+        if (spreadTy.kind === "optional" || spreadTy.kind === "nullish" || spreadTy.kind === "void" || spreadTy.kind === "null") {
+          throw new Error(`object spread with an optional or nullish operand is not supported (spread: ${tyToCanonical(spread.ty)})`);
+        }
+        const isRecordOrUnion = spreadTy.kind === "user" &&
+          Boolean(declOfKind(ctx.typeDecls, tyBaseName(spreadTy.name), "record", "discriminated-union"));
+        const isMap = spreadTy.kind === "map";
+        if (!isRecordOrUnion && !isMap) {
+          throw new Error(`object spread operand must be a known record, union, or map type (spread: ${tyToCanonical(spread.ty)})`);
+        }
+        if (isMap && e.fields.length > 0) {
+          throw new Error(`object spread with named fields on a map type is not supported (spread: ${tyToCanonical(spread.ty)})`);
+        }
+      }
       const assertedRaw = e.assertedType ?? (e.assertedTsType ? parseSpecType(e.assertedTsType) : undefined);
       const asserted = assertedRaw && expandAlias(assertedRaw, ctx.typeDecls);
       const assertedUnion = asserted && asserted.kind === "user" &&
@@ -1807,7 +1832,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // an outer Optional/Nullish when looking at returnTy — `return {...} : null`
       // has ctx.returnTy = Option<T>/Nullish<T>, but the record literal's natural type is T.
       const returnTyUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
-      const recordTy = ty.kind === "user" ? ty : returnTyUnwrapped.kind === "user" ? returnTyUnwrapped : null;
+      const recordTy = ty.kind === "user" ? ty : (!spread && returnTyUnwrapped.kind === "user") ? returnTyUnwrapped : null;
       const decl = recordTy ? declOfKind(ctx.typeDecls, recordTy.name, "record") : undefined;
       // Union-variant literal or spread in union-typed context: contextual field
       // types come from the variant selected by the literal's discriminant field,
@@ -1819,8 +1844,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const udecl = declOfKind(ctx.typeDecls, tyBaseName(recordTy.name), "discriminated-union");
         if (udecl?.discriminant && udecl.variants) {
           if (spread) {
-            const spPath = asTExprAccessPath(spread);
-            spreadOfVariant = spPath ? lookupNarrowedVariant(spPath, ctx) : undefined;
+            if (spread.kind === "record" && spread.ofVariant) {
+              spreadOfVariant = spread.ofVariant;
+            } else {
+              const spPath = asTExprAccessPath(spread);
+              spreadOfVariant = spPath ? lookupNarrowedVariant(spPath, ctx) : undefined;
+            }
           }
           const tagRaw = e.fields.find(f => f.name === udecl.discriminant)?.value;
           if (tagRaw?.kind === "str" || tagRaw?.kind === "bool") {
