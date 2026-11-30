@@ -224,6 +224,104 @@ export function mixedMutCheckedThenPure(useRead: boolean, xs: number[], i: numbe
 export function mixedTernaryCallback(useRead: boolean, cb: (xs: number[], i: number) => number, xs: number[], i: number): number {
   const f = useRead ? read : cb;
   return f(xs, i);
+}
+//@ verify
+export function viaApplyToBeforeDecl(useRead: boolean, xs: number[], i: number): number {
+  const f = useRead ? read : (_xs: number[], _i: number) => 7;
+  return applyTo(f, xs, i);
+}
+//@ verify
+export function applyTo(f: (xs: number[], i: number) => number, xs: number[], i: number): number {
+  return f(xs, i);
+}
+//@ verify
+export function applyToOuter(f: (xs: number[], i: number) => number, xs: number[], i: number): number {
+  return applyTo(f, xs, i);
+}
+//@ verify
+export function pickAndCall(
+  useFirst: boolean,
+  f: (xs: number[], i: number) => number,
+  g: (xs: number[], i: number) => number,
+  xs: number[],
+  i: number,
+): number {
+  const h = useFirst ? f : g;
+  return h(xs, i);
+}
+//@ verify
+export function pureSeven(_xs: number[], _i: number): number {
+  return 7;
+}
+//@ verify
+export function viaApplyToMixed(useRead: boolean, xs: number[], i: number): number {
+  const f = useRead ? read : (_xs: number[], _i: number) => 7;
+  return applyTo(f, xs, i);
+}
+//@ verify
+export function viaApplyToDirect(xs: number[], i: number): number {
+  return applyTo(read, xs, i);
+}
+//@ verify
+export function viaApplyToInlineLambda(xs: number[], i: number): number {
+  return applyTo((a: number[], k: number) => a[k]!, xs, i);
+}
+//@ verify
+export function viaApplyToMutMixed(useRead: boolean, xs: number[], i: number): number {
+  let f = (_xs: number[], _i: number) => 7;
+  if (useRead) {
+    f = read;
+  }
+  return applyTo(f, xs, i);
+}
+//@ verify
+export function viaApplyToOuter(useRead: boolean, xs: number[], i: number): number {
+  const f = useRead ? read : (_xs: number[], _i: number) => 7;
+  return applyToOuter(f, xs, i);
+}
+//@ verify
+export function viaPickFirstChecked(useFirst: boolean, xs: number[], i: number): number {
+  return pickAndCall(useFirst, read, (_xs: number[], _i: number) => 7, xs, i);
+}
+//@ verify
+export function viaPickSecondChecked(useFirst: boolean, xs: number[], i: number): number {
+  return pickAndCall(useFirst, (_xs: number[], _i: number) => 9, read, xs, i);
+}
+//@ verify
+export function viaPickBothPure(useFirst: boolean, xs: number[], i: number): number {
+  return pickAndCall(useFirst, (_xs: number[], _i: number) => 9, (_xs: number[], _i: number) => 7, xs, i);
+}
+//@ verify
+export function viaApplyPureInChecked(xs: number[], i: number): number {
+  const v = read(xs, i);
+  return v + applyTo(pureSeven, xs, i);
+}
+type Reader = (xs: number[], i: number) => number;
+//@ verify
+export function applyReader(f: Reader, xs: number[], i: number): number {
+  return f(xs, i);
+}
+//@ verify
+export function viaApplyReaderAlias(useRead: boolean, xs: number[], i: number): number {
+  const f: Reader = useRead ? read : (_xs: number[], _i: number) => 7;
+  return applyReader(f, xs, i);
+}
+//@ verify
+export function pickReader(useRead: boolean): (xs: number[], i: number) => number {
+  return useRead ? read : (_xs: number[], _i: number) => 7;
+}
+//@ verify
+export function viaPickReaderDirect(useRead: boolean, xs: number[], i: number): number {
+  const f = pickReader(useRead);
+  return f(xs, i);
+}
+//@ verify
+export function viaPickReaderApply(useRead: boolean, xs: number[], i: number): number {
+  return applyTo(pickReader(useRead), xs, i);
+}
+//@ verify
+export function viaInlineMixedMap(useRead: boolean, xs: number[], idxs: number[]): number[] {
+  return idxs.map(useRead ? (k: number) => read(xs, k) : (_k: number) => 7);
 }`);
   const defOnly = lean.slice(lean.indexOf("set_option velvet.semantics.termination"));
   assert.match(defOnly, /method viaAlias[\s\S]*?let f := read\n\s+let (_t\d+) ← f xs i\n\s+return \1/, defOnly);
@@ -240,18 +338,40 @@ export function mixedTernaryCallback(useRead: boolean, cb: (xs: number[], i: num
   assert.match(defOnly, /method mixedMutPureThenChecked[\s\S]*?let mut f : \(Array Int\) → Int → \(Option Int\) := \(fun _xs _i => pure 7\)[\s\S]*?f := read[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
   assert.match(defOnly, /method mixedMutCheckedThenPure[\s\S]*?let mut f : \(Array Int\) → Int → \(Option Int\) := read[\s\S]*?f := \(fun _xs _i => pure 7\)[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
   assert.match(defOnly, /method mixedTernaryCallback[\s\S]*?pure \(cb _a0 _a1\)[\s\S]*?let (_t\d+) ← f xs i/, defOnly);
+  // Helper boundary: original `applyTo` keeps its pure signature; monadic callers dispatch to `applyTo__m`
+  assert.match(defOnly, /method applyTo \(f : \(Array Int\) → Int → Int\)/, defOnly);
+  assert.match(defOnly, /method applyTo__m \(f : \(Array Int\) → Int → \(Option Int\)\)/, defOnly);
+  assert.match(defOnly, /method viaApplyToMixed[\s\S]*?let (_t\d+) ← applyTo__m f xs i/, defOnly);
+  assert.match(defOnly, /method viaApplyPureInChecked[\s\S]*?let (_t\d+) ← applyTo Pure\.pureSeven xs i/, defOnly);
+  assert.match(defOnly, /method applyReader__m \(f : \(Array Int\) → Int → \(Option Int\)\)/, defOnly);
+  assert.match(defOnly, /method pickReader \(useRead : Bool\) returns \(res : \(Array Int\) → Int → \(Option Int\)\)/, defOnly);
+  assert.match(defOnly, /method viaInlineMixedMap[\s\S]*?idxs\.mapM/, defOnly);
+
+  // Passing a monadic/checked function to an opaque higher-order callback parameter fails loudly instead of emitting ill-typed Lean.
+  assert.throws(() => compileLean(`//@ verify
+export function read(xs: number[], i: number): number {
+  return xs[i]!;
+}
+//@ verify
+export function runOpaque(
+  ap: (f: (xs: number[], i: number) => number, xs: number[], i: number) => number,
+  xs: number[],
+  i: number,
+): number {
+  return ap(read, xs, i);
+}`), /cannot pass a bounds-checked\/monadic function/);
 
   // Elaborate and execute the generated Velvet methods directly in Lean when installed.
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (leanProbe.status === 0) {
-    const pureSection = lean.match(/namespace Pure[\s\S]*?end Pure/)?.[0] ?? "";
+    const typesSection = lean.slice(lean.indexOf("import LemmaScript\n") + "import LemmaScript\n".length, lean.indexOf("set_option velvet.semantics.termination")).replace(/import «[^»]+»\n?/g, "");
     const methodsOnly = defOnly
       .replace(/^set_option velvet\.semantics\.termination.*\n+/m, "")
       .replace(/^method (\w+)(.*?) returns \(\w+ : ([^\n]+)\)\n  do/gm, "def $1$2 : Option ($3) := do");
     const checkSrc = `def assertGadget (p : Prop) [Decidable p] : Option Unit :=
   if p then some () else none
 
-${pureSection}
+${typesSection}
 
 ${methodsOnly}
 
@@ -280,6 +400,46 @@ example : mixedMutCheckedThenPure true #[13] (-1) = none := by decide
 example : mixedMutCheckedThenPure false #[13] (-1) = some 7 := by decide
 example : mixedTernaryCallback true (fun _ _ => 9) #[13] (-1) = none := by decide
 example : mixedTernaryCallback false (fun _ _ => 9) #[13] (-1) = some 9 := by decide
+example : applyTo (fun _ _ => 7) #[13] 0 = some 7 := by decide
+example : viaApplyToBeforeDecl true #[13] (-1) = none := by decide
+example : viaApplyToBeforeDecl true #[13] 0 = some 13 := by decide
+example : viaApplyToBeforeDecl false #[13] (-1) = some 7 := by decide
+example : viaApplyToMixed true #[13] (-1) = none := by decide
+example : viaApplyToMixed true #[13] 0 = some 13 := by decide
+example : viaApplyToMixed false #[13] (-1) = some 7 := by decide
+example : viaApplyToDirect #[13] (-1) = none := by decide
+example : viaApplyToDirect #[13] 0 = some 13 := by decide
+example : viaApplyToInlineLambda #[13] (-1) = none := by decide
+example : viaApplyToInlineLambda #[13] 0 = some 13 := by decide
+example : viaApplyToMutMixed true #[13] (-1) = none := by decide
+example : viaApplyToMutMixed true #[13] 0 = some 13 := by decide
+example : viaApplyToMutMixed false #[13] (-1) = some 7 := by decide
+example : viaApplyToOuter true #[13] (-1) = none := by decide
+example : viaApplyToOuter true #[13] 0 = some 13 := by decide
+example : viaApplyToOuter false #[13] (-1) = some 7 := by decide
+example : viaPickFirstChecked true #[13] (-1) = none := by decide
+example : viaPickFirstChecked true #[13] 0 = some 13 := by decide
+example : viaPickFirstChecked false #[13] (-1) = some 7 := by decide
+example : viaPickSecondChecked true #[13] (-1) = some 9 := by decide
+example : viaPickSecondChecked false #[13] (-1) = none := by decide
+example : viaPickSecondChecked false #[13] 0 = some 13 := by decide
+example : viaPickBothPure true #[13] (-1) = some 9 := by decide
+example : viaPickBothPure false #[13] (-1) = some 7 := by decide
+example : viaApplyPureInChecked #[13] 0 = some 20 := by decide
+example : viaApplyPureInChecked #[13] (-1) = none := by decide
+example : applyReader (fun _ _ => 7) #[13] 0 = some 7 := by decide
+example : viaApplyReaderAlias true #[13] (-1) = none := by decide
+example : viaApplyReaderAlias true #[13] 0 = some 13 := by decide
+example : viaApplyReaderAlias false #[13] (-1) = some 7 := by decide
+example : viaPickReaderDirect true #[13] (-1) = none := by decide
+example : viaPickReaderDirect true #[13] 0 = some 13 := by decide
+example : viaPickReaderDirect false #[13] (-1) = some 7 := by decide
+example : viaPickReaderApply true #[13] (-1) = none := by decide
+example : viaPickReaderApply true #[13] 0 = some 13 := by decide
+example : viaPickReaderApply false #[13] (-1) = some 7 := by decide
+example : viaInlineMixedMap true #[13] #[0] = some #[13] := by simp [viaInlineMixedMap, _root_.read, assertGadget]
+example : viaInlineMixedMap true #[13] #[-1] = none := by simp [viaInlineMixedMap, _root_.read, assertGadget]
+example : viaInlineMixedMap false #[13] #[-1] = some #[7] := by simp [viaInlineMixedMap]
 `;
     const dir = mkdtempSync(join(tmpdir(), "lsc-lean-alias-"));
     try {
