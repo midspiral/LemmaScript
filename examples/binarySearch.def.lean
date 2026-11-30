@@ -22,7 +22,7 @@ method binarySearch (arr : Array Int) (target : Int) returns (res : Int)
   ensures ensures_4: (res = -1 → ∀ k : Int, 0 ≤ k → k < arr.size → arr[k.toNat]! ≠ target : Prop)
   do
     let mut lo : Int := 0
-    let mut hi : Int := arr.size - 1
+    let mut hi : Int := (Int.ofNat (arr.size)) - 1
     let mut result : Int := -1
     while lo ≤ hi
       invariant invariant_1: (0 ≤ lo : Prop)

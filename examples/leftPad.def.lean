@@ -6,21 +6,22 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
-method leftPad (str : String) (len : Nat) (ch : String) returns (res : String)
-  requires require_1: (ch.length = 1 : Prop)
+method leftPad (str : String) (len : Int) (ch : String) returns (res : String)
+  requires require_1: (0 ≤ len : Prop)
+  requires require_2: (ch.length = 1 : Prop)
   ensures ensures_1: (str.length ≥ len → res = str : Prop)
   ensures ensures_2: (str.length < len → res.length = len : Prop)
   do
-    let mut len : Nat := len
+    let mut len : Int := len
     let mut result : String := str
-    len := len - str.length
+    len := len - (Int.ofNat (str.length))
     let mut i : Nat := 0
     while i < len
       invariant invariant_1: (result.length = str.length + i : Prop)
       invariant invariant_2: (i ≥ 0 : Prop)
       invariant invariant_3: (len > 0 → i ≤ len : Prop)
       invariant invariant_4: (len ≤ 0 → result = str : Prop)
-      decreasing len - i
+      decreasing (len - i).toNat
     do
       result := ch ++ result
       i := i + 1

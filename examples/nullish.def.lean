@@ -31,7 +31,7 @@ method widenNullish (value : Option Int) (fallback : Option Int) (useValue : Boo
 method incrementNullish (value : Nullish Int) returns (res : Nullish Int)
   ensures ensures_1: ((value).isNull → (res).isNull : Prop)
   ensures ensures_2: ((value).isUndefined → (res).isUndefined : Prop)
-  ensures ensures_3: (∀ (_h2 : ((value).isValue) = true), (match res with | .value _value => _value == (((value).get (by grind)) + 1) | .null => false | .undefined => false) : Prop)
+  ensures ensures_3: (∀ (_h2 : ((value).isValue) = true), (match res with | .value _value => _value == ((value).get (by grind)) + 1 | .null => false | .undefined => false) : Prop)
   do
     let mut result : Nullish Int := value
     if _h3 : !((value).isNull) && !((value).isUndefined) then
