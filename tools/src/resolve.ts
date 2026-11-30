@@ -2674,7 +2674,7 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
     // Havoc lowers to Dafny's `*`, which is only valid in a method.
     if (containsHavoc(s)) return false;
     switch (s.kind) {
-      case "while": case "forof": return false;
+      case "while": case "forof": case "assign": return false;
       case "let": if (s.mutable) return false; break;
       case "if": if (!isSyntacticallyPure(s.then) || !isSyntacticallyPure(s.else)) return false; break;
       case "switch": if (!s.cases.every(c => isSyntacticallyPure(c.body)) || !isSyntacticallyPure(s.defaultBody)) return false; break;
