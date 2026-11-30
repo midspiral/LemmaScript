@@ -135,3 +135,51 @@ export function getNullishOrFallback(
   const lean = compileInline(src, "lean");
   assert.match(lean, /match arr\[i\.toNat\]! with/, lean);
 });
+
+test("ruleImplOptional checks value truthiness for falsy-capable bare optional premises (#438)", () => {
+  const falseBool = `//@ verify
+//@ requires enabled ==> limit > 0
+//@ ensures \\result === 1
+export function checkLimit(enabled: boolean | undefined, limit: number): number {
+  if (enabled !== undefined) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}`;
+  const badBool = verifyDafnyInline(falseBool);
+  assert.notEqual(badBool.status, 0, badBool.output);
+  assert.match(badBool.output, /Error: a postcondition could not be proved/, badBool.output);
+
+  const trueBool = `//@ verify
+//@ requires enabled ==> limit > 0
+//@ ensures \\result === 1
+export function checkLimitSound(enabled: boolean | undefined, limit: number): number {
+  if (enabled) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}
+//@ verify
+//@ requires n ==> limit > 0
+//@ ensures \\result === 1
+export function checkNumSound(n: number | undefined, limit: number): number {
+  if (n) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}
+//@ verify
+//@ requires s ==> limit > 0
+//@ ensures \\result === 1
+export function checkStrSound(s: string | undefined, limit: number): number {
+  if (s) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}`;
+  const ok = verifyDafnyInline(trueBool);
+  assert.equal(ok.status, 0, ok.output);
+
+  const lean = compileInline(falseBool, "lean");
+  assert.match(lean, /match enabled with \| \.some _enabled_val => if _enabled_val then limit > 0 else true \| \.none => true/, lean);
+});
