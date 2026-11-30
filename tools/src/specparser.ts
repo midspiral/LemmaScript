@@ -92,6 +92,12 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
       continue;
     }
 
+    if (input.slice(i, i + 3) === "...") {
+      i += 3;
+      push({ type: "punc", value: "..." });
+      continue;
+    }
+
     let matched = false;
     for (const op of MULTI_OPS) {
       if (input.slice(i, i + op.length) === op) {
@@ -121,7 +127,10 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
 class Parser {
   pos = 0;
   private bound = new Set<string>();
-  constructor(private tokens: Token[], private onFreeVariable?: (name: string, index: number) => void) {}
+  constructor(
+    private tokens: Token[],
+    private onFreeVariable?: (name: string, index: number, shorthand?: boolean) => void,
+  ) {}
 
   peek() { return this.tokens[this.pos]; }
   advance() { return this.tokens[this.pos++]; }
@@ -331,19 +340,41 @@ class Parser {
     }
     if (t.type === "punc" && t.value === "{") {
       this.advance();
-      const fields: { name: string; value: Expr }[] = [];
-      if (!this.match("punc", "}")) {
-        const name = this.expect("ident").value as string;
-        this.expect("punc", ":");
-        fields.push({ name, value: this.parseIff() });
-        while (this.match("punc", ",")) {
-          const n = this.expect("ident").value as string;
-          this.expect("punc", ":");
-          fields.push({ name: n, value: this.parseIff() });
-        }
-        this.expect("punc", "}");
+      if (this.match("punc", "}")) {
+        return { kind: "record", spread: null, fields: [] };
       }
-      return { kind: "record", spread: null, fields };
+      // Fold properties in source order (matching extract.ts):
+      // `{ ...c, text, textClock: clock }` → record with spread,
+      // `{ ...a, ...b }` → recordMerge, `{ ...c }` → spread record.
+      let acc: Expr | null = null;
+      const update = (name: string, value: Expr) => {
+        acc = acc && acc.kind === "record"
+          ? { kind: "record", spread: acc.spread, fields: [...acc.fields, { name, value }] }
+          : { kind: "record", spread: acc, fields: [{ name, value }] };
+      };
+      const parseEntry = () => {
+        if (this.match("punc", "...")) {
+          const s = this.parseIff();
+          acc = acc === null ? s : { kind: "recordMerge", base: acc, override: s };
+          return;
+        }
+        const namePos = this.pos;
+        const name = this.expect("ident").value as string;
+        if (this.match("punc", ":")) {
+          update(name, this.parseIff());
+        } else {
+          // Shorthand property: `{ text }` means `{ text: text }`.
+          if (!this.bound.has(name)) this.onFreeVariable?.(name, namePos, true);
+          update(name, { kind: "var", name });
+        }
+      };
+      parseEntry();
+      while (this.match("punc", ",")) {
+        if (this.peek()?.type === "punc" && this.peek()!.value === "}") break;
+        parseEntry();
+      }
+      this.expect("punc", "}");
+      return acc ?? { kind: "record", spread: null, fields: [] };
     }
     throw new Error(`Unexpected: ${JSON.stringify(t)}`);
   }
@@ -358,11 +389,13 @@ export function parseExpr(input: string): Expr {
 export function renameSpecVariables(input: string, rename: (name: string) => string): string {
   const spans: { start: number; end: number }[] = [];
   const tokens = tokenize(input, spans);
-  const edits: { start: number; end: number; name: string }[] = [];
-  new Parser(tokens, (name, index) => {
+  const edits: { start: number; end: number; text: string }[] = [];
+  new Parser(tokens, (name, index, shorthand) => {
     const replacement = rename(name);
-    if (replacement !== name) edits.push({ ...spans[index], name: replacement });
+    if (replacement !== name) {
+      edits.push({ ...spans[index], text: shorthand ? `${name}: ${replacement}` : replacement });
+    }
   }).parse();
-  for (const edit of edits.reverse()) input = input.slice(0, edit.start) + edit.name + input.slice(edit.end);
+  for (const edit of edits.reverse()) input = input.slice(0, edit.start) + edit.text + input.slice(edit.end);
   return input;
 }
