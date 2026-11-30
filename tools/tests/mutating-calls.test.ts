@@ -94,3 +94,29 @@ export function ghostSetUpdate(ids: number[]): number {
   const lean = compile(ghostSrc, "lean");
   assert.match(lean, /seen := seen\.insert id/, lean);
 });
+
+test("fresh-clone functional Set.add and Map.set expressions are allowed while fresh delete still fails (#431)", () => {
+  const okSrc = `interface State { allowed: Set<string>; scores: Map<string, number>; }
+//@ verify
+export function grant(st: State, cmd: string): State {
+  return {
+    ...st,
+    allowed: new Set(st.allowed).add(cmd),
+    scores: new Map(st.scores).set(cmd, 1),
+  };
+}`;
+  const dafny = compile(okSrc, "dafny");
+  assert.match(dafny, /\(st\.allowed \+ \{cmd\}\)/, dafny);
+  assert.match(dafny, /st\.scores\[cmd := 1\]/, dafny);
+  const lean = compile(okSrc, "lean");
+  assert.match(lean, /st\.allowed\.insert cmd/, lean);
+
+  const badDelete = `//@ verify
+export function badFreshDelete(s: Set<string>, x: string): Set<string> {
+  const r = new Set(s).delete(x);
+  return r ? s : new Set<string>();
+}`;
+  for (const backend of ["dafny", "lean"] as const) {
+    assert.throws(() => compile(badDelete, backend), /Unsupported mutating collection call.*\.delete/);
+  }
+});

@@ -1529,7 +1529,26 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Method call: receiver.method(args) → methodCall node
       if (e.fn.kind === "field") {
         let method = e.fn.field;
-        if (!_inSpec && !e.pureUpdate && e !== _allowedMutatingCall &&
+        // `new Set(s).add(x)` and `new Map(m).set(k, v)` operate on a freshly
+        // allocated collection and return that collection, mutating no existing
+        // binding. Allow chained `.add`/`.set` on fresh collections while still
+        // rejecting in-place mutation of existing bindings and boolean-returning
+        // `.delete`/length-returning `.push`.
+        const isFreshCollection = (obj: TExpr): boolean => {
+          if ("freshClone" in obj && obj.freshClone) return true;
+          if (obj.kind === "arrayLiteral" || obj.kind === "record") return true;
+          if (obj.kind === "call" && obj.fn.kind === "field" &&
+              ((obj.fn.obj.ty.kind === "set" && obj.fn.field === "add") ||
+               (obj.fn.obj.ty.kind === "map" && obj.fn.field === "set"))) {
+            return isFreshCollection(obj.fn.obj);
+          }
+          return false;
+        };
+        const isFreshFunctionalUpdate =
+          ((e.fn.obj.ty.kind === "set" && method === "add") ||
+           (e.fn.obj.ty.kind === "map" && method === "set")) &&
+          isFreshCollection(e.fn.obj);
+        if (!_inSpec && !e.pureUpdate && !isFreshFunctionalUpdate && e !== _allowedMutatingCall &&
             (isMutatingCollectionMethod(e.fn.obj.ty, method) ||
              (e.fn.obj.ty.kind === "array" && (method === "pop" || method === "shift")))) {
           throw new Error(
@@ -3128,14 +3147,16 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       }
       // Top-level method call → direct monadic bind, no lifting needed (still lift/assert args).
       if (s.value.kind === "call" && s.value.callKind === "method" && s.value.fn.kind === "var") {
+        const callVal = s.value;
+        const callFn = s.value.fn;
         const argBinds: Stmt[] = [];
-        const args = s.value.args.map((a, i) => {
-          const expectedTy = s.value.paramTys?.[i] ?? (s.value.fn.ty.kind === "fn" ? s.value.fn.ty.params[i] : undefined);
+        const args = callVal.args.map((a, i) => {
+          const expectedTy = callVal.paramTys?.[i] ?? (callFn.ty.kind === "fn" ? callFn.ty.params[i] : undefined);
           return coerceToExpectedNat(lowerExpr(a, argBinds), a.ty, expectedTy, argBinds);
         });
         return [
           ...argBinds,
-          { kind: "bind", target: s.target, value: { kind: "app", fn: s.value.fn.name, args } },
+          { kind: "bind", target: s.target, value: { kind: "app", fn: callFn.name, args } },
           ...emitWriteBacksForTarget(s.target, _writeBackFrames),
         ];
       }
@@ -3976,7 +3997,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       }
     }
   };
-  const hasIntToNatCoercion = (fn: TFunction): boolean => {
+  const hasIntToNatCoercion = (fn: (typeof mod.functions)[number]): boolean => {
     const varTys = new Map<string, Ty>(fn.params.map(p => [p.name, p.ty]));
     const checkExpr = (e: TExpr): boolean => {
       if (e.kind === "call") {
