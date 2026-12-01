@@ -371,6 +371,17 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return e.index === e.arity - 1 ? `${obj}${twos}` : `${obj}${twos}.1`;
     }
     case "emptyMap": return `∅`;
+    case "mapLiteral": {
+      const wrapArg = (a: Expr) => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+          ? `(${s})` : s;
+      };
+      return e.entries.reduce(
+        (acc, ent) => `(${acc}.insert ${wrapArg(ent.key)} ${wrapArg(ent.value)})`,
+        "∅",
+      );
+    }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
 
