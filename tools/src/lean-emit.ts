@@ -391,12 +391,27 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return e.index === e.arity - 1 ? `${obj}${twos}` : `${obj}${twos}.1`;
     }
     case "emptyMap": return `∅`;
+    case "mapLiteral": {
+      const wrapArg = (a: Expr) => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+          ? `(${s})` : s;
+      };
+      return e.entries.reduce(
+        (acc, ent) => `(${acc}.insert ${wrapArg(ent.key)} ${wrapArg(ent.value)})`,
+        "∅",
+      );
+    }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
-      const wrap = e.obj.kind === "binop" || e.obj.kind === "app" || e.obj.kind === "methodCall" || e.obj.kind === "if" || e.obj.kind === "let";
+      let unwrapObj = e.obj;
+      while (unwrapObj.kind === "record" && unwrapObj.spread && unwrapObj.fields.length === 0) {
+        unwrapObj = unwrapObj.spread;
+      }
+      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.
@@ -626,6 +641,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "record": {
+      if (e.spread && e.fields.length === 0) {
+        return emitExpr(e.spread);
+      }
       if (e.spread && e.ctorOf && _unionCtors.has(e.ctorOf)) {
         const ctors = _unionCtors.get(e.ctorOf)!;
         const hasAllFields = (c: CtorInfo) => e.fields.every(f => c.fields.some(cf => cf.name === f.name));

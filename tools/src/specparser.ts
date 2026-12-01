@@ -3,8 +3,8 @@
  * Parses //@ annotation expressions into RawExpr AST nodes.
  */
 
-import type { RawExpr } from "./rawir.js";
-import { normalizeBigIntLiteral } from "./rawir.js";
+import type { RawExpr, RawObjectEntry } from "./rawir.js";
+import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { parseSpecType } from "./spec-type.js";
 
 export type Expr = RawExpr;
@@ -92,6 +92,12 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
       continue;
     }
 
+    if (input.slice(i, i + 3) === "...") {
+      i += 3;
+      push({ type: "punc", value: "..." });
+      continue;
+    }
+
     let matched = false;
     for (const op of MULTI_OPS) {
       if (input.slice(i, i + op.length) === op) {
@@ -121,7 +127,10 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
 class Parser {
   pos = 0;
   private bound = new Set<string>();
-  constructor(private tokens: Token[], private onFreeVariable?: (name: string, index: number) => void) {}
+  constructor(
+    private tokens: Token[],
+    private onFreeVariable?: (name: string, index: number, shorthand?: boolean) => void,
+  ) {}
 
   peek() { return this.tokens[this.pos]; }
   advance() { return this.tokens[this.pos++]; }
@@ -331,19 +340,32 @@ class Parser {
     }
     if (t.type === "punc" && t.value === "{") {
       this.advance();
-      const fields: { name: string; value: Expr }[] = [];
-      if (!this.match("punc", "}")) {
-        const name = this.expect("ident").value as string;
-        this.expect("punc", ":");
-        fields.push({ name, value: this.parseIff() });
-        while (this.match("punc", ",")) {
-          const n = this.expect("ident").value as string;
-          this.expect("punc", ":");
-          fields.push({ name: n, value: this.parseIff() });
-        }
-        this.expect("punc", "}");
+      if (this.match("punc", "}")) {
+        return { kind: "record", spread: null, fields: [] };
       }
-      return { kind: "record", spread: null, fields };
+      const entries: RawObjectEntry[] = [];
+      const parseEntry = () => {
+        if (this.match("punc", "...")) {
+          entries.push({ kind: "spread", expr: this.parseIff() });
+          return;
+        }
+        const namePos = this.pos;
+        const name = this.expect("ident").value as string;
+        if (this.match("punc", ":")) {
+          entries.push({ kind: "field", name, value: this.parseIff() });
+        } else {
+          // Shorthand property: `{ text }` means `{ text: text }`.
+          if (!this.bound.has(name)) this.onFreeVariable?.(name, namePos, true);
+          entries.push({ kind: "field", name, value: { kind: "var", name } });
+        }
+      };
+      parseEntry();
+      while (this.match("punc", ",")) {
+        if (this.peek()?.type === "punc" && this.peek()!.value === "}") break;
+        parseEntry();
+      }
+      this.expect("punc", "}");
+      return foldObjectLiteral(entries);
     }
     throw new Error(`Unexpected: ${JSON.stringify(t)}`);
   }
@@ -358,11 +380,13 @@ export function parseExpr(input: string): Expr {
 export function renameSpecVariables(input: string, rename: (name: string) => string): string {
   const spans: { start: number; end: number }[] = [];
   const tokens = tokenize(input, spans);
-  const edits: { start: number; end: number; name: string }[] = [];
-  new Parser(tokens, (name, index) => {
+  const edits: { start: number; end: number; text: string }[] = [];
+  new Parser(tokens, (name, index, shorthand) => {
     const replacement = rename(name);
-    if (replacement !== name) edits.push({ ...spans[index], name: replacement });
+    if (replacement !== name) {
+      edits.push({ ...spans[index], text: shorthand ? `${name}: ${replacement}` : replacement });
+    }
   }).parse();
-  for (const edit of edits.reverse()) input = input.slice(0, edit.start) + edit.name + input.slice(edit.end);
+  for (const edit of edits.reverse()) input = input.slice(0, edit.start) + edit.text + input.slice(edit.end);
   return input;
 }

@@ -808,6 +808,7 @@ function emitExpr(e: Expr): string {
         else if (matches.length > 0) ctorName = matches[0];
         if (!ctorName) ctorName = _recordCtors.get(e.fields[0].name);
       }
+      if (!ctorName && e.ctor && _structureDecls.has(e.ctor)) ctorName = e.ctor;
       if (ctorName) {
         const structFields = _structureDecls.get(ctorName);
         // Always reorder by struct field name — TS object literal order ≠ Dafny
