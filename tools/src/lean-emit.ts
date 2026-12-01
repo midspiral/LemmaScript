@@ -443,6 +443,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const wrap = e.right.kind === "binop" || e.right.kind === "app" || e.right.kind === "methodCall";
         return `${wrap ? `(${recv})` : recv}.contains ${emitExpr(e.left)}`;
       }
+      if (!(e.op in PREC) && e.op !== "==" && e.op !== "!=") {
+        throw new Error(`Unsupported Lean binary operator: ${e.op}`);
+      }
       const op = e.op === "arrayConcat" ? "++"
         : _boolCtx && e.op === "∧" ? "&&"
         : _boolCtx && e.op === "∨" ? "||"
