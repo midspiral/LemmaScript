@@ -376,7 +376,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
-      const wrap = e.obj.kind === "binop" || e.obj.kind === "app" || e.obj.kind === "methodCall" || e.obj.kind === "if" || e.obj.kind === "let";
+      let unwrapObj = e.obj;
+      while (unwrapObj.kind === "record" && unwrapObj.spread && unwrapObj.fields.length === 0) {
+        unwrapObj = unwrapObj.spread;
+      }
+      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.

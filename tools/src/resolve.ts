@@ -1812,7 +1812,30 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           throw new Error(`object spread operand must be a known record, union, or map type (spread: ${tyToCanonical(spread.ty)})`);
         }
         if (isMap && e.fields.length > 0) {
-          throw new Error(`object spread with named fields on a map type is not supported (spread: ${tyToCanonical(spread.ty)})`);
+          const keyTy = expandAlias(spreadTy.key, ctx.typeDecls);
+          const isStringKeyed = keyTy.kind === "string" || (keyTy.kind === "user" &&
+            Boolean(declOfKind(ctx.typeDecls, tyBaseName(keyTy.name), "string-union")));
+          if (!isStringKeyed) {
+            throw new Error(`object spread with named fields requires a string-keyed map (spread: ${tyToCanonical(spread.ty)})`);
+          }
+          const valSlot = spreadTy.value;
+          const valCtx = (valSlot.kind === "user" || valSlot.kind === "array" || valSlot.kind === "optional" || valSlot.kind === "nullish" || valSlot.kind === "map")
+            ? { ...ctx, returnTy: valSlot }
+            : { ...ctx, returnTy: { kind: "unknown" as const } as Ty };
+          let acc: TExpr = { kind: "record", spread, fields: [], ty: spread.ty };
+          for (const f of e.fields) {
+            const key = coerceToTargetTy({ kind: "str", value: f.name, ty: { kind: "string" } }, spreadTy.key, ctx.typeDecls);
+            const val = coerceToTargetTy(resolveExpr(f.value, valCtx), valSlot, ctx.typeDecls);
+            acc = {
+              kind: "call",
+              fn: { kind: "field", obj: acc, field: "set", ty: { kind: "unknown" } },
+              args: [key, val],
+              ty: spread.ty,
+              callKind: "unknown",
+              builtinId: "map.set",
+            };
+          }
+          return acc;
         }
       }
       const assertedRaw = e.assertedType ?? (e.assertedTsType ? parseSpecType(e.assertedTsType) : undefined);

@@ -311,3 +311,57 @@ export function recordVersion(
   const res = verifyDafny(dafny);
   assert.equal(res.status, 0, `expected map spread with computed key to verify:\n${dafny}\n${res.output}`);
 });
+
+test("named-field spread on a string-keyed Record lowers like a computed-key map update", () => {
+  const src = `
+export function setCountNamed(m: Record<string, number>): Record<string, number> {
+  //@ ensures \\result === { ...m, count: 1 }
+  return { ...m, count: 1 };
+}
+
+export function setCountComputed(m: Record<string, number>): Record<string, number> {
+  //@ ensures \\result === { ...m, count: 1 }
+  return { ...m, ["count"]: 1 };
+}
+
+export function setMultiple(m: Record<string, number>, k: string, count: number): Record<string, number> {
+  //@ ensures \\result["count"] === (k === "count" ? 2 : count)
+  //@ ensures \\result["extra"] === 3
+  return { ...m, count, [k]: 2, extra: 3 };
+}
+`;
+  const dafny = compileDafny(src, "map_named_spread.ts", true);
+  assert.match(dafny, /ensures \(setCountNamed\(m\) == m\["count" := 1\]\)/);
+  assert.match(dafny, /ensures \(setCountComputed\(m\) == m\["count" := 1\]\)/);
+  assert.match(dafny, /m\["count" := count\]\[k := 2\]\["extra" := 3\]/);
+  const res = verifyDafny(dafny);
+  assert.equal(res.status, 0, `expected named-field map spread to verify:\n${dafny}\n${res.output}`);
+
+  const lean = compileLean(src, "map_named_spread.ts", true);
+  assert.match(lean, /m\.insert "count" 1/);
+  assert.match(lean, /\(\(m\.insert "count" count\)\.insert k 2\)\.insert "extra" 3/);
+
+  // Non-string-keyed map with named fields is still rejected.
+  const numMapTs = `
+export function badNumMap(m: Record<number, string>): Record<number, string> {
+  //@ ensures \\result === { ...m, count: "x" }
+  return m;
+}
+`;
+  assert.throws(
+    () => compileDafny(numMapTs, "num_map.ts", true),
+    /object spread with named fields requires a string-keyed map/,
+  );
+
+  // Optional map spread is still rejected.
+  const optMapTs = `
+export function badOptMap(m: Record<string, number> | undefined): Record<string, number> | undefined {
+  //@ ensures \\result === { ...m, count: 1 }
+  return m;
+}
+`;
+  assert.throws(
+    () => compileDafny(optMapTs, "opt_map.ts", true),
+    /object spread with an optional or nullish operand is not supported/,
+  );
+});
