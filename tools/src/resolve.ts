@@ -1904,7 +1904,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             if (recDecl?.fields) {
               const providedNames = new Set(e.fields.map(f => f.name));
               const missing = recDecl.fields.filter(
-                df => !providedNames.has(df.name) && df.type?.kind !== "optional" && df.type?.kind !== "nullish",
+                df => !providedNames.has(df.name) && !(df.optionalKey && (df.type?.kind === "optional" || df.type?.kind === "nullish")),
               );
               if (missing.length > 0) {
                 throw new Error(
@@ -1934,7 +1934,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
               if (targetVariant) {
                 const providedNames = new Set(e.fields.map(f => f.name));
                 const missing = targetVariant.fields.filter(
-                  df => !providedNames.has(df.name) && df.type?.kind !== "optional" && df.type?.kind !== "nullish",
+                  df => !providedNames.has(df.name) && !(df.optionalKey && (df.type?.kind === "optional" || df.type?.kind === "nullish")),
                 );
                 if (missing.length === 0) {
                   const fields = resolveFields(e.fields, targetVariant.fields, true);

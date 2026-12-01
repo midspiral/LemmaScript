@@ -248,6 +248,46 @@ export function keep(c: Cell | null): Cell | null {
     /cannot spread optional .* without supplying required field\(s\): id, text/,
   );
 
+  // Required nullable key (`x: number | null`, no `?`): `{ ...undefined }.x` is
+  // `undefined` at runtime, NOT `null`, so absent branch must not fabricate Cell(None).
+  const reqNullKeyTs = `
+export interface Cell { x: number | null }
+export function missing(c: Cell | undefined): boolean {
+  //@ ensures c === undefined ==> \\result
+  return ({ ...c }).x === null;
+}
+`;
+  assert.throws(
+    () => compileDafny(reqNullKeyTs, "req_null_key.ts", true),
+    /cannot spread optional .* without supplying required field\(s\): x/,
+  );
+
+  // Same for a discriminated union variant with a required nullable key.
+  const reqNullVariantTs = `
+export type U = { kind: "a"; x: number | null } | { kind: "b"; x: number | null };
+export function missingVariant(u: U | undefined): boolean {
+  //@ ensures u === undefined ==> ({ ...u, kind: "b" }).x === null
+  return u === undefined;
+}
+`;
+  assert.throws(
+    () => compileDafny(reqNullVariantTs, "req_null_variant.ts", true),
+    /cannot spread optional/,
+  );
+
+  // Optional nullable key (`x?: number | null`): absent branch yields Nullish.Undefined,
+  // so `({ ...c }).x === null` is false when `c === undefined` and `=== undefined` is true.
+  const optNullKeyTs = `
+export interface OptNullCell { x?: number | null }
+//@ ensures c === undefined ==> !\\result
+export function isNullWhenPresent(c: OptNullCell | undefined): boolean {
+  return ({ ...c }).x === null;
+}
+`;
+  const optNullDafny = compileDafny(optNullKeyTs, "opt_null_key.ts", true);
+  const optNullRes = verifyDafny(optNullDafny);
+  assert.equal(optNullRes.status, 0, `expected optional nullable key spread to verify:\n${optNullDafny}\n${optNullRes.output}`);
+
   // Valid TS: spreading an optional all-optional record lowers to a match with
   // an empty OptCell on None — never erased to `c` — so Dafny rejects `=== c`
   // and verifies the true contract.
