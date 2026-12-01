@@ -1,6 +1,12 @@
 # LemmaScript (Tech Preview)
 
 [![CI](https://github.com/midspiral/LemmaScript/actions/workflows/ci.yml/badge.svg)](https://github.com/midspiral/LemmaScript/actions/workflows/ci.yml)
+![NPM Downloads](https://img.shields.io/npm/dw/lemmascript)
+![GitHub License](https://img.shields.io/github/license/midspiral/lemmascript)
+![X (formerly Twitter) Follow](https://img.shields.io/twitter/follow/midspiral_ai)
+
+
+
 
 A verification toolchain for TypeScript. Write ordinary TypeScript with `//@ ` specification annotations. The toolchain generates verifiable code from your TypeScript — either in Dafny or Lean 4 (with Velvet 2).
 
