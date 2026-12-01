@@ -13,7 +13,7 @@ import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
-import { isFalsyCapableTy } from "./condition-facts.js";
+import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
 import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
@@ -1026,9 +1026,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (["===", "!==", "==", "!="].includes(e.op)) {
         const isSentinel = (x: TExpr) => x.kind === "var" && (x.name === "null" || x.name === "undefined");
         if (isSentinel(e.left) !== isSentinel(e.right)) {
+          const sentinel = isSentinel(e.left) ? e.left : e.right;
           const other = isSentinel(e.left) ? e.right : e.left;
           const k = other.ty.kind;
-          if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null") {
+          if (k === "user" && _typeParams.has(tyBaseName(other.ty.name))) {
+            throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
+          }
+          if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
+              excludesUndefined(other, _typeDecls, _typeParams)) {
             lowerExpr(other, binds);
             return { kind: "bool", value: e.op === "!==" || e.op === "!=" };
           }
@@ -1283,13 +1288,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
-        // Mirrors the .get() → .getDirect switch at line ~453: when resolve has
-        // narrowed the index type to non-optional (via `k in m` atoms in scope),
-        // emit direct access; otherwise keep the Option-producing `get`.
-        const method = e.ty.kind !== "optional" ? "getDirect" : "get";
+        // Mirrors the .get() → .getDirect switch below: when resolve has
+        // narrowed the key (via `k in m`), or the result type is already
+        // non-optional/non-nullish, emit direct access; otherwise emit `get`.
+        const method = (e.narrowedMapKey || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
-      const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
+      const isLeanNatExpr = (x: TExpr): boolean =>
+        isNat(x.ty) ||
+        (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+         isLeanNatExpr(x.left) && isLeanNatExpr(x.right));
+      const wrappedIdx = isArray(e.obj.ty) && !isLeanNatExpr(e.idx) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
     }
 
@@ -1463,8 +1472,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
           // — registry `intArgPositions`.
+          const isLeanNatArg = (x: TExpr): boolean =>
+            isNat(x.ty) ||
+            (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
+             isLeanNatArg(x.left) && isLeanNatArg(x.right));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
-          if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
+          if (isArrIdxArg && !isLeanNatArg(a)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
         // arr.concat(...args): each array arg is spread, each value arg appended.
@@ -1476,14 +1489,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           return acc;
         }
-        // Spec-context map get: result type is non-optional → direct access
-        if (method === "get" && e.fn.obj.ty.kind === "map" && e.ty.kind !== "optional") {
+        // Spec-context map get always uses direct lookup (`m[k]`, SPEC.md) even
+        // when the map's value type is itself optional or nullish; in executable
+        // code, non-optional/non-nullish result types (e.g. `m.get(k)!`) also
+        // select direct access.
+        if (method === "get" && e.fn.obj.ty.kind === "map" &&
+            (_inSpec || (e.ty.kind !== "optional" && e.ty.kind !== "nullish"))) {
           method = "getDirect";
         }
         // map.set(k, v): if v is an Optional-wrapped map get, unwrap to getDirect
         // (the desugared spread { ...m, [k]: m2[k] } becomes m.set(k, m2.get(k)),
-        // but the value should be direct access, not Optional)
-        if (method === "set" && e.fn.obj.ty.kind === "map" && args.length === 2) {
+        // but the value should be direct access, not Optional) — only when the
+        // target map's value type is itself non-optional/non-nullish.
+        if (method === "set" && e.fn.obj.ty.kind === "map" && args.length === 2 &&
+            e.fn.obj.ty.value.kind !== "optional" && e.fn.obj.ty.value.kind !== "nullish") {
           const val = args[1];
           if (val.kind === "methodCall" && val.method === "get" && val.objTy.kind === "map") {
             args[1] = { ...val, method: "getDirect" };
@@ -2596,6 +2615,10 @@ function transformSpecExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
+// Type parameters in scope for the currently lowered function/method/extern (#435).
+let _typeParams: ReadonlySet<string> = new Set();
+const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
+  new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
 
 /** Look up the declared field type and union-owner tags reached by walking
  *  `fields` from `rootTy`. */
@@ -2986,13 +3009,13 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [emitSwitchStmt(s, typeDecls)];
 
     case "ghostLet":
-      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformExpr(s.init) }];
+      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
 
     case "ghostAssign":
-      return [{ kind: "ghostAssign", target: s.target, value: transformExpr(s.value) }];
+      return [{ kind: "ghostAssign", target: s.target, value: transformSpecExpr(s.value) }];
 
     case "assert":
-      return [{ kind: "assert", expr: transformExpr(s.expr), assumed: s.assumed }];
+      return [{ kind: "assert", expr: transformSpecExpr(s.expr), assumed: s.assumed }];
 
     case "someMatch": {
       const path = asTAccessPath(s.scrutinee);
@@ -3097,7 +3120,7 @@ function emitMatchStmt(
   const armCases = cases.map(c => ({ name: c.variant, body: c.body }));
   const arms = buildMatchArms(armCases, undefined, typeName, typeDecls,
     (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  const allCovered = !!decl?.variants && cases.length >= decl.variants.length;
+  const allCovered = !!decl?.variants && new Set(cases.map(c => c.variant)).size >= decl.variants.length;
   if (!allCovered) {
     const remaining = remainingVariant(decl, cases.map(c => c.variant));
     if (remaining) {
@@ -3338,7 +3361,7 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
   // Idiomatic TS often has an unreachable fallthrough after exhaustive if-chains on
   // discriminated unions. Skip the catch-all arm when all variants are matched,
   // since Lean errors on redundant match arms.
-  const allCovered = decl?.variants && chain.cases.length >= decl.variants.length;
+  const allCovered = decl?.variants && new Set(chain.cases.map(c => c.variant)).size >= decl.variants.length;
   if (chain.fallthrough.length > 0 && !allCovered) {
     const remaining = remainingVariant(decl, chain.cases.map(c => c.variant));
     if (remaining) {
@@ -3499,6 +3522,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _cmpCounter = 0;
   _inSpec = false;
   _writeBackFrames = [];
+  _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
@@ -3518,6 +3542,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const defByMethods: FnDefByMethod[] = [];
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
+    _typeParams = typeParamSet(fn.typeParams);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
@@ -3588,6 +3613,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Contracts come along in either case. A pure extern's `\result` denotes its
   // application; an impure extern keeps `\result` for the method out-parameter.
   const externDecls: Decl[] = (mod.externs ?? []).map(ext => {
+    _typeParams = typeParamSet(ext.typeParams);
     const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })) };
     return {
       kind: "extern" as const,
@@ -3609,6 +3635,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // def-by-method functions also skip their method wrappers
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
   const methods: FnMethod[] = mod.functions.map(fn => {
+    _typeParams = typeParamSet(fn.typeParams);
     const ensures: Expr[] = [];
     const prevInSpec = _inSpec;
     _inSpec = true;
@@ -3673,6 +3700,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Class declarations
   const classDecls: Decl[] = (mod.classes ?? []).map(cls => {
     const classMethods: FnMethod[] = cls.methods.map(fn => {
+      _typeParams = typeParamSet(fn.typeParams);
       const ensures: Expr[] = fn.ensures.map(transformSpecExpr);
       _forofCounters.clear();
       _writeBackFrames = [];

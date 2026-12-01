@@ -117,7 +117,7 @@ export type TExpr =
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];
       freshClone?: true }
-  | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true }
+  | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
       ofVariant?: string;                   // which union variant the field is read from, when narrowing determined it

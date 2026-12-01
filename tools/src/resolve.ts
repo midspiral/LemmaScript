@@ -685,17 +685,22 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
   return ty;
 }
 
-/** Numeric aliases keep their names in declarations but use their underlying
- *  types in expressions. Optional/nullish payloads need the same treatment for
- *  zero's falsiness; collection elements are resolved when read. */
-function numericValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
-  if (ty.kind === "optional") return { ...ty, inner: numericValueType(ty.inner, typeDecls, seen) };
-  if (ty.kind === "nullish") return { kind: "nullish", inner: numericValueType(ty.inner, typeDecls, seen) };
+/** Primitive aliases (number/boolean/string) keep their names in declarations
+ *  but use their underlying primitive types in expressions so truthiness,
+ *  negation, string comparison, and arithmetic lower with full primitive
+ *  semantics (#434). Optional/nullish payloads need the same treatment for
+ *  falsy-value checks; collection elements are resolved when read. */
+function primitiveValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+  if (ty.kind === "optional") return { ...ty, inner: primitiveValueType(ty.inner, typeDecls, seen) };
+  if (ty.kind === "nullish") return { kind: "nullish", inner: primitiveValueType(ty.inner, typeDecls, seen) };
   if (ty.kind !== "user" || seen.has(ty.name)) return ty;
   const decl = declOfDotted(typeDecls, ty.name);
   if (decl?.kind === "alias" && decl.aliasOfTy) {
-    const target = numericValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
-    if (target.kind === "int" || target.kind === "nat" || target.kind === "real") return target;
+    const target = primitiveValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+    if (target.kind === "int" || target.kind === "nat" || target.kind === "real" ||
+        target.kind === "bool" || target.kind === "string") {
+      return target;
+    }
   }
   return ty;
 }
@@ -1312,7 +1317,7 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
-  const out = { ...expr, ty: numericValueType(expr.ty, ctx.typeDecls) };
+  const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
     return { ...out, freshClone: true };
   }
@@ -1433,7 +1438,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
       else if (["+", "-", "*", "%"].includes(e.op)) {
-        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
+        if (e.op === "+" && (left.ty.kind === "string" || right.ty.kind === "string")) {
+          ty = { kind: "string" };
+        } else if (left.ty.kind === "real" || right.ty.kind === "real") {
+          ty = { kind: "real" };
+        } else if (e.op === "-" || left.ty.kind === "int" || right.ty.kind === "int") {
+          ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+        } else {
+          ty = left.ty;
+        }
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
@@ -1608,10 +1621,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         idx = coerceToTargetTy(idx, obj.ty.key, ctx.typeDecls);
         const objPath = asTExprAccessPath(obj);
         const idxPath = asTExprAccessPath(idx);
-        const narrowed = objPath && idxPath && ctx.narrowedIndices.some(
+        const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
           n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
-        );
-        idxTy = narrowed ? obj.ty.value : { kind: "optional" as const, inner: obj.ty.value };
+        ));
+        // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
+        // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
+        idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
+        return { kind: "index", obj, idx, ty: idxTy, ...(narrowed ? { narrowedMapKey: true as const } : {}) };
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;

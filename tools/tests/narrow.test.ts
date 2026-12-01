@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Project, ScriptTarget } from "ts-morph";
 import { classify, classifyContent } from "../fixtures/negated-array-ternary.ts";
@@ -9,6 +13,35 @@ import { narrowModule } from "../src/narrow.ts";
 import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
+
+function compileInline(tsText: string, backend: "dafny" | "lean"): string {
+  const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+    strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+  } });
+  const sf = project.createSourceFile("/narrow_inline.ts", tsText, { overwrite: true });
+  const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
+  assert.deepEqual(diags, [], `invalid TS: ${JSON.stringify(diags)}`);
+  const mod = narrowModule(resolveModule(extractModule(sf)));
+  resetLeanModule();
+  const { typesFile, defFile } = (backend === "dafny" ? transformModuleDafny : transformModuleLean)(mod);
+  if (backend === "dafny") {
+    return emitDafnyFile({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] });
+  }
+  return [typesFile ? emitLeanFile(typesFile) : "", emitLeanFile(defFile)].filter(Boolean).join("\n\n");
+}
+
+function verifyDafnyInline(tsText: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-narrow-"));
+  try {
+    const p = join(dir, "narrow.dfy");
+    writeFileSync(p, compileInline(tsText, "dafny"));
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", p], { encoding: "utf8", timeout: 120_000 });
+    assert.ifError(res.error);
+    return { status: res.status, output: res.stdout + res.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function fixture() {
   const project = new Project({ compilerOptions: {
@@ -50,4 +83,174 @@ test("Lean preserves the branches of negated array tests on variables and paths"
   resetLeanModule();
   const output = emitLeanFile(typesFile);
   assert.equal([...output.matchAll(/\| \.NonArrayBranch [^\n]+ =>\s+1\s+\| _ =>\s+2/g)].length, 2, output);
+});
+
+test("ruleNullishIndex and ruleOptChainIndex unwrap optional and nullish array elements (#422)", () => {
+  const src = `interface Box { x: number; }
+export function getOrFallback(
+  arr: (number | undefined)[],
+  i: number,
+  fallback: number | undefined,
+): number | undefined {
+  //@ verify
+  //@ requires arr.length === 1 && arr[0] === undefined && i === 0 && fallback === 99
+  //@ ensures \\result === 99
+  return arr[i] ?? fallback;
+}
+export function readOptBox(
+  arr: (Box | undefined)[],
+  i: number,
+): number | undefined {
+  //@ verify
+  //@ requires arr.length === 1 && arr[0] === undefined && i === 0
+  //@ ensures \\result === undefined
+  return arr[i]?.x;
+}
+export function getNullishOrFallback(
+  arr: (number | null | undefined)[],
+  i: number,
+  fallback: number,
+): number {
+  //@ verify
+  //@ requires arr.length === 1 && arr[0] === null && i === 0 && fallback === 7
+  //@ ensures \\result === 7
+  return arr[i] ?? fallback;
+}`;
+  const ok = verifyDafnyInline(src);
+  assert.equal(ok.status, 0, ok.output);
+
+  const bad = verifyDafnyInline(`export function getOrFallbackFalse(
+  arr: (number | undefined)[],
+  i: number,
+  fallback: number | undefined,
+): number | undefined {
+  //@ verify
+  //@ requires arr.length === 1 && arr[0] === undefined && i === 0 && fallback === 99
+  //@ ensures \\result === undefined
+  return arr[i] ?? fallback;
+}`);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /match arr\[i\.toNat\]! with/, lean);
+});
+
+test("ruleImplOptional checks value truthiness for falsy-capable bare optional premises (#438)", () => {
+  const falseBool = `//@ verify
+//@ requires enabled ==> limit > 0
+//@ ensures \\result === 1
+export function checkLimit(enabled: boolean | undefined, limit: number): number {
+  if (enabled !== undefined) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}`;
+  const badBool = verifyDafnyInline(falseBool);
+  assert.notEqual(badBool.status, 0, badBool.output);
+  assert.match(badBool.output, /Error: a postcondition could not be proved/, badBool.output);
+
+  const trueBool = `//@ verify
+//@ requires enabled ==> limit > 0
+//@ ensures \\result === 1
+export function checkLimitSound(enabled: boolean | undefined, limit: number): number {
+  if (enabled) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}
+//@ verify
+//@ requires n ==> limit > 0
+//@ ensures \\result === 1
+export function checkNumSound(n: number | undefined, limit: number): number {
+  if (n) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}
+//@ verify
+//@ requires s ==> limit > 0
+//@ ensures \\result === 1
+export function checkStrSound(s: string | undefined, limit: number): number {
+  if (s) {
+    return limit > 0 ? 1 : 0;
+  }
+  return 1;
+}`;
+  const ok = verifyDafnyInline(trueBool);
+  assert.equal(ok.status, 0, ok.output);
+
+  const lean = compileInline(falseBool, "lean");
+  assert.match(lean, /match enabled with \| \.some _enabled_val => if _enabled_val then limit > 0 else true \| \.none => true/, lean);
+});
+
+test("ruleDiscriminantChain does not merge non-terminating if with a following else or scrutinee mutation (#433)", () => {
+  const trueSrc = `type Tag = { kind: "a" } | { kind: "b" } | { kind: "c" };
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 3
+export function fallthroughElse(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = 1;
+  }
+  if (x.kind === "b") {
+    r = 2;
+  } else {
+    r = 3;
+  }
+  return r;
+}
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 2
+export function reassignScrutinee(x: Tag): number {
+  let cur: Tag = x;
+  let r = 0;
+  if (cur.kind === "a") {
+    cur = { kind: "b" };
+  }
+  if (cur.kind === "b") {
+    r = 2;
+  }
+  return r;
+}
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 3
+export function repeatVariant(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = r + 1;
+  }
+  if (x.kind === "a") {
+    r = r + 2;
+  }
+  return r;
+}`;
+  const ok = verifyDafnyInline(trueSrc);
+  assert.equal(ok.status, 0, ok.output);
+
+  const falseSrc = `type Tag = { kind: "a" } | { kind: "b" } | { kind: "c" };
+//@ verify
+//@ requires x.kind === "a"
+//@ ensures \\result === 1
+export function badChain(x: Tag): number {
+  let r = 0;
+  if (x.kind === "a") {
+    r = 1;
+  }
+  if (x.kind === "b") {
+    r = 2;
+  } else {
+    r = 3;
+  }
+  return r;
+}`;
+  const bad = verifyDafnyInline(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const lean = compileInline(falseSrc, "lean");
+  assert.equal((lean.match(/match x with/g) ?? []).length, 2, lean);
 });

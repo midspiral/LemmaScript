@@ -23,6 +23,9 @@ type MethodCall = Extract<Expr, { kind: "methodCall" }>;
 /** Detect map.get(k) — returns { obj, key, objTy } if so, else null. */
 function isMapGet(e: Expr): { obj: Expr; key: Expr; objTy: MethodCall["objTy"] } | null {
   if (e.kind !== "methodCall" || e.objTy.kind !== "map" || e.method !== "get" || e.args.length !== 1) return null;
+  // When the map's value type can itself be undefined/null, `k in m` does not
+  // imply `m.get(k) !== undefined` (#440).
+  if (e.objTy.value.kind === "optional" || e.objTy.value.kind === "nullish") return null;
   return { obj: e.obj, key: e.args[0], objTy: e.objTy };
 }
 
