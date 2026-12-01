@@ -1289,9 +1289,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       }
       if (e.obj.ty.kind === "map") {
         // Mirrors the .get() → .getDirect switch below: when resolve has
-        // narrowed the index type to non-optional/non-nullish (via `k in m`),
-        // emit direct access; otherwise keep the Option-producing `get`.
-        const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
+        // narrowed the key (via `k in m`), or the result type is already
+        // non-optional/non-nullish, emit direct access; otherwise emit `get`.
+        const method = (e.narrowedMapKey || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       const isLeanNatExpr = (x: TExpr): boolean =>

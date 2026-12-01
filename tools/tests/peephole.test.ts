@@ -399,4 +399,34 @@ export function presentNullSpecOk(m: Map<string, number | null>, k: string): num
   return 0;
 }`);
   assert.equal(presentNullSpec.status, 0, presentNullSpec.output);
+
+  // 3. Bracket lookup `r[k]` on nullable `Record<string, number | null>` must
+  //    match executable `Map.get()` (`Nullish<int>` when unnarrowed, `Option<int>`
+  //    when narrowed via `k in r`).
+  const nullableRecordLookup = `//@ verify
+//@ ensures \\result === (k in r)
+export function hasValue(r: Record<string, number | null>, k: string): boolean {
+  return r[k] !== undefined;
+}
+//@ verify
+export function getNarrowedNull(r: Record<string, number | null>, k: string): number | null {
+  if (k in r) {
+    return r[k];
+  }
+  return null;
+}
+//@ verify
+//@ ensures \\result === (k in r && r[k] !== undefined)
+export function hasDefinedValue(r: Record<string, number | undefined>, k: string): boolean {
+  return r[k] !== undefined;
+}
+//@ verify
+//@ ensures \\result === (k in r && r[k] !== undefined)
+export function hasNonUndefNullish(r: Record<string, number | null | undefined>, k: string): boolean {
+  return r[k] !== undefined;
+}`;
+  const recOk = verifyDafny(nullableRecordLookup);
+  assert.equal(recOk.status, 0, recOk.output);
+  const recLean = compile(nullableRecordLookup, "lean");
+  assert.match(recLean, /Nullish\.null/, recLean);
 });

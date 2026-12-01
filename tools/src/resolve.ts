@@ -1621,10 +1621,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         idx = coerceToTargetTy(idx, obj.ty.key, ctx.typeDecls);
         const objPath = asTExprAccessPath(obj);
         const idxPath = asTExprAccessPath(idx);
-        const narrowed = objPath && idxPath && ctx.narrowedIndices.some(
+        const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
           n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
-        );
-        idxTy = narrowed ? obj.ty.value : { kind: "optional" as const, inner: obj.ty.value };
+        ));
+        // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
+        // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
+        idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
+        return { kind: "index", obj, idx, ty: idxTy, ...(narrowed ? { narrowedMapKey: true as const } : {}) };
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;
