@@ -150,3 +150,23 @@ test("both CLIs reject value assignments before writing verification artifacts",
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });
+
+test("field compound assignment preserves field type and routes % through JSRem (#437)", () => {
+  const src = `interface Box { x: number; }
+//@ verify
+//@ ensures \\result === -1
+export function fieldCompoundRem(): number {
+  let b: Box = { x: -7 };
+  b.x %= 3;
+  return b.x;
+}`;
+  const dafny = generate(src, "dafny");
+  assert.match(dafny, /JSRem\(b\.x, 3\)/, dafny);
+  const ok = verify(src);
+  assert.equal(ok.status, 0, ok.output);
+  const bad = verify(src.replace("\\result === -1", "\\result === 2"));
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+  const lean = generate(src, "lean");
+  assert.match(lean, /Int\.tmod b\.x 3/, lean);
+});

@@ -299,3 +299,134 @@ test("Dafny verifies a source lookup whose absent branch uses the original bindi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Map<K, V | undefined>.get(k) flattens Option and skips map-has peephole rewrite (#440)", () => {
+  const compile = (tsText: string, backend: "dafny" | "lean") => {
+    const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+      strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+    } });
+    const sf = project.createSourceFile("/map_opt.ts", tsText, { overwrite: true });
+    assert.deepEqual(project.getPreEmitDiagnostics(), []);
+    const mod = narrowModule(resolveModule(extractModule(sf)));
+    resetLeanModule();
+    const { typesFile, defFile } = (backend === "dafny" ? transformModuleDafny : transformModuleLean)(mod);
+    if (backend === "dafny") {
+      const combined = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+      return emitDafnyFile(combined);
+    }
+    const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+    const optDef = peepholeModule(defFile, "lean");
+    return [optTypes ? emitLeanFile(optTypes) : "", emitLeanFile(optDef)].filter(Boolean).join("\n\n");
+  };
+  const verifyDafny = (tsText: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-map-opt-"));
+    try {
+      const p = join(dir, "map_opt.dfy");
+      writeFileSync(p, compile(tsText, "dafny"));
+      const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", p], { encoding: "utf8", timeout: 120_000 });
+      assert.ifError(res.error);
+      return { status: res.status, output: res.stdout + res.stderr };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const trueSrc = `//@ verify
+//@ ensures \\result === 2
+export function mapUndefinedValue(): number {
+  const m = new Map<string, number | undefined>();
+  m.set("a", undefined);
+  const v = m.get("a");
+  if (v !== undefined) {
+    return 1;
+  }
+  return 2;
+}
+//@ verify
+//@ ensures \\result === 1
+export function mapNullValue(): number {
+  const m = new Map<string, number | null>();
+  m.set("a", null);
+  const v = m.get("a");
+  if (v === null) {
+    return 1;
+  }
+  return 2;
+}`;
+  const ok = verifyDafny(trueSrc);
+  assert.equal(ok.status, 0, ok.output);
+
+  const falseSrc = `//@ verify
+//@ ensures \\result === 1
+export function mapUndefinedValueFalse(): number {
+  const m = new Map<string, number | undefined>();
+  m.set("a", undefined);
+  const v = m.get("a");
+  if (v !== undefined) {
+    return 1;
+  }
+  return 2;
+}`;
+  const bad = verifyDafny(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
+
+  const lean = compile(trueSrc, "lean");
+  assert.match(lean, /match m\.get\? "a" with \| some _mv => _mv \| none => none/, lean);
+  assert.match(lean, /match m\.get\? "a" with \| some \(some _mv\) => Nullish\.value _mv \| some none => Nullish\.null \| none => Nullish\.undefined/, lean);
+
+  // Spec-context Map.get must select direct lookup (m[k]) even for nullable value types:
+  // 1. Out-of-domain lookup on Map<string, number | null | undefined> must be rejected by Dafny.
+  const outOfDomainSpec = verifyDafny(`//@ verify
+//@ requires !m.has(k)
+//@ ensures m.get(k) === undefined
+export function missingNullishSpec(m: Map<string, number | null | undefined>, k: string): number {
+  return 0;
+}`);
+  assert.notEqual(outOfDomainSpec.status, 0, outOfDomainSpec.output);
+  assert.match(outOfDomainSpec.output, /element (?:might not|could not be proved to) be in domain/, outOfDomainSpec.output);
+
+  // 2. Present-key lookup on Map<string, number | null> must typecheck against Option (not Nullish).
+  const presentNullSpec = verifyDafny(`//@ verify
+//@ requires m.has(k)
+//@ requires m.get(k) === 7
+//@ ensures m.get(k) !== null
+export function presentNullSpecOk(m: Map<string, number | null>, k: string): number {
+  const v = m.get(k);
+  if (v !== null && v !== undefined) {
+    return v;
+  }
+  return 0;
+}`);
+  assert.equal(presentNullSpec.status, 0, presentNullSpec.output);
+
+  // 3. Bracket lookup `r[k]` on nullable `Record<string, number | null>` must
+  //    match executable `Map.get()` (`Nullish<int>` when unnarrowed, `Option<int>`
+  //    when narrowed via `k in r`).
+  const nullableRecordLookup = `//@ verify
+//@ ensures \\result === (k in r)
+export function hasValue(r: Record<string, number | null>, k: string): boolean {
+  return r[k] !== undefined;
+}
+//@ verify
+export function getNarrowedNull(r: Record<string, number | null>, k: string): number | null {
+  if (k in r) {
+    return r[k];
+  }
+  return null;
+}
+//@ verify
+//@ ensures \\result === (k in r && r[k] !== undefined)
+export function hasDefinedValue(r: Record<string, number | undefined>, k: string): boolean {
+  return r[k] !== undefined;
+}
+//@ verify
+//@ ensures \\result === (k in r && r[k] !== undefined)
+export function hasNonUndefNullish(r: Record<string, number | null | undefined>, k: string): boolean {
+  return r[k] !== undefined;
+}`;
+  const recOk = verifyDafny(nullableRecordLookup);
+  assert.equal(recOk.status, 0, recOk.output);
+  const recLean = compile(nullableRecordLookup, "lean");
+  assert.match(recLean, /Nullish\.null/, recLean);
+});

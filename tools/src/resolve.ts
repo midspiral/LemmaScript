@@ -10,7 +10,7 @@ import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./t
 import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
-import type { TypeDeclInfo } from "./types.js";
+import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
 import { freshName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
@@ -685,17 +685,22 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
   return ty;
 }
 
-/** Numeric aliases keep their names in declarations but use their underlying
- *  types in expressions. Optional/nullish payloads need the same treatment for
- *  zero's falsiness; collection elements are resolved when read. */
-function numericValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
-  if (ty.kind === "optional") return { ...ty, inner: numericValueType(ty.inner, typeDecls, seen) };
-  if (ty.kind === "nullish") return { kind: "nullish", inner: numericValueType(ty.inner, typeDecls, seen) };
+/** Primitive aliases (number/boolean/string) keep their names in declarations
+ *  but use their underlying primitive types in expressions so truthiness,
+ *  negation, string comparison, and arithmetic lower with full primitive
+ *  semantics (#434). Optional/nullish payloads need the same treatment for
+ *  falsy-value checks; collection elements are resolved when read. */
+function primitiveValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+  if (ty.kind === "optional") return { ...ty, inner: primitiveValueType(ty.inner, typeDecls, seen) };
+  if (ty.kind === "nullish") return { kind: "nullish", inner: primitiveValueType(ty.inner, typeDecls, seen) };
   if (ty.kind !== "user" || seen.has(ty.name)) return ty;
   const decl = declOfDotted(typeDecls, ty.name);
   if (decl?.kind === "alias" && decl.aliasOfTy) {
-    const target = numericValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
-    if (target.kind === "int" || target.kind === "nat" || target.kind === "real") return target;
+    const target = primitiveValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+    if (target.kind === "int" || target.kind === "nat" || target.kind === "real" ||
+        target.kind === "bool" || target.kind === "string") {
+      return target;
+    }
   }
   return ty;
 }
@@ -1261,6 +1266,30 @@ function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
   return merged(tbase, tover);
 }
 
+function wrapOptionalSpread(
+  spread: TExpr,
+  innerTy: Ty,
+  onPresent: (val: TExpr) => TExpr,
+  onAbsent: TExpr,
+): TExpr {
+  if (spread.ty.kind === "nullish" || (spread.ty.kind === "optional" && spread.ty.fromNullish)) {
+    const isPresent: TExpr = {
+      kind: "binop", op: "!=",
+      left: spread, right: { kind: "var", name: "null", ty: { kind: "null" } },
+      ty: { kind: "bool" },
+    };
+    const unwrapped: TExpr = { kind: "checkedUnwrap", expr: spread, ty: innerTy };
+    return { kind: "conditional", cond: isPresent, then: onPresent(unwrapped), else: onAbsent, ty: innerTy };
+  }
+  const binder = freshName(`_sp${mergeBinder++}`);
+  return {
+    kind: "someMatch", scrutinee: spread, binder, binderTy: innerTy,
+    someBody: onPresent({ kind: "var", name: binder, ty: innerTy }),
+    noneBody: onAbsent,
+    ty: innerTy,
+  };
+}
+
 /** `rec[k]` where `rec` is a record and `k` an enum of its field names. A *named*
  *  string-union key is a datatype → `match k { case f => rec.f }`; an *inline*
  *  union (`"a" | "b"`, a bare string carrying its members) → an equality chain
@@ -1315,7 +1344,7 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
-  const out = { ...expr, ty: numericValueType(expr.ty, ctx.typeDecls) };
+  const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
     return { ...out, freshClone: true };
   }
@@ -1443,7 +1472,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
       else if (["+", "-", "*", "%"].includes(e.op)) {
-        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
+        if (e.op === "+" && (left.ty.kind === "string" || right.ty.kind === "string")) {
+          ty = { kind: "string" };
+        } else if (left.ty.kind === "real" || right.ty.kind === "real") {
+          ty = { kind: "real" };
+        } else if (e.op === "-" || left.ty.kind === "int" || right.ty.kind === "int") {
+          ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+        } else {
+          ty = left.ty;
+        }
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
@@ -1618,10 +1655,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         idx = coerceToTargetTy(idx, obj.ty.key, ctx.typeDecls);
         const objPath = asTExprAccessPath(obj);
         const idxPath = asTExprAccessPath(idx);
-        const narrowed = objPath && idxPath && ctx.narrowedIndices.some(
+        const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
           n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
-        );
-        idxTy = narrowed ? obj.ty.value : { kind: "optional" as const, inner: obj.ty.value };
+        ));
+        // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
+        // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
+        idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
+        return { kind: "index", obj, idx, ty: idxTy, ...(narrowed ? { narrowedMapKey: true as const } : {}) };
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;
@@ -1799,20 +1839,141 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "record": {
-      const spread = e.spread ? resolveExpr(e.spread, ctx) : null;
+      const resolveFields = (
+        rawFields: { name: string; value: RawExpr }[],
+        declFields: FieldInfo[] | undefined,
+        clearReturnTy: boolean,
+      ): { name: string; value: TExpr }[] => {
+        // Clear returnTy for field values — it applies to THIS record, not nested ones
+        const fieldCtx = clearReturnTy ? { ...ctx, returnTy: { kind: "unknown" as const } as Ty } : ctx;
+        return rawFields.map(f => {
+          const fieldDecl = declFields?.find(df => df.name === f.name);
+          // Propagate declared field type into context so nested records resolve
+          // their union variant correctly (e.g., { kind: 'Idle' } → EffectMode.Idle).
+          // Optional fields propagate their inner type (the Some-wrap is restored
+          // by coerceToTargetTy below); array fields propagate whole, so the
+          // arrayLiteral case can thread the element type.
+          const fdTy = fieldDecl?.type;
+          const fdCtxTy = (fdTy?.kind === "optional" || fdTy?.kind === "nullish") ? fdTy.inner : fdTy;
+          const valueCtx = fdCtxTy && (fdCtxTy.kind === "user" || fdCtxTy.kind === "array")
+            ? { ...fieldCtx, returnTy: fdCtxTy }
+            : fieldCtx;
+          let value = resolveExpr(f.value, valueCtx);
+          if (fieldDecl) {
+            const declTy = fieldDecl.type!;
+            // Empty {} for map-typed fields → empty map (arrayLiteral with map type → emptyMap in transform)
+            if (value.kind === "record" && value.fields.length === 0 && !value.spread && declTy.kind === "map") {
+              value = { kind: "arrayLiteral", elems: [], ty: declTy };
+            }
+            // Assignment-position upcasts: T → Option<T>, T[] → ArrayBranch(T[]),
+            // U → NonArrayBranch(U). Handles both optional fields and fields
+            // typed as a synth array-union (`T[] | U`).
+            value = coerceToTargetTy(value, declTy, ctx.typeDecls);
+          }
+          return { name: f.name, value };
+        });
+      };
+
+      const applyMapFields = (base: TExpr, mapTy: Extract<Ty, { kind: "map" }>): TExpr => {
+        if (e.fields.length === 0) return base;
+        const valSlot = mapTy.value;
+        const valCtx = (valSlot.kind === "user" || valSlot.kind === "array" || valSlot.kind === "optional" || valSlot.kind === "nullish" || valSlot.kind === "map")
+          ? { ...ctx, returnTy: valSlot }
+          : { ...ctx, returnTy: { kind: "unknown" as const } as Ty };
+        let acc = base;
+        for (const f of e.fields) {
+          const key = coerceToTargetTy({ kind: "str", value: f.name, ty: { kind: "string" } }, mapTy.key, ctx.typeDecls);
+          const val = coerceToTargetTy(resolveExpr(f.value, valCtx), valSlot, ctx.typeDecls);
+          acc = {
+            kind: "call",
+            fn: { kind: "field", obj: acc, field: "set", ty: { kind: "unknown" } },
+            args: [key, val],
+            ty: mapTy,
+            callKind: "unknown",
+            builtinId: "map.set",
+          };
+        }
+        return acc;
+      };
+
+      let spread = e.spread ? resolveExpr(e.spread, ctx) : null;
       if (spread) {
         const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
-        if (spreadTy.kind === "optional" || spreadTy.kind === "nullish" || spreadTy.kind === "void" || spreadTy.kind === "null") {
-          throw new Error(`object spread with an optional or nullish operand is not supported (spread: ${tyToCanonical(spread.ty)})`);
-        }
-        const isRecordOrUnion = spreadTy.kind === "user" &&
-          Boolean(declOfKind(ctx.typeDecls, tyBaseName(spreadTy.name), "record", "discriminated-union"));
-        const isMap = spreadTy.kind === "map";
-        if (!isRecordOrUnion && !isMap) {
-          throw new Error(`object spread operand must be a known record, union, or map type (spread: ${tyToCanonical(spread.ty)})`);
-        }
-        if (isMap && e.fields.length > 0) {
-          throw new Error(`object spread with named fields on a map type is not supported (spread: ${tyToCanonical(spread.ty)})`);
+        // Spreading `undefined` or `null` copies zero properties.
+        if (spreadTy.kind === "void" || spreadTy.kind === "null") {
+          spread = null;
+        } else if (spreadTy.kind === "optional" || spreadTy.kind === "nullish") {
+          const innerTy = expandAlias(spreadTy.inner, ctx.typeDecls);
+          // Optional/nullish map spread: absent spreads to `map[]` / `∅`.
+          if (innerTy.kind === "map") {
+            const emptyMap: TExpr = { kind: "arrayLiteral", elems: [], ty: innerTy };
+            const base = wrapOptionalSpread(
+              spread, innerTy,
+              v => ({ kind: "record", spread: v, fields: [], ty: innerTy }),
+              emptyMap,
+            );
+            return applyMapFields(base, innerTy);
+          }
+          // Optional/nullish record spread: sound whenever no required field is missing.
+          if (innerTy.kind === "user") {
+            const recDecl = declOfKind(ctx.typeDecls, innerTy.name, "record");
+            if (recDecl?.fields) {
+              const providedNames = new Set(e.fields.map(f => f.name));
+              const missing = recDecl.fields.filter(
+                df => !providedNames.has(df.name) && !(df.optionalKey && (df.type?.kind === "optional" || df.type?.kind === "nullish")),
+              );
+              if (missing.length > 0) {
+                throw new Error(
+                  `cannot spread optional '${tyToCanonical(spread.ty)}' without supplying required field(s): ${missing.map(f => f.name).join(", ")}`,
+                );
+              }
+              const fields = resolveFields(e.fields, recDecl.fields, true);
+              const providedByName = new Map(fields.map(f => [f.name, f]));
+              const absentFields = recDecl.fields.map(df => {
+                const f = providedByName.get(df.name);
+                if (f) return f;
+                return { name: df.name, value: { kind: "var" as const, name: "undefined", ty: df.type! } };
+              });
+              const onAbsent: TExpr = { kind: "record", spread: null, fields: absentFields, ty: spreadTy.inner };
+              return wrapOptionalSpread(
+                spread, spreadTy.inner,
+                v => ({ kind: "record", spread: v, fields, ty: spreadTy.inner }),
+                onAbsent,
+              );
+            }
+            const udecl = declOfKind(ctx.typeDecls, tyBaseName(innerTy.name), "discriminated-union");
+            if (udecl?.discriminant && udecl.variants) {
+              const tagRaw = e.fields.find(f => f.name === udecl.discriminant)?.value;
+              const targetVariant = (tagRaw?.kind === "str" || tagRaw?.kind === "bool")
+                ? udecl.variants.find(v => v.name === String(tagRaw.value))
+                : undefined;
+              if (targetVariant) {
+                const providedNames = new Set(e.fields.map(f => f.name));
+                const missing = targetVariant.fields.filter(
+                  df => !providedNames.has(df.name) && !(df.optionalKey && (df.type?.kind === "optional" || df.type?.kind === "nullish")),
+                );
+                if (missing.length === 0) {
+                  const fields = resolveFields(e.fields, targetVariant.fields, true);
+                  const ofVariant = targetVariant.name;
+                  const onAbsent: TExpr = { kind: "record", spread: null, fields, ty: spreadTy.inner, ofVariant };
+                  return wrapOptionalSpread(
+                    spread, spreadTy.inner,
+                    v => ({ kind: "record", spread: v, fields, ty: spreadTy.inner, ofVariant }),
+                    onAbsent,
+                  );
+                }
+              }
+            }
+          }
+          throw new Error(`cannot spread optional '${tyToCanonical(spread.ty)}': spread operand may be absent`);
+        } else if (spreadTy.kind === "map") {
+          return applyMapFields({ kind: "record", spread, fields: [], ty: spread.ty }, spreadTy);
+        } else {
+          const isRecordOrUnion = spreadTy.kind === "user" &&
+            Boolean(declOfKind(ctx.typeDecls, tyBaseName(spreadTy.name), "record", "discriminated-union"));
+          if (!isRecordOrUnion && e.fields.length === 0) {
+            throw new Error(`cannot spread non-object operand of type '${tyToCanonical(spread.ty)}'`);
+          }
         }
       }
       const assertedRaw = e.assertedType ?? (e.assertedTsType ? parseSpecType(e.assertedTsType) : undefined);
@@ -1861,34 +2022,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           }
         }
       }
-      // Clear returnTy for field values — it applies to THIS record, not nested ones
-      const fieldCtx = recordTy ? { ...ctx, returnTy: { kind: "unknown" as const } as Ty } : ctx;
-      const fields = e.fields.map(f => {
-        const fieldDecl = declFields?.find(df => df.name === f.name);
-        // Propagate declared field type into context so nested records resolve
-        // their union variant correctly (e.g., { kind: 'Idle' } → EffectMode.Idle).
-        // Optional fields propagate their inner type (the Some-wrap is restored
-        // by coerceToTargetTy below); array fields propagate whole, so the
-        // arrayLiteral case can thread the element type.
-        const fdTy = fieldDecl?.type;
-        const fdCtxTy = (fdTy?.kind === "optional" || fdTy?.kind === "nullish") ? fdTy.inner : fdTy;
-        const valueCtx = fdCtxTy && (fdCtxTy.kind === "user" || fdCtxTy.kind === "array")
-          ? { ...fieldCtx, returnTy: fdCtxTy }
-          : fieldCtx;
-        let value = resolveExpr(f.value, valueCtx);
-        if (fieldDecl) {
-          const declTy = fieldDecl.type!;
-          // Empty {} for map-typed fields → empty map (arrayLiteral with map type → emptyMap in transform)
-          if (value.kind === "record" && value.fields.length === 0 && !value.spread && declTy.kind === "map") {
-            value = { kind: "arrayLiteral", elems: [], ty: declTy };
-          }
-          // Assignment-position upcasts: T → Option<T>, T[] → ArrayBranch(T[]),
-          // U → NonArrayBranch(U). Handles both optional fields and fields
-          // typed as a synth array-union (`T[] | U`).
-          value = coerceToTargetTy(value, declTy, ctx.typeDecls);
-        }
-        return { name: f.name, value };
-      });
+      const fields = resolveFields(e.fields, declFields, Boolean(recordTy));
       return {
         kind: "record",
         spread,

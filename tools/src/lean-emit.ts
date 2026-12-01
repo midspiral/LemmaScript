@@ -8,6 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
+import { optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -263,7 +264,8 @@ function needsBoolConnectives(e: Expr): boolean {
   );
 }
 
-function emitMethodCall(tyKind: string, method: string, monadic: boolean, obj: string, args: string[]): string {
+function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string, args: string[]): string {
+  const tyKind = objTy.kind;
   // Nullish<T> discriminators (#304)
   if (tyKind === "nullish") {
     _needsNullish = true;
@@ -300,11 +302,29 @@ function emitMethodCall(tyKind: string, method: string, monadic: boolean, obj: s
       if (args.length !== 1) throw new Error("Lean string.indexOf does not support a position argument");
       return `JSString.indexOf ${obj} ${args[0]}`;
     }
-    if (method === "slice")   return `JSString.slice ${obj} ${args[0]} ${args[1]}`;
+    if (method === "slice") {
+      return args.length === 1
+        ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
+        : `JSString.slice ${obj} ${args[0]} ${args[1]}`;
+    }
   }
   // Map methods
   if (tyKind === "map") {
-    if (method === "get")       return `${obj}.get? ${args[0]}`;
+    if (method === "get") {
+      const valTy = objTy.kind === "map" ? objTy.value : undefined;
+      if (valTy?.kind === "optional" && optAbsent(valTy) === "undefined") {
+        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => none)`;
+      }
+      if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
+        _needsNullish = true;
+        return `(match ${obj}.get? ${args[0]} with | some (some _mv) => Nullish.value _mv | some none => Nullish.null | none => Nullish.undefined)`;
+      }
+      if (valTy?.kind === "nullish") {
+        _needsNullish = true;
+        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => Nullish.undefined)`;
+      }
+      return `${obj}.get? ${args[0]}`;
+    }
     if (method === "getDirect") return `${obj}.get! ${args[0]}`;
     if (method === "has")       return `${obj}.contains ${args[0]}`;
     if (method === "set")       return `${obj}.insert ${args[0]} ${args[1]}`;
@@ -371,12 +391,27 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return e.index === e.arity - 1 ? `${obj}${twos}` : `${obj}${twos}.1`;
     }
     case "emptyMap": return `∅`;
+    case "mapLiteral": {
+      const wrapArg = (a: Expr) => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+          ? `(${s})` : s;
+      };
+      return e.entries.reduce(
+        (acc, ent) => `(${acc}.insert ${wrapArg(ent.key)} ${wrapArg(ent.value)})`,
+        "∅",
+      );
+    }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
-      const wrap = e.obj.kind === "binop" || e.obj.kind === "app" || e.obj.kind === "methodCall" || e.obj.kind === "if" || e.obj.kind === "let";
+      let unwrapObj = e.obj;
+      while (unwrapObj.kind === "record" && unwrapObj.spread && unwrapObj.fields.length === 0) {
+        unwrapObj = unwrapObj.spread;
+      }
+      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.
@@ -397,10 +432,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         } finally {
           _boolCtx = prevBoolCtx;
         }
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || rendered.startsWith("-"))
           ? `(${rendered})` : rendered;
       });
-      return emitMethodCall(e.objTy.kind, e.method, e.monadic, receiver, args);
+      return emitMethodCall(e.objTy, e.method, e.monadic, receiver, args);
     }
 
     case "lambda": {
@@ -442,6 +477,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const recv = emitExpr(e.right);
         const wrap = e.right.kind === "binop" || e.right.kind === "app" || e.right.kind === "methodCall";
         return `${wrap ? `(${recv})` : recv}.contains ${emitExpr(e.left)}`;
+      }
+      if (!(e.op in PREC) && e.op !== "==" && e.op !== "!=") {
+        throw new Error(`Unsupported Lean binary operator: ${e.op}`);
       }
       const op = e.op === "arrayConcat" ? "++"
         : _boolCtx && e.op === "∧" ? "&&"

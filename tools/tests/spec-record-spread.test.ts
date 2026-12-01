@@ -233,7 +233,7 @@ export function keep(c: Cell | undefined): Cell | undefined {
 `;
   assert.throws(
     () => compileDafny(optSpecTs, "opt_spec.ts", true),
-    /object spread with an optional or nullish operand is not supported/,
+    /cannot spread optional .* without supplying required field\(s\): id, text/,
   );
 
   const nullSpecTs = `
@@ -245,22 +245,85 @@ export function keep(c: Cell | null): Cell | null {
 `;
   assert.throws(
     () => compileDafny(nullSpecTs, "null_spec.ts", true),
-    /object spread with an optional or nullish operand is not supported/,
+    /cannot spread optional .* without supplying required field\(s\): id, text/,
   );
 
-  // Valid TS: spreading an optional all-optional record produces `{}` on undefined,
-  // not `undefined`, so extract+resolve must not erase `{ ...c }` to `c`.
-  const optExprTs = `
+  // Required nullable key (`x: number | null`, no `?`): `{ ...undefined }.x` is
+  // `undefined` at runtime, NOT `null`, so absent branch must not fabricate Cell(None).
+  const reqNullKeyTs = `
+export interface Cell { x: number | null }
+export function missing(c: Cell | undefined): boolean {
+  //@ ensures c === undefined ==> \\result
+  return ({ ...c }).x === null;
+}
+`;
+  assert.throws(
+    () => compileDafny(reqNullKeyTs, "req_null_key.ts", true),
+    /cannot spread optional .* without supplying required field\(s\): x/,
+  );
+
+  // Same for a discriminated union variant with a required nullable key.
+  const reqNullVariantTs = `
+export type U = { kind: "a"; x: number | null } | { kind: "b"; x: number | null };
+export function missingVariant(u: U | undefined): boolean {
+  //@ ensures u === undefined ==> ({ ...u, kind: "b" }).x === null
+  return u === undefined;
+}
+`;
+  assert.throws(
+    () => compileDafny(reqNullVariantTs, "req_null_variant.ts", true),
+    /cannot spread optional/,
+  );
+
+  // Optional nullable key (`x?: number | null`): absent branch yields Nullish.Undefined,
+  // so `({ ...c }).x === null` is false when `c === undefined` and `=== undefined` is true.
+  const optNullKeyTs = `
+export interface OptNullCell { x?: number | null }
+//@ ensures c === undefined ==> !\\result
+export function isNullWhenPresent(c: OptNullCell | undefined): boolean {
+  return ({ ...c }).x === null;
+}
+`;
+  const optNullDafny = compileDafny(optNullKeyTs, "opt_null_key.ts", true);
+  const optNullRes = verifyDafny(optNullDafny);
+  assert.equal(optNullRes.status, 0, `expected optional nullable key spread to verify:\n${optNullDafny}\n${optNullRes.output}`);
+
+  // Valid TS: spreading an optional all-optional record lowers to a match with
+  // an empty OptCell on None — never erased to `c` — so Dafny rejects `=== c`
+  // and verifies the true contract.
+  const optExprFalseTs = `
 export interface OptCell { id?: string; text?: string }
 //@ ensures \\result === c
 export function keepOpt(c: OptCell | undefined): OptCell | undefined {
   return { ...c };
 }
 `;
-  assert.throws(
-    () => compileDafny(optExprTs, "opt_expr.ts", true),
-    /object spread with an optional or nullish operand is not supported/,
-  );
+  const optExprFalseDafny = compileDafny(optExprFalseTs, "opt_expr_false.ts", true);
+  const optExprFalseRes = verifyDafny(optExprFalseDafny);
+  assert.notEqual(optExprFalseRes.status, 0, `keepOpt returning { ...c } must fail \\result === c!\n${optExprFalseDafny}\n${optExprFalseRes.output}`);
+  assert.match(optExprFalseRes.output, /postcondition could not be proved|might not hold/);
+
+  const optExprTrueTs = `
+export interface OptCell { id?: string; text?: string }
+//@ ensures c === undefined ==> \\result.id === undefined && \\result.text === undefined
+//@ ensures c !== undefined ==> \\result === c
+export function cloneOpt(c: OptCell | undefined): OptCell {
+  return { ...c };
+}
+
+export interface Cell { id: string; text: string; extra?: number }
+//@ ensures \\result.id === "1" && \\result.text === "hi"
+//@ ensures c === undefined ==> \\result.extra === undefined
+//@ ensures c !== undefined ==> \\result.extra === c.extra
+export function fillRequired(c: Cell | undefined): Cell {
+  return { ...c, id: "1", text: "hi" };
+}
+`;
+  const optExprTrueDafny = compileDafny(optExprTrueTs, "opt_expr_true.ts", true);
+  const optExprTrueRes = verifyDafny(optExprTrueDafny);
+  assert.equal(optExprTrueRes.status, 0, `expected optional record spreads to verify:\n${optExprTrueDafny}\n${optExprTrueRes.output}`);
+  const optExprTrueLean = compileLean(optExprTrueTs, "opt_expr_true.ts", true);
+  assert.match(optExprTrueLean, /id := none, text := none/);
 
   const primSpecTs = `
 //@ ensures \\result === { ...n }
@@ -270,7 +333,7 @@ export function bad(n: number): number {
 `;
   assert.throws(
     () => compileDafny(primSpecTs, "prim_spec.ts", true),
-    /object spread operand must be a known record, union, or map type/,
+    /cannot spread non-object operand of type/,
   );
 
   // Narrowed optional operand is known to be a Cell and lowers soundly.
@@ -310,4 +373,54 @@ export function recordVersion(
   assert.match(dafny, /baseVersions\[projectId := version\]/);
   const res = verifyDafny(dafny);
   assert.equal(res.status, 0, `expected map spread with computed key to verify:\n${dafny}\n${res.output}`);
+});
+
+test("named-field and optional spreads on a Record lower soundly to map updates", () => {
+  const src = `
+export function setCountNamed(m: Record<string, number>): Record<string, number> {
+  //@ ensures \\result === { ...m, count: 1 }
+  return { ...m, count: 1 };
+}
+
+export function setCountComputed(m: Record<string, number>): Record<string, number> {
+  //@ ensures \\result === { ...m, count: 1 }
+  return { ...m, ["count"]: 1 };
+}
+
+export function setMultiple(m: Record<string, number>, k: string, count: number): Record<string, number> {
+  //@ ensures \\result["count"] === (k === "count" ? 2 : count)
+  //@ ensures \\result["extra"] === 3
+  return { ...m, count, [k]: 2, extra: 3 };
+}
+
+export function setOptMap(m: Record<string, number> | undefined): Record<string, number> {
+  //@ ensures \\result["count"] === 1
+  //@ ensures m === undefined ==> \\result === { ...undefined, count: 1 }
+  return { ...m, count: 1 };
+}
+`;
+  const dafny = compileDafny(src, "map_named_spread.ts", true);
+  assert.match(dafny, /ensures \(setCountNamed\(m\) == m\["count" := 1\]\)/);
+  assert.match(dafny, /ensures \(setCountComputed\(m\) == m\["count" := 1\]\)/);
+  assert.match(dafny, /m\["count" := count\]\[k := 2\]\["extra" := 3\]/);
+  const res = verifyDafny(dafny);
+  assert.equal(res.status, 0, `expected named-field and optional map spreads to verify:\n${dafny}\n${res.output}`);
+
+  const lean = compileLean(src, "map_named_spread.ts", true);
+  assert.match(lean, /m\.insert "count" 1/);
+  assert.match(lean, /\(\(m\.insert "count" count\)\.insert k 2\)\.insert "extra" 3/);
+  assert.match(lean, /\(match m with \| \.some _sp\d+ => _sp\d+ \| \.none => ∅\)\.insert "count" 1/);
+
+  // Optional map spread lowers to a non-optional map, so `m === { ...m }` is
+  // false when `m` is `undefined`.
+  const optMapFalseTs = `
+export function optMapEqualsSpread(m: Record<string, number> | undefined): boolean {
+  //@ ensures \\result === (m === { ...m })
+  return true;
+}
+`;
+  const optMapFalseDafny = compileDafny(optMapFalseTs, "opt_map_false.ts", true);
+  const optMapFalseRes = verifyDafny(optMapFalseDafny);
+  assert.notEqual(optMapFalseRes.status, 0, `m === { ...m } must fail when m can be undefined!\n${optMapFalseDafny}\n${optMapFalseRes.output}`);
+  assert.match(optMapFalseRes.output, /postcondition could not be proved|might not hold/);
 });

@@ -40,7 +40,7 @@ import { builtinSpec } from "./builtins.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
   optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
-  excludesUndefined, bindPresentFact, freshPathBinder, binderHintForMapAccess, freshOcBinder,
+  excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
   presentMatchStmts, presentMatchExpr,
@@ -51,7 +51,7 @@ import { insertCheckedUnwraps } from "./checked-reads.js";
 
 function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
   const r = recurseExpr(e, ctx);
-  return ruleNullishIndex(r) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
+  return ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
@@ -95,7 +95,7 @@ function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
   // array rule fires; independent narrows commute, so the order is harmless.)
   // && rules fire before the simple rule because they produce nested ifs whose
   // inner shape doesn't match the simple rule directly.
-  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r) ?? r;
+  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
 }
 
 function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
@@ -324,13 +324,15 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
   return presentMatchExpr(check, someBody, noneBody, e.ty, ctx);
 }
 
-/** Driver (expression): `(path !== undefined [&& rest]) ==> B` — presence
- *  fact in implication position (spec premises). The premise's optional
- *  checks bind narrowed values that the conclusion can use.
+/** Driver (expression): `(path !== undefined [&& rest]) ==> B` or
+ *  `(path [&& rest]) ==> B` — presence fact in implication position (spec
+ *  premises). The premise's optional checks bind narrowed values that the
+ *  conclusion can use.
  *  → `someMatch path { Some(_p_val) => (rest ==> B), None => true }`.
  *  Walks the inner ==> recursively so chained checks become nested
- *  someMatches. Spec form: no falsy gate (historical shape — presence
- *  suffices in the premise). */
+ *  someMatches. Uses `presentMatchExpr` so bare truthiness premises over
+ *  falsy-capable optionals (`boolean | undefined`, `number | undefined`,
+ *  `string | undefined`) still guard on value truthiness (#438). */
 function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "binop" || e.op !== "==>") return null;
   let check: PresentFact;
@@ -347,15 +349,8 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   const innerBody: TExpr = restCond
     ? { kind: "binop", op: "==>", left: restCond, right: e.right, ty: { kind: "bool" } }
     : e.right;
-  check = bindPresentFact(check, ctx);
-  return {
-    kind: "someMatch",
-    scrutinee: check.scrutinee, binderTy: check.innerTy,
-    binder: check.binder,
-    someBody: walkExpr(innerBody, ctx),
-    noneBody: { kind: "bool", value: true, ty: { kind: "bool" } },
-    ty: { kind: "bool" },
-  };
+  const boolTy = { kind: "bool" as const };
+  return presentMatchExpr(check, walkExpr(innerBody, ctx), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
 /** Driver (expression): `left ?? right` — nullish coalescing.
@@ -367,9 +362,11 @@ function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
   // Nullish<T> (and partially narrowed fromNullish) lowers via a 3-arm match in transform.ts.
   if (e.left.ty.kind === "nullish" || (e.left.ty.kind === "optional" && e.left.ty.fromNullish)) return null;
   // Non-optional left operand (#352): `undefined ?? r` / `null ?? r` -> `r`; plain `x ?? r` -> `x`.
+  // Never collapse when `e.left` may still be undefined/null (e.g. unconstrained generic `T`, #435).
   if (e.left.ty.kind !== "optional") {
     if (e.left.kind === "var" && (e.left.name === "undefined" || e.left.name === "null")) return e.right;
     if (e.left.ty.kind === "void" || e.left.ty.kind === "null") return e.right;
+    if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) return null;
     return e.left;
   }
   const innerTy = e.left.ty.inner;
@@ -389,12 +386,26 @@ function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
  *  → `(0 <= i && i < arr.length) ? arr[i] : right`. The guarded `then`
  *  keeps the seq index in bounds for the backend. (Map index is already
  *  optional-typed and handled by ruleNullish above.) */
-function ruleNullishIndex(e: TExpr): TExpr | null {
+function ruleNullishIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "nullish") return null;
   if (e.left.kind !== "index") return null;
   if (e.left.obj.ty.kind !== "array") return null;
   const cond = arrayBoundsCond(e.left.obj, e.left.idx);
-  return { kind: "conditional", cond, then: e.left, else: e.right, ty: e.ty };
+  // When the array's element type is itself optional or nullish (e.g.
+  // `(T | undefined)[]`), an in-bounds element can still be null/undefined, so
+  // compose the bounds check with inner nullish unwrapping (#422).
+  // When the element type may still admit undefined/null (e.g. unconstrained
+  // generic `T[]`), fail closed rather than collapsing the in-bounds branch to
+  // `arr[i]` (#435).
+  let thenExpr: TExpr;
+  if (e.left.ty.kind === "optional" || e.left.ty.kind === "nullish") {
+    thenExpr = ruleNullish(e, ctx) ?? e;
+  } else if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) {
+    return null;
+  } else {
+    thenExpr = e.left;
+  }
+  return { kind: "conditional", cond, then: thenExpr, else: e.right, ty: e.ty };
 }
 
 /** Driver (expression): `arr[i]?.<chain>` — in-bounds fact in optChain
@@ -403,12 +414,19 @@ function ruleNullishIndex(e: TExpr): TExpr | null {
  *  conditional's optional type makes transform wrap the in-bounds chain
  *  result in Some and the OOB branch in None. (ruleOptChain itself bails
  *  here: an array index is typed as the non-optional element type.) */
-function ruleOptChainIndex(e: TExpr): TExpr | null {
+function ruleOptChainIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "optChain") return null;
   if (e.obj.kind !== "index") return null;
   if (e.obj.obj.ty.kind !== "array") return null;
   const cond = arrayBoundsCond(e.obj.obj, e.obj.idx);
-  const body = applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
+  let body: TExpr;
+  if (e.obj.ty.kind === "optional" || e.obj.ty.kind === "nullish") {
+    body = ruleOptChain(e, ctx) ?? e;
+  } else if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) {
+    return null;
+  } else {
+    body = applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
+  }
   const undef: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return { kind: "conditional", cond, then: body, else: undef, ty: e.ty };
 }
@@ -420,13 +438,18 @@ function ruleOptChainIndex(e: TExpr): TExpr | null {
  *  `Option<T>` and a later `e?.f` someMatch is well-typed; an in-bounds proof
  *  makes the None branch dead. Skipped when the element type is already
  *  optional: no mismatch. */
-function ruleOptionalIndexBinding(s: TStmt): TStmt | null {
+function ruleOptionalIndexBinding(s: TStmt, ctx: CondCtx): TStmt | null {
   if (s.kind !== "let") return null;
   if (s.ty.kind !== "optional") return null;
   const init = s.init;
   if (init.kind !== "index") return null;
   if (init.obj.ty.kind !== "array") return null;
   if (init.ty.kind === "optional") return null;  // array-of-optionals: not a flag artifact
+  if (!excludesUndefined(init, ctx.decls, ctx.typeParams)) {
+    throw new Error(
+      `Cannot bind array index of unconstrained generic element to optional variable '${s.name}': in-bounds elements may themselves be undefined`,
+    );
+  }
   const cond = arrayBoundsCond(init.obj, init.idx);
   const undef: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   const guarded: TExpr = { kind: "conditional", cond, then: init, else: undef, ty: s.ty };
@@ -442,11 +465,13 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
   // Nullish<T> (and partially narrowed fromNullish) lowers via a 3-arm match in transform.ts.
   if (e.obj.ty.kind === "nullish" || (e.obj.ty.kind === "optional" && e.obj.ty.fromNullish)) return null;
   // Non-optional receiver (#352): `undefined?.foo` / `null?.foo` -> `undefined`; plain `s?.length` -> `s.length`.
+  // Never strip `?.` when `e.obj` may still be undefined/null (e.g. unconstrained generic `T`, #435).
   if (e.obj.ty.kind !== "optional") {
     if ((e.obj.kind === "var" && (e.obj.name === "undefined" || e.obj.name === "null")) ||
         e.obj.ty.kind === "void" || e.obj.ty.kind === "null") {
       return { kind: "var", name: "undefined", ty: { kind: "void" } };
     }
+    if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) return null;
     return applyChain(e.obj, e.chain);
   }
   const innerTy = e.obj.ty.inner;
@@ -726,10 +751,12 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
   if (!first) return null;
 
   const cases: { variant: string; body: TStmt[] }[] = [];
+  const seenVariants = new Set<string>();
 
   function collectElse(s: TStmt & { kind: "if" }): TStmt[] {
     const p = variantFact(s.cond, ctx);
-    if (!p || p.scrutinee.name !== first!.scrutinee.name) return [s];
+    if (!p || p.scrutinee.name !== first!.scrutinee.name || seenVariants.has(p.variant)) return [s];
+    seenVariants.add(p.variant);
     cases.push({ variant: p.variant, body: s.then });
     if (s.else.length === 0) return [];
     if (s.else.length === 1 && s.else[0].kind === "if") return collectElse(s.else[0]);
@@ -742,6 +769,19 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
     if (s.kind !== "if") break;
     const p = variantFact(s.cond, ctx);
     if (!p || p.scrutinee.name !== first.scrutinee.name) break;
+    if (i > 0) {
+      // Consecutive top-level `if`s can only share one `tagMatch` when:
+      // 1. No earlier variant is repeated (a second non-terminating check on the
+      //    same variant must still run in JS).
+      // 2. No earlier non-terminating arm reassigns the scrutinee (the next `if`
+      //    would observe the new tag in JS).
+      // 3. If this `if` has an `else`, every earlier arm must terminate — otherwise
+      //    an earlier matched arm falls through into this `if`'s `else` in JS (#433).
+      if (seenVariants.has(p.variant)) break;
+      if (cases.some(c => !isTerminating(c.body) && scrutineeMayBeReassigned(first.scrutinee, c.body))) break;
+      if (s.else.length > 0 && !cases.every(c => isTerminating(c.body))) break;
+    }
+    seenVariants.add(p.variant);
     cases.push({ variant: p.variant, body: s.then });
     consumed = i + 1;
     if (s.else.length > 0) {

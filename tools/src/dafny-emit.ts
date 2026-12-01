@@ -5,6 +5,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import type { Ty } from "./typedir.js";
+import { optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
 import { DEFAULT_OPTIONS, resolveOptions, type LscOptions } from "./config.js";
 
@@ -493,7 +494,13 @@ function emitExpr(e: Expr): string {
           }
           return `StringLastIndexOf(${obj}, ${args[0]})`;
         }
-        if (e.method === "split")   { needPreamble("StringSplit"); return `StringSplit(${obj}, ${args[0]})`; }
+        if (e.method === "split") {
+          if (args.length !== 1) {
+            throw new Error(`Dafny string.split() requires exactly 1 argument (optional limit argument is not supported), got ${args.length}`);
+          }
+          needPreamble("StringSplit");
+          return `StringSplit(${obj}, ${args[0]})`;
+        }
         if (e.method === "slice") {
           // JS negative index: arr.slice(0, -N) → arr[0..|arr|-N]. Transform
           // folds unary minus on a numeric literal into a negative `num` node,
@@ -562,6 +569,21 @@ function emitExpr(e: Expr): string {
       if (ty === "map") {
         if (e.method === "getDirect") return `${obj}[${args[0]}]`;
         if (e.method === "get") {
+          const valTy = e.objTy.kind === "map" ? e.objTy.value : undefined;
+          if (valTy?.kind === "optional" && optAbsent(valTy) === "undefined") {
+            needPreamble("OptionType");
+            return `(if ${args[0]} in ${obj} then ${obj}[${args[0]}] else None)`;
+          }
+          if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
+            needPreamble("OptionType");
+            needPreamble("NullishType");
+            const mv = freshBinder("mv", e.obj, e.args[0]);
+            return `(if ${args[0]} in ${obj} then (match ${obj}[${args[0]}] { case Some(${mv}) => Nullish.Value(${mv}) case None => Nullish.Null }) else Nullish.Undefined)`;
+          }
+          if (valTy?.kind === "nullish") {
+            needPreamble("NullishType");
+            return `(if ${args[0]} in ${obj} then ${obj}[${args[0]}] else Nullish.Undefined)`;
+          }
           needPreamble("OptionType");
           return `(if ${args[0]} in ${obj} then Some(${obj}[${args[0]}]) else None)`;
         }
@@ -786,6 +808,7 @@ function emitExpr(e: Expr): string {
         else if (matches.length > 0) ctorName = matches[0];
         if (!ctorName) ctorName = _recordCtors.get(e.fields[0].name);
       }
+      if (!ctorName && e.ctor && _structureDecls.has(e.ctor)) ctorName = e.ctor;
       if (ctorName) {
         const structFields = _structureDecls.get(ctorName);
         // Always reorder by struct field name — TS object literal order ≠ Dafny
