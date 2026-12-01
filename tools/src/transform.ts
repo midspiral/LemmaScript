@@ -1288,10 +1288,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
-        // Mirrors the .get() → .getDirect switch at line ~453: when resolve has
-        // narrowed the index type to non-optional (via `k in m` atoms in scope),
+        // Mirrors the .get() → .getDirect switch below: when resolve has
+        // narrowed the index type to non-optional/non-nullish (via `k in m`),
         // emit direct access; otherwise keep the Option-producing `get`.
-        const method = e.ty.kind !== "optional" ? "getDirect" : "get";
+        const method = e.ty.kind !== "optional" && e.ty.kind !== "nullish" ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       const isLeanNatExpr = (x: TExpr): boolean =>
@@ -1489,14 +1489,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           return acc;
         }
-        // Spec-context map get: result type is non-optional → direct access
-        if (method === "get" && e.fn.obj.ty.kind === "map" && e.ty.kind !== "optional") {
+        // Spec-context map get always uses direct lookup (`m[k]`, SPEC.md) even
+        // when the map's value type is itself optional or nullish; in executable
+        // code, non-optional/non-nullish result types (e.g. `m.get(k)!`) also
+        // select direct access.
+        if (method === "get" && e.fn.obj.ty.kind === "map" &&
+            (_inSpec || (e.ty.kind !== "optional" && e.ty.kind !== "nullish"))) {
           method = "getDirect";
         }
         // map.set(k, v): if v is an Optional-wrapped map get, unwrap to getDirect
         // (the desugared spread { ...m, [k]: m2[k] } becomes m.set(k, m2.get(k)),
-        // but the value should be direct access, not Optional)
-        if (method === "set" && e.fn.obj.ty.kind === "map" && args.length === 2) {
+        // but the value should be direct access, not Optional) — only when the
+        // target map's value type is itself non-optional/non-nullish.
+        if (method === "set" && e.fn.obj.ty.kind === "map" && args.length === 2 &&
+            e.fn.obj.ty.value.kind !== "optional" && e.fn.obj.ty.value.kind !== "nullish") {
           const val = args[1];
           if (val.kind === "methodCall" && val.method === "get" && val.objTy.kind === "map") {
             args[1] = { ...val, method: "getDirect" };
@@ -3003,13 +3009,13 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [emitSwitchStmt(s, typeDecls)];
 
     case "ghostLet":
-      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformExpr(s.init) }];
+      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
 
     case "ghostAssign":
-      return [{ kind: "ghostAssign", target: s.target, value: transformExpr(s.value) }];
+      return [{ kind: "ghostAssign", target: s.target, value: transformSpecExpr(s.value) }];
 
     case "assert":
-      return [{ kind: "assert", expr: transformExpr(s.expr), assumed: s.assumed }];
+      return [{ kind: "assert", expr: transformSpecExpr(s.expr), assumed: s.assumed }];
 
     case "someMatch": {
       const path = asTAccessPath(s.scrutinee);
