@@ -1452,7 +1452,9 @@ types as structured type trees, `requires`/`ensures` as resolved typed spec
 ASTs, `decreases`, `//@ contract` prose, `exported`, purity/`autohavoc` flags,
 and `bodyKinds` — a census of statement/expression kinds appearing in the body
 (with `assume` reported distinctly from `assert`), so consumers can classify
-functions (havoc/assume usage) without receiving bodies.
+functions (havoc/assume usage) without receiving bodies. With `--bodies`, each
+function and class method also includes its `body` as a `TStmt[]` after
+narrowing and autohavoc.
 
 The top-level `options` object is the effective config after file overrides. The
 `dafny` section carries `emittedNames`, the source-name → emitted-Dafny-name

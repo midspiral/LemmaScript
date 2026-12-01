@@ -90,7 +90,7 @@ function bodyKinds(fn: TFunction): string[] {
   return [...kinds].sort();
 }
 
-function typedFn(fn: TFunction, rawFn: RawFunction | undefined) {
+function typedFn(fn: TFunction, rawFn: RawFunction | undefined, includeBodies = false) {
   // Carry the original TS type string per parameter: Ty conflates types whose
   // runtime shapes differ (Map<K,V> and Record<K,V> both map to kind "map"),
   // and satellites that construct runtime values need to tell them apart.
@@ -109,6 +109,7 @@ function typedFn(fn: TFunction, rawFn: RawFunction | undefined) {
     forcePure: fn.forcePure,
     autohavoc: fn.autohavoc,
     bodyKinds: bodyKinds(fn),
+    ...(includeBodies ? { body: fn.body } : {}),
   };
 }
 
@@ -119,6 +120,7 @@ export function runTypedInfo(
   backendDirective: string | null,
   options: LscOptions,
   dafny: TypedInfoDafny,
+  includeBodies = false,
 ): void {
   const rawByName = new Map(raw.functions.map(f => [f.name, f]));
   const rawMethods = new Map(
@@ -132,11 +134,11 @@ export function runTypedInfo(
     typeDecls: typed.typeDecls,
     externs: typed.externs,
     constants: typed.constants,
-    functions: typed.functions.map(f => typedFn(f, rawByName.get(f.name))),
+    functions: typed.functions.map(f => typedFn(f, rawByName.get(f.name), includeBodies)),
     classes: typed.classes.map(c => ({
       name: c.name,
       fields: c.fields,
-      methods: c.methods.map(m => typedFn(m, rawMethods.get(`${c.name}.${m.name}`))),
+      methods: c.methods.map(m => typedFn(m, rawMethods.get(`${c.name}.${m.name}`), includeBodies)),
     })),
     dafny,
   };
