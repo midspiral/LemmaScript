@@ -1603,11 +1603,65 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
               const isRest = !!el.getDotDotDotToken();
               const elT = el.getType();
               const elTs = _eraseGenerics(typeToString(elT));
-              const init: RawExpr = isRest
-                ? { kind: "call",
-                    fn: { kind: "field", obj: initVar, field: "slice" },
-                    args: [{ kind: "num", value: i }] }
-                : { kind: "index", obj: initVar, idx: { kind: "num", value: i } };
+              const elDefault = !isRest ? el.getInitializer() : undefined;
+              let init: RawExpr;
+              if (isRest) {
+                init = {
+                  kind: "call",
+                  fn: { kind: "field", obj: initVar, field: "slice" },
+                  args: [{ kind: "num", value: i }],
+                };
+              } else {
+                const idxExpr: RawExpr = { kind: "num", value: i };
+                const elemAccess: RawExpr = { kind: "index", obj: initVar, idx: idxExpr };
+                if (elDefault) {
+                  // Array/tuple destructuring default: triggers only when out of bounds or element === undefined (#436).
+                  // Never trigger on an in-bounds `null` (unlike `??`).
+                  const defExpr = extractExpr(elDefault);
+                  const arrTy = extractTy(initializer.getType(), undefined, stmtCtx);
+                  if (arrTy.kind === "tuple") {
+                    const elemTemp = freshName(`_destr${_destrCounter++}`);
+                    result.push({
+                      kind: "let", name: elemTemp, mutable: false,
+                      tsType: null,
+                      init: elemAccess, line,
+                    });
+                    const elemVar: RawExpr = { kind: "var", name: elemTemp };
+                    init = {
+                      kind: "conditional",
+                      cond: { kind: "binop", op: "!==", left: elemVar, right: { kind: "var", name: "undefined" } },
+                      then: elemVar,
+                      else: defExpr,
+                    };
+                  } else {
+                    const elemTy = arrTy.kind === "array" ? arrTy.elem : undefined;
+                    const inBounds: RawExpr = {
+                      kind: "binop", op: "&&",
+                      left: { kind: "binop", op: "<=", left: { kind: "num", value: 0 }, right: idxExpr },
+                      right: { kind: "binop", op: "<", left: idxExpr, right: { kind: "field", obj: initVar, field: "length" } },
+                    };
+                    if (elemTy?.kind === "void") {
+                      init = defExpr;
+                    } else if ((elemTy?.kind === "optional" && elemTy.absent === "null") || elemTy?.kind === "null") {
+                      // Element cannot be undefined (only null or T), so only OOB triggers the default.
+                      init = { kind: "conditional", cond: inBounds, then: elemAccess, else: defExpr };
+                    } else if (elemTy?.kind === "nullish") {
+                      // Element is T | null | undefined: preserve in-bounds null, apply default only on OOB or undefined.
+                      const innerExpr: RawExpr = {
+                        kind: "conditional",
+                        cond: { kind: "binop", op: "!==", left: elemAccess, right: { kind: "var", name: "undefined" } },
+                        then: elemAccess,
+                        else: defExpr,
+                      };
+                      init = { kind: "conditional", cond: inBounds, then: innerExpr, else: defExpr };
+                    } else {
+                      init = { kind: "nullish", left: elemAccess, right: defExpr };
+                    }
+                  }
+                } else {
+                  init = elemAccess;
+                }
+              }
               result.push({
                 kind: "let", name, mutable: s.getDeclarationKind() === "let",
                 tsType: elTs, type: extractTy(elT, undefined, stmtCtx), init, line,
@@ -1652,13 +1706,24 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 const fieldName = propNode ? propNode.getText() : localName;
                 const elT = el.getType();
                 const elTs = _eraseGenerics(typeToString(elT));
+                const fieldAccess: RawExpr = { kind: "field", obj: initVar, field: fieldName };
+                const elDefault = el.getInitializer();
+                // Object destructuring default: triggers only when property === undefined (#436).
+                const init: RawExpr = elDefault
+                  ? {
+                      kind: "conditional",
+                      cond: { kind: "binop", op: "!==", left: fieldAccess, right: { kind: "var", name: "undefined" } },
+                      then: fieldAccess,
+                      else: extractExpr(elDefault),
+                    }
+                  : fieldAccess;
                 result.push({
                   kind: "let",
                   name: sourceName(inner),
                   mutable: s.getDeclarationKind() === "let",
                   tsType: elTs,
                   type: extractTy(elT, undefined, stmtCtx),
-                  init: { kind: "field", obj: initVar, field: fieldName },
+                  init,
                   line,
                 });
               }
@@ -1810,7 +1875,12 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         if (nameNode && Node.isArrayBindingPattern(nameNode)) {
           for (const elem of nameNode.getElements()) {
             if (Node.isOmittedExpression(elem)) names.push("_");
-            else if (Node.isBindingElement(elem)) names.push(sourceName(elem.getNameNode()));
+            else if (Node.isBindingElement(elem)) {
+              if (elem.getInitializer()) {
+                throw new Error(`default value in for-of destructuring not yet supported: ${elem.getText()}`);
+              }
+              names.push(sourceName(elem.getNameNode()));
+            }
           }
         } else {
           names.push(decl ? sourceName(decl.getNameNode()) : "_");
@@ -2243,6 +2313,122 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
     : extractStmts(body.getStatements());
 
+  const admitsUndefined = (ty: Ty): boolean =>
+    (ty.kind === "optional" && ty.absent !== "null") || ty.kind === "nullish";
+
+  const extractedParams = fn.getParameters().flatMap(p => {
+    const ctx = currentTypeCtx({ eraseGenerics: true });
+    // Flatten destructured object params into individual params
+    const nameNode = p.getNameNode();
+    if (Node.isObjectBindingPattern(nameNode)) {
+      const type = p.getType();
+      // `//@ declare-type` types are invisible to the TS checker, so
+      // `type.getProperty` finds nothing for them and the bindings would
+      // collapse to `unknown`. Fall back to the declared record's field types.
+      const declTypeName = p.getTypeNode()?.getText();
+      const declFields = declTypeName
+        ? _synthArrayUnions?.find(d => d.name === declTypeName && d.kind === "record")?.fields
+        : undefined;
+      return nameNode.getElements().map(el => {
+        const name = el.getName();
+        const propName = el.getPropertyNameNode()?.getText() ?? name;
+        const propType = type.getProperty(propName)?.getTypeAtLocation(p);
+        const defInit = el.getInitializer();
+        const defLine = el.getStartLineNumber();
+        if (propType) return { name, tsType: typeToString(propType), type: extractTy(propType, undefined, ctx), defInit, defLine };
+        const declField = declFields?.find(f => f.name === propName);
+        return {
+          name,
+          tsType: declField?.tsType ?? "unknown",
+          type: declField?.type ?? { kind: "unknown" as const },
+          defInit,
+          defLine,
+        };
+      });
+    }
+    // Skip TS type extraction when overridden by `//@ type <param> <Override>`,
+    // while preserving the original TypeScript type text in `tsType` for
+    // `lsc info --typed` consumers (e.g. Map vs Record runtime distinction).
+    const paramName = p.getName();
+    const paramOverride = typeOverrideMap.get(paramName);
+    const defInit = p.getInitializer();
+    const defLine = p.getStartLineNumber();
+    if (paramOverride) {
+      const tn = p.getTypeNode();
+      let origTsType = tn
+        ? _eraseGenerics(tn.getText())
+        : _eraseGenerics(typeToString(p.getType()));
+      if (p.hasQuestionToken()) {
+        origTsType = `${origTsType} | undefined`;
+      }
+      return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride), defInit, defLine }];
+    }
+    // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
+    // and aliases are preserved. Non-union nodes use the syntactic text;
+    // when no annotation is present, fall back to the computed type
+    // (e.g., `eof = false` infers `boolean` from the default value).
+    const tn = p.getTypeNode();
+    const pType = p.getType();
+    const resolved = tn && annotationTypeText(tn, pType);
+    let tsType: string;
+    if (resolved) {
+      tsType = _eraseGenerics(resolved);
+    } else if (tn && Node.isUnionTypeNode(tn)) {
+      tsType = _eraseGenerics(_tsTypeFromUnionNode(tn));
+    } else if (tn) {
+      tsType = _eraseGenerics(tn.getText());
+    } else {
+      tsType = _eraseGenerics(typeToString(pType));
+    }
+    let paramTy = extractTy(pType, tn, ctx);
+    // In TypeScript, both `x?: T` and `x: T = def` allow callers to pass
+    // `undefined` or omit the argument (#436).
+    if (p.hasQuestionToken() || (defInit && !admitsUndefined(paramTy))) {
+      tsType = `${tsType} | undefined`;
+      paramTy = wrapNullability(paramTy, false, true);
+    }
+    return [{ name: paramName, tsType, type: paramTy, defInit, defLine }];
+  });
+
+  // Lower parameter default initializers as leading immutable bindings
+  // (`const x = x === undefined ? def : x`) so pure functions stay pure,
+  // chained defaults (`a = 1, b = a + 1`) see earlier defaulted values,
+  // and `//@ ensures` still refers to the input parameter (#436).
+  const defaultPrologue: RawStmt[] = [];
+  for (const ep of extractedParams) {
+    if (!ep.defInit || !admitsUndefined(ep.type)) continue;
+    const defTsType = ep.defInit.getType();
+    const defUnion = defTsType.isUnion() ? defTsType.getUnionTypes() : [defTsType];
+    const defMayBeUndef = defUnion.some(u => u.isUndefined() || u.isAny() || u.isUnknown());
+    const defMayBeNull = defUnion.some(u => u.isNull() || u.isAny() || u.isUnknown());
+    let declTy: Ty | null = null;
+    if (!typeOverrideMap.has(ep.name)) {
+      if (ep.type.kind === "optional" && ep.type.absent !== "null" && !defMayBeUndef && !defMayBeNull) {
+        declTy = ep.type.inner;
+      } else if (ep.type.kind === "nullish" && !defMayBeUndef) {
+        declTy = { kind: "optional", inner: ep.type.inner, absent: "null" };
+      }
+    }
+    const paramRef: RawExpr = { kind: "var", name: ep.name };
+    defaultPrologue.push({
+      kind: "let",
+      name: ep.name,
+      mutable: false,
+      tsType: declTy ? "" : null,
+      ...(declTy ? { type: declTy } : {}),
+      init: {
+        kind: "conditional",
+        cond: { kind: "binop", op: "!==", left: paramRef, right: { kind: "var", name: "undefined" } },
+        then: paramRef,
+        else: extractExpr(ep.defInit),
+      },
+      line: ep.defLine,
+    });
+  }
+  if (defaultPrologue.length > 0) {
+    extractedBody.unshift(...defaultPrologue);
+  }
+
   const retInfo = (() => {
     const retOverride = typeOverrideMap.get("\\result");
     if (retOverride) {
@@ -2312,70 +2498,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
         ? { kind: "simple" as const, binds: [p.getName()], defaults: { [p.getName()]: init.getText() } }
         : { kind: "simple" as const, binds: [p.getName()] };
     }),
-    params: fn.getParameters().flatMap(p => {
-      const ctx = currentTypeCtx({ eraseGenerics: true });
-      // Flatten destructured object params into individual params
-      const nameNode = p.getNameNode();
-      if (Node.isObjectBindingPattern(nameNode)) {
-        const type = p.getType();
-        // `//@ declare-type` types are invisible to the TS checker, so
-        // `type.getProperty` finds nothing for them and the bindings would
-        // collapse to `unknown`. Fall back to the declared record's field types.
-        const declTypeName = p.getTypeNode()?.getText();
-        const declFields = declTypeName
-          ? _synthArrayUnions?.find(d => d.name === declTypeName && d.kind === "record")?.fields
-          : undefined;
-        return nameNode.getElements().map(el => {
-          const name = el.getName();
-          const propType = type.getProperty(name)?.getTypeAtLocation(p);
-          if (propType) return { name, tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) };
-          const declField = declFields?.find(f => f.name === name);
-          return {
-            name,
-            tsType: declField?.tsType ?? "unknown",
-            type: declField?.type ?? { kind: "unknown" as const },
-          };
-        });
-      }
-      // Skip TS type extraction when overridden by `//@ type <param> <Override>`,
-      // while preserving the original TypeScript type text in `tsType` for
-      // `lsc info --typed` consumers (e.g. Map vs Record runtime distinction).
-      const paramName = p.getName();
-      const paramOverride = typeOverrideMap.get(paramName);
-      if (paramOverride) {
-        const tn = p.getTypeNode();
-        let origTsType = tn
-          ? _eraseGenerics(tn.getText())
-          : _eraseGenerics(typeToString(p.getType()));
-        if (p.hasQuestionToken()) {
-          origTsType = `${origTsType} | undefined`;
-        }
-        return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
-      }
-      // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
-      // and aliases are preserved. Non-union nodes use the syntactic text;
-      // when no annotation is present, fall back to the computed type
-      // (e.g., `eof = false` infers `boolean` from the default value).
-      const tn = p.getTypeNode();
-      const pType = p.getType();
-      const resolved = tn && annotationTypeText(tn, pType);
-      let tsType: string;
-      if (resolved) {
-        tsType = _eraseGenerics(resolved);
-      } else if (tn && Node.isUnionTypeNode(tn)) {
-        tsType = _eraseGenerics(_tsTypeFromUnionNode(tn));
-      } else if (tn) {
-        tsType = _eraseGenerics(tn.getText());
-      } else {
-        tsType = _eraseGenerics(typeToString(pType));
-      }
-      let paramTy = extractTy(pType, tn, ctx);
-      if (p.hasQuestionToken()) {
-        tsType = `${tsType} | undefined`;
-        paramTy = wrapNullability(paramTy, false, true);
-      }
-      return [{ name: p.getName(), tsType, type: paramTy }];
-    }),
+    params: extractedParams.map(({ name, tsType, type }) => ({ name, tsType, type })),
     returnType: retInfo.tsType,
     returnTy: retInfo.ty,
     requires: annotExprs(annots, "requires"),

@@ -56,5 +56,6 @@ lean_lib Examples where
     `«switchEnumField.types», `«switchEnumField.def», `«switchEnumField.proof»,
     `«mathTruncRound.types», `«mathTruncRound.def», `«mathTruncRound.proof»,
     `«optionReassign.types», `«optionReassign.def», `«optionReassign.proof»,
-    `«unionReassign.types», `«unionReassign.def», `«unionReassign.proof»
+    `«unionReassign.types», `«unionReassign.def», `«unionReassign.proof»,
+    `«defaults.types», `«defaults.def», `«defaults.proof»
   ]

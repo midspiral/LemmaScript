@@ -3672,14 +3672,20 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
 
     // Shadow reassigned parameters with mutable locals (including parameters
     // written back via Place lowering inside `someMatch`, `tagMatch`, or `switch`).
+    // Skip parameters already shadowed by a leading parameter-default `let`.
     const paramNames = new Set(fn.params.map(p => p.name));
+    const shadowedParams = new Set<string>();
+    for (const s of fn.body) {
+      if (s.kind === "let" && paramNames.has(s.name)) shadowedParams.add(s.name);
+      else break;
+    }
     const reassigned = findReassignedNames(fn.body, paramNames);
     for (const target of collectAssignedIrTargets(body)) {
       if (paramNames.has(target)) reassigned.add(target);
     }
     if (reassigned.size > 0) {
       const shadows: Stmt[] = fn.params
-        .filter(p => reassigned.has(p.name))
+        .filter(p => reassigned.has(p.name) && !shadowedParams.has(p.name))
         .map(p => ({ kind: "let" as const, name: p.name, type: p.ty, mutable: true, value: { kind: "var" as const, name: p.name } }));
       body = [...shadows, ...body];
     }
@@ -3707,13 +3713,18 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
+      const shadowedParams = new Set<string>();
+      for (const s of fn.body) {
+        if (s.kind === "let" && paramNames.has(s.name)) shadowedParams.add(s.name);
+        else break;
+      }
       const reassigned = findReassignedNames(fn.body, paramNames);
       for (const target of collectAssignedIrTargets(body)) {
         if (paramNames.has(target)) reassigned.add(target);
       }
       if (reassigned.size > 0) {
         const shadows: Stmt[] = fn.params
-          .filter(p => reassigned.has(p.name))
+          .filter(p => reassigned.has(p.name) && !shadowedParams.has(p.name))
           .map(p => ({ kind: "let" as const, name: p.name, type: p.ty, mutable: true, value: { kind: "var" as const, name: p.name } }));
         body = [...shadows, ...body];
       }
