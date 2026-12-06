@@ -241,9 +241,10 @@ after `closePoll`, and cross-voter impersonation (`ve != v`).
 
 ---
 
-## 5. Check the properties (three ways Quint runs)
+## 5. Check the properties (and make sure the check is honest)
 
-Once `RunoffSafety` and `step` are written, Quint gives you three complementary checks:
+Once `RunoffSafety` and `step` are written, Quint gives you three ways to check your spec — plus
+two sanity checks to make sure a green run isn't fooling you:
 
 1. **Deterministic scenarios (`quint test`):** write readable regression tests right in the `.qnt`
    file using `init.then(...).expect(...)`:
@@ -266,7 +267,7 @@ Once `RunoffSafety` and `step` are written, Quint gives you three complementary 
    }
    ```
 
-2. **Randomized simulation + witnesses (`quint run`):** explores thousands of random histories
+2. **Randomized simulation + `--witnesses` (`quint run`):** explores thousands of random histories
    looking for any state where `RunoffSafety` is false:
 
    ```sh
@@ -277,10 +278,10 @@ Once `RunoffSafety` and `step` are written, Quint gives you three complementary 
      --max-samples=1000 --max-steps=25
    ```
 
-   **Why `--witnesses`?** An invariant can pass with 0 violations simply because a typo in a guard
-   prevented an interesting race from ever happening. Witnesses are reachability predicates (like
-   `val impersonationRejectedWitness = impersonationRejectedCount >= 1`) that confirm Quint
-   actually hit every hazard you care about.
+   **Sanity check #1 (`--witnesses`) checks your actions:** an invariant can pass with 0 violations
+   simply because a typo in a guard prevented an interesting race from ever happening. Witnesses
+   are reachability predicates (like `val impersonationRejectedWitness = impersonationRejectedCount >= 1`)
+   that confirm Quint actually hit every hazard you care about.
 
 3. **Exhaustive model checking (`lemmascript-quint verify`):** for a tighter finite module
    (`runoff_exhaustive` — dropping witness counters so states deduplicate cleanly), TLC checks
@@ -293,53 +294,39 @@ Once `RunoffSafety` and `step` are written, Quint gives you three complementary 
 
    In Runoff, TLC explores all 3,555 distinct reachable states (114,290 transitions) in ~1.3s.
 
+4. **Mutation-testing your spec (`lemmascript-quint mutate`):**
+
+   ```sh
+   lemmascript-quint mutate src/tally.ts \
+     --spec=specs/runoff.qnt --main=runoff --invariant=RunoffSafety \
+     --fn=canAcceptBallot,findVoter,findMajorityWinner,findLowestActive
+   ```
+
+   **Sanity check #2 (`mutate`) checks your invariants and contract wiring** — just like mutation
+   testing for unit tests. Without editing `src/tally.ts`, `mutate` deletes one `//@ ensures`
+   clause (or one conjunct of `canAcceptBallot`) at a time in a temp folder, regenerates
+   `tally.contracts.qnt`, and re-runs Quint:
+   - Delete `status === "open"` from `canAcceptBallot` → `canAcceptBallot_valid` now admits `true`
+     on a closed poll, so a late vote slips in after `closePoll` (**killed in 10 states**).
+   - Delete the email check → unverified voters get recorded (**killed in 8 states**, breaking
+     `AuthInv`).
+   - Delete completeness from `findVoter` → duplicate ballots slip in (**killed in 23 states**,
+     breaking `OneVoterOneBallotInv`).
+
+   If a clause *survives* (`RunoffSafety` still passes with that clause deleted), it means either:
+   - **Harmlessly redundant in the protocol:** e.g., `findVoter`'s *"leftmost match"* clause
+     survives because `OneVoterOneBallotInv` already ensures each voter appears at most once.
+   - **A blind spot in your spec:** e.g., you accidentally re-coded a check by hand instead of
+     calling `*_valid`, or forgot to add a check like `AuthInv` to `RunoffSafety`.
+
 ---
 
-## 6. Close the two seams back to TypeScript
+## 6. Replay Quint traces against your real TypeScript runtime
 
-A passing Quint spec proves your **model** (`specs/runoff.qnt`) against your **exported
-contracts** (`tally.contracts.qnt`). Two honest gaps remain:
-
-1. Are your LemmaScript `//@ ensures` contracts actually strong enough to uphold `RunoffSafety`?
-2. Does your real stateful TypeScript runtime (`RunoffSession` in `src/engine.ts`) actually behave
-   like `specs/runoff.qnt`?
-
-### Seam 1: Challenge your contracts (`lemmascript-quint mutate`)
-
-Remember that `submitVote` doesn't hardcode `canAcceptBallot`'s body — it picks
-`nondet accepted = canAcceptBallot_valid(...).oneOf()`. That lets you test whether `RunoffSafety`
-actually depends on every clause you proved in LemmaScript:
-
-```sh
-lemmascript-quint mutate src/tally.ts \
-  --spec=specs/runoff.qnt --main=runoff --invariant=RunoffSafety \
-  --fn=canAcceptBallot,findVoter,findMajorityWinner,findLowestActive
-```
-
-Without touching `src/tally.ts`, `mutate` drops one `//@ ensures` clause (or one conjunct of a
-boolean guard like `canAcceptBallot`) at a time in a temp folder, regenerates
-`tally.contracts.qnt`, and re-runs Quint:
-
-- Drop `status === "open"` from `canAcceptBallot`: on a closed poll, `canAcceptBallot_valid` no
-  longer forces `false` — it admits `true`, so `submitVote` lets a late ballot slip in after
-  `closePoll` (**killed in 10 states**).
-- Drop the email check from `canAcceptBallot`: `canAcceptBallot_valid` admits unverified or
-  impersonated voters (**killed in 8 states**, breaking `AuthInv`).
-- Drop completeness from `findVoter`: `findVoter_valid` can return `-1` for an existing voter,
-  appending a duplicate ballot (**killed in 23 states**, breaking `OneVoterOneBallotInv`).
-
-If a clause *survives* (`RunoffSafety` still passes even with that clause deleted), it means one of
-two things:
-- **Redundant in the protocol:** e.g., `findVoter`'s *"leftmost match"* clause survives because
-  `OneVoterOneBallotInv` already ensures each voter appears at most once in `ballots`.
-- **A blind spot in your invariant:** e.g., if you forgot to include `AuthInv` in `RunoffSafety`,
-  dropping the email check from `canAcceptBallot` would survive — warning you that `RunoffSafety`
-  isn't actually checking auth.
-
-### Seam 2: Replay Quint traces against your real TypeScript runtime (`quint run --mbt`)
-
-`specs/runoff.qnt` is still a separate model from your production `RunoffSession` class. To catch
-any drift between them, Quint has a built-in `--mbt` flag:
+Everything so far checks the **model** (`specs/runoff.qnt`) against your **exported contracts**
+(`tally.contracts.qnt`). One gap remains: `specs/runoff.qnt` is still a separate file from your
+production `RunoffSession` class (`src/engine.ts`). To catch any drift between them, Quint has a
+built-in `--mbt` flag:
 
 ```sh
 quint run specs/runoff.qnt --mbt --n-traces 60 --max-steps 25 --out-itf trace_{seq}.itf.json
