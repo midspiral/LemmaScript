@@ -330,8 +330,9 @@ two sanity checks to make sure a green run isn't fooling you:
        `canAcceptBallot` survives — the guard disables `submitVote` whenever the poll is closed,
        so it never fires on a closed poll.
    - **Sampling missed it:** `mutate` defaults to randomized simulation (`--mode=simulate`), so a
-     rare failure can slip past the sampled traces. Raise `--max-samples` or run with
-     `--mode=verify --verifier=tlc` to be sure.
+     rare failure can slip past the sampled traces. Raise `--max-samples` to search more traces.
+     For an exhaustive check of the smaller model, change `--main=runoff` to
+     `--main=runoff_exhaustive` and add `--mode=verify --verifier=tlc`.
 
 ---
 
