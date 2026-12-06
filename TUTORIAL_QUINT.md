@@ -297,9 +297,18 @@ Once `RunoffSafety` and `step` are written, Quint gives you three complementary 
 
 ## 6. Close the two seams back to TypeScript
 
-A passing Quint spec still leaves two honest questions. `lemmascript-quint` answers both:
+A passing Quint spec proves your **model** (`specs/runoff.qnt`) against your **exported
+contracts** (`tally.contracts.qnt`). Two honest gaps remain:
 
-### Seam 1: Are my LemmaScript contracts strong enough to uphold `RunoffSafety`?
+1. Are your LemmaScript `//@ ensures` contracts actually strong enough to uphold `RunoffSafety`?
+2. Does your real stateful TypeScript runtime (`RunoffSession` in `src/engine.ts`) actually behave
+   like `specs/runoff.qnt`?
+
+### Seam 1: Challenge your contracts (`lemmascript-quint mutate`)
+
+Remember that `submitVote` doesn't hardcode `canAcceptBallot`'s body — it picks
+`nondet accepted = canAcceptBallot_valid(...).oneOf()`. That lets you test whether `RunoffSafety`
+actually depends on every clause you proved in LemmaScript:
 
 ```sh
 lemmascript-quint mutate src/tally.ts \
@@ -307,26 +316,45 @@ lemmascript-quint mutate src/tally.ts \
   --fn=canAcceptBallot,findVoter,findMajorityWinner,findLowestActive
 ```
 
-Without editing `src/tally.ts`, `mutate` drops one `//@ ensures` clause (or one conjunct of a
-boolean guard like `canAcceptBallot`) at a time, re-emits `tally.contracts.qnt` in a temp folder,
-and re-runs Quint:
+Without touching `src/tally.ts`, `mutate` drops one `//@ ensures` clause (or one conjunct of a
+boolean guard like `canAcceptBallot`) at a time in a temp folder, regenerates
+`tally.contracts.qnt`, and re-runs Quint:
 
-- Drop `status === "open"` from `canAcceptBallot` → **killed in 10 states** (a vote sneaks in after
-  `closePoll`).
-- Drop the email check from `canAcceptBallot` → **killed in 8 states** (breaks `AuthInv`).
-- Drop completeness from `findVoter` → **killed in 23 states** (breaks `OneVoterOneBallotInv`).
+- Drop `status === "open"` from `canAcceptBallot`: on a closed poll, `canAcceptBallot_valid` no
+  longer forces `false` — it admits `true`, so `submitVote` lets a late ballot slip in after
+  `closePoll` (**killed in 10 states**).
+- Drop the email check from `canAcceptBallot`: `canAcceptBallot_valid` admits unverified or
+  impersonated voters (**killed in 8 states**, breaking `AuthInv`).
+- Drop completeness from `findVoter`: `findVoter_valid` can return `-1` for an existing voter,
+  appending a duplicate ballot (**killed in 23 states**, breaking `OneVoterOneBallotInv`).
 
-If a clause *survives*, it tells you either that something else masks it or that your Quint
-invariant doesn't actually test what you thought it tested.
+If a clause *survives*, either another guard masks it or your Quint invariant doesn't actually
+constrain that behavior yet — both are worth knowing.
 
-### Seam 2: Does my real TypeScript runtime actually obey the Quint spec?
+### Seam 2: Replay Quint traces against your real TypeScript runtime (`quint run --mbt`)
 
-`specs/runoff.qnt` is still a model; your app runs a stateful class (`RunoffSession` in
-`src/engine.ts`) that calls `src/tally.ts`. To check they haven't drifted apart, write a small
-model-based test (`test/mbt.ts`) using `lemmascript-quint/connect`:
+`specs/runoff.qnt` is still a separate model from your production `RunoffSession` class. To catch
+any drift between them, Quint has a built-in `--mbt` flag:
+
+```sh
+quint run specs/runoff.qnt --mbt --n-traces 60 --max-steps 25 --out-itf trace_{seq}.itf.json
+```
+
+`quint run --mbt` writes language-agnostic `.itf.json` trace files. For every step, each state
+records:
+
+1. which action fired (`"init"`, `"submitVote"`, `"closePoll"`, ...),
+2. every `nondet` pick made in that step (`v = "v1"`, `ve = ""`, `r = ["A", "B"]`), and
+3. the resulting Quint state.
+
+Because Quint is a CLI and can't import your TypeScript code, `lemmascript-quint/connect` gives you
+a small zero-dependency TypeScript runner (`runQuintMBT`) that spawns `quint run --mbt`, decodes
+ITF's JSON wrappers (`#bigint`, `#set`, `#map`) into native JS values, replays each trace step by
+step against your real `RunoffSession`, and asserts exact state equality after every transition:
 
 ```ts
 import { runQuintMBT } from "lemmascript-quint/connect";
+import { RunoffSession } from "../src/engine.js";
 
 await runQuintMBT({
   spec: "specs/runoff.qnt",
@@ -335,17 +363,60 @@ await runQuintMBT({
   maxSteps: 25,
   invariant: "RunoffSafety",
   requiredActions: ["verifyVoter", "submitVote", "closePoll", "stepRunoff", "reopenPoll"],
-  createDriver: () => ({
-    step(action, picks) { /* call the matching method on your real RunoffSession */ },
-    getState() { /* return { status, authMode, ballots, eliminated, finalized, outcome } */ },
-  }),
-  extractSpecState(decoded) { /* pick those same fields from Quint's state (omit ghost counters) */ },
+  createDriver() {
+    let session: RunoffSession;
+    return {
+      step(action, picks) {
+        if (action === "init")        session = new RunoffSession(["A", "B", "C"], picks.mode);
+        if (action === "verifyVoter") session.verifyVoter(picks.v);
+        if (action === "submitVote")  session.submitVote(picks.v, picks.r, picks.ve ?? "");
+        if (action === "closePoll")   session.closePoll();
+        if (action === "stepRunoff")  session.stepRunoff();
+        if (action === "reopenPoll")  session.reopenPoll();
+      },
+      getState() {
+        return {
+          authMode: session.authMode,
+          verifiedVoters: new Set(session.verifiedVoters),
+          status: session.status,
+          ballots: session.ballots,
+          eliminated: new Set(session.eliminated),
+          finalized: session.finalized,
+          outcome: session.outcome,
+        };
+      },
+    };
+  },
+  extractSpecState(decoded) {
+    // Keep only observable state (omit Quint-only ghost counters like revoteCount).
+    return {
+      authMode: decoded.authMode,
+      verifiedVoters: decoded.verifiedVoters,
+      status: decoded.status,
+      ballots: decoded.ballots,
+      eliminated: decoded.eliminated,
+      finalized: decoded.finalized,
+      outcome: normalizeOutcome(decoded.outcome),
+    };
+  },
 });
 ```
 
-`runQuintMBT` runs `quint run --mbt`, replays every trace step by step against your real
-`RunoffSession`, asserts exact state equality after every step (1,560 steps in Runoff), and fails
-if any action in `requiredActions` was never exercised.
+If `RunoffSession.reopenPoll()` forgets to clear `eliminated`, or passes arguments to
+`canAcceptBallot` in the wrong order, `runQuintMBT` fails on the exact step with the action,
+`picks`, and spec-vs-implementation diff — and `requiredActions` fails if any action was never hit.
+
+**One subtlety to keep in mind for `--mbt`:** Quint generates the traces *before* TypeScript
+replays them, so notice the difference between two kinds of `nondet`:
+
+- **External inputs** (`v`, `ve`, `r`, `mode`) come out of `picks` and get passed straight into
+  your driver — TypeScript runs with the exact inputs Quint chose.
+- **Internal decisions** (like `findLowestActive_valid` when two candidates tie for lowest votes)
+  are computed independently by TypeScript during replay. If `findLowestActive`'s `//@ ensures`
+  allowed *either* tied candidate, Quint could randomly eliminate `"B"` while TypeScript eliminates
+  `"A"`, causing a false diff. Writing **uniquely-determining** LemmaScript contracts (e.g.,
+  leftmost tie-break) keeps `*_valid` a 1-element set during normal replay so spec and code always
+  agree — while `mutate` can still widen that set to test `RunoffSafety`.
 
 ---
 
