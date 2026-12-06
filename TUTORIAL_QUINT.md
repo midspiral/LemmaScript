@@ -324,8 +324,8 @@ two sanity checks to make sure a green run isn't fooling you:
        `ranking.length > 0` from `canAcceptBallot` survives — Quint never tried an empty ballot.
      - If you accidentally put `status == "open"` as a Quint guard on `submitVote` (instead of
        letting `canAcceptBallot` reject late votes), deleting `status === "open"` from
-       `canAcceptBallot` survives — Quint hid the bug by never calling `submitVote` on a closed
-       poll.
+       `canAcceptBallot` survives — the guard disables `submitVote` whenever the poll is closed,
+       so it never fires on a closed poll.
 
 ---
 
