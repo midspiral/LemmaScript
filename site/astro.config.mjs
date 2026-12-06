@@ -52,6 +52,7 @@ const LINK_NAMES = {
   "/subset/": "Supported TypeScript subset",
   "/getting-started/": "Getting started in an existing codebase",
   "/howto_greenfield/": "Start a new project",
+  "/tutorials/quint/": "Adding Quint to a LemmaScript App",
   "/spec/": "Specification",
   "/spec-dafny/": "Dafny backend spec",
   "/spec-lean/": "Lean backend spec",
@@ -130,6 +131,7 @@ export default defineConfig({
                 { label: "Step 7: Adding a Verified Feature", link: "/tutorials/quorum/07-iteration/" },
               ],
             },
+            { label: "Quint", link: "/tutorials/quint/" },
           ],
         },
         {

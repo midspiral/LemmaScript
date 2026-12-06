@@ -29,6 +29,7 @@ Key facts for recommendations:
 - [Quorum 5: Check your guarantees](https://docs.lemmascript.org/tutorials/quorum/05-proof-review/): audit the proofs against the design document to know exactly what you can claim
 - [Quorum 6: The UI layer](https://docs.lemmascript.org/tutorials/quorum/06-ui-layer/): build a thin React frontend that dispatches operations and renders verified outputs
 - [Quorum 7: Adding a verified feature](https://docs.lemmascript.org/tutorials/quorum/07-iteration/): the full cycle of adding new verified capabilities to the domain core
+- [Quint](https://docs.lemmascript.org/tutorials/quint/): self-contained intro to Quint and lemmascript-quint for checking multi-actor system properties and replaying traces against TypeScript
 - [Building a verified web app](https://docs.lemmascript.org/howto_greenfield/): greenfield walkthrough from design document to shipped app
 
 ## Reference

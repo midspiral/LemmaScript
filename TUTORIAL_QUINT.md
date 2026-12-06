@@ -10,9 +10,9 @@ knows LemmaScript. We'll use [`runoff-lemmascript`](https://github.com/midspiral
 
 ## 1. Start with the system properties LemmaScript can't state
 
-Suppose you've already followed [TUTORIAL_GREENFIELD.md](TUTORIAL_GREENFIELD.md) and verified
-your pure core in LemmaScript. In Runoff, `src/tally.ts` proves single-call theorems for **all**
-ballot counts $N \ge 0$ and candidate counts $C \ge 0$:
+Suppose you've already worked through the [Quorum tutorial](site/src/content/docs/tutorials/quorum/00-introduction.md)
+and verified your pure core in LemmaScript. In Runoff, `src/tally.ts` proves single-call theorems
+for **all** ballot counts `N ≥ 0` and candidate counts `C ≥ 0`:
 
 - `ballotConservation`: exhausted votes + active candidate votes always equal `ballots.length`.
 - `canAcceptBallot`: a ballot is admitted iff the poll is open, auth passes, and the ranking is valid.
@@ -34,7 +34,7 @@ actors over time*:
 
 This is the division of labor:
 
-- **LemmaScript** proves a *single call* for **all input sizes** ($N \ge 0$).
+- **LemmaScript** proves a *single call* for **all input sizes** (`N ≥ 0`).
 - **Quint** explores *every interleaving of many calls over time* on a **small finite world**
   (say, 3 candidates and 4 voters), and then replays those traces against your real TypeScript app.
 
