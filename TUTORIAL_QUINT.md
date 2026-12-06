@@ -76,13 +76,14 @@ set, and `xs.indices()` is `0` through `xs.length() - 1`):
       )
     )
 
-  // 2. Open polls never carry stale eliminations; a winner is closed, uneliminated, and majority
+  // 2. A finalized winner is closed, uneliminated, holds a majority, and matches the ballot count
   val WinnerSoundInv =
     RoundOutcome_is_winner(outcome) implies (
       finalized and
       status == "closed" and
       not(RoundOutcome_candidate(outcome).in(eliminated)) and
-      isMajority(RoundOutcome_votes(outcome), RoundOutcome_activeVotes(outcome))
+      isMajority(RoundOutcome_votes(outcome), RoundOutcome_activeVotes(outcome)) and
+      countVotesFor(ballots, eliminated, RoundOutcome_candidate(outcome)) == RoundOutcome_votes(outcome)
     )
 
   // 3. Auth mode is immutable; email polls contain only verified voters; no impersonation
@@ -281,18 +282,20 @@ two sanity checks to make sure a green run isn't fooling you:
    **Sanity check #1 (`--witnesses`) checks your actions:** an invariant can pass with 0 violations
    simply because a typo in a guard prevented an interesting race from ever happening. Witnesses
    are reachability predicates (like `val impersonationRejectedWitness = impersonationRejectedCount >= 1`)
-   that confirm Quint actually hit every hazard you care about.
+   that report how many traces hit each hazard. Check that none of them say `0` — `quint run` still
+   exits successfully even when a witness is never reached.
 
 3. **Exhaustive model checking (`lemmascript-quint verify`):** for a tighter finite module
-   (`runoff_exhaustive` — dropping witness counters so states deduplicate cleanly), TLC checks
-   **100% of reachable states** instead of sampling:
+   (`runoff_exhaustive`), TLC checks **100% of reachable states** instead of sampling:
 
    ```sh
    lemmascript-quint verify specs/runoff.qnt \
      --main=runoff_exhaustive --invariant=RunoffSafety --verifier=tlc
    ```
 
-   In Runoff, TLC explores all 3,555 distinct reachable states (114,290 transitions) in ~1.3s.
+   In Runoff, `runoff_exhaustive` shrinks the domain from 4 voters / 8 rankings to **3 voters / 4
+   rankings** and drops witness counters (and the `countVotesFor` equality in `WinnerSoundInv`) —
+   TLC then explores all 3,555 distinct reachable states (114,290 transitions) in ~1.3s.
 
 4. **Mutation-testing your spec (`lemmascript-quint mutate`):**
 
@@ -314,7 +317,7 @@ two sanity checks to make sure a green run isn't fooling you:
      breaking `OneVoterOneBallotInv`).
 
    If a clause *survives* (`RunoffSafety` still passes with that clause deleted), it tells you one
-   of two things:
+   of three things:
    - **Harmlessly redundant:** e.g., `findVoter`'s *"leftmost match"* clause survives because
      `OneVoterOneBallotInv` already ensures each voter appears at most once — there's never a second
      ballot to tie-break.
@@ -326,6 +329,9 @@ two sanity checks to make sure a green run isn't fooling you:
        letting `canAcceptBallot` reject late votes), deleting `status === "open"` from
        `canAcceptBallot` survives — the guard disables `submitVote` whenever the poll is closed,
        so it never fires on a closed poll.
+   - **Sampling missed it:** `mutate` defaults to randomized simulation (`--mode=simulate`), so a
+     rare failure can slip past the sampled traces. Raise `--max-samples` or run with
+     `--mode=verify --verifier=tlc` to be sure.
 
 ---
 
@@ -439,8 +445,9 @@ Four gotchas worth knowing up front:
 - **Use `*_valid(...).oneOf()`, not the deterministic helper**, wherever you want contract
   weakening to be caught. Calling `canAcceptBallot(...)` directly passes `quint run`, but `mutate`
   won't be able to break `RunoffSafety` when you weaken its contract.
-- **Always pair `--invariant` with `--witnesses`.** Zero violations means nothing if an overly
-  strict guard kept the bad scenario from ever being attempted.
+- **Always pair `--invariant` with `--witnesses` — and check the counts.** Zero violations means
+  nothing if a witness reports `0` hits (`quint run` still exits successfully when a witness is
+  never reached).
 - **Keep exhaustive modules free of unbounded counters.** Counters like `revoteCount` create
   infinitely many distinct states in TLC; keep witness counters in the simulation module (`runoff`)
   and drop them in the exhaustive module (`runoff_exhaustive`).
