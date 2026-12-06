@@ -328,8 +328,13 @@ boolean guard like `canAcceptBallot`) at a time in a temp folder, regenerates
 - Drop completeness from `findVoter`: `findVoter_valid` can return `-1` for an existing voter,
   appending a duplicate ballot (**killed in 23 states**, breaking `OneVoterOneBallotInv`).
 
-If a clause *survives*, either another guard masks it or your Quint invariant doesn't actually
-constrain that behavior yet — both are worth knowing.
+If a clause *survives* (`RunoffSafety` still passes even with that clause deleted), it means one of
+two things:
+- **Redundant in the protocol:** e.g., `findVoter`'s *"leftmost match"* clause survives because
+  `OneVoterOneBallotInv` already ensures each voter appears at most once in `ballots`.
+- **A blind spot in your invariant:** e.g., if you forgot to include `AuthInv` in `RunoffSafety`,
+  dropping the email check from `canAcceptBallot` would survive — warning you that `RunoffSafety`
+  isn't actually checking auth.
 
 ### Seam 2: Replay Quint traces against your real TypeScript runtime (`quint run --mbt`)
 
