@@ -313,11 +313,19 @@ two sanity checks to make sure a green run isn't fooling you:
    - Delete completeness from `findVoter` → duplicate ballots slip in (**killed in 23 states**,
      breaking `OneVoterOneBallotInv`).
 
-   If a clause *survives* (`RunoffSafety` still passes with that clause deleted), it means either:
-   - **Harmlessly redundant in the protocol:** e.g., `findVoter`'s *"leftmost match"* clause
-     survives because `OneVoterOneBallotInv` already ensures each voter appears at most once.
-   - **A blind spot in your spec:** e.g., you accidentally re-coded a check by hand instead of
-     calling `*_valid`, or forgot to add a check like `AuthInv` to `RunoffSafety`.
+   If a clause *survives* (`RunoffSafety` still passes with that clause deleted), it tells you one
+   of two things:
+   - **Harmlessly redundant:** e.g., `findVoter`'s *"leftmost match"* clause survives because
+     `OneVoterOneBallotInv` already ensures each voter appears at most once — there's never a second
+     ballot to tie-break.
+   - **A blind spot in your Quint model:** Quint never actually put that rule to the test. For
+     example:
+     - If `RANKINGS` only includes non-empty lists (`["A"]`, `["A", "B"]`, ...), deleting
+       `ranking.length > 0` from `canAcceptBallot` survives — Quint never tried an empty ballot.
+     - If you accidentally put `status == "open"` as a Quint guard on `submitVote` (instead of
+       letting `canAcceptBallot` reject late votes), deleting `status === "open"` from
+       `canAcceptBallot` survives — Quint hid the bug by never calling `submitVote` on a closed
+       poll.
 
 ---
 
