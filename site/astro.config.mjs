@@ -1,4 +1,5 @@
 import { defineConfig } from "astro/config"
+import { unified } from "@astrojs/markdown-remark"
 import starlight from "@astrojs/starlight"
 import starlightLinksValidator from "starlight-links-validator"
 import { visit } from "unist-util-visit"
@@ -81,7 +82,12 @@ function rehypeLinkNames() {
 // https://astro.build/config
 export default defineConfig({
   site: "https://docs.lemmascript.org",
-  markdown: { rehypePlugins: [rehypeRepoLinks, rehypeLinkNames] },
+  // Preserve the site's existing whitespace and CSS specificity.
+  compressHTML: true,
+  scopedStyleStrategy: "where",
+  markdown: {
+    processor: unified({ rehypePlugins: [rehypeRepoLinks, rehypeLinkNames] }),
+  },
   integrations: [
     starlight({
       components: {
