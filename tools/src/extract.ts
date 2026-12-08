@@ -800,7 +800,7 @@ function extractExpr(node: Expression): RawExpr {
           return markFreshClone(extractExpr(arg));
         }
         // new Set(arr) — build a deduplicated set from the array's elements
-        return { kind: "setFromArray", expr: extractExpr(arg) };
+        return { kind: "setFromArray", expr: extractExpr(arg), elemType: colTy.kind === "set" ? colTy.elem : undefined };
       }
       return { kind: "emptyCollection", collectionType: name as "Map" | "Set", tsType, type: colTy };
     }

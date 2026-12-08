@@ -1148,29 +1148,68 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
-/** Join two element types for `arrayConcat` (`[...left, ...right]`).
- *  Returns `null` when the two sides cannot share a single representation
- *  without conflating distinct JS values (e.g. `number | null` vs
- *  `number | undefined`, or `number` vs `bigint`). */
-function joinArrayConcatElemTy(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): Ty | null {
-  const a = expandAlias(rawA, typeDecls);
-  const b = expandAlias(rawB, typeDecls);
-  if (a.kind === "unknown") return b;
-  if (b.kind === "unknown") return a;
-  if (tyEqual(a, b)) return a;
-  if (((a.kind === "nat" && b.kind === "int") || (a.kind === "int" && b.kind === "nat")) &&
-      !!a.big === !!b.big) {
-    return a.kind === "int" ? a : b;
+/** Normalize a value-equality element type for compatibility comparison:
+ *  unwrap aliases (including primitive aliases like `type TaskId = number`) and
+ *  widen `nat` to `int` while keeping `big`, `absent`, and `fromNullish` distinct. */
+function normalizeValueEqTy(ty: Ty, typeDecls: TypeDeclInfo[]): Ty {
+  const t = primitiveValueType(expandAlias(ty, typeDecls), typeDecls);
+  if (t.kind === "nat") return t.big ? { kind: "int", big: true } : { kind: "int" };
+  if (t.kind === "string") return { kind: "string" };
+  if (t.kind === "optional") return { ...t, inner: normalizeValueEqTy(t.inner, typeDecls) };
+  if (t.kind === "nullish") return { kind: "nullish", inner: normalizeValueEqTy(t.inner, typeDecls) };
+  return t;
+}
+
+/** Collect non-empty leaf segments of an array expression (splitting `arrayConcat`). */
+function collectArrayConcatLeaves(e: TExpr): TExpr[] {
+  if (e.kind === "binop" && e.op === "arrayConcat") {
+    return [...collectArrayConcatLeaves(e.left), ...collectArrayConcatLeaves(e.right)];
   }
+  if (e.kind === "arrayLiteral" && e.elems.length === 0) return [];
+  return [e];
+}
+
+/** True when two normalized value-equality leaf element types can share a single
+ *  backend sequence representation without conflating distinct JS Set entries. */
+function setSpreadElemsCompatible(a: Ty, b: Ty): boolean {
+  if (tyEqual(a, b)) return true;
   const sentinelFits = (opt: Ty, sent: Ty): boolean =>
     opt.kind === "optional" && !opt.fromNullish && (
       (sent.kind === "null" && optAbsent(opt) === "null") ||
       (sent.kind === "void" && optAbsent(opt) === "undefined")
     );
-  if (sentinelFits(a, b)) return a;
-  if (sentinelFits(b, a)) return b;
-  if (a.kind === "string" && b.kind === "string") return { kind: "string" };
-  return null;
+  return sentinelFits(a, b) || sentinelFits(b, a);
+}
+
+/** Verify that `[...new Set(arr)]` preserves JS SameValueZero distinctions across
+ *  both TypeScript's inferred element type and every leaf segment of `arr`. */
+function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undefined, typeDecls: TypeDeclInfo[]): void {
+  const err = (detail: string) =>
+    new Error(`Spreading new Set(...) into an array requires value-equality elements (${detail})`);
+  const normInferred = inferredElem ? normalizeValueEqTy(inferredElem, typeDecls) : undefined;
+  if (normInferred && !hasJsValueEquality(normInferred, typeDecls)) {
+    throw err(`got ${tyToCanonical(inferredElem!)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types`);
+  }
+  const leaves = collectArrayConcatLeaves(arr);
+  let common: Ty | null = null;
+  for (const leaf of leaves) {
+    const leafTy = expandAlias(leaf.ty, typeDecls);
+    if (leafTy.kind !== "array") throw err(`got non-array segment ${tyToCanonical(leafTy)}`);
+    const elem = normalizeValueEqTy(leafTy.elem, typeDecls);
+    if (!hasJsValueEquality(elem, typeDecls)) {
+      throw err(`got ${tyToCanonical(leafTy.elem)}; JavaScript Set compares non-primitives by reference`);
+    }
+    if (normInferred?.kind === "nullish" && elem.kind !== "nullish") {
+      throw err(`mixed null/undefined segments (${tyToCanonical(leafTy.elem)} in ${tyToCanonical(inferredElem!)}) cannot be deduplicated without Nullish<T> storage`);
+    }
+    if (!common) {
+      common = elem;
+    } else if (!setSpreadElemsCompatible(common, elem)) {
+      throw err(`mixed segment element types ${tyToCanonical(common)} and ${tyToCanonical(elem)} would conflate distinct JS values`);
+    } else if ((common.kind === "null" || common.kind === "void") && elem.kind === "optional") {
+      common = elem;
+    }
+  }
 }
 
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
@@ -1179,28 +1218,28 @@ function joinArrayConcatElemTy(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): T
  *  modeled equality agrees with JS SameValueZero. */
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
   const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
-  const distinct = (arr: TExpr, ty: Ty): TExpr => {
-    if (ty.kind !== "array" || !hasJsValueEquality(ty.elem, ctx.typeDecls)) {
-      throw new Error(
-        `Spreading new Set(...) into an array requires value-equality elements (got ${ty.kind === "array" ? tyToCanonical(ty.elem) : tyToCanonical(ty)}); JavaScript Set compares non-primitives by reference`,
-      );
+  const distinct = (arr: TExpr, ty: Ty, inferredElem?: Ty): TExpr => {
+    if (ty.kind !== "array") {
+      throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
     }
+    assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
     return { kind: "seqDistinct", expr: arr, ty };
   };
   if (inner.kind === "setFromArray") {
     const arr = resolveExpr(inner.expr, ctx);
     const arrTy = expandAlias(arr.ty, ctx.typeDecls);
     if (arrTy.kind !== "array") throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
-    return distinct(arr, arrTy);
+    return distinct(arr, arrTy, inner.elemType);
   }
   if (inner.kind === "emptyCollection" && inner.collectionType === "Set") {
     const setTy = expandAlias(inner.type ?? parseSpecType(inner.tsType), ctx.typeDecls);
-    const expectedTy: Ty | null = setTy.kind === "set" && setTy.elem.kind !== "unknown"
-      ? { kind: "array", elem: setTy.elem } : null;
+    const setElem = setTy.kind === "set" ? setTy.elem : undefined;
+    const expectedTy: Ty | null = setElem && setElem.kind !== "unknown"
+      ? { kind: "array", elem: setElem } : null;
     const elems = inner.initElems ?? [];
     const arr = resolveExpr({ kind: "arrayLiteral", elems }, expectedTy ? { ...ctx, returnTy: expectedTy } : ctx);
     const arrTy = expectedTy ?? arr.ty;
-    return elems.length === 0 ? { ...arr, ty: arrTy } : distinct({ ...arr, ty: arrTy }, arrTy);
+    return elems.length === 0 ? { ...arr, ty: arrTy } : distinct({ ...arr, ty: arrTy }, arrTy, setElem);
   }
   const expr = resolveExpr(rawArg, ctx);
   const exprTy = expandAlias(expr.ty, ctx.typeDecls);
@@ -1575,19 +1614,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       else if (e.op === "arrayConcat") {
-        const leftTy = expandAlias(left.ty, ctx.typeDecls);
-        const rightTy = expandAlias(right.ty, ctx.typeDecls);
-        if (leftTy.kind === "array" && rightTy.kind === "array") {
-          const elem = joinArrayConcatElemTy(leftTy.elem, rightTy.elem, ctx.typeDecls);
-          if (!elem) {
-            throw new Error(
-              `Cannot concatenate arrays with incompatible element types (${tyToCanonical(leftTy.elem)} and ${tyToCanonical(rightTy.elem)})`,
-            );
-          }
-          ty = { kind: "array", elem };
-        } else {
-          ty = leftTy.kind === "array" ? leftTy : rightTy.kind === "array" ? rightTy : leftTy;
-        }
+        ty = (left.ty.kind === "array" && left.ty.elem.kind !== "unknown" &&
+              !(left.ty.elem.kind === "nat" && right.ty.kind === "array" && right.ty.elem.kind === "int"))
+          ? left.ty : right.ty.kind === "array" ? right.ty : left.ty;
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }

@@ -394,53 +394,60 @@ example : Pure.callUserSeqDistinct = 0 := by rfl
   }
 });
 
-test("rejects arrayConcat and Set spread that would conflate distinct JS representations (null vs undefined, number vs bigint)", () => {
-  for (const [label, src, pattern] of [
+test("rejects Set spread that would conflate distinct JS values while keeping ordinary array spreads working", () => {
+  for (const [label, src] of [
     [
-      "null-optional + undefined-optional concat",
+      "null-optional + undefined-optional Set spread",
       `export function count(a: (number | null)[], b: (number | undefined)[]): number { return [...new Set([...a, ...b])].length; }`,
-      /incompatible element types/,
     ],
     [
-      "number[] + bigint[] concat",
+      "number[] + bigint[] Set spread",
       `export function count(a: number[], b: bigint[]): number { return [...new Set([...a, ...b])].length; }`,
-      /incompatible element types/,
     ],
     [
-      "optional number + optional bigint concat",
+      "optional number + optional bigint Set spread",
       `export function count(a: (number | null)[], b: (bigint | null)[]): number { return [...new Set([...a, ...b])].length; }`,
-      /incompatible element types/,
     ],
     [
-      "number-or-null + bare undefined literal concat",
+      "number-or-null + bare undefined literal Set spread",
       `export function count(a: (number | null)[]): number { return [...new Set([...a, undefined])].length; }`,
-      /incompatible element types/,
     ],
     [
       "heterogeneous Set literal [1, 1n]",
       `export function count(): number { return [...new Set([1, 1n])].length; }`,
-      /value-equality elements/,
     ],
     [
       "heterogeneous Set literal [1, 'a']",
       `export function count(): number { return [...new Set([1, "a"])].length; }`,
-      /value-equality elements/,
     ],
   ] as const) {
     assert.throws(
       () => compileModule(src, `/mixed_${label.replace(/\W+/g, "_")}.ts`),
-      pattern,
+      /value-equality elements/,
       label,
     );
   }
 
-  // Nullish<T> preserves null !== undefined and stays supported.
-  const nullishSrc = `
+  // Ordinary array spreads (nested arrays with nat/int elements, primitive type aliases)
+  // and Nullish<T> Set spread (preserving null !== undefined) all continue to verify.
+  const okSrc = `
+type TaskId = number;
+export function appendRow(rows: number[][]): number[][] {
+  //@ ensures \\result.length === rows.length + 1
+  return [...rows, [0]];
+}
+export function appendTaskId(lane: TaskId[], id: TaskId): TaskId[] {
+  //@ ensures \\result.length === lane.length + 1
+  return [...lane, id];
+}
+export function distinctTaskIds(lane: TaskId[], id: number): number[] {
+  return [...new Set([...lane, id])];
+}
 export function distinctNullish(xs: (number | null | undefined)[]): (number | null | undefined)[] {
   return [...new Set(xs)];
 }
 `;
-  const dafny = compileDafny(nullishSrc, "nullish_distinct.ts");
+  const dafny = compileDafny(okSrc, "ordinary_and_nullish.ts");
   const res = verifyDafny(dafny + `
 lemma CheckNullishDistinct()
   ensures distinctNullish([Nullish.Null, Nullish.Undefined]) == [Nullish.Null, Nullish.Undefined]
