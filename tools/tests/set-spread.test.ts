@@ -1,0 +1,326 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Project, ScriptTarget } from "ts-morph";
+import { extractModule } from "../src/extract.ts";
+import { resolveModule } from "../src/resolve.ts";
+import { narrowModule } from "../src/narrow.ts";
+import { checkModuleLiveAliases } from "../src/alias-check-pass.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
+import { peepholeModule } from "../src/peephole.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
+
+function compileModule(tsText: string, fileName = "/set_spread.ts") {
+  const project = new Project({
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+    },
+    useInMemoryFileSystem: true,
+  });
+  const sf = project.createSourceFile(fileName, tsText, { overwrite: true });
+  const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
+  assert.deepEqual(diags, [], `invalid TS: ${JSON.stringify(diags)}`);
+  return narrowModule(resolveModule(extractModule(sf)));
+}
+
+function compileDafny(tsText: string, fileName = "set_spread.ts"): string {
+  const { typesFile, defFile } = transformModuleDafny(compileModule(tsText, `/${fileName}`));
+  const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+  return emitDafnyFile(mod, fileName);
+}
+
+function compileLean(tsText: string, fileName = "set_spread.ts"): { types: string; def: string } {
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(compileModule(tsText, `/${fileName}`));
+  const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+  const optDef = peepholeModule(defFile, "lean");
+  return {
+    types: optTypes ? emitLeanFile(optTypes) : "",
+    def: emitLeanFile(optDef),
+  };
+}
+
+function verifyDafny(dfyText: string): { status: number | null; output: string } {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-set-spread-dfy-"));
+  try {
+    const filePath = join(dir, "check.dfy");
+    writeFileSync(filePath, dfyText);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit", "15", filePath], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    return { status: res.status, output: res.stdout + res.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+const hasLean = !leanProbe.error && leanProbe.status === 0;
+
+function checkStandaloneLean(typesText: string, checkCode: string): void {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-set-spread-lean-"));
+  try {
+    // Replace `import LemmaScript` with `import Std` to mirror checking the generated
+    // pure definition in isolation (issue #455).
+    const standalone = typesText.replace(/^import LemmaScript$/m, "import Std") + "\n" + checkCode + "\n";
+    const filePath = join(dir, "check.lean");
+    writeFileSync(filePath, standalone);
+    const res = spawnSync("lean", [filePath], { encoding: "utf8", timeout: 60_000 });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, `Lean check failed:\n${standalone}\nOutput:\n${res.stdout}\n${res.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("issue #455: [...new Set(xs)] generates insertion-order array deduplication on Dafny and Lean", () => {
+  const src = `
+export function distinct(xs: number[]): number[] {
+  return [...new Set(xs)];
+}
+`;
+
+  const dafny = compileDafny(src, "distinct.ts");
+  assert.match(dafny, /function SeqDistinct<T\(==\)>\(s: seq<T>\): seq<T>/);
+  assert.match(dafny, /function distinct\(xs: seq<int>\): seq<int>\s*\{\s*SeqDistinct\(xs\)\s*\}/);
+  assert.doesNotMatch(dafny, /SetFromSeq/);
+
+  const ok = verifyDafny(dafny + `
+lemma CheckDistinctOrder()
+  ensures distinct([2, 1, 2]) == [2, 1]
+  ensures distinct([3, 1, 2, 1, 3, 2]) == [3, 1, 2]
+  ensures distinct([]) == []
+{
+  assert [2, 1, 2][..2] == [2, 1];
+  assert [2, 1][..1] == [2];
+  assert [2][..0] == [];
+
+  assert [3, 1, 2, 1, 3, 2][..5] == [3, 1, 2, 1, 3];
+  assert [3, 1, 2, 1, 3][..4] == [3, 1, 2, 1];
+  assert [3, 1, 2, 1][..3] == [3, 1, 2];
+  assert [3, 1, 2][..2] == [3, 1];
+  assert [3, 1][..1] == [3];
+  assert [3][..0] == [];
+}
+
+lemma CheckDistinctProperties(xs: seq<int>)
+  ensures forall x :: x in distinct(xs) <==> x in xs
+  ensures forall i, j :: 0 <= i < j < |distinct(xs)| ==> distinct(xs)[i] != distinct(xs)[j]
+  ensures |distinct(xs)| <= |xs|
+{
+}
+`);
+  assert.equal(ok.status, 0, ok.output);
+
+  // Wrong order must fail verification.
+  const wrong = verifyDafny(dafny + `
+lemma CheckWrongOrder()
+  ensures distinct([2, 1, 2]) == [1, 2]
+{
+  assert [2, 1, 2][..2] == [2, 1];
+  assert [2, 1][..1] == [2];
+  assert [2][..0] == [];
+}
+`);
+  assert.notEqual(wrong.status, 0, wrong.output);
+
+  const lean = compileLean(src, "distinct.ts");
+  assert.match(lean.types, /def distinct \(xs : Array Int\) : Array Int :=\s*xs\.toList\.eraseDups\.toArray/);
+  assert.doesNotMatch(lean.types, /HashSet/);
+
+  if (hasLean) {
+    checkStandaloneLean(lean.types, `
+example : Pure.distinct #[2, 1, 2] = #[2, 1] := by rfl
+example : Pure.distinct #[3, 1, 2, 1, 3, 2] = #[3, 1, 2] := by rfl
+example : Pure.distinct #[] = #[] := by rfl
+`);
+  }
+});
+
+test("Set spread works with literals, surrounding elements, nested sets, strings, optionals, and Math.max", () => {
+  const src = `
+export function padded(xs: number[]): number[] {
+  return [0, ...new Set(xs), 9];
+}
+
+export function fromLiteral(): number[] {
+  return [...new Set([2, 1, 2])];
+}
+
+export function fromEmpty(): number[] {
+  return [...new Set<number>()];
+}
+
+export function fromSpreadLiteral(xs: number[]): number[] {
+  return [...new Set([2, ...xs, 2])];
+}
+
+export function nestedSet(xs: number[]): number[] {
+  return [...new Set(new Set(xs))];
+}
+
+export function distinctStrings(xs: string[]): string[] {
+  return [...new Set(xs)];
+}
+
+export function distinctNullable(xs: (number | null)[]): (number | null)[] {
+  return [...new Set(xs)];
+}
+
+export function maxDistinct(xs: number[]): number {
+  //@ requires xs.length > 0
+  return Math.max(...new Set(xs));
+}
+`;
+
+  const dafny = compileDafny(src, "variants.ts");
+  const res = verifyDafny(dafny + `
+lemma CheckVariants()
+  ensures padded([2, 1, 2]) == [0, 2, 1, 9]
+  ensures fromLiteral() == [2, 1]
+  ensures fromEmpty() == []
+  ensures fromSpreadLiteral([1]) == [2, 1]
+  ensures nestedSet([2, 1, 2]) == [2, 1]
+  ensures distinctStrings(["b", "a", "b"]) == ["b", "a"]
+  ensures distinctNullable([Some(2), None, Some(2)]) == [Some(2), None]
+{
+  assert [2, 1, 2][..2] == [2, 1];
+  assert [2, 1][..1] == [2];
+  assert [2][..0] == [];
+
+  assert ([2] + [1] + [2])[..2] == [2, 1];
+  assert ["b", "a", "b"][..2] == ["b", "a"];
+  assert ["b", "a"][..1] == ["b"];
+  assert ["b"][..0] == [];
+
+  assert [Some(2), None, Some(2)][..2] == [Some(2), None];
+  assert [Some(2), None][..1] == [Some(2)];
+  assert [Some(2)][..0] == [];
+}
+`);
+  assert.equal(res.status, 0, res.output);
+
+  const leanSrc = `
+export function padded(xs: number[]): number[] {
+  return [0, ...new Set(xs), 9];
+}
+
+export function fromLiteral(): number[] {
+  return [...new Set([2, 1, 2])];
+}
+
+export function fromEmpty(): number[] {
+  return [...new Set<number>()];
+}
+
+export function fromSpreadLiteral(xs: number[]): number[] {
+  return [...new Set([2, ...xs, 2])];
+}
+
+export function nestedSet(xs: number[]): number[] {
+  return [...new Set(new Set(xs))];
+}
+
+export function distinctStrings(xs: string[]): string[] {
+  return [...new Set(xs)];
+}
+
+export function distinctNullable(xs: (number | null)[]): (number | null)[] {
+  return [...new Set(xs)];
+}
+`;
+  const lean = compileLean(leanSrc, "variants_lean.ts");
+  assert.match(lean.types, /#\[0\] \+\+ xs\.toList\.eraseDups\.toArray \+\+ #\[9\]/);
+  assert.match(lean.types, /#\[2, 1, 2\]\.toList\.eraseDups\.toArray/);
+  assert.match(lean.types, /def fromEmpty  : Array Int :=\s*#\[\]/);
+  assert.match(lean.types, /\(#\[2\] \+\+ xs \+\+ #\[2\]\)\.toList\.eraseDups\.toArray/);
+  assert.doesNotMatch(lean.types, /HashSet/);
+
+  if (hasLean) {
+    checkStandaloneLean(lean.types, `
+example : Pure.padded #[2, 1, 2] = #[0, 2, 1, 9] := by rfl
+example : Pure.fromLiteral = #[2, 1] := by rfl
+example : Pure.fromEmpty = #[] := by rfl
+example : Pure.fromSpreadLiteral #[1] = #[2, 1] := by rfl
+example : Pure.nestedSet #[2, 1, 2] = #[2, 1] := by rfl
+example : Pure.distinctStrings #["b", "a", "b"] = #["b", "a"] := by rfl
+example : Pure.distinctNullable #[some 2, none, some 2] = #[some 2, none] := by rfl
+`);
+  }
+});
+
+test("array concatenation with spread keeps array type for downstream operations", () => {
+  const src = `
+export function distinctPlusOne(xs: number[], x: number): boolean {
+  const ys = [x, ...new Set(xs)];
+  return ys.includes(x);
+}
+`;
+  const dafny = compileDafny(src, "concat_ty.ts");
+  const res = verifyDafny(dafny);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("alias checker treats [...new Set(xs)] as a shallow clone", () => {
+  const primitiveOk = compileModule(`
+export function pushDistinct(xs: number[]): number {
+  const ys = [...new Set(xs)];
+  ys.push(99);
+  return xs.length + ys.length;
+}
+`, "/alias_prim.ts");
+  assert.deepEqual(checkModuleLiveAliases(primitiveOk), []);
+
+  const nestedMutBad = compileModule(`
+type Box = { n: number };
+export function mutateNested(xs: Box[]): number {
+  const ys = [...new Set(xs)];
+  const b = ys[0];
+  b.n = 99;
+  return xs[0].n;
+}
+`, "/alias_nested.ts");
+  assert.ok(checkModuleLiveAliases(nestedMutBad).length > 0, "mutating element through [...new Set(xs)] must be flagged");
+});
+
+test("spreading an arbitrary Set variable, string, or Map fails closed instead of emitting ill-typed code", () => {
+  for (const [label, src, pattern] of [
+    [
+      "Set parameter",
+      `export function fromSet(s: Set<number>): number[] { return [...s]; }`,
+      /Spreading a Set value into an array is not supported/,
+    ],
+    [
+      "Set local variable",
+      `export function viaVar(xs: number[]): number[] { const s = new Set(xs); return [...s]; }`,
+      /Spreading a Set value into an array is not supported/,
+    ],
+    [
+      "new Set(setParam)",
+      `export function cloneSet(s: Set<number>): number[] { return [...new Set(s)]; }`,
+      /Spreading a Set value into an array is not supported/,
+    ],
+    [
+      "string spread",
+      `export function chars(s: string): string[] { return [...s]; }`,
+      /Array spread requires an array or new Set/,
+    ],
+    [
+      "Map spread",
+      `export function entries(m: Map<string, number>): [string, number][] { return [...m]; }`,
+      /Array spread requires an array or new Set/,
+    ],
+  ] as const) {
+    assert.throws(() => compileModule(src, `/${label.replace(/\W+/g, "_")}.ts`), pattern, label);
+  }
+});

@@ -184,6 +184,18 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
       )) {
         return aliasSourceInfo(e.args[0], typeDecls, true);
       }
+      if (e.fn.kind === "var" && e.args.length === 1 && (
+        e.fn.name === "SeqDistinct" ||
+        e.fn.name === "SetFromSeq"
+      )) {
+        if (!hasNestedMutableRef(e.ty, typeDecls)) return empty;
+        const inner = aliasSourceInfo(e.args[0], typeDecls, true);
+        return {
+          direct: [],
+          shallow: [...new Set([...inner.direct, ...inner.shallow, ...inner.derefBases])],
+          derefBases: [],
+        };
+      }
       if (e.fn.kind === "field") {
         const m = e.fn.field;
         const objTy = e.fn.obj.ty.kind;

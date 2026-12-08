@@ -86,6 +86,7 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | `Nullish<T>` | Three-state nullable types (`T \| null \| undefined`, `x?: T \| null`) | `datatype Nullish<T> = Undefined \| Null \| Value(value: T)` |
 | `SetToSeq` | `for (x of set)`, map/record iteration | Convert set to sequence for iteration |
 | `SetFromSeq` | `new Set(arr)` | Build a deduplicated set from a sequence (`set x \| x in s`) |
+| `SeqDistinct` | `[...new Set(arr)]` | Deduplicate a sequence in first-occurrence (JS insertion) order |
 
 `Nullish` exposes `.Undefined?`, `.Null?`, and `.Value?` discriminators; accessing `.value` requires the `Value` case. See [SPEC.md §3.9](SPEC.md#39-map-set-and-optional-narrowing) for comparison and narrowing semantics.
 

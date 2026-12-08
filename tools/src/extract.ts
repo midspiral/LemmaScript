@@ -226,7 +226,7 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
         segments.push({ kind: "arrayLiteral", elems: currentLiterals });
         currentLiterals = [];
       }
-      segments.push(extractExpr(e.getExpression()));
+      segments.push({ kind: "call", fn: { kind: "var", name: "__spread" }, args: [extractExpr(e.getExpression())] });
     } else {
       currentLiterals.push(extractExpr(e as Expression));
     }
@@ -791,7 +791,7 @@ function extractExpr(node: Expression): RawExpr {
       // new Set([a, b, c]) — set with initial elements
       if (name === "Set" && args && args.length === 1) {
         const arg = args[0] as Expression;
-        if (Node.isArrayLiteralExpression(arg)) {
+        if (Node.isArrayLiteralExpression(arg) && !arg.getElements().some(e => Node.isSpreadElement(e))) {
           return { kind: "emptyCollection", collectionType: "Set", tsType, type: colTy, initElems: arg.getElements().map(e => extractExpr(e as Expression)) };
         }
         // new Set(existingSet) — identity (sets are value types), marked freshClone.

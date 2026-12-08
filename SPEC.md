@@ -570,6 +570,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `m.size` | `m.size` | `\|m\|` |
 | `new Set<T>()` | `Std.HashSet.empty` | `{}` |
 | `new Set(arr)` | `Std.HashSet.ofList arr.toList` | `(set x \| x in arr)` |
+| `[...new Set(arr)]` | `arr.toList.eraseDups.toArray` | `SeqDistinct(arr)` |
 | `s.has(x)` | `s.contains x` | `(x in s)` |
 | `x in S` | `x ∈ S` | `(x in S)` |
 | `s.add(x)` | `s := s.insert x` | `s := (s + {x})` |
