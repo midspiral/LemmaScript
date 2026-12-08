@@ -226,7 +226,10 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
         segments.push({ kind: "arrayLiteral", elems: currentLiterals });
         currentLiterals = [];
       }
-      segments.push({ kind: "call", fn: { kind: "var", name: "__spread" }, args: [extractExpr(e.getExpression())] });
+      const spread = extractExpr(e.getExpression());
+      segments.push(spread.kind === "arrayLiteral"
+        ? spread
+        : { kind: "call", fn: { kind: "var", name: "__spread" }, args: [spread] });
     } else {
       currentLiterals.push(extractExpr(e as Expression));
     }

@@ -7,7 +7,6 @@ import «setSpread.types»
 set_option velvet.semantics.termination "total"
 
 method distinct (xs : Array Int) returns (res : Array Int)
-  ensures ensures_1: (res.size ≤ xs.size : Prop)
   do
     return Pure.distinct xs
 

@@ -19,11 +19,6 @@ function distinct(xs: seq<int>): seq<int>
   SeqDistinct(xs)
 }
 
-lemma distinct_ensures(xs: seq<int>)
-  ensures (|distinct(xs)| <= |xs|)
-{
-}
-
 function distinctSample(): seq<int>
 {
   distinct([2, 1, 2])

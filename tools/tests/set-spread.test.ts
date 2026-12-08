@@ -148,7 +148,7 @@ example : Pure.distinct #[] = #[] := by rfl
 });
 
 test("Set spread works with literals, surrounding elements, nested sets, strings, optionals, and Math.max", () => {
-  const src = `
+  const shared = `
 export function padded(xs: number[]): number[] {
   return [0, ...new Set(xs), 9];
 }
@@ -176,14 +176,15 @@ export function distinctStrings(xs: string[]): string[] {
 export function distinctNullable(xs: (number | null)[]): (number | null)[] {
   return [...new Set(xs)];
 }
-
+`;
+  const dafnySrc = `${shared}
 export function maxDistinct(xs: number[]): number {
   //@ requires xs.length > 0
   return Math.max(...new Set(xs));
 }
 `;
 
-  const dafny = compileDafny(src, "variants.ts");
+  const dafny = compileDafny(dafnySrc, "variants.ts");
   const res = verifyDafny(dafny + `
 lemma CheckVariants()
   ensures padded([2, 1, 2]) == [0, 2, 1, 9]
@@ -210,36 +211,7 @@ lemma CheckVariants()
 `);
   assert.equal(res.status, 0, res.output);
 
-  const leanSrc = `
-export function padded(xs: number[]): number[] {
-  return [0, ...new Set(xs), 9];
-}
-
-export function fromLiteral(): number[] {
-  return [...new Set([2, 1, 2])];
-}
-
-export function fromEmpty(): number[] {
-  return [...new Set<number>()];
-}
-
-export function fromSpreadLiteral(xs: number[]): number[] {
-  return [...new Set([2, ...xs, 2])];
-}
-
-export function nestedSet(xs: number[]): number[] {
-  return [...new Set(new Set(xs))];
-}
-
-export function distinctStrings(xs: string[]): string[] {
-  return [...new Set(xs)];
-}
-
-export function distinctNullable(xs: (number | null)[]): (number | null)[] {
-  return [...new Set(xs)];
-}
-`;
-  const lean = compileLean(leanSrc, "variants_lean.ts");
+  const lean = compileLean(shared, "variants_lean.ts");
   assert.match(lean.types, /#\[0\] \+\+ xs\.toList\.eraseDups\.toArray \+\+ #\[9\]/);
   assert.match(lean.types, /#\[2, 1, 2\]\.toList\.eraseDups\.toArray/);
   assert.match(lean.types, /def fromEmpty  : Array Int :=\s*#\[\]/);

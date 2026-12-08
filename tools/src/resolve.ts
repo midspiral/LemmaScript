@@ -1117,14 +1117,48 @@ function resolveMinMaxSequence(raw: RawExpr, ctx: Ctx, name: string): { expr: TE
     return { expr: { kind: "arrayLiteral", elems,
       ty: { kind: "array", elem: minMaxNumericTy(types, name) } }, types };
   }
-  if (raw.kind === "call" && raw.fn.kind === "var" && raw.fn.name === "__spread" && raw.args.length === 1 &&
-      raw.args[0].kind === "arrayLiteral") {
-    return resolveMinMaxSequence(raw.args[0], ctx, name);
-  }
   const expr = resolveExpr(raw, ctx);
   if (expr.ty.kind !== "array") throw new Error(`${name} spread requires a numeric array`);
   minMaxNumericTy([expr.ty.elem], name);
   return { expr, types: [expr.ty.elem] };
+}
+
+/** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
+ *  deduplicates in JS insertion order via `SeqDistinct` rather than round-tripping
+ *  through an unordered `set`/`Std.HashSet`. */
+function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
+  const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  const distinct = (arr: TExpr, ty: Ty): TExpr => ({
+    kind: "call", fn: { kind: "var", name: "SeqDistinct", ty: { kind: "unknown" } },
+    args: [arr], ty, callKind: "pure",
+  });
+  if (inner.kind === "call" && inner.fn.kind === "var" &&
+      inner.fn.name === "__setFromArray" && inner.args.length === 1) {
+    const arr = resolveExpr(inner.args[0], ctx);
+    const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+    if (arrTy.kind !== "array") throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+    return distinct(arr, arrTy);
+  }
+  if (inner.kind === "emptyCollection" && inner.collectionType === "Set") {
+    const setTy = expandAlias(inner.type ?? parseSpecType(inner.tsType), ctx.typeDecls);
+    const expectedTy: Ty | null = setTy.kind === "set" && setTy.elem.kind !== "unknown"
+      ? { kind: "array", elem: setTy.elem } : null;
+    const elems = inner.initElems ?? [];
+    const arr = resolveExpr({ kind: "arrayLiteral", elems }, expectedTy ? { ...ctx, returnTy: expectedTy } : ctx);
+    const arrTy = expectedTy ?? arr.ty;
+    return elems.length === 0 ? { ...arr, ty: arrTy } : distinct({ ...arr, ty: arrTy }, arrTy);
+  }
+  const expr = resolveExpr(rawArg, ctx);
+  const exprTy = expandAlias(expr.ty, ctx.typeDecls);
+  if (exprTy.kind === "set") {
+    throw new Error(
+      "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
+    );
+  }
+  if (exprTy.kind !== "array" && exprTy.kind !== "unknown") {
+    throw new Error(`Array spread requires an array or new Set(...) (got ${tyToCanonical(exprTy)})`);
+  }
+  return expr;
 }
 
 /** Infer return type for collection/string method calls. */
@@ -1487,17 +1521,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       else if (e.op === "arrayConcat") {
-        if (left.ty.kind === "array" && right.ty.kind === "array") {
-          const elem = left.ty.elem.kind === "unknown" ? right.ty.elem
-            : right.ty.elem.kind === "unknown" ? left.ty.elem
-            : (left.ty.elem.kind === "real" || right.ty.elem.kind === "real") ? { kind: "real" as const }
-            : (left.ty.elem.kind === "int" || right.ty.elem.kind === "int")
-              ? (isBigInt(left.ty.elem) || isBigInt(right.ty.elem) ? { kind: "int" as const, big: true as const } : { kind: "int" as const })
-            : left.ty.elem;
-          ty = { kind: "array", elem };
-        } else {
-          ty = left.ty.kind === "array" ? left.ty : right.ty.kind === "array" ? right.ty : { kind: "unknown" };
-        }
+        ty = (left.ty.kind === "array" && left.ty.elem.kind !== "unknown" &&
+              !(left.ty.elem.kind === "nat" && right.ty.kind === "array" && right.ty.elem.kind === "int"))
+          ? left.ty : right.ty.kind === "array" ? right.ty : left.ty;
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
@@ -1552,52 +1578,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
       }
-      // Array/call spread segment (`...expr` inside `[...]` or `Math.max/min(...)`).
-      // Spreading `new Set(arr)` / `new Set([a, b])` / `new Set()` deduplicates in
-      // JavaScript insertion order (first occurrence wins) via `SeqDistinct` rather
-      // than round-tripping through an unordered `set`/`Std.HashSet`.
       if (e.fn.kind === "var" && e.fn.name === "__spread" && e.args.length === 1) {
-        const rawArg = e.args[0];
-        const unwrapped = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
-        if (unwrapped.kind === "call" && unwrapped.fn.kind === "var" &&
-            unwrapped.fn.name === "__setFromArray" && unwrapped.args.length === 1) {
-          const arr = resolveExpr(unwrapped.args[0], ctx);
-          const arrTy = expandAlias(arr.ty, ctx.typeDecls);
-          if (arrTy.kind !== "array")
-            throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
-          const fn: TExpr = { kind: "var", name: "SeqDistinct", ty: { kind: "unknown" } };
-          return { kind: "call", fn, args: [arr], ty: arrTy, callKind: "pure" };
-        }
-        if (unwrapped.kind === "emptyCollection" && unwrapped.collectionType === "Set") {
-          const setTy = expandAlias(unwrapped.type ?? parseSpecType(unwrapped.tsType), ctx.typeDecls);
-          const rtUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
-          const expectedElem = setTy.kind === "set" && setTy.elem.kind !== "unknown"
-            ? setTy.elem
-            : rtUnwrapped.kind === "array" ? rtUnwrapped.elem : null;
-          if (!unwrapped.initElems || unwrapped.initElems.length === 0) {
-            return { kind: "arrayLiteral", elems: [], ty: { kind: "array", elem: expectedElem ?? { kind: "unknown" } } };
-          }
-          const elemCtx = expectedElem ? { ...ctx, returnTy: expectedElem } : ctx;
-          const elems = unwrapped.initElems.map(el => {
-            const r = resolveExpr(el, elemCtx);
-            return expectedElem ? coerceToTargetTy(r, expectedElem, ctx.typeDecls) : r;
-          });
-          const elemTy = expectedElem ?? (elems[0]?.ty ?? { kind: "unknown" });
-          const arrLit: TExpr = { kind: "arrayLiteral", elems, ty: { kind: "array", elem: elemTy } };
-          const fn: TExpr = { kind: "var", name: "SeqDistinct", ty: { kind: "unknown" } };
-          return { kind: "call", fn, args: [arrLit], ty: { kind: "array", elem: elemTy }, callKind: "pure" };
-        }
-        const expr = resolveExpr(rawArg, ctx);
-        const exprTy = expandAlias(expr.ty, ctx.typeDecls);
-        if (exprTy.kind === "set") {
-          throw new Error(
-            "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
-          );
-        }
-        if (exprTy.kind !== "array" && exprTy.kind !== "unknown") {
-          throw new Error(`Array spread requires an array or new Set(...) (got ${tyToCanonical(exprTy)})`);
-        }
-        return expr;
+        return resolveSpreadSegment(e.args[0], ctx);
       }
       // Extern dispatch: `NS.method(args)` where NS.method is declared via
       // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the

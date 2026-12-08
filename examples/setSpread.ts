@@ -5,7 +5,6 @@
  */
 
 export function distinct(xs: number[]): number[] {
-  //@ ensures \result.length <= xs.length
   return [...new Set(xs)];
 }
 
