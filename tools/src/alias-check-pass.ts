@@ -221,6 +221,18 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
           aliasSourceInfo(e.right, typeDecls),
         ]);
       }
+      if (e.op === "arrayConcat") {
+        if (!hasNestedMutableRef(e.ty, typeDecls)) return empty;
+        const merged = mergeSourceInfo([
+          aliasSourceInfo(e.left, typeDecls, true),
+          aliasSourceInfo(e.right, typeDecls, true),
+        ]);
+        return {
+          direct: [],
+          shallow: [...new Set([...merged.direct, ...merged.shallow, ...merged.derefBases])],
+          derefBases: [],
+        };
+      }
       return empty;
     case "record": {
       // A record literal / spread `{ ...a, count: 2 }` or `{ items: a.items }` allocates a
@@ -255,7 +267,7 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
         aliasSourceInfo(e.someBody, typeDecls),
         aliasSourceInfo(e.noneBody, typeDecls),
       ]);
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       return aliasSourceInfo(e.expr, typeDecls, true);
     default:
       return empty;
@@ -278,7 +290,7 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
     case "unop":
       collectFreeVarsExpr(e.expr, out);
       return;
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       collectFreeVarsExpr(e.expr, out);
       return;
     case "call":
@@ -819,7 +831,7 @@ function checkLambdasInExpr(
     case "unop":
       checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
     case "call":

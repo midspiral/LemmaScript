@@ -226,7 +226,8 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
         segments.push({ kind: "arrayLiteral", elems: currentLiterals });
         currentLiterals = [];
       }
-      segments.push(extractExpr(e.getExpression()));
+      const spread = extractExpr(e.getExpression());
+      segments.push(spread.kind === "arrayLiteral" ? spread : { kind: "spread", expr: spread });
     } else {
       currentLiterals.push(extractExpr(e as Expression));
     }
@@ -791,7 +792,7 @@ function extractExpr(node: Expression): RawExpr {
       // new Set([a, b, c]) — set with initial elements
       if (name === "Set" && args && args.length === 1) {
         const arg = args[0] as Expression;
-        if (Node.isArrayLiteralExpression(arg)) {
+        if (Node.isArrayLiteralExpression(arg) && !arg.getElements().some(e => Node.isSpreadElement(e))) {
           return { kind: "emptyCollection", collectionType: "Set", tsType, type: colTy, initElems: arg.getElements().map(e => extractExpr(e as Expression)) };
         }
         // new Set(existingSet) — identity (sets are value types), marked freshClone.
@@ -799,7 +800,7 @@ function extractExpr(node: Expression): RawExpr {
           return markFreshClone(extractExpr(arg));
         }
         // new Set(arr) — build a deduplicated set from the array's elements
-        return { kind: "call", fn: { kind: "var", name: "__setFromArray" }, args: [extractExpr(arg)] };
+        return { kind: "setFromArray", expr: extractExpr(arg), elemType: colTy.kind === "set" ? colTy.elem : undefined };
       }
       return { kind: "emptyCollection", collectionType: name as "Map" | "Set", tsType, type: colTy };
     }
@@ -1411,7 +1412,8 @@ function markFreshClone(e: RawExpr): RawExpr {
   if (e.kind === "nonNull") {
     return { ...e, expr: markFreshClone(e.expr) };
   }
-  if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call") {
+  if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call" ||
+      e.kind === "spread" || e.kind === "setFromArray") {
     return { ...e, freshClone: true };
   }
   return e;
@@ -3103,7 +3105,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "arrayLiteral") { e.elems.forEach(collectNamesExpr); }
       if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
       if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
-      if (e.kind === "nonNull") { collectNamesExpr(e.expr); }
+      if (e.kind === "nonNull" || e.kind === "spread" || e.kind === "setFromArray") { collectNamesExpr(e.expr); }
       if (e.kind === "optChain") { collectNamesExpr(e.obj); for (const c of e.chain) { if (c.kind === "call") c.args.forEach(collectNamesExpr); if (c.kind === "index") collectNamesExpr(c.idx); } }
       if (e.kind === "lambda") {
         e.params.forEach(p => { if (p.defaultValue) collectNamesExpr(p.defaultValue); });

@@ -318,6 +318,7 @@ function emitExpr(e: Expr): string {
       return `[${e.elems.map(emitExpr).join(", ")}]`;
 
     case "arrayRange": needPreamble("CallbackIndices"); return `CallbackIndices(${emitExpr(e.length)})`;
+    case "seqDistinct": needPreamble("SeqDistinct"); return `SeqDistinct(${emitExpr(e.expr)})`;
     case "tupleLiteral": return `(${e.elems.map(emitExpr).join(", ")})`;
     case "tupleProj": return `${emitExpr(e.obj)}.${e.index}`;
 
@@ -1739,6 +1740,20 @@ const PERM = `predicate Perm<T(==)>(a: seq<T>, b: seq<T>) { multiset(a) == multi
 
 const SET_FROM_SEQ = `function SetFromSeq<T(==)>(s: seq<T>): set<T> { set x | x in s }`;
 
+const SEQ_DISTINCT = `function SeqDistinct<T(==)>(s: seq<T>): seq<T>
+  ensures forall x | x in SeqDistinct(s) :: x in s
+  ensures forall x | x in s :: x in SeqDistinct(s)
+  ensures forall i, j :: 0 <= i < j < |SeqDistinct(s)| ==> SeqDistinct(s)[i] != SeqDistinct(s)[j]
+  ensures |SeqDistinct(s)| <= |s|
+  ensures |SeqDistinct(s)| == 0 <==> |s| == 0
+  decreases |s|
+{
+  if |s| == 0 then []
+  else
+    var init := SeqDistinct(s[..|s| - 1]);
+    if s[|s| - 1] in init then init else init + [s[|s| - 1]]
+}`;
+
 const SET_TO_SEQ = `method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   ensures forall x :: x in s <==> x in res
   ensures |res| == |s|
@@ -1820,6 +1835,7 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["SeqIntToReal", SEQ_INT_TO_REAL],
   ["Perm", PERM],
   ["SetFromSeq", SET_FROM_SEQ],
+  ["SeqDistinct", SEQ_DISTINCT],
 ];
 
 /**

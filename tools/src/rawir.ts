@@ -96,6 +96,8 @@ export type RawExpr =
   | { kind: "optChain"; obj: RawExpr; chain: RawChainStep[] }   // obj?.field, obj?.foo(), obj?.[i], obj?.foo.bar — single-eval
   | { kind: "nullish"; left: RawExpr; right: RawExpr }   // a ?? b — single-eval; narrow rewrites to someMatch
   | { kind: "emptyCollection"; collectionType: "Map" | "Set"; tsType: string; type?: Ty; initElems?: RawExpr[]; fromSpec?: true }  // new Map<K,V>() / new Set<T>()
+  | { kind: "setFromArray"; expr: RawExpr; elemType?: Ty; freshClone?: true }  // new Set(arr)
+  | { kind: "spread"; expr: RawExpr; freshClone?: true }        // ...expr inside [...] or Math.max/min(...)
   | { kind: "nonNull"; expr: RawExpr }   // expr! (non-null assertion)
   // Spec-only (from //@ annotations, produced by specparser):
   | { kind: "result" }                                    // \result

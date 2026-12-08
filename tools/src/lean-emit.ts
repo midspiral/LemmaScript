@@ -381,6 +381,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.elems.length === 0) return `#[]`;
       return `#[${e.elems.map(el => emitExpr(el)).join(", ")}]`;
     case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
+    case "seqDistinct": {
+      const s = emitExpr(e.expr);
+      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      return `${arg}.toList.eraseDups.toArray`;
+    }
     case "tupleLiteral":
       return `(${e.elems.map(el => emitExpr(el)).join(", ")})`;
     case "tupleProj": {

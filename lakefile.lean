@@ -38,6 +38,7 @@ lean_lib Examples where
     `«nullish.types», `«nullish.def», `«nullish.proof»,
     `«iff.types», `«iff.def», `«iff.proof»,
     `«setFromArray.types», `«setFromArray.def», `«setFromArray.proof»,
+    `«setSpread.types», `«setSpread.def», `«setSpread.proof»,
     `«templateConcat.types», `«templateConcat.def», `«templateConcat.proof»,
     `«stringIndex.types», `«stringIndex.spec», `«stringIndex.def», `«stringIndex.proof»,
     `«nestedPush.types», `«nestedPush.def», `«nestedPush.proof»,

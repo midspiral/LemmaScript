@@ -93,7 +93,7 @@ for (const inNamespace of [false, true]) {
 
 test("the generated helper names include preamble functions, predicates, lemmas and methods", () => {
   for (const name of [
-    "JSFloorDiv", "JSRem", "SeqFilter", "NormalizeSliceIndex", "SafeSlice", "StringTrim", // functions
+    "JSFloorDiv", "JSRem", "SeqFilter", "SeqDistinct", "NormalizeSliceIndex", "SafeSlice", "StringTrim", // functions
     "SeqSort",                                                                            // function with {:axiom}
     "IsJSWhitespace",                                                                     // predicate
     "MaxOfSeqConcat",                                                                     // lemma

@@ -1123,6 +1123,165 @@ function resolveMinMaxSequence(raw: RawExpr, ctx: Ctx, name: string): { expr: TE
   return { expr, types: [expr.ty.elem] };
 }
 
+/** True when Dafny/Lean structural equality agrees with JS SameValueZero
+ *  (primitives, string-union enums, and optional/nullish wrappers thereof).
+ *  Reference types (arrays, records, unions, maps, sets, functions) and
+ *  unconstrained generics/unknown fail closed. */
+function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<string>()): boolean {
+  switch (ty.kind) {
+    case "int": case "nat": case "real": case "bool": case "string": case "void": case "null":
+      return true;
+    case "optional": case "nullish":
+      return hasJsValueEquality(ty.inner, typeDecls, seen);
+    case "user": {
+      if (seen.has(ty.name)) return false;
+      const decl = declOfDotted(typeDecls, ty.name);
+      if (!decl) return false;
+      if (decl.kind === "string-union") return true;
+      if (decl.kind === "alias" && decl.aliasOfTy) {
+        return hasJsValueEquality(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
+ *  would silently conflate distinct JS values under a single backend representation
+ *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
+ *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
+function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
+  const a = primitiveValueType(expandAlias(rawA, typeDecls), typeDecls);
+  const b = primitiveValueType(expandAlias(rawB, typeDecls), typeDecls);
+  const absentKind = (t: Ty): "null" | "undefined" | "both" | null =>
+    t.kind === "nullish" || (t.kind === "optional" && t.fromNullish) ? "both"
+    : t.kind === "optional" ? optAbsent(t)
+    : t.kind === "null" ? "null"
+    : t.kind === "void" ? "undefined"
+    : null;
+  const absA = absentKind(a);
+  const absB = absentKind(b);
+  if (absA && absB && absA !== absB) {
+    return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates null and undefined`;
+  }
+  const unwrap = (t: Ty): Ty => (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
+  const ua = unwrap(a);
+  const ub = unwrap(b);
+  const isNum = (t: Ty) => (t.kind === "int" || t.kind === "nat" || t.kind === "real") && !isBigInt(t);
+  if ((isNum(ua) && isBigInt(ub)) || (isBigInt(ua) && isNum(ub))) {
+    return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates number and bigint`;
+  }
+  return null;
+}
+
+/** Normalize a value-equality element type for compatibility comparison:
+ *  unwrap aliases (including primitive aliases like `type TaskId = number`) and
+ *  widen `nat` to `int` while keeping `big`, `absent`, and `fromNullish` distinct. */
+function normalizeValueEqTy(ty: Ty, typeDecls: TypeDeclInfo[]): Ty {
+  const t = primitiveValueType(expandAlias(ty, typeDecls), typeDecls);
+  if (t.kind === "nat") return t.big ? { kind: "int", big: true } : { kind: "int" };
+  if (t.kind === "string") return { kind: "string" };
+  if (t.kind === "optional") return { ...t, inner: normalizeValueEqTy(t.inner, typeDecls) };
+  if (t.kind === "nullish") return { kind: "nullish", inner: normalizeValueEqTy(t.inner, typeDecls) };
+  return t;
+}
+
+/** Collect non-empty leaf segments of an array expression (splitting `arrayConcat`). */
+function collectArrayConcatLeaves(e: TExpr): TExpr[] {
+  if (e.kind === "binop" && e.op === "arrayConcat") {
+    return [...collectArrayConcatLeaves(e.left), ...collectArrayConcatLeaves(e.right)];
+  }
+  if (e.kind === "arrayLiteral" && e.elems.length === 0) return [];
+  return [e];
+}
+
+/** True when two normalized value-equality leaf element types can share a single
+ *  backend sequence representation without conflating distinct JS Set entries. */
+function setSpreadElemsCompatible(a: Ty, b: Ty): boolean {
+  if (tyEqual(a, b)) return true;
+  const sentinelFits = (opt: Ty, sent: Ty): boolean =>
+    opt.kind === "optional" && !opt.fromNullish && (
+      (sent.kind === "null" && optAbsent(opt) === "null") ||
+      (sent.kind === "void" && optAbsent(opt) === "undefined")
+    );
+  return sentinelFits(a, b) || sentinelFits(b, a);
+}
+
+/** Verify that `[...new Set(arr)]` preserves JS SameValueZero distinctions across
+ *  both TypeScript's inferred element type and every leaf segment of `arr`. */
+function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undefined, typeDecls: TypeDeclInfo[]): void {
+  const err = (detail: string) =>
+    new Error(`Spreading new Set(...) into an array requires value-equality elements (${detail})`);
+  const normInferred = inferredElem ? normalizeValueEqTy(inferredElem, typeDecls) : undefined;
+  if (normInferred && !hasJsValueEquality(normInferred, typeDecls)) {
+    throw err(`got ${tyToCanonical(inferredElem!)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types`);
+  }
+  const leaves = collectArrayConcatLeaves(arr);
+  let common: Ty | null = null;
+  for (const leaf of leaves) {
+    const leafTy = expandAlias(leaf.ty, typeDecls);
+    if (leafTy.kind !== "array") throw err(`got non-array segment ${tyToCanonical(leafTy)}`);
+    const elem = normalizeValueEqTy(leafTy.elem, typeDecls);
+    if (!hasJsValueEquality(elem, typeDecls)) {
+      throw err(`got ${tyToCanonical(leafTy.elem)}; JavaScript Set compares non-primitives by reference`);
+    }
+    if (normInferred?.kind === "nullish" && elem.kind !== "nullish") {
+      throw err(`mixed null/undefined segments (${tyToCanonical(leafTy.elem)} in ${tyToCanonical(inferredElem!)}) cannot be deduplicated without Nullish<T> storage`);
+    }
+    if (!common) {
+      common = elem;
+    } else if (!setSpreadElemsCompatible(common, elem)) {
+      throw err(`mixed segment element types ${tyToCanonical(common)} and ${tyToCanonical(elem)} would conflate distinct JS values`);
+    } else if ((common.kind === "null" || common.kind === "void") && elem.kind === "optional") {
+      common = elem;
+    }
+  }
+}
+
+/** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
+ *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
+ *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
+ *  modeled equality agrees with JS SameValueZero. */
+function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
+  const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  const distinct = (arr: TExpr, ty: Ty, inferredElem?: Ty): TExpr => {
+    if (ty.kind !== "array") {
+      throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
+    }
+    assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
+    return { kind: "seqDistinct", expr: arr, ty };
+  };
+  if (inner.kind === "setFromArray") {
+    const arr = resolveExpr(inner.expr, ctx);
+    const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+    if (arrTy.kind !== "array") throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+    return distinct(arr, arrTy, inner.elemType);
+  }
+  if (inner.kind === "emptyCollection" && inner.collectionType === "Set") {
+    const setTy = expandAlias(inner.type ?? parseSpecType(inner.tsType), ctx.typeDecls);
+    const setElem = setTy.kind === "set" ? setTy.elem : undefined;
+    const expectedTy: Ty | null = setElem && setElem.kind !== "unknown"
+      ? { kind: "array", elem: setElem } : null;
+    const elems = inner.initElems ?? [];
+    const arr = resolveExpr({ kind: "arrayLiteral", elems }, expectedTy ? { ...ctx, returnTy: expectedTy } : ctx);
+    const arrTy = expectedTy ?? arr.ty;
+    return elems.length === 0 ? { ...arr, ty: arrTy } : distinct({ ...arr, ty: arrTy }, arrTy, setElem);
+  }
+  const expr = resolveExpr(rawArg, ctx);
+  const exprTy = expandAlias(expr.ty, ctx.typeDecls);
+  if (exprTy.kind === "set") {
+    throw new Error(
+      "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
+    );
+  }
+  if (exprTy.kind !== "array" && exprTy.kind !== "unknown") {
+    throw new Error(`Array spread requires an array or new Set(...) (got ${tyToCanonical(exprTy)})`);
+  }
+  return expr;
+}
+
 /** Infer return type for collection/string method calls. */
 function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
   if (fn.kind !== "field") return { kind: "unknown" };
@@ -1345,7 +1504,7 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
-  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
+  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call" || out.kind === "seqDistinct")) {
     return { ...out, freshClone: true };
   }
   return out;
@@ -1482,6 +1641,19 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = left.ty;
         }
       }
+      else if (e.op === "arrayConcat") {
+        const leftTy = expandAlias(left.ty, ctx.typeDecls);
+        const rightTy = expandAlias(right.ty, ctx.typeDecls);
+        if (leftTy.kind === "array" && rightTy.kind === "array") {
+          const conflation = arrayConcatConflation(leftTy.elem, rightTy.elem, ctx.typeDecls);
+          if (conflation) {
+            throw new Error(`Cannot concatenate arrays: ${conflation}`);
+          }
+        }
+        ty = (left.ty.kind === "array" && left.ty.elem.kind !== "unknown" &&
+              !(left.ty.elem.kind === "nat" && right.ty.kind === "array" && right.ty.elem.kind === "int"))
+          ? left.ty : right.ty.kind === "array" ? right.ty : left.ty;
+      }
       return { kind: "binop", op: e.op, left, right, ty };
     }
 
@@ -1523,16 +1695,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         // Let the backend check argument types, including calls to proof helpers.
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
-      }
-      // new Set(arr): build a deduplicated set from the array's elements (extract
-      // marks the array form `__setFromArray`). Lowers to the SetFromSeq preamble
-      // (Dafny `set x | x in s`); size/membership are then set semantics.
-      if (e.fn.kind === "var" && e.fn.name === "__setFromArray" && e.args.length === 1) {
-        const arr = resolveExpr(e.args[0], ctx);
-        if (arr.ty.kind !== "array")
-          throw new Error(`new Set(...) expects an array argument (got ${arr.ty.kind})`);
-        const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-        return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arr.ty.elem }, callKind: "pure" };
       }
       // Extern dispatch: `NS.method(args)` where NS.method is declared via
       // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
@@ -2172,6 +2334,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return { kind: "conditional", cond, then: then_, else: else_, ty };
     }
 
+    case "setFromArray": {
+      const arr = resolveExpr(e.expr, ctx);
+      const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+      if (arrTy.kind !== "array")
+        throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+    }
+
+    case "spread":
+      return resolveSpreadSegment(e.expr, ctx);
+
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
       const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
@@ -2218,7 +2392,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "var": return names.has(e.name);
     case "num": case "bigint": case "str": case "bool": case "havoc": return false;
     case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": return rawExprMentionsAny(e.expr, names);
+    case "unop": case "nonNull": case "spread": case "setFromArray": return rawExprMentionsAny(e.expr, names);
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
@@ -2840,7 +3014,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": collectCallsExpr(e.expr, fns, out); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":
