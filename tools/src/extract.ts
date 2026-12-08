@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, ts } from "ts-morph";
+import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
@@ -72,6 +72,8 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
  *  same-file `//@ extern` contributes nothing to the output, so resolving its
  *  types would emit decls that no emitted declaration mentions. */
 const _externSigTypes: { type: Type; node: Node }[] = [];
+/** Imported closed constant arrays, keyed by local import binding name and emitted once. */
+const _importedArrays = new Map<string, RawConst>();
 let _currentSourceFile: SourceFile | null = null;
 /** True only while extracting a function body. Module-level constants that
  *  reference cross-file callees (e.g., `BusEvent.define(...)` inside a
@@ -217,7 +219,7 @@ function detectCrossFileExtern(
  *  segments are joined with `arrayConcat`. Used by array-literal and Math.max/min
  *  call-arg spread.
  *  Precondition: at least one element. */
-function buildSpreadConcat(elems: readonly Node[]): RawExpr {
+function buildSpreadConcat(elems: readonly Node[], extractElement: (e: Expression) => RawExpr = extractExpr): RawExpr {
   const segments: RawExpr[] = [];
   let currentLiterals: RawExpr[] = [];
   for (const e of elems) {
@@ -226,10 +228,10 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
         segments.push({ kind: "arrayLiteral", elems: currentLiterals });
         currentLiterals = [];
       }
-      const spread = extractExpr(e.getExpression());
+      const spread = extractElement(e.getExpression());
       segments.push(spread.kind === "arrayLiteral" ? spread : { kind: "spread", expr: spread });
     } else {
-      currentLiterals.push(extractExpr(e as Expression));
+      currentLiterals.push(extractElement(e as Expression));
     }
   }
   if (currentLiterals.length > 0) {
@@ -240,6 +242,61 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
     result = { kind: "binop", op: "arrayConcat", left: result, right: segments[i] };
   }
   return result;
+}
+
+/** Extract a closed static-data initializer in its defining file's scope.
+ *  Resolves dependencies by declaration so caller bindings cannot capture them;
+ *  mutable bindings, calls, non-array spreads, and cycles fail closed.
+ *
+ *  Soundness assumption: imported constant arrays are modeled by their static
+ *  initializer. If the array is mutated at runtime (through aliases, top-level
+ *  code, or other modules), verification can prove a property that is false at
+ *  runtime. */
+function extractConstantData(node: Expression, active = new Set<VariableDeclaration>()): RawExpr {
+  if (Node.isParenthesizedExpression(node) || Node.isAsExpression(node)
+      || Node.isTypeAssertion(node) || Node.isSatisfiesExpression(node)) {
+    return extractConstantData(node.getExpression(), active);
+  }
+  if (Node.isIdentifier(node)) {
+    const text = node.getText();
+    if (text === "undefined") return { kind: "var", name: "undefined" };
+    const symbol = node.getSymbol();
+    const target = unwrapAliasSymbol(symbol) ?? symbol;
+    const decl = target?.getDeclarations().find(Node.isVariableDeclaration);
+    const stmt = decl?.getVariableStatement();
+    const init = decl?.getInitializer();
+    if (!decl || !stmt || !Node.isSourceFile(stmt.getParent())
+        || stmt.getDeclarationKind() !== VariableDeclarationKind.Const || !init) {
+      throw new Error(`Imported constant array depends on non-constant '${text}'`);
+    }
+    if (active.has(decl)) throw new Error(`Cyclic imported constant array: '${decl.getName()}'`);
+    _validateDependency(decl.getSourceFile());
+    active.add(decl);
+    try { return extractConstantData(init, active); }
+    finally { active.delete(decl); }
+  }
+  if (Node.isArrayLiteralExpression(node)) {
+    const elems = node.getElements();
+    for (const elem of elems) {
+      if (!Node.isSpreadElement(elem)) continue;
+      const type = elem.getExpression().getType();
+      if (!type.isArray() && !type.isReadonlyArray() && !type.isTuple()) {
+        throw new Error(`Imported constant arrays only support array spreads: ${elem.getText()}`);
+      }
+    }
+    const read = (expr: Expression) => extractConstantData(expr, active);
+    return elems.some(Node.isSpreadElement)
+      ? buildSpreadConcat(elems, read)
+      : { kind: "arrayLiteral", elems: elems.map(e => read(e as Expression)) };
+  }
+  if (node.getKind() === SyntaxKind.NullKeyword) return { kind: "var", name: "null" };
+  if (Node.isStringLiteral(node) || Node.isNoSubstitutionTemplateLiteral(node)
+      || Node.isNumericLiteral(node) || Node.isBigIntLiteral(node)
+      || Node.isTrueLiteral(node) || Node.isFalseLiteral(node)) return extractExpr(node);
+  if (Node.isPrefixUnaryExpression(node) && node.getOperatorToken() === SyntaxKind.MinusToken) {
+    return { kind: "unop", op: "-", expr: extractConstantData(node.getOperand(), active) };
+  }
+  throw new Error(`Unsupported imported constant array initializer: ${node.getText().slice(0, 80)}`);
 }
 
 /**
@@ -456,6 +513,36 @@ function extractExpr(node: Expression): RawExpr {
 
   // Identifier
   if (Node.isIdentifier(node)) {
+    const symbol = node.getSymbol();
+    const target = unwrapAliasSymbol(symbol) ?? symbol;
+    const decl = target?.getDeclarations().find(Node.isVariableDeclaration);
+    if (decl && _currentSourceFile && decl.getSourceFile() !== _currentSourceFile &&
+        !decl.getSourceFile().isDeclarationFile()) {
+      const type = decl.getType();
+      if (type.isArray() || type.isReadonlyArray() || type.isTuple()) {
+        const localName = node.getText();
+        let constant = _importedArrays.get(localName);
+        if (!constant) {
+          const value = extractConstantData(node);
+          const elem = type.getNumberIndexType();
+          if (elem?.isNever() || (type.isTuple() && type.getTupleElements().length === 0)) {
+            throw new Error(`Imported constant array '${localName}' needs an explicit element type (for example, readonly string[])`);
+          }
+          const constTy = extractTy(type, undefined, currentTypeCtx());
+          if (constTy.kind !== "array" || constTy.elem.kind === "unknown") {
+            throw new Error(`Imported constant '${localName}' must be a homogeneous typed array (got ${typeToString(type)})`);
+          }
+          constant = {
+            name: localName,
+            tsType: constTy.elem.kind === "string" ? "string[]" : `${elem ? typeToString(elem) : "unknown"}[]`,
+            type: constTy,
+            value,
+          };
+          _importedArrays.set(localName, constant);
+        }
+        return { kind: "var", name: constant.name };
+      }
+    }
     return { kind: "var", name: sourceName(node) };
   }
 
@@ -2430,6 +2517,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // here), deduped by qualified name.
   _externs.clear();
   _externSigTypes.length = 0;
+  _importedArrays.clear();
   _readLines.clear();
   _skippedSpans.length = 0;
 
@@ -3059,6 +3147,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
   }
 
+  // Resolve imported constant arrays before local constants that reference them.
+  constants.unshift(..._importedArrays.values());
+
   // In brownfield mode, keep dependencies of selected functions and methods.
   if (hasVerifyDirective) {
     const referencedNames = new Set<string>();
@@ -3103,6 +3194,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "record") { if (e.spread) collectNamesExpr(e.spread); e.fields.forEach(f => collectNamesExpr(f.value)); }
       if (e.kind === "recordMerge") { collectNamesExpr(e.base); collectNamesExpr(e.override); }
       if (e.kind === "arrayLiteral") { e.elems.forEach(collectNamesExpr); }
+      if (e.kind === "emptyCollection") { e.initElems?.forEach(collectNamesExpr); }
       if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
       if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
       if (e.kind === "nonNull" || e.kind === "spread" || e.kind === "setFromArray") { collectNamesExpr(e.expr); }
