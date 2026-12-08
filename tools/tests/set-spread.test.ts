@@ -96,15 +96,18 @@ export function distinct(xs: number[]): number[] {
   assert.doesNotMatch(dafny, /SetFromSeq/);
 
   const ok = verifyDafny(dafny + `
-lemma CheckDistinctOrder()
+lemma CheckDistinctBasic()
   ensures distinct([2, 1, 2]) == [2, 1]
-  ensures distinct([3, 1, 2, 1, 3, 2]) == [3, 1, 2]
   ensures distinct([]) == []
 {
   assert [2, 1, 2][..2] == [2, 1];
   assert [2, 1][..1] == [2];
   assert [2][..0] == [];
+}
 
+lemma CheckDistinctLonger()
+  ensures distinct([3, 1, 2, 1, 3, 2]) == [3, 1, 2]
+{
   assert [3, 1, 2, 1, 3, 2][..5] == [3, 1, 2, 1, 3];
   assert [3, 1, 2, 1, 3][..4] == [3, 1, 2, 1];
   assert [3, 1, 2, 1][..3] == [3, 1, 2];
@@ -203,38 +206,36 @@ export function maxMultiDistinct(xs: number[], ys: number[]): number {
 
   const dafny = compileDafny(dafnySrc, "variants.ts");
   const res = verifyDafny(dafny + `
-lemma CheckVariants()
-  ensures padded([2, 1, 2]) == [0, 2, 1, 9]
-  ensures fromLiteral() == [2, 1]
-  ensures fromEmpty() == []
-  ensures fromSpreadLiteral([1]) == [2, 1]
-  ensures nestedSet([2, 1, 2]) == [2, 1]
-  ensures distinctStrings(["b", "a", "b"]) == ["b", "a"]
-  ensures distinctNullable([Some(2), None, Some(2)]) == [Some(2), None]
-  ensures multiSetSpread([2, 1, 2], [3, 2, 3]) == [2, 1, 3, 2]
-  ensures mixedMultiSpread([4, 4], [2, 1, 2]) == [0, 4, 4, 2, 1, 9]
-  ensures unionDistinct([2, 1], [1, 3]) == [2, 1, 3]
-{
-  assert [2, 1, 2][..2] == [2, 1];
-  assert [2, 1][..1] == [2];
-  assert [2][..0] == [];
-
-  assert [3, 2, 3][..2] == [3, 2];
-  assert [3, 2][..1] == [3];
-  assert [3][..0] == [];
-
+lemma CheckPadded() ensures padded([2, 1, 2]) == [0, 2, 1, 9] {
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+}
+lemma CheckFromLiteral() ensures fromLiteral() == [2, 1] {
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+}
+lemma CheckFromEmpty() ensures fromEmpty() == [] {}
+lemma CheckFromSpreadLiteral() ensures fromSpreadLiteral([1]) == [2, 1] {
+  assert [2] + [1] + [2] == [2, 1, 2];
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+}
+lemma CheckNestedSet() ensures nestedSet([2, 1, 2]) == [2, 1] {
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+}
+lemma CheckDistinctStrings() ensures distinctStrings(["b", "a", "b"]) == ["b", "a"] {
+  assert ["b", "a", "b"][..2] == ["b", "a"]; assert ["b", "a"][..1] == ["b"]; assert ["b"][..0] == [];
+}
+lemma CheckDistinctNullable() ensures distinctNullable([Some(2), None, Some(2)]) == [Some(2), None] {
+  assert [Some(2), None, Some(2)][..2] == [Some(2), None]; assert [Some(2), None][..1] == [Some(2)]; assert [Some(2)][..0] == [];
+}
+lemma CheckMultiSetSpread() ensures multiSetSpread([2, 1, 2], [3, 2, 3]) == [2, 1, 3, 2] {
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+  assert [3, 2, 3][..2] == [3, 2]; assert [3, 2][..1] == [3]; assert [3][..0] == [];
+}
+lemma CheckMixedMultiSpread() ensures mixedMultiSpread([4, 4], [2, 1, 2]) == [0, 4, 4, 2, 1, 9] {
+  assert [2, 1, 2][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
+}
+lemma CheckUnionDistinct() ensures unionDistinct([2, 1], [1, 3]) == [2, 1, 3] {
   assert [2, 1] + [1, 3] == [2, 1, 1, 3];
-  assert [2, 1, 1, 3][..3] == [2, 1, 1];
-  assert [2, 1, 1][..2] == [2, 1];
-
-  assert ([2] + [1] + [2])[..2] == [2, 1];
-  assert ["b", "a", "b"][..2] == ["b", "a"];
-  assert ["b", "a"][..1] == ["b"];
-  assert ["b"][..0] == [];
-
-  assert [Some(2), None, Some(2)][..2] == [Some(2), None];
-  assert [Some(2), None][..1] == [Some(2)];
-  assert [Some(2)][..0] == [];
+  assert [2, 1, 1, 3][..3] == [2, 1, 1]; assert [2, 1, 1][..2] == [2, 1]; assert [2, 1][..1] == [2]; assert [2][..0] == [];
 }
 `);
   assert.equal(res.status, 0, res.output);
