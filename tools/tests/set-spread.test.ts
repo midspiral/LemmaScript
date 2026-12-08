@@ -176,11 +176,28 @@ export function distinctStrings(xs: string[]): string[] {
 export function distinctNullable(xs: (number | null)[]): (number | null)[] {
   return [...new Set(xs)];
 }
+
+export function multiSetSpread(xs: number[], ys: number[]): number[] {
+  return [...new Set(xs), ...new Set(ys)];
+}
+
+export function mixedMultiSpread(xs: number[], ys: number[]): number[] {
+  return [0, ...xs, ...new Set(ys), 9];
+}
+
+export function unionDistinct(xs: number[], ys: number[]): number[] {
+  return [...new Set([...xs, ...ys])];
+}
 `;
   const dafnySrc = `${shared}
 export function maxDistinct(xs: number[]): number {
   //@ requires xs.length > 0
   return Math.max(...new Set(xs));
+}
+
+export function maxMultiDistinct(xs: number[], ys: number[]): number {
+  //@ requires xs.length > 0 || ys.length > 0
+  return Math.max(...new Set(xs), ...new Set(ys));
 }
 `;
 
@@ -194,10 +211,21 @@ lemma CheckVariants()
   ensures nestedSet([2, 1, 2]) == [2, 1]
   ensures distinctStrings(["b", "a", "b"]) == ["b", "a"]
   ensures distinctNullable([Some(2), None, Some(2)]) == [Some(2), None]
+  ensures multiSetSpread([2, 1, 2], [3, 2, 3]) == [2, 1, 3, 2]
+  ensures mixedMultiSpread([4, 4], [2, 1, 2]) == [0, 4, 4, 2, 1, 9]
+  ensures unionDistinct([2, 1], [1, 3]) == [2, 1, 3]
 {
   assert [2, 1, 2][..2] == [2, 1];
   assert [2, 1][..1] == [2];
   assert [2][..0] == [];
+
+  assert [3, 2, 3][..2] == [3, 2];
+  assert [3, 2][..1] == [3];
+  assert [3][..0] == [];
+
+  assert [2, 1] + [1, 3] == [2, 1, 1, 3];
+  assert [2, 1, 1, 3][..3] == [2, 1, 1];
+  assert [2, 1, 1][..2] == [2, 1];
 
   assert ([2] + [1] + [2])[..2] == [2, 1];
   assert ["b", "a", "b"][..2] == ["b", "a"];
@@ -227,6 +255,9 @@ example : Pure.fromSpreadLiteral #[1] = #[2, 1] := by rfl
 example : Pure.nestedSet #[2, 1, 2] = #[2, 1] := by rfl
 example : Pure.distinctStrings #["b", "a", "b"] = #["b", "a"] := by rfl
 example : Pure.distinctNullable #[some 2, none, some 2] = #[some 2, none] := by rfl
+example : Pure.multiSetSpread #[2, 1, 2] #[3, 2, 3] = #[2, 1, 3, 2] := by rfl
+example : Pure.mixedMultiSpread #[4, 4] #[2, 1, 2] = #[0, 4, 4, 2, 1, 9] := by rfl
+example : Pure.unionDistinct #[2, 1] #[1, 3] = #[2, 1, 3] := by rfl
 `);
   }
 });
@@ -263,6 +294,34 @@ export function mutateNested(xs: Box[]): number {
 }
 `, "/alias_nested.ts");
   assert.ok(checkModuleLiveAliases(nestedMutBad).length > 0, "mutating element through [...new Set(xs)] must be flagged");
+
+  const multiSpreadPushOk = compileModule(`
+type Box = { n: number };
+export function pushMulti(xs: Box[], ys: Box[], extra: Box): number {
+  const zs = [...new Set(xs), ...new Set(ys)];
+  zs.push(extra);
+  return xs.length + ys.length + zs.length;
+}
+`, "/alias_multi_push.ts");
+  assert.deepEqual(checkModuleLiveAliases(multiSpreadPushOk), []);
+
+  for (const [label, init] of [
+    ["multi array spread", "[...xs, ...ys]"],
+    ["multi Set spread", "[...new Set(xs), ...new Set(ys)]"],
+    ["union Set spread", "[...new Set([...xs, ...ys])]"],
+    ["literal + Set spread", "[extra, ...new Set(ys)]"],
+  ] as const) {
+    const mod = compileModule(`
+type Box = { n: number };
+export function mutateMulti(xs: Box[], ys: Box[], extra: Box): number {
+  const zs = ${init};
+  const b = zs[0];
+  b.n = 99;
+  return ys[0].n;
+}
+`, `/alias_${label.replace(/\W+/g, "_")}.ts`);
+    assert.ok(checkModuleLiveAliases(mod).length > 0, `mutating element through ${label} must be flagged`);
+  }
 });
 
 test("spreading an arbitrary Set variable, string, or Map fails closed instead of emitting ill-typed code", () => {
