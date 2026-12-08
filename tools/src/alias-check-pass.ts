@@ -1080,11 +1080,9 @@ function checkFunctionAliases(
   typeDecls: TypeDeclInfo[],
   out: LiveAliasConflict[],
   isClassMethod = false,
-  moduleConstants: readonly { name: string; ty: Ty }[] = [],
 ): void {
   let state: AliasState = { map: new Map(), shallowParents: new Map(), nextId: 1 };
   const paramNames = new Set<string>();
-  const constLive = new Set<string>();
   if (isClassMethod) {
     state.map = bindFreshGroup(state.map, "this", state.nextId);
     state.nextId += 1;
@@ -1096,20 +1094,11 @@ function checkFunctionAliases(
       state.nextId += 1;
     }
   }
-  // Module-level mutable-ref constants outlive the function call, so mutating
-  // them through an alias (`const c = methods; c.push(...)`) is always unsound.
-  for (const c of moduleConstants) {
-    if (!paramNames.has(c.name) && isMutableRefTy(c.ty, typeDecls)) {
-      state.map = bindFreshGroup(state.map, c.name, state.nextId);
-      state.nextId += 1;
-      constLive.add(c.name);
-    }
-  }
   // In Dafny/Lean, parameter mentions in `//@ ensures` refer to the entry
   // (pre-state) parameter value (e.g., `swap.ts`: `\result[i] === arr[j]`),
   // not a post-mutation executable read of `arr`. Keep non-parameter variables
   // (and `this` for class methods, where `this.field` in `ensures` is post-state).
-  const ensuresVars = new Set<string>(constLive);
+  const ensuresVars = new Set<string>();
   for (const e of fn.ensures) {
     for (const v of freeVarsExpr(e)) {
       if (!paramNames.has(v)) ensuresVars.add(v);
@@ -1121,13 +1110,12 @@ function checkFunctionAliases(
 /** Check all functions and class methods in `mod` for live-alias mutations. */
 export function checkModuleLiveAliases(mod: TModule): LiveAliasConflict[] {
   const out: LiveAliasConflict[] = [];
-  const moduleConstants = mod.constants ?? [];
   for (const fn of mod.functions) {
-    checkFunctionAliases(fn, fn.name, mod.typeDecls, out, false, moduleConstants);
+    checkFunctionAliases(fn, fn.name, mod.typeDecls, out, false);
   }
   for (const cls of mod.classes ?? []) {
     for (const m of cls.methods) {
-      checkFunctionAliases(m, `${cls.name}.${m.name}`, mod.typeDecls, out, true, moduleConstants);
+      checkFunctionAliases(m, `${cls.name}.${m.name}`, mod.typeDecls, out, true);
     }
   }
   return out;

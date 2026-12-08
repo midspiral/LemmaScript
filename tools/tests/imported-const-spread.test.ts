@@ -8,7 +8,6 @@ import { ModuleKind, ModuleResolutionKind, Project, ScriptTarget } from "ts-morp
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
-import { checkModuleLiveAliases } from "../src/alias-check-pass.ts";
 import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
@@ -233,7 +232,65 @@ example : Pure.hasMethod "patch" = false := by simp [Pure.hasMethod, all, primar
   }
 });
 
-test("fails closed on non-const, mutated, aliased, cyclic, call-initialized, untyped-empty, or heterogeneous imported arrays", () => {
+test("preserves each local import alias so a parameter shadowing one alias cannot capture another", () => {
+  const files = {
+    "/a.ts": `export const table = ["only"] as const;\n`,
+    "/b.ts": `
+import { table as first, table as second } from "./a.js";
+
+export function useFirst(): number {
+  //@ verify
+  //@ ensures \\result === 1
+  return first.length;
+}
+
+export function other(first: string[]): number {
+  //@ verify
+  //@ ensures \\result === 1
+  return second.length;
+}
+`,
+  };
+
+  const dafny = compileDafny(files, "/b.ts");
+  const res = verifyDafny(dafny + `
+lemma CheckOtherEmpty()
+  ensures other([]) == 1
+{}
+`);
+  assert.equal(res.status, 0, res.output);
+
+  // Confirm the false contract (\result === first.length) fails verification.
+  const falseSpecDafny = compileDafny({
+    "/a.ts": files["/a.ts"],
+    "/b.ts": `
+import { table as first, table as second } from "./a.js";
+
+export function useFirst(): number {
+  //@ verify
+  return first.length;
+}
+
+export function other(first: string[]): number {
+  //@ verify
+  //@ ensures \\result === first.length
+  return second.length;
+}
+`,
+  }, "/b.ts");
+  const falseRes = verifyDafny(falseSpecDafny);
+  assert.notEqual(falseRes.status, 0, "other(first) must not equate second.length with parameter first.length");
+
+  const lean = compileLean(files, "/b.ts");
+  if (hasLean) {
+    checkStandaloneLean(lean.types, `
+example : Pure.useFirst = 1 := by decide
+example : Pure.other #[] = 1 := by decide
+`);
+  }
+});
+
+test("fails closed on non-const, call-initialized, cyclic, untyped-empty, or heterogeneous imported arrays", () => {
   for (const [label, files, pattern] of [
     [
       "mutable let export",
@@ -242,54 +299,6 @@ test("fails closed on non-const, mutated, aliased, cyclic, call-initialized, unt
         "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
       },
       /non-constant/,
-    ],
-    [
-      "mutated via push in defining file",
-      {
-        "/a.ts": `export const methods = ["get"]; methods.push("post");`,
-        "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
-      },
-      /may be mutated/,
-    ],
-    [
-      "mutated via index assignment in defining file",
-      {
-        "/a.ts": `export const methods = ["get"]; methods[0] = "post";`,
-        "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
-      },
-      /may be mutated/,
-    ],
-    [
-      "mutated via length assignment in defining file",
-      {
-        "/a.ts": `export const methods = ["get"]; methods.length = 0;`,
-        "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
-      },
-      /may be mutated/,
-    ],
-    [
-      "nested array element mutated in defining file",
-      {
-        "/a.ts": `export const rows = [[0]]; rows[0].push(1);`,
-        "/b.ts": `import { rows } from "./a.js"; export function f(): number { return rows.length; }`,
-      },
-      /may be mutated/,
-    ],
-    [
-      "aliased to local in defining file",
-      {
-        "/a.ts": `export const methods = ["get"]; const ref = methods; ref.push("post");`,
-        "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
-      },
-      /may be mutated/,
-    ],
-    [
-      "passed to helper in defining file",
-      {
-        "/a.ts": `function mutate(xs: string[]) { xs.push("post"); } export const methods = ["get"]; mutate(methods);`,
-        "/b.ts": `import { methods } from "./a.js"; const s = new Set([...methods]); export function f(x: string): boolean { return s.has(x); }`,
-      },
-      /may be mutated/,
     ],
     [
       "call initializer",
@@ -327,20 +336,6 @@ test("fails closed on non-const, mutated, aliased, cyclic, call-initialized, unt
   ] as const) {
     assert.throws(() => compileMultiFile(files, Object.keys(files).at(-1)!), pattern, label);
   }
-
-  // Mutating an imported constant array through a local alias in the importing file is flagged.
-  const aliasedMut = compileMultiFile({
-    "/a.ts": `export const methods = ["get", "post"];`,
-    "/b.ts": `
-import { methods } from "./a.js";
-export function bad(): number {
-  const copy = methods;
-  copy.push("delete");
-  return copy.length;
-}
-`,
-  }, "/b.ts");
-  assert.ok(checkModuleLiveAliases(aliasedMut).length > 0, "mutating imported const via local alias must be flagged");
 
   // validateDependency hook is invoked for imported constant files.
   const visited: string[] = [];

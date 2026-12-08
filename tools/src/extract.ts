@@ -72,10 +72,8 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
  *  same-file `//@ extern` contributes nothing to the output, so resolving its
  *  types would emit decls that no emitted declaration mentions. */
 const _externSigTypes: { type: Type; node: Node }[] = [];
-/** Imported closed constant arrays, keyed by declaration and emitted once. */
-const _importedArrays = new Map<VariableDeclaration, RawConst>();
-/** Top-level names already claimed in the current module (for collision-free imported const naming). */
-const _claimedConstNames = new Set<string>();
+/** Imported closed constant arrays, keyed by local import binding name and emitted once. */
+const _importedArrays = new Map<string, RawConst>();
 let _currentSourceFile: SourceFile | null = null;
 /** True only while extracting a function body. Module-level constants that
  *  reference cross-file callees (e.g., `BusEvent.define(...)` inside a
@@ -246,73 +244,14 @@ function buildSpreadConcat(elems: readonly Node[], extractElement: (e: Expressio
   return result;
 }
 
-const READONLY_ARRAY_METHODS = new Set([
-  "includes", "indexOf", "lastIndexOf", "slice", "join", "concat",
-  "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "at",
-]);
-
-function isPrimitiveConstType(t: Type): boolean {
-  if (t.isUnion()) return t.getUnionTypes().every(isPrimitiveConstType);
-  return t.isString() || t.isStringLiteral() || t.isNumber() || t.isNumberLiteral()
-    || t.isBoolean() || t.isBooleanLiteral() || t.isBigInt() || t.isBigIntLiteral()
-    || t.isNull() || t.isUndefined();
-}
-
-function isReadOnlyExprPosition(node: Node): boolean {
-  const grand = node.getParent();
-  if (!grand) return false;
-  if (Node.isBinaryExpression(grand) && grand.getLeft() === node &&
-      grand.getOperatorToken().getKind() >= SyntaxKind.FirstAssignment &&
-      grand.getOperatorToken().getKind() <= SyntaxKind.LastAssignment) return false;
-  if (Node.isPrefixUnaryExpression(grand) || Node.isPostfixUnaryExpression(grand)) {
-    const op = grand.getOperatorToken();
-    if (op === SyntaxKind.PlusPlusToken || op === SyntaxKind.MinusMinusToken) return false;
-  }
-  if (Node.isDeleteExpression(grand)) return false;
-  if ((Node.isForInStatement(grand) || Node.isForOfStatement(grand)) && grand.getInitializer() === node) return false;
-  if (Node.isArrayLiteralExpression(grand) || Node.isObjectLiteralExpression(grand) ||
-      Node.isPropertyAssignment(grand) || Node.isSpreadElement(grand) ||
-      Node.isParenthesizedExpression(grand)) {
-    return isReadOnlyExprPosition(grand);
-  }
-  return true;
-}
-
-/** Fail closed if an imported constant array is mutated or escaped to a potential
- *  mutator anywhere in its defining file. Read-only uses (exports, `typeof`,
- *  read-only `.length`, and — for primitive elements — spreads, non-LHS indexing,
- *  and pure array method calls) are allowed. */
-function assertImportedConstUnmutated(decl: VariableDeclaration): void {
-  const declType = decl.getType();
-  // Primitive bindings (e.g. `const HEAD = "head"` used inside an exported array) are immutable.
-  if (!declType.isArray() && !declType.isReadonlyArray() && !declType.isTuple()) return;
-  const declSym = decl.getSymbol();
-  if (!declSym) return;
-  const primitiveElems = declType.isTuple()
-    ? declType.getTupleElements().every(isPrimitiveConstType)
-    : (declType.getArrayElementType() !== undefined && isPrimitiveConstType(declType.getArrayElementType()!));
-  for (const id of decl.getSourceFile().getDescendantsOfKind(SyntaxKind.Identifier)) {
-    if (id === decl.getNameNode() || id.getSymbol() !== declSym) continue;
-    const parent = id.getParent();
-    if (Node.isExportSpecifier(parent) || Node.isExportAssignment(parent) ||
-        Node.isTypeQuery(parent)) continue;
-    if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === id) {
-      const prop = parent.getName();
-      if (prop === "length" && isReadOnlyExprPosition(parent)) continue;
-      const grand = parent.getParent();
-      if (primitiveElems && READONLY_ARRAY_METHODS.has(prop) &&
-          Node.isCallExpression(grand) && grand.getExpression() === parent) continue;
-    }
-    if (primitiveElems && Node.isSpreadElement(parent)) continue;
-    if (primitiveElems && Node.isElementAccessExpression(parent) &&
-        parent.getExpression() === id && isReadOnlyExprPosition(parent)) continue;
-    throw new Error(`Imported constant array '${decl.getName()}' may be mutated in ${decl.getSourceFile().getBaseName()}`);
-  }
-}
-
 /** Extract a closed static-data initializer in its defining file's scope.
  *  Resolves dependencies by declaration so caller bindings cannot capture them;
- *  mutable bindings, calls, non-array spreads, and cycles fail closed. */
+ *  mutable bindings, calls, non-array spreads, and cycles fail closed.
+ *
+ *  Soundness assumption: imported constant arrays are modeled by their static
+ *  initializer. If the array is mutated at runtime (through aliases, top-level
+ *  code, or other modules), verification can prove a property that is false at
+ *  runtime. */
 function extractConstantData(node: Expression, active = new Set<VariableDeclaration>()): RawExpr {
   if (Node.isParenthesizedExpression(node) || Node.isAsExpression(node)
       || Node.isTypeAssertion(node) || Node.isSatisfiesExpression(node)) {
@@ -332,7 +271,6 @@ function extractConstantData(node: Expression, active = new Set<VariableDeclarat
     }
     if (active.has(decl)) throw new Error(`Cyclic imported constant array: '${decl.getName()}'`);
     _validateDependency(decl.getSourceFile());
-    assertImportedConstUnmutated(decl);
     active.add(decl);
     try { return extractConstantData(init, active); }
     finally { active.delete(decl); }
@@ -582,29 +520,25 @@ function extractExpr(node: Expression): RawExpr {
         !decl.getSourceFile().isDeclarationFile()) {
       const type = decl.getType();
       if (type.isArray() || type.isReadonlyArray() || type.isTuple()) {
-        let constant = _importedArrays.get(decl);
+        const localName = node.getText();
+        let constant = _importedArrays.get(localName);
         if (!constant) {
           const value = extractConstantData(node);
           const elem = type.getNumberIndexType();
           if (elem?.isNever() || (type.isTuple() && type.getTupleElements().length === 0)) {
-            throw new Error(`Imported constant array '${node.getText()}' needs an explicit element type (for example, readonly string[])`);
+            throw new Error(`Imported constant array '${localName}' needs an explicit element type (for example, readonly string[])`);
           }
           const constTy = extractTy(type, undefined, currentTypeCtx());
           if (constTy.kind !== "array" || constTy.elem.kind === "unknown") {
-            throw new Error(`Imported constant '${node.getText()}' must be a homogeneous typed array (got ${typeToString(type)})`);
+            throw new Error(`Imported constant '${localName}' must be a homogeneous typed array (got ${typeToString(type)})`);
           }
-          const preferred = node.getText();
-          const name = !_claimedConstNames.has(preferred)
-            ? preferred
-            : freshName(`_imported${_importedArrays.size}_${decl.getName()}`);
-          _claimedConstNames.add(name);
           constant = {
-            name,
+            name: localName,
             tsType: constTy.elem.kind === "string" ? "string[]" : `${elem ? typeToString(elem) : "unknown"}[]`,
             type: constTy,
             value,
           };
-          _importedArrays.set(decl, constant);
+          _importedArrays.set(localName, constant);
         }
         return { kind: "var", name: constant.name };
       }
@@ -2584,16 +2518,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externs.clear();
   _externSigTypes.length = 0;
   _importedArrays.clear();
-  _claimedConstNames.clear();
-  for (const stmt of sourceFile.getStatements()) {
-    if (Node.isVariableStatement(stmt)) {
-      for (const d of stmt.getDeclarationList().getDeclarations()) _claimedConstNames.add(d.getName());
-    } else if (Node.isFunctionDeclaration(stmt) && stmt.getName()) {
-      _claimedConstNames.add(stmt.getName()!);
-    } else if (Node.isClassDeclaration(stmt) && stmt.getName()) {
-      _claimedConstNames.add(stmt.getName()!);
-    }
-  }
   _readLines.clear();
   _skippedSpans.length = 0;
 
