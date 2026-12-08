@@ -1148,6 +1148,31 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
+/** Join two element types for `arrayConcat` (`[...left, ...right]`).
+ *  Returns `null` when the two sides cannot share a single representation
+ *  without conflating distinct JS values (e.g. `number | null` vs
+ *  `number | undefined`, or `number` vs `bigint`). */
+function joinArrayConcatElemTy(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): Ty | null {
+  const a = expandAlias(rawA, typeDecls);
+  const b = expandAlias(rawB, typeDecls);
+  if (a.kind === "unknown") return b;
+  if (b.kind === "unknown") return a;
+  if (tyEqual(a, b)) return a;
+  if (((a.kind === "nat" && b.kind === "int") || (a.kind === "int" && b.kind === "nat")) &&
+      !!a.big === !!b.big) {
+    return a.kind === "int" ? a : b;
+  }
+  const sentinelFits = (opt: Ty, sent: Ty): boolean =>
+    opt.kind === "optional" && !opt.fromNullish && (
+      (sent.kind === "null" && optAbsent(opt) === "null") ||
+      (sent.kind === "void" && optAbsent(opt) === "undefined")
+    );
+  if (sentinelFits(a, b)) return a;
+  if (sentinelFits(b, a)) return b;
+  if (a.kind === "string" && b.kind === "string") return { kind: "string" };
+  return null;
+}
+
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
  *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
  *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
@@ -1155,9 +1180,9 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
   const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
   const distinct = (arr: TExpr, ty: Ty): TExpr => {
-    if (ty.kind === "array" && !hasJsValueEquality(ty.elem, ctx.typeDecls)) {
+    if (ty.kind !== "array" || !hasJsValueEquality(ty.elem, ctx.typeDecls)) {
       throw new Error(
-        `Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty.elem)}); JavaScript Set compares non-primitives by reference`,
+        `Spreading new Set(...) into an array requires value-equality elements (got ${ty.kind === "array" ? tyToCanonical(ty.elem) : tyToCanonical(ty)}); JavaScript Set compares non-primitives by reference`,
       );
     }
     return { kind: "seqDistinct", expr: arr, ty };
@@ -1550,9 +1575,19 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       else if (e.op === "arrayConcat") {
-        ty = (left.ty.kind === "array" && left.ty.elem.kind !== "unknown" &&
-              !(left.ty.elem.kind === "nat" && right.ty.kind === "array" && right.ty.elem.kind === "int"))
-          ? left.ty : right.ty.kind === "array" ? right.ty : left.ty;
+        const leftTy = expandAlias(left.ty, ctx.typeDecls);
+        const rightTy = expandAlias(right.ty, ctx.typeDecls);
+        if (leftTy.kind === "array" && rightTy.kind === "array") {
+          const elem = joinArrayConcatElemTy(leftTy.elem, rightTy.elem, ctx.typeDecls);
+          if (!elem) {
+            throw new Error(
+              `Cannot concatenate arrays with incompatible element types (${tyToCanonical(leftTy.elem)} and ${tyToCanonical(rightTy.elem)})`,
+            );
+          }
+          ty = { kind: "array", elem };
+        } else {
+          ty = leftTy.kind === "array" ? leftTy : rightTy.kind === "array" ? rightTy : leftTy;
+        }
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }

@@ -394,6 +394,65 @@ example : Pure.callUserSeqDistinct = 0 := by rfl
   }
 });
 
+test("rejects arrayConcat and Set spread that would conflate distinct JS representations (null vs undefined, number vs bigint)", () => {
+  for (const [label, src, pattern] of [
+    [
+      "null-optional + undefined-optional concat",
+      `export function count(a: (number | null)[], b: (number | undefined)[]): number { return [...new Set([...a, ...b])].length; }`,
+      /incompatible element types/,
+    ],
+    [
+      "number[] + bigint[] concat",
+      `export function count(a: number[], b: bigint[]): number { return [...new Set([...a, ...b])].length; }`,
+      /incompatible element types/,
+    ],
+    [
+      "optional number + optional bigint concat",
+      `export function count(a: (number | null)[], b: (bigint | null)[]): number { return [...new Set([...a, ...b])].length; }`,
+      /incompatible element types/,
+    ],
+    [
+      "number-or-null + bare undefined literal concat",
+      `export function count(a: (number | null)[]): number { return [...new Set([...a, undefined])].length; }`,
+      /incompatible element types/,
+    ],
+    [
+      "heterogeneous Set literal [1, 1n]",
+      `export function count(): number { return [...new Set([1, 1n])].length; }`,
+      /value-equality elements/,
+    ],
+    [
+      "heterogeneous Set literal [1, 'a']",
+      `export function count(): number { return [...new Set([1, "a"])].length; }`,
+      /value-equality elements/,
+    ],
+  ] as const) {
+    assert.throws(
+      () => compileModule(src, `/mixed_${label.replace(/\W+/g, "_")}.ts`),
+      pattern,
+      label,
+    );
+  }
+
+  // Nullish<T> preserves null !== undefined and stays supported.
+  const nullishSrc = `
+export function distinctNullish(xs: (number | null | undefined)[]): (number | null | undefined)[] {
+  return [...new Set(xs)];
+}
+`;
+  const dafny = compileDafny(nullishSrc, "nullish_distinct.ts");
+  const res = verifyDafny(dafny + `
+lemma CheckNullishDistinct()
+  ensures distinctNullish([Nullish.Null, Nullish.Undefined]) == [Nullish.Null, Nullish.Undefined]
+{
+  var xs: seq<Nullish<int>> := [Nullish.Null, Nullish.Undefined];
+  assert xs[..1] == [Nullish.Null];
+  assert xs[..1][..0] == [];
+}
+`);
+  assert.equal(res.status, 0, res.output);
+});
+
 test("spreading an arbitrary Set variable, string, or Map fails closed instead of emitting ill-typed code", () => {
   for (const [label, src, pattern] of [
     [
