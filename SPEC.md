@@ -1041,7 +1041,7 @@ function tagNameExists_fun_spec(m: Model, name: string, excludeTag: Option<TagId
 }
 ```
 
-Dafny then verifies that the `by method` block computes `tagNameExists_fun_spec`; left bodyless, the stub is uninterpreted and that proof fails. `regen` three-way-merges the `by method` block when the TypeScript changes without touching the added body.
+Dafny then verifies that the `by method` block computes `tagNameExists_fun_spec`; left bodyless, the stub is uninterpreted and that proof fails. If the function has `//@ ensures` clauses, a companion `<name>_ensures` lemma is emitted just as for a normal pure function. `regen` three-way-merges the `by method` block when the TypeScript changes without touching the added body.
 
 **Effect on callers:** Since `//@ pure` functions are `function`s in Dafny, callers that only invoke pure functions become pure automatically. For example, a large `switch`-based `apply` function becomes a `function` if all the map-iterating helpers it calls are marked `//@ pure`.
 

@@ -2,7 +2,7 @@
  * Dafny emitter — IR → Dafny text.
  */
 
-import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
+import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
 import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
@@ -970,6 +970,22 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ────────────────────────────────────
 
+/** Emit companion `<name>_ensures` lemma for a pure function's postconditions. */
+function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
+  if (d.ensures.length === 0) return [];
+  // Strip constraints like (==) from type params — ghost lemmas don't need them
+  const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, "")).join(", ")}>` : "";
+  const lines = [
+    "",
+    `lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`,
+  ];
+  for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+  lines.push(`{`);
+  lines.push(`}`);
+  return lines;
+}
+
 function emitDecl(d: Decl): string {
   _resultName = "res";  // default; methodHeader bumps it if a param is named `res`
   switch (d.kind) {
@@ -1024,17 +1040,7 @@ function emitDecl(d: Decl): string {
       lines.push(`{`);
       lines.push(emitPureExpr(d.body, 1));
       lines.push(`}`);
-      // Companion lemma for ensures (proof target for LLM)
-      if (d.ensures.length > 0) {
-        // Strip constraints like (==) from type params — ghost lemmas don't need them
-        const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, '')).join(", ")}>` : "";
-        lines.push("");
-        lines.push(`lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`);
-        for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
-        for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
-        lines.push(`{`);
-        lines.push(`}`);
-      }
+      lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1059,6 +1065,7 @@ function emitDecl(d: Decl): string {
       lines.push(`by method {`);
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
+      lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
