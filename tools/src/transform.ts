@@ -3564,6 +3564,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
+      // For pure-function lemmas, replace \result with the function call.
+      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
+      const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
       defByMethods.push({
         kind: "def-by-method",
         name: fn.name,
@@ -3571,7 +3574,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         params: fn.params.map(p => ({ name: p.name, type: p.ty })),
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
-        ensures: fn.ensures.map(transformSpecExpr),
+        ensures,
         decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
         methodBody,
       });
