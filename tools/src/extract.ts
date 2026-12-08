@@ -227,9 +227,7 @@ function buildSpreadConcat(elems: readonly Node[]): RawExpr {
         currentLiterals = [];
       }
       const spread = extractExpr(e.getExpression());
-      segments.push(spread.kind === "arrayLiteral"
-        ? spread
-        : { kind: "call", fn: { kind: "var", name: "__spread" }, args: [spread] });
+      segments.push(spread.kind === "arrayLiteral" ? spread : { kind: "spread", expr: spread });
     } else {
       currentLiterals.push(extractExpr(e as Expression));
     }
@@ -802,7 +800,7 @@ function extractExpr(node: Expression): RawExpr {
           return markFreshClone(extractExpr(arg));
         }
         // new Set(arr) — build a deduplicated set from the array's elements
-        return { kind: "call", fn: { kind: "var", name: "__setFromArray" }, args: [extractExpr(arg)] };
+        return { kind: "setFromArray", expr: extractExpr(arg) };
       }
       return { kind: "emptyCollection", collectionType: name as "Map" | "Set", tsType, type: colTy };
     }
@@ -1414,7 +1412,8 @@ function markFreshClone(e: RawExpr): RawExpr {
   if (e.kind === "nonNull") {
     return { ...e, expr: markFreshClone(e.expr) };
   }
-  if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call") {
+  if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call" ||
+      e.kind === "spread" || e.kind === "setFromArray") {
     return { ...e, freshClone: true };
   }
   return e;
@@ -3106,7 +3105,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "arrayLiteral") { e.elems.forEach(collectNamesExpr); }
       if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
       if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
-      if (e.kind === "nonNull") { collectNamesExpr(e.expr); }
+      if (e.kind === "nonNull" || e.kind === "spread" || e.kind === "setFromArray") { collectNamesExpr(e.expr); }
       if (e.kind === "optChain") { collectNamesExpr(e.obj); for (const c of e.chain) { if (c.kind === "call") c.args.forEach(collectNamesExpr); if (c.kind === "index") collectNamesExpr(c.idx); } }
       if (e.kind === "lambda") {
         e.params.forEach(p => { if (p.defaultValue) collectNamesExpr(p.defaultValue); });

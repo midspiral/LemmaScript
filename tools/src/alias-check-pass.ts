@@ -180,8 +180,7 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
         e.fn.name === "__optUndefToNullish" ||
         e.fn.name === "__nullishToOption" ||
         e.fn.name === "ArrayBranch" ||
-        e.fn.name === "NonArrayBranch" ||
-        e.fn.name === "SeqDistinct"
+        e.fn.name === "NonArrayBranch"
       )) {
         return aliasSourceInfo(e.args[0], typeDecls, true);
       }
@@ -268,7 +267,7 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
         aliasSourceInfo(e.someBody, typeDecls),
         aliasSourceInfo(e.noneBody, typeDecls),
       ]);
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       return aliasSourceInfo(e.expr, typeDecls, true);
     default:
       return empty;
@@ -291,7 +290,7 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
     case "unop":
       collectFreeVarsExpr(e.expr, out);
       return;
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       collectFreeVarsExpr(e.expr, out);
       return;
     case "call":
@@ -832,7 +831,7 @@ function checkLambdasInExpr(
     case "unop":
       checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
-    case "checkedUnwrap":
+    case "checkedUnwrap": case "seqDistinct":
       checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
     case "call":

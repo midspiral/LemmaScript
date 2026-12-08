@@ -318,6 +318,7 @@ function emitExpr(e: Expr): string {
       return `[${e.elems.map(emitExpr).join(", ")}]`;
 
     case "arrayRange": needPreamble("CallbackIndices"); return `CallbackIndices(${emitExpr(e.length)})`;
+    case "seqDistinct": needPreamble("SeqDistinct"); return `SeqDistinct(${emitExpr(e.expr)})`;
     case "tupleLiteral": return `(${e.elems.map(emitExpr).join(", ")})`;
     case "tupleProj": return `${emitExpr(e.obj)}.${e.index}`;
 
@@ -720,7 +721,6 @@ function emitExpr(e: Expr): string {
       if (e.fn === "SeqIntToReal") needPreamble("SeqIntToReal");
       if (e.fn === "Perm") needPreamble("Perm");
       if (e.fn === "SetFromSeq") needPreamble("SetFromSeq");
-      if (e.fn === "SeqDistinct") needPreamble("SeqDistinct");
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
       // tags come from source strings ("spec-pure") that escapeName leaves alone.

@@ -275,7 +275,7 @@ export function distinctPlusOne(xs: number[], x: number): boolean {
   assert.equal(res.status, 0, res.output);
 });
 
-test("alias checker treats [...new Set(xs)] as a shallow clone", () => {
+test("alias checker treats [...new Set(xs)] and multi-spreads as shallow clones", () => {
   const primitiveOk = compileModule(`
 export function pushDistinct(xs: number[]): number {
   const ys = [...new Set(xs)];
@@ -285,21 +285,10 @@ export function pushDistinct(xs: number[]): number {
 `, "/alias_prim.ts");
   assert.deepEqual(checkModuleLiveAliases(primitiveOk), []);
 
-  const nestedMutBad = compileModule(`
-type Box = { n: number };
-export function mutateNested(xs: Box[]): number {
-  const ys = [...new Set(xs)];
-  const b = ys[0];
-  b.n = 99;
-  return xs[0].n;
-}
-`, "/alias_nested.ts");
-  assert.ok(checkModuleLiveAliases(nestedMutBad).length > 0, "mutating element through [...new Set(xs)] must be flagged");
-
   const multiSpreadPushOk = compileModule(`
 type Box = { n: number };
 export function pushMulti(xs: Box[], ys: Box[], extra: Box): number {
-  const zs = [...new Set(xs), ...new Set(ys)];
+  const zs = [...xs, ...ys];
   zs.push(extra);
   return xs.length + ys.length + zs.length;
 }
@@ -308,9 +297,7 @@ export function pushMulti(xs: Box[], ys: Box[], extra: Box): number {
 
   for (const [label, init] of [
     ["multi array spread", "[...xs, ...ys]"],
-    ["multi Set spread", "[...new Set(xs), ...new Set(ys)]"],
-    ["union Set spread", "[...new Set([...xs, ...ys])]"],
-    ["literal + Set spread", "[extra, ...new Set(ys)]"],
+    ["literal + array spread", "[extra, ...ys]"],
   ] as const) {
     const mod = compileModule(`
 type Box = { n: number };
@@ -322,6 +309,88 @@ export function mutateMulti(xs: Box[], ys: Box[], extra: Box): number {
 }
 `, `/alias_${label.replace(/\W+/g, "_")}.ts`);
     assert.ok(checkModuleLiveAliases(mod).length > 0, `mutating element through ${label} must be flagged`);
+  }
+});
+
+test("rejects [...new Set(...)] on reference-valued or generic elements whose JS equality differs from structural equality", () => {
+  for (const [label, src] of [
+    ["nested array literal", `export function sample(): number { return [...new Set([[0], [0]])].length; }`],
+    ["nested array param", `export function f(xs: number[][]): number[][] { return [...new Set(xs)]; }`],
+    ["record array", `type Box = { n: number }; export function f(xs: Box[]): Box[] { return [...new Set(xs)]; }`],
+    ["optional record array", `type Box = { n: number }; export function f(xs: (Box | null)[]): (Box | null)[] { return [...new Set(xs)]; }`],
+    ["discriminated union array", `type S = { kind: "a"; n: number } | { kind: "b" }; export function f(xs: S[]): S[] { return [...new Set(xs)]; }`],
+    ["unconstrained generic array", `export function f<T>(xs: T[]): T[] { return [...new Set(xs)]; }`],
+    ["unknown array", `export function f(xs: unknown[]): unknown[] { return [...new Set(xs)]; }`],
+  ] as const) {
+    assert.throws(
+      () => compileModule(src, `/ref_eq_${label.replace(/\W+/g, "_")}.ts`),
+      /value-equality elements/,
+      label,
+    );
+  }
+
+  // String-union enums and primitive aliases use JS value equality and remain supported.
+  const okSrc = `
+type Mode = "a" | "b";
+type UserId = string;
+export function distinctModes(xs: Mode[]): Mode[] {
+  return [...new Set(xs)];
+}
+export function distinctIds(xs: UserId[]): UserId[] {
+  return [...new Set(xs)];
+}
+`;
+  const dafny = compileDafny(okSrc, "value_eq_aliases.ts");
+  const dafnyRes = verifyDafny(dafny);
+  assert.equal(dafnyRes.status, 0, dafnyRes.output);
+  const lean = compileLean(okSrc, "value_eq_aliases.ts");
+  assert.match(lean.types, /xs\.toList\.eraseDups\.toArray/);
+});
+
+test("user-defined __spread, __setFromArray, and SeqDistinct functions are not mistaken for compiler ops", () => {
+  const src = `
+export function __spread(xs: number[]): number[] {
+  return [];
+}
+
+export function __setFromArray(xs: number[]): number[] {
+  return [];
+}
+
+export function SeqDistinct(xs: number[]): number[] {
+  return [];
+}
+
+export function callUserSpread(): number {
+  //@ ensures \\result === 0
+  return __spread([1, 2]).length;
+}
+
+export function callUserSetFromArray(): number {
+  //@ ensures \\result === 0
+  return [...__setFromArray([1, 2])].length;
+}
+
+export function callUserSeqDistinct(): number {
+  //@ ensures \\result === 0
+  return SeqDistinct([1, 2]).length;
+}
+`;
+
+  const dafny = compileDafny(src, "user_collision.ts");
+  assert.doesNotMatch(dafny, /function SeqDistinct<T\(==\)>/);
+  const res = verifyDafny(dafny);
+  assert.equal(res.status, 0, res.output);
+
+  const lean = compileLean(src, "user_collision.ts");
+  assert.doesNotMatch(lean.types, /eraseDups/);
+  assert.match(lean.types, /def callUserSeqDistinct[\s\S]*SeqDistinct #\[1, 2\]/);
+  if (hasLean) {
+    checkStandaloneLean(lean.types, `
+example : Pure.callUserSpread = 0 := by rfl
+example : Pure.callUserSetFromArray = 0 := by rfl
+example : Pure.callUserSeqDistinct = 0 := by rfl
+`);
   }
 });
 

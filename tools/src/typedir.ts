@@ -126,6 +126,7 @@ export type TExpr =
       ofVariant?: string;
       spreadOfVariant?: string }
   | { kind: "arrayLiteral"; elems: TExpr[]; ty: Ty }
+  | { kind: "seqDistinct"; expr: TExpr; ty: Ty; freshClone?: true }
   | { kind: "lambda"; params: { name: string; ty: Ty; rest?: true; defaultValue?: TExpr }[]; body: TStmt[]; ty: Ty }
   | { kind: "conditional"; cond: TExpr; then: TExpr; else: TExpr; ty: Ty }
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }

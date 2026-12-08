@@ -1123,18 +1123,47 @@ function resolveMinMaxSequence(raw: RawExpr, ctx: Ctx, name: string): { expr: TE
   return { expr, types: [expr.ty.elem] };
 }
 
+/** True when Dafny/Lean structural equality agrees with JS SameValueZero
+ *  (primitives, string-union enums, and optional/nullish wrappers thereof).
+ *  Reference types (arrays, records, unions, maps, sets, functions) and
+ *  unconstrained generics/unknown fail closed. */
+function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<string>()): boolean {
+  switch (ty.kind) {
+    case "int": case "nat": case "real": case "bool": case "string": case "void": case "null":
+      return true;
+    case "optional": case "nullish":
+      return hasJsValueEquality(ty.inner, typeDecls, seen);
+    case "user": {
+      if (seen.has(ty.name)) return false;
+      const decl = declOfDotted(typeDecls, ty.name);
+      if (!decl) return false;
+      if (decl.kind === "string-union") return true;
+      if (decl.kind === "alias" && decl.aliasOfTy) {
+        return hasJsValueEquality(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
- *  deduplicates in JS insertion order via `SeqDistinct` rather than round-tripping
- *  through an unordered `set`/`Std.HashSet`. */
+ *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
+ *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
+ *  modeled equality agrees with JS SameValueZero. */
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
   const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
-  const distinct = (arr: TExpr, ty: Ty): TExpr => ({
-    kind: "call", fn: { kind: "var", name: "SeqDistinct", ty: { kind: "unknown" } },
-    args: [arr], ty, callKind: "pure",
-  });
-  if (inner.kind === "call" && inner.fn.kind === "var" &&
-      inner.fn.name === "__setFromArray" && inner.args.length === 1) {
-    const arr = resolveExpr(inner.args[0], ctx);
+  const distinct = (arr: TExpr, ty: Ty): TExpr => {
+    if (ty.kind === "array" && !hasJsValueEquality(ty.elem, ctx.typeDecls)) {
+      throw new Error(
+        `Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty.elem)}); JavaScript Set compares non-primitives by reference`,
+      );
+    }
+    return { kind: "seqDistinct", expr: arr, ty };
+  };
+  if (inner.kind === "setFromArray") {
+    const arr = resolveExpr(inner.expr, ctx);
     const arrTy = expandAlias(arr.ty, ctx.typeDecls);
     if (arrTy.kind !== "array") throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
     return distinct(arr, arrTy);
@@ -1383,7 +1412,7 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
-  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
+  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call" || out.kind === "seqDistinct")) {
     return { ...out, freshClone: true };
   }
   return out;
@@ -1566,20 +1595,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         // Let the backend check argument types, including calls to proof helpers.
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
-      }
-      // new Set(arr): build a deduplicated set from the array's elements (extract
-      // marks the array form `__setFromArray`). Lowers to the SetFromSeq preamble
-      // (Dafny `set x | x in s`); size/membership are then set semantics.
-      if (e.fn.kind === "var" && e.fn.name === "__setFromArray" && e.args.length === 1) {
-        const arr = resolveExpr(e.args[0], ctx);
-        const arrTy = expandAlias(arr.ty, ctx.typeDecls);
-        if (arrTy.kind !== "array")
-          throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
-        const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-        return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
-      }
-      if (e.fn.kind === "var" && e.fn.name === "__spread" && e.args.length === 1) {
-        return resolveSpreadSegment(e.args[0], ctx);
       }
       // Extern dispatch: `NS.method(args)` where NS.method is declared via
       // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
@@ -2219,6 +2234,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return { kind: "conditional", cond, then: then_, else: else_, ty };
     }
 
+    case "setFromArray": {
+      const arr = resolveExpr(e.expr, ctx);
+      const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+      if (arrTy.kind !== "array")
+        throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+    }
+
+    case "spread":
+      return resolveSpreadSegment(e.expr, ctx);
+
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
       const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
@@ -2265,7 +2292,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "var": return names.has(e.name);
     case "num": case "bigint": case "str": case "bool": case "havoc": return false;
     case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": return rawExprMentionsAny(e.expr, names);
+    case "unop": case "nonNull": case "spread": case "setFromArray": return rawExprMentionsAny(e.expr, names);
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
@@ -2887,7 +2914,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": collectCallsExpr(e.expr, fns, out); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":

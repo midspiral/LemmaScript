@@ -31,6 +31,7 @@ export type Expr =
   | { kind: "record"; spread: Expr | null; fields: RecordField[]; ctor?: string; ctorOf?: string }  // ctorOf: the union whose variant `ctor` is, when a datatype update needs renamed destructors
   | { kind: "arrayLiteral"; elems: Expr[] }
   | { kind: "arrayRange"; length: Expr }  // sequence of integer positions [0, length)
+  | { kind: "seqDistinct"; expr: Expr }   // insertion-order deduplication ([...new Set(arr)])
   | { kind: "emptyMap" }
   | { kind: "emptySet" }
   | { kind: "mapLiteral"; entries: MapEntry[] }
@@ -278,7 +279,7 @@ export function anyExpr(e: Expr, pred: ExprPred): boolean {
     case "emptyMap": case "emptySet": case "havoc": case "default": return false;
     case "constructor": return e.args.some(a => anyExpr(a, pred));
     case "binop": return anyExpr(e.left, pred) || anyExpr(e.right, pred);
-    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": return anyExpr(e.expr, pred);
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": case "seqDistinct": return anyExpr(e.expr, pred);
     case "app": return e.args.some(a => anyExpr(a, pred));
     case "field": return anyExpr(e.obj, pred);
     case "index": return anyExpr(e.arr, pred) || anyExpr(e.idx, pred);

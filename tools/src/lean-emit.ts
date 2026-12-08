@@ -381,6 +381,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.elems.length === 0) return `#[]`;
       return `#[${e.elems.map(el => emitExpr(el)).join(", ")}]`;
     case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
+    case "seqDistinct": {
+      const s = emitExpr(e.expr);
+      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      return `${arg}.toList.eraseDups.toArray`;
+    }
     case "tupleLiteral":
       return `(${e.elems.map(el => emitExpr(el)).join(", ")})`;
     case "tupleProj": {
@@ -560,7 +565,6 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // SetToSeq → .toArray for Lean (HashSet has native toArray)
       if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
       if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
-      if (e.fn === "SeqDistinct" && args.length === 1) return `${args[0]}.toList.eraseDups.toArray`;
       if (e.fn === "ToString" && args.length === 1) return `toString ${args[0]}`;
       // JSRem (JS truncated remainder) → Lean's native truncated `Int.tmod`
       if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;

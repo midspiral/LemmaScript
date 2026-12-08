@@ -51,6 +51,7 @@ function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
     case "toInt": return { ...e, expr: r(e.expr) };
     case "toReal": return { ...e, expr: r(e.expr) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
+    case "seqDistinct": return { ...e, expr: r(e.expr) };
     case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
     case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
     case "tupleLiteral": return { ...e, elems: e.elems.map(r) };
@@ -166,6 +167,7 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
     case "nullish": return { ...e, left: r(e.left), right: r(e.right) };
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
+    case "seqDistinct": return { ...e, expr: r(e.expr) };
     case "tagMatch": return { ...e, scrutinee: r(e.scrutinee),
       cases: e.cases.map(c => ({ ...c, body: r(c.body) })),
       fallthrough: e.fallthrough ? r(e.fallthrough) : null };
@@ -1911,6 +1913,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "checkedUnwrap":
       return { kind: "checkedUnwrap", expr: lowerExpr(e.expr, binds) };
 
+    case "seqDistinct":
+      return { kind: "seqDistinct", expr: lowerExpr(e.expr, binds) };
+
     case "someMatch": {
       let someBody: Expr;
       let scrutinee: Expr | string;
@@ -2679,6 +2684,8 @@ function hasPreconditionExpr(e: TExpr): boolean {
       return true;
     case "checkedUnwrap":
       return true;
+    case "seqDistinct":
+      return hasPreconditionExpr(e.expr);
     case "binop":
       return e.op === "/" || e.op === "%" || hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
     case "unop":

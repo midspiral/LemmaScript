@@ -238,6 +238,9 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
     case "checkedUnwrap":
       walkScrutinee(e.expr, scope, ctx);
       return;
+    case "seqDistinct":
+      walkExpr(e.expr, scope, ctx);
+      return;
     case "field": {
       requireUnwrapped(e.obj, "a field receiver", scope, ctx);
       walkExpr(e.obj, scope, ctx);
@@ -410,6 +413,7 @@ export function show(e: TExpr): string {
     case "nullish": return `(${show(e.left)} ?? ${show(e.right)})`;
     case "someMatch": return `someMatch ${show(e.scrutinee)} { Some(${e.binder}) => ${show(e.someBody)}, None => ${show(e.noneBody)} }`;
     case "checkedUnwrap": return `(${show(e.expr)}).value`;
+    case "seqDistinct": return `SeqDistinct(${show(e.expr)})`;
     default: return `<${e.kind}>`;
   }
 }

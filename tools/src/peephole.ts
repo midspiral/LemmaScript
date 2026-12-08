@@ -264,6 +264,7 @@ function rewriteChildrenExpr(e: Expr): Expr {
       fields: e.fields.map(fi => ({ ...fi, value: r(fi.value) })) };
     case "arrayLiteral": return { ...e, elems: e.elems.map(r) };
     case "arrayRange": return { ...e, length: r(e.length) };
+    case "seqDistinct": return { ...e, expr: r(e.expr) };
     case "if": return { ...e, cond: r(e.cond), then: r(e.then), else: r(e.else) };
     case "match": {
       const scr = r(e.scrutinee);
