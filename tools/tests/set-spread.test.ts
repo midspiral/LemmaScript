@@ -395,35 +395,56 @@ example : Pure.callUserSeqDistinct = 0 := by rfl
 });
 
 test("rejects Set spread that would conflate distinct JS values while keeping ordinary array spreads working", () => {
-  for (const [label, src] of [
+  for (const [label, src, pattern] of [
     [
-      "null-optional + undefined-optional Set spread",
+      "null-optional + undefined-optional Set spread (inline)",
       `export function count(a: (number | null)[], b: (number | undefined)[]): number { return [...new Set([...a, ...b])].length; }`,
+      /conflates null and undefined/,
     ],
     [
-      "number[] + bigint[] Set spread",
+      "null-optional + undefined-optional Set spread (named local)",
+      `export function count(a: (number | null)[], b: (number | undefined)[]): number { const xs = [...a, ...b]; return [...new Set(xs)].length; }`,
+      /conflates null and undefined/,
+    ],
+    [
+      "null-optional + undefined-optional Set spread (concat local)",
+      `export function count(a: (number | null)[], b: (number | undefined)[]): number { const xs: (number | null | undefined)[] = a; return [...new Set(xs)].length; }`,
+      /value-equality elements/,
+    ],
+    [
+      "number[] + bigint[] Set spread (inline)",
       `export function count(a: number[], b: bigint[]): number { return [...new Set([...a, ...b])].length; }`,
+      /conflates number and bigint/,
+    ],
+    [
+      "number[] + bigint[] Set spread (named local)",
+      `export function count(a: number[], b: bigint[]): number { const xs = [...a, ...b]; return [...new Set(xs)].length; }`,
+      /conflates number and bigint/,
     ],
     [
       "optional number + optional bigint Set spread",
       `export function count(a: (number | null)[], b: (bigint | null)[]): number { return [...new Set([...a, ...b])].length; }`,
+      /conflates number and bigint/,
     ],
     [
       "number-or-null + bare undefined literal Set spread",
       `export function count(a: (number | null)[]): number { return [...new Set([...a, undefined])].length; }`,
+      /conflates null and undefined/,
     ],
     [
       "heterogeneous Set literal [1, 1n]",
       `export function count(): number { return [...new Set([1, 1n])].length; }`,
+      /value-equality elements/,
     ],
     [
       "heterogeneous Set literal [1, 'a']",
       `export function count(): number { return [...new Set([1, "a"])].length; }`,
+      /value-equality elements/,
     ],
   ] as const) {
     assert.throws(
       () => compileModule(src, `/mixed_${label.replace(/\W+/g, "_")}.ts`),
-      /value-equality elements/,
+      pattern,
       label,
     );
   }

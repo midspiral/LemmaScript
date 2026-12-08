@@ -1148,6 +1148,34 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
+/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
+ *  would silently conflate distinct JS values under a single backend representation
+ *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
+ *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
+function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
+  const a = primitiveValueType(expandAlias(rawA, typeDecls), typeDecls);
+  const b = primitiveValueType(expandAlias(rawB, typeDecls), typeDecls);
+  const absentKind = (t: Ty): "null" | "undefined" | "both" | null =>
+    t.kind === "nullish" || (t.kind === "optional" && t.fromNullish) ? "both"
+    : t.kind === "optional" ? optAbsent(t)
+    : t.kind === "null" ? "null"
+    : t.kind === "void" ? "undefined"
+    : null;
+  const absA = absentKind(a);
+  const absB = absentKind(b);
+  if (absA && absB && absA !== absB) {
+    return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates null and undefined`;
+  }
+  const unwrap = (t: Ty): Ty => (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
+  const ua = unwrap(a);
+  const ub = unwrap(b);
+  const isNum = (t: Ty) => (t.kind === "int" || t.kind === "nat" || t.kind === "real") && !isBigInt(t);
+  if ((isNum(ua) && isBigInt(ub)) || (isBigInt(ua) && isNum(ub))) {
+    return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates number and bigint`;
+  }
+  return null;
+}
+
 /** Normalize a value-equality element type for compatibility comparison:
  *  unwrap aliases (including primitive aliases like `type TaskId = number`) and
  *  widen `nat` to `int` while keeping `big`, `absent`, and `fromNullish` distinct. */
@@ -1614,6 +1642,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       else if (e.op === "arrayConcat") {
+        const leftTy = expandAlias(left.ty, ctx.typeDecls);
+        const rightTy = expandAlias(right.ty, ctx.typeDecls);
+        if (leftTy.kind === "array" && rightTy.kind === "array") {
+          const conflation = arrayConcatConflation(leftTy.elem, rightTy.elem, ctx.typeDecls);
+          if (conflation) {
+            throw new Error(`Cannot concatenate arrays: ${conflation}`);
+          }
+        }
         ty = (left.ty.kind === "array" && left.ty.elem.kind !== "unknown" &&
               !(left.ty.elem.kind === "nat" && right.ty.kind === "array" && right.ty.elem.kind === "int"))
           ? left.ty : right.ty.kind === "array" ? right.ty : left.ty;
@@ -2714,6 +2750,12 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // TS infers `number` (→ int/nat) for an expression LS computes as `real`
         // (e.g. `a / b`, now real division). `number` can't tell them apart, so
         // trust the real-valued initializer — unless the user pinned the type.
+        ty = init.ty;
+      } else if (declTy.kind === "array" && init.ty.kind === "array" &&
+                 declTy.elem.kind === "nullish" && init.ty.elem.kind === "optional" && !init.ty.elem.fromNullish &&
+                 !ctx.overrides.has(s.name)) {
+        // Keep the initializer's Option<T> element storage rather than widening to Nullish<T>
+        // without converting elements (e.g. `const xs: (T|null|undefined)[] = a` or `a.concat(b)`).
         ty = init.ty;
       } else {
         // Map indexing: TS says T, but access can fail → use Optional<T> from init
