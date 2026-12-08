@@ -2751,12 +2751,6 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // (e.g. `a / b`, now real division). `number` can't tell them apart, so
         // trust the real-valued initializer — unless the user pinned the type.
         ty = init.ty;
-      } else if (declTy.kind === "array" && init.ty.kind === "array" &&
-                 declTy.elem.kind === "nullish" && init.ty.elem.kind === "optional" && !init.ty.elem.fromNullish &&
-                 !ctx.overrides.has(s.name)) {
-        // Keep the initializer's Option<T> element storage rather than widening to Nullish<T>
-        // without converting elements (e.g. `const xs: (T|null|undefined)[] = a` or `a.concat(b)`).
-        ty = init.ty;
       } else {
         // Map indexing: TS says T, but access can fail → use Optional<T> from init
         ty = (declTy.kind !== "optional" && declTy.kind !== "nullish" && init.ty.kind === "optional") ? init.ty : declTy;

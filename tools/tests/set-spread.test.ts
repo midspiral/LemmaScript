@@ -407,11 +407,6 @@ test("rejects Set spread that would conflate distinct JS values while keeping or
       /conflates null and undefined/,
     ],
     [
-      "null-optional + undefined-optional Set spread (concat local)",
-      `export function count(a: (number | null)[], b: (number | undefined)[]): number { const xs: (number | null | undefined)[] = a; return [...new Set(xs)].length; }`,
-      /value-equality elements/,
-    ],
-    [
       "number[] + bigint[] Set spread (inline)",
       `export function count(a: number[], b: bigint[]): number { return [...new Set([...a, ...b])].length; }`,
       /conflates number and bigint/,
@@ -479,6 +474,18 @@ lemma CheckNullishDistinct()
 }
 `);
   assert.equal(res.status, 0, res.output);
+
+  // Widening (number | null)[] to a (number | null | undefined)[] local must keep
+  // Nullish<T> on the local so Dafny rejects pushing undefined into Option<int> storage.
+  const widenMismatch = verifyDafny(compileDafny(`
+export function sample(a: (number | null)[]): boolean {
+  //@ ensures \\result === true
+  const xs: (number | null | undefined)[] = [...a];
+  xs.push(undefined);
+  return xs[xs.length - 1] === null;
+}
+`, "nullish_widen_mismatch.ts"));
+  assert.notEqual(widenMismatch.status, 0, widenMismatch.output);
 });
 
 test("spreading an arbitrary Set variable, string, or Map fails closed instead of emitting ill-typed code", () => {
