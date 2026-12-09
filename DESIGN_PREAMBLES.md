@@ -94,7 +94,7 @@ project/src/parse.ts              source
 project/proofs/src/parse.dfy.gen  contains: include "../../dafny/string-split.dfy"
 ```
 
-Missing `include` target files fail before emission with a clear path error (only checked for preambles actually used, or eagerly on config resolution — checking eagerly when resolving for Dafny commands catches typos immediately even before a file uses that builtin).
+Missing `include` target files are checked only for preambles actively used by the emitted module, right after `emitDafnyFile` and before `dafnyGen` writes anything to disk. That catches typos in `lsc gen`, `gen-check`, `check`, and `regen` with the `lemmascript.json` key name (and prevents `dafnyVerify` from hitting a raw `ENOENT` while scanning for `Std.`), without breaking `lsc extract`, `lsc info --typed`, `--backend=lean`, or files that do not use that preamble.
 
 ## 3. Verification, trust boundary, and `regen`
 
