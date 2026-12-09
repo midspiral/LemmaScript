@@ -133,7 +133,12 @@ function readStringSemantics(content: string): LscOptions["string-semantics"] {
  * `--allow-deprecation` because Dafny 4.11 deprecates `--unicode-char:false`.
  * Other warning categories remain fatal.
  */
-export function dafnyVerifyArgs(content: string, timeLimit?: number, extraFlags?: string): { args: string[]; error?: string } {
+export function dafnyVerifyArgs(
+  content: string,
+  timeLimit?: number,
+  extraFlags?: string,
+  verifyIncludedFiles = false,
+): { args: string[]; error?: string } {
   let stringSemantics: LscOptions["string-semantics"];
   try {
     stringSemantics = readStringSemantics(content);
@@ -156,12 +161,40 @@ export function dafnyVerifyArgs(content: string, timeLimit?: number, extraFlags?
   if (extraFlags) {
     for (const tok of extraFlags.split(/\s+/)) if (tok) args.push(tok);
   }
+  if (verifyIncludedFiles && !args.includes("--verify-included-files")) {
+    args.push("--verify-included-files");
+  }
   args.push(utf16 ? "--unicode-char:false" : "--unicode-char:true");
   if (utf16) args.push("--allow-deprecation");
   return { args };
 }
 
 type ProofFiles = readonly { file: string; text: string }[];
+
+/**
+ * Read active `dafny-preambles` include files and any local files they
+ * transitively `include`, without running `proofAdditionViolations` (axioms
+ * are permitted in explicit preamble overrides). Missing transitive targets
+ * are left for Dafny's own resolver to report.
+ */
+export function readDafnyPreambleIncludes(files: readonly string[]): ProofFiles {
+  const seen = new Set<string>();
+  const out: { file: string; text: string }[] = [];
+  const queue = files.map(f => path.resolve(f));
+  while (queue.length > 0) {
+    const file = queue.shift()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    out.push({ file, text });
+    const dir = path.dirname(file);
+    for (const match of text.matchAll(/^[ \t]*include[ \t]+"([^"]+)"/gm)) {
+      const next = path.resolve(dir, match[1]);
+      if (!seen.has(next) && existsSync(next)) queue.push(next);
+    }
+  }
+  return out;
+}
 
 export function readDafnyProofFiles(files: string[], dfyPath: string, log?: RunLog): ProofFiles {
   try {
@@ -177,11 +210,23 @@ export function readDafnyProofFiles(files: string[], dfyPath: string, log?: RunL
   }
 }
 
-export function dafnyVerify(dfyPath: string, dir: string, timeLimit?: number, extraFlags?: string, log?: RunLog, proofs: ProofFiles = []): boolean {
+export function dafnyVerify(
+  dfyPath: string,
+  dir: string,
+  timeLimit?: number,
+  extraFlags?: string,
+  log?: RunLog,
+  proofs: ProofFiles = [],
+  preambleIncludes: ProofFiles = [],
+): boolean {
   console.log("Running dafny verify...");
   try {
-    const content = [readFileSync(dfyPath, "utf8"), ...proofs.map(p => p.text)].join("\n");
-    const { args, error } = dafnyVerifyArgs(content, timeLimit, extraFlags);
+    const content = [
+      readFileSync(dfyPath, "utf8"),
+      ...proofs.map(p => p.text),
+      ...preambleIncludes.map(p => p.text),
+    ].join("\n");
+    const { args, error } = dafnyVerifyArgs(content, timeLimit, extraFlags, preambleIncludes.length > 0);
     if (error) {
       console.error(error);
       log?.finish({ stage: "resolve", exit: 1, dfyPath });
@@ -205,7 +250,19 @@ export function dafnyVerify(dfyPath: string, dir: string, timeLimit?: number, ex
   }
 }
 
-export function dafnyRegen(genPath: string, dfyPath: string, basePath: string, text: string, dir: string, timeLimit?: number, extraFlags?: string, noVerify = false, log?: RunLog, proofs: ProofFiles = []) {
+export function dafnyRegen(
+  genPath: string,
+  dfyPath: string,
+  basePath: string,
+  text: string,
+  dir: string,
+  timeLimit?: number,
+  extraFlags?: string,
+  noVerify = false,
+  log?: RunLog,
+  proofs: ProofFiles = [],
+  preambleIncludes: ProofFiles = [],
+) {
   // 1. Read old gen before overwriting (needed for base seeding)
   const oldGen = existsSync(genPath) ? readFileSync(genPath, "utf-8") : "";
 
@@ -216,7 +273,7 @@ export function dafnyRegen(genPath: string, dfyPath: string, basePath: string, t
   if (!existsSync(dfyPath)) {
     writeFileSync(dfyPath, text);
     console.log(`Created: ${path.basename(dfyPath)}`);
-    if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs)) {
+    if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes)) {
       console.error(`FAILED: ${path.basename(dfyPath)} verification failed on first run.`);
       process.exit(1);
     }

@@ -1477,6 +1477,7 @@ it; absent means current behavior. Unknown keys and bad values are errors.
 | `proof-files` | source path → array of `.dfy` paths, relative to the config | `{}` | no (Dafny only) |
 | `string-semantics` | `unicode-scalar` \| `javascript-utf16` | `unicode-scalar` | yes (Dafny only) |
 | `dafny-library` | `stdlib` \| `local` | `stdlib` | yes (Dafny only) |
+| `dafny-preambles` | preamble key → `{ include?, inline? }` | `{}` | no (Dafny only) |
 | `run-log` | boolean | `true` | no (Dafny only) |
 | `unread-annotations` | `off` \| `warn` \| `error` | `warn` | yes |
 
@@ -1492,7 +1493,7 @@ and stops before generating Dafny.
 `dafny-library` selects standard-library
 or generated local helpers for `filter`, `every`, and `reduce`. UTF-16 requires an explicit
 `"dafny-library": "local"`; omitting it keeps the `stdlib` default and reports an incompatibility.
-Unicode-scalar strings support either library choice. `lsc config foo.ts` prints the config path, effective
+Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `lsc config foo.ts` prints the config path, effective
 options, and resolved Dafny artifact directory; `lsc config` reports defaults
 from the current directory. `backend` is deliberately not a config option.
 

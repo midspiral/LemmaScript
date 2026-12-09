@@ -7,7 +7,14 @@ import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, us
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
-import { DEFAULT_OPTIONS, resolveOptions, type LscOptions } from "./config.js";
+import {
+  DAFNY_PREAMBLE_KEYS,
+  DEFAULT_OPTIONS,
+  resolveOptions,
+  type DafnyPreambleKey,
+  type LscOptions,
+  type ResolvedDafnyPreambles,
+} from "./config.js";
 
 /** Appended to a function's name for the lemma that carries its `//@ ensures`. */
 export const ENSURES_LEMMA_SUFFIX = "_ensures";
@@ -1138,8 +1145,13 @@ function emitDecl(d: Decl): string {
 // ── Preamble helpers ────────────────────────────────────────
 
 /** Preamble tracking — emitters add keys via `needPreamble(key)`, emitDafnyFile emits them. */
-const _neededPreambles = new Set<string>();
-function needPreamble(key: string) { _neededPreambles.add(key); }
+const _neededPreambles = new Set<DafnyPreambleKey>();
+function needPreamble(key: DafnyPreambleKey) { _neededPreambles.add(key); }
+
+/** Preamble keys required by the most recent `emitDafnyFile` call. */
+export function activePreambleKeys(): ReadonlySet<DafnyPreambleKey> {
+  return new Set(_neededPreambles);
+}
 
 /** Effective JS-clamp semantics for `arr.slice(lo, hi)`, resolved from project
  *  config plus file directives before emission. */
@@ -1774,69 +1786,69 @@ const SET_TO_SEQ = `method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   }
 }`;
 
-/** Preamble code keyed by name. Emitted in this order when needed. */
-const PREAMBLE_CODE: [string, string | (() => string)][] = [
-  ["OptionType", "datatype Option<T> = None | Some(value: T)"],
-  ["NullishType", "datatype Nullish<T> = Undefined | Null | Value(value: T)"],
+/** Preamble code keyed by name. Emitted in `DAFNY_PREAMBLE_KEYS` order when needed. */
+const PREAMBLE_CODE: Readonly<Record<DafnyPreambleKey, string | (() => string)>> = {
+  OptionType: "datatype Option<T> = None | Some(value: T)",
+  NullishType: "datatype Nullish<T> = Undefined | Null | Value(value: T)",
   // Opaque carrier for `unknown`-typed values. `(==)` for compare/map-key/match;
   // `(0)` (auto-init ⇒ nonempty) so `havoc` (`:= *`) is well-formed.
-  ["UnknownType", "type Unknown(==, 0)"],
-  ["SetToSeq", SET_TO_SEQ],
-  ["Pow2", POW2],
-  ["BitAnd", BIT_AND],
-  ["BitOr", BIT_OR],
-  ["JSFloorDiv", JS_FLOOR_DIV],
-  ["JSRem", JS_REM],
-  ["JSTruncDiv", JS_TRUNC_DIV],
-  ["JSStringLt", JS_STRING_LT],
-  ["CeilReal", CEIL_REAL],
-  ["FloorReal", FLOOR_REAL],
-  ["IsSafeIntegerReal", IS_SAFE_INTEGER_REAL],
-  ["TruncReal", TRUNC_REAL],
-  ["SeqIndexOf", SEQ_INDEX_OF],
-  ["SeqFindIndex", SEQ_FIND_INDEX],
-  ["SeqFindLastIndex", SEQ_FIND_LAST_INDEX],
-  ["SeqFilter", SEQ_FILTER],
-  ["SeqAll", SEQ_ALL],
-  ["SeqFoldLeft", SEQ_FOLD_LEFT],
-  ["SeqFilterSome", SEQ_FILTER_SOME],
-  ["CallbackIndices", CALLBACK_INDICES],
-  ["SeqFind", SEQ_FIND],
-  ["SeqFindLast", SEQ_FIND_LAST],
-  ["SeqFlatten", SEQ_FLATTEN],
-  ["SeqJoin", SEQ_JOIN],
-  ["SafeSlice", SAFE_SLICE],
-  ["StringIndexOf", STRING_INDEX_OF],
-  ["StringLastIndexOf", STRING_LAST_INDEX_OF],
-  ["StringSearchPosition", STRING_SEARCH_POSITION],
-  ["StringStartsWithAt", STRING_STARTS_WITH_AT],
-  ["StringEndsWithAt", STRING_ENDS_WITH_AT],
-  ["StringSplit", STRING_SPLIT],
-  ["SeqSort", SEQ_SORT],
-  ["SeqSortBy", SEQ_SORT_BY],
-  ["StringTrim", () => isUtf16() ? STRING_TRIM : STRING_TRIM_SCALAR],
-  ["StringIsAscii", STRING_IS_ASCII],
-  ["StringToLower", STRING_TO_LOWER],
-  ["StringToUpper", STRING_TO_UPPER],
-  ["StringFromCharCode", () => isUtf16() ? STRING_FROM_CHAR_CODE : STRING_FROM_CHAR_CODE_SCALAR],
-  ["StringRepeat", STRING_REPEAT],
-  ["NatToString", NAT_TO_STRING],
-  ["IntToString", INT_TO_STRING],
-  ["MathAbs", MATH_ABS],
-  ["MathMin", MATH_MIN],
-  ["MathMax", MATH_MAX],
-  ["MathAbsReal", MATH_ABS_REAL],
-  ["MathMinReal", MATH_MIN_REAL],
-  ["MathMaxReal", MATH_MAX_REAL],
-  ["MaxOfSeq", MAX_OF_SEQ],
-  ["MinOfSeq", MIN_OF_SEQ],
-  ["MaxOfSeqReal", MAX_OF_SEQ_REAL],
-  ["MinOfSeqReal", MIN_OF_SEQ_REAL],
-  ["SeqIntToReal", SEQ_INT_TO_REAL],
-  ["Perm", PERM],
-  ["SetFromSeq", SET_FROM_SEQ],
-  ["SeqDistinct", SEQ_DISTINCT],
-];
+  UnknownType: "type Unknown(==, 0)",
+  SetToSeq: SET_TO_SEQ,
+  Pow2: POW2,
+  BitAnd: BIT_AND,
+  BitOr: BIT_OR,
+  JSFloorDiv: JS_FLOOR_DIV,
+  JSRem: JS_REM,
+  JSTruncDiv: JS_TRUNC_DIV,
+  JSStringLt: JS_STRING_LT,
+  CeilReal: CEIL_REAL,
+  FloorReal: FLOOR_REAL,
+  IsSafeIntegerReal: IS_SAFE_INTEGER_REAL,
+  TruncReal: TRUNC_REAL,
+  SeqIndexOf: SEQ_INDEX_OF,
+  SeqFindIndex: SEQ_FIND_INDEX,
+  SeqFindLastIndex: SEQ_FIND_LAST_INDEX,
+  SeqFilter: SEQ_FILTER,
+  SeqAll: SEQ_ALL,
+  SeqFoldLeft: SEQ_FOLD_LEFT,
+  SeqFilterSome: SEQ_FILTER_SOME,
+  CallbackIndices: CALLBACK_INDICES,
+  SeqFind: SEQ_FIND,
+  SeqFindLast: SEQ_FIND_LAST,
+  SeqFlatten: SEQ_FLATTEN,
+  SeqJoin: SEQ_JOIN,
+  SafeSlice: SAFE_SLICE,
+  StringIndexOf: STRING_INDEX_OF,
+  StringLastIndexOf: STRING_LAST_INDEX_OF,
+  StringSearchPosition: STRING_SEARCH_POSITION,
+  StringStartsWithAt: STRING_STARTS_WITH_AT,
+  StringEndsWithAt: STRING_ENDS_WITH_AT,
+  StringSplit: STRING_SPLIT,
+  SeqSort: SEQ_SORT,
+  SeqSortBy: SEQ_SORT_BY,
+  StringTrim: () => isUtf16() ? STRING_TRIM : STRING_TRIM_SCALAR,
+  StringIsAscii: STRING_IS_ASCII,
+  StringToLower: STRING_TO_LOWER,
+  StringToUpper: STRING_TO_UPPER,
+  StringFromCharCode: () => isUtf16() ? STRING_FROM_CHAR_CODE : STRING_FROM_CHAR_CODE_SCALAR,
+  StringRepeat: STRING_REPEAT,
+  NatToString: NAT_TO_STRING,
+  IntToString: INT_TO_STRING,
+  MathAbs: MATH_ABS,
+  MathMin: MATH_MIN,
+  MathMax: MATH_MAX,
+  MathAbsReal: MATH_ABS_REAL,
+  MathMinReal: MATH_MIN_REAL,
+  MathMaxReal: MATH_MAX_REAL,
+  MaxOfSeq: MAX_OF_SEQ,
+  MinOfSeq: MIN_OF_SEQ,
+  MaxOfSeqReal: MAX_OF_SEQ_REAL,
+  MinOfSeqReal: MIN_OF_SEQ_REAL,
+  SeqIntToReal: SEQ_INT_TO_REAL,
+  Perm: PERM,
+  SetFromSeq: SET_FROM_SEQ,
+  SeqDistinct: SEQ_DISTINCT,
+};
 
 /**
  * The names of the functions, predicates, lemmas and methods declared in Dafny
@@ -1854,7 +1866,10 @@ export function declaredNames(text: string): string[] {
  * profile-dependent entries only change literals, so either variant gives the same names.
  */
 export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
-  PREAMBLE_CODE.flatMap(([, code]) => declaredNames(typeof code === "function" ? code() : code)),
+  DAFNY_PREAMBLE_KEYS.flatMap(key => {
+    const code = PREAMBLE_CODE[key];
+    return declaredNames(typeof code === "function" ? code() : code);
+  }),
 );
 
 // ── Constructor and record helpers ───────────────────────────
@@ -1967,7 +1982,12 @@ function translatePattern(p: MatchPattern): string {
 }
 
 
-export function emitDafnyFile(file: Module, tsFileName?: string, options: LscOptions = DEFAULT_OPTIONS): string {
+export function emitDafnyFile(
+  file: Module,
+  tsFileName?: string,
+  options: LscOptions = DEFAULT_OPTIONS,
+  resolvedPreambles?: ResolvedDafnyPreambles,
+): string {
   // Programmatic callers share the CLI's compatibility checks.
   options = resolveOptions(options, tsFileName ?? "Dafny emission");
   _useSafeSlice = options["safe-slice"];
@@ -2035,8 +2055,29 @@ export function emitDafnyFile(file: Module, tsFileName?: string, options: LscOpt
   if (tsFileName) lines.push(`// Generated by lsc from ${tsFileName}`);
   // Record every UTF-16 selection, including strings introduced by helpers.
   if (isUtf16()) lines.push("// lsc options: string-semantics=javascript-utf16");
-  for (const [key, code] of PREAMBLE_CODE) {
-    if (_neededPreambles.has(key)) { lines.push(""); lines.push(typeof code === "function" ? code() : code); }
+
+  const preambleOverrides = resolvedPreambles ?? options["dafny-preambles"];
+  const includes = new Set<string>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    if (!_neededPreambles.has(key)) continue;
+    const inc = preambleOverrides[key]?.include;
+    if (inc !== undefined) includes.add(inc.replace(/\\/g, "/"));
+  }
+  if (includes.size > 0) {
+    lines.push("");
+    for (const inc of includes) lines.push(`include ${JSON.stringify(inc)}`);
+  }
+
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    if (!_neededPreambles.has(key)) continue;
+    const override = preambleOverrides[key];
+    if (override) {
+      if (override.inline !== undefined) { lines.push(""); lines.push(override.inline); }
+      continue;
+    }
+    const code = PREAMBLE_CODE[key];
+    lines.push("");
+    lines.push(typeof code === "function" ? code() : code);
   }
   lines.push(...declLines);
   return lines.join("\n") + "\n";

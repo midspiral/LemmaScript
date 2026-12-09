@@ -10,6 +10,86 @@ import { existsSync, readFileSync } from "fs";
 import path from "path";
 import { ts } from "ts-morph";
 
+export const DAFNY_PREAMBLE_KEYS = [
+  "OptionType",
+  "NullishType",
+  "UnknownType",
+  "SetToSeq",
+  "Pow2",
+  "BitAnd",
+  "BitOr",
+  "JSFloorDiv",
+  "JSRem",
+  "JSTruncDiv",
+  "JSStringLt",
+  "CeilReal",
+  "FloorReal",
+  "IsSafeIntegerReal",
+  "TruncReal",
+  "SeqIndexOf",
+  "SeqFindIndex",
+  "SeqFindLastIndex",
+  "SeqFilter",
+  "SeqAll",
+  "SeqFoldLeft",
+  "SeqFilterSome",
+  "CallbackIndices",
+  "SeqFind",
+  "SeqFindLast",
+  "SeqFlatten",
+  "SeqJoin",
+  "SafeSlice",
+  "StringIndexOf",
+  "StringLastIndexOf",
+  "StringSearchPosition",
+  "StringStartsWithAt",
+  "StringEndsWithAt",
+  "StringSplit",
+  "SeqSort",
+  "SeqSortBy",
+  "StringTrim",
+  "StringIsAscii",
+  "StringToLower",
+  "StringToUpper",
+  "StringFromCharCode",
+  "StringRepeat",
+  "NatToString",
+  "IntToString",
+  "MathAbs",
+  "MathMin",
+  "MathMax",
+  "MathAbsReal",
+  "MathMinReal",
+  "MathMaxReal",
+  "MaxOfSeq",
+  "MinOfSeq",
+  "MaxOfSeqReal",
+  "MinOfSeqReal",
+  "SeqIntToReal",
+  "Perm",
+  "SetFromSeq",
+  "SeqDistinct",
+] as const;
+
+export type DafnyPreambleKey = (typeof DAFNY_PREAMBLE_KEYS)[number];
+const DAFNY_PREAMBLE_KEY_SET: ReadonlySet<string> = new Set(DAFNY_PREAMBLE_KEYS);
+
+export interface DafnyPreambleOverride {
+  readonly include?: string;
+  readonly inline?: string;
+}
+
+export type DafnyPreambleOverrides = Readonly<Partial<Record<DafnyPreambleKey, DafnyPreambleOverride>>>;
+
+export interface ResolvedDafnyPreamble {
+  readonly include?: string;
+  readonly includeAbs?: string;
+  readonly includeConfig?: string;
+  readonly inline?: string;
+}
+
+export type ResolvedDafnyPreambles = Readonly<Partial<Record<DafnyPreambleKey, ResolvedDafnyPreamble>>>;
+
 export const OPTION_SPECS = {
   "extern-default": {
     type: "enum",
@@ -51,6 +131,12 @@ export const OPTION_SPECS = {
     fileOverride: true,
     description: "Use Dafny's standard library or generated local helpers for collection operations.",
   },
+  "dafny-preambles": {
+    type: "dafny-preambles",
+    default: {},
+    fileOverride: false,
+    description: "Per-identifier overrides for generated Dafny helper preambles (include .dfy file and/or inline Dafny).",
+  },
   "run-log": {
     type: "boolean",
     default: true,
@@ -72,6 +158,7 @@ type OptionValue<S> =
   S extends { type: "enum"; values: readonly (infer V extends string)[] } ? V :
   S extends { type: "path" } ? string | null :
   S extends { type: "proof-files" } ? Readonly<Record<string, readonly string[]>> :
+  S extends { type: "dafny-preambles" } ? DafnyPreambleOverrides :
   never;
 
 export type LscOptions = {
@@ -133,6 +220,59 @@ export function parseOptionValue(key: keyof LscOptions, raw: unknown, source: st
       }))];
     }
     return files;
+  }
+  if (spec.type === "dafny-preambles") {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      fail(source, "'dafny-preambles' must map preamble identifiers to override objects");
+    }
+    const overrides: Partial<Record<DafnyPreambleKey, DafnyPreambleOverride>> = {};
+    for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
+      if (!DAFNY_PREAMBLE_KEY_SET.has(name)) {
+        fail(source, `unknown preamble '${name}' in 'dafny-preambles' (known preambles: ${DAFNY_PREAMBLE_KEYS.join(", ")})`);
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        fail(source, `dafny-preambles['${name}'] must be an object with 'include' and/or 'inline'`);
+      }
+      const record = entry as Record<string, unknown>;
+      for (const field of Object.keys(record)) {
+        if (field !== "include" && field !== "inline") {
+          fail(source, `unknown field '${field}' in dafny-preambles['${name}'] (expected 'include' and/or 'inline')`);
+        }
+      }
+      let include: string | undefined;
+      if ("include" in record) {
+        const rel = relativePath(record.include, `dafny-preambles['${name}'].include`, source);
+        if (path.extname(rel) !== ".dfy") {
+          fail(source, `expected a .dfy file for dafny-preambles['${name}'].include, got '${rel}'`);
+        }
+        include = path.normalize(rel);
+      }
+      let inline: string | undefined;
+      if ("inline" in record) {
+        if (typeof record.inline === "string") {
+          if (record.inline.trim().length === 0) {
+            fail(source, `dafny-preambles['${name}'].inline must be a non-empty string or array of strings`);
+          }
+          inline = record.inline;
+        } else if (Array.isArray(record.inline) && record.inline.length > 0 && record.inline.every(line => typeof line === "string")) {
+          const joined = record.inline.join("\n");
+          if (joined.trim().length === 0) {
+            fail(source, `dafny-preambles['${name}'].inline must be a non-empty string or array of strings`);
+          }
+          inline = joined;
+        } else {
+          fail(source, `dafny-preambles['${name}'].inline must be a non-empty string or array of strings`);
+        }
+      }
+      if (include === undefined && inline === undefined) {
+        fail(source, `dafny-preambles['${name}'] must specify 'include' and/or 'inline'`);
+      }
+      overrides[name as DafnyPreambleKey] = {
+        ...(include !== undefined ? { include } : {}),
+        ...(inline !== undefined ? { inline } : {}),
+      };
+    }
+    return overrides;
   }
   return relativePath(raw, key, source);
 }
@@ -324,6 +464,38 @@ export function resolveDafnyProofFiles(sourcePath: string, configFile: string | 
   const source = path.relative(dir, sourcePath);
   const files = options["proof-files"];
   return Object.hasOwn(files, source) ? files[source].map(file => path.resolve(dir, file)) : [];
+}
+
+/** Resolve configured Dafny preamble overrides against `configFile` and `artifactDir`. */
+export function resolveDafnyPreambles(
+  configFile: string | null,
+  artifactDir: string,
+  options: LscOptions,
+): ResolvedDafnyPreambles {
+  const preambles = options["dafny-preambles"];
+  const resolved: Partial<Record<DafnyPreambleKey, ResolvedDafnyPreamble>> = {};
+  const absArtifactDir = path.resolve(artifactDir);
+  const configDir = configFile ? path.dirname(path.resolve(configFile)) : null;
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    const entry = preambles[key];
+    if (!entry) continue;
+    if (entry.include !== undefined) {
+      if (!configDir) {
+        fail("dafny-preambles", `dafny-preambles['${key}'].include requires a lemmascript.json file`);
+      }
+      const includeAbs = path.resolve(configDir, entry.include);
+      const include = path.relative(absArtifactDir, includeAbs).split(path.sep).join("/");
+      resolved[key] = {
+        include,
+        includeAbs,
+        includeConfig: entry.include,
+        ...(entry.inline !== undefined ? { inline: entry.inline } : {}),
+      };
+    } else {
+      resolved[key] = { inline: entry.inline };
+    }
+  }
+  return resolved;
 }
 
 /** Resolve the directory containing one source file's Dafny companions. */

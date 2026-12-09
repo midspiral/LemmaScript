@@ -1,6 +1,6 @@
 # DESIGN_CONFIG — Project options via `lemmascript.json`
 
-**Status:** implemented. The registry supports `extern-default`, `safe-slice`, `proof-dir`, file overrides, and `lsc config`. PR #211 adds `string-semantics` and `dafny-library`, including their compatibility check. #205 (JavaScript number semantics) remains a future user of the mechanism.
+**Status:** implemented. The registry supports `extern-default`, `safe-slice`, `proof-dir`, `proof-files`, `dafny-preambles` (see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md)), file overrides, and `lsc config`. PR #211 adds `string-semantics` and `dafny-library`, including their compatibility check. #205 (JavaScript number semantics) remains a future user of the mechanism.
 **Date:** August 2026
 
 ## Requirements
