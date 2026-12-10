@@ -138,6 +138,8 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 // clearing it per file.
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
 const _unionCtors = new Map<string, CtorInfo[]>();
+const _unionDeriving = new Map<string, string[]>();
+const _unionDecidableEq = new Set<string>();
 
 // Types that transitively reference an `opaque` type can't derive `Repr` or
 // `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
@@ -163,6 +165,7 @@ function registerInductives(decls: Decl[]): void {
   for (const d of decls) {
     if (d.kind === "inductive") {
       _unionCtors.set(d.name, d.constructors);
+      _unionDeriving.set(d.name, d.deriving);
       const refs = new Set<string>();
       for (const c of d.constructors) for (const f of c.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
@@ -184,6 +187,12 @@ function registerInductives(decls: Decl[]): void {
         _taintedTypes.add(name);
         changed = true;
       }
+    }
+  }
+  _unionDecidableEq.clear();
+  for (const [name, der] of _unionDeriving) {
+    if (der.includes("DecidableEq") && !_taintedTypes.has(name)) {
+      _unionDecidableEq.add(name);
     }
   }
 }
@@ -237,12 +246,21 @@ function renderLeanPattern(p: MatchPattern): string {
 // `match` used as a Bool — neither has a `Decidable` instance Lean can synthesize
 // through the `match`. Under a Prop connective (∧/∨/¬) such an operand is a type
 // error, so its presence forces the whole body to Bool connectives.
+/** True when comparing against constructor `rhs` must use a `match` expression
+ *  instead of `=` — either because the constructor carries fields (not a value)
+ *  or because its inductive type does not derive `DecidableEq` (#471). */
+function ctorComparisonNeedsMatch(rhs: Extract<Expr, { kind: "constructor" }>): CtorInfo | undefined {
+  if (!rhs.type) return undefined;
+  const ctor = _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name);
+  if (!ctor) return undefined;
+  return (ctor.fields.length > 0 || !_unionDecidableEq.has(rhs.type)) ? ctor : undefined;
+}
+
 function isNonCoercibleBoolAtom(e: Expr): boolean {
   if (e.kind === "match") return true;
-  if (e.kind === "binop" && (e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-    const rhs = e.right; // capture the narrowed node so it survives the closure below
-    const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-    return !!ctor && ctor.fields.length > 0;
+  if (e.kind === "binop" && (e.op === "=" || e.op === "≠")) {
+    if (e.right.kind === "constructor" && ctorComparisonNeedsMatch(e.right)) return true;
+    if (e.left.kind === "constructor" && ctorComparisonNeedsMatch(e.left)) return true;
   }
   return false;
 }
@@ -465,18 +483,25 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         ? `-${e.expr.value}` : `(-${emitExpr(e.expr)})`;
 
     case "binop": {
-      // Discriminator test against a constructor that carries fields:
-      // `x = .Ctor` → `(match x with | .Ctor .. => true | _ => false)`. A
-      // multi-field constructor is a function, not a value, so a bare
-      // `x = Type.Ctor` is ill-typed. The Bool result coerces to Prop in spec
-      // positions, mirroring how the backend already treats decidable atoms.
-      // Nullary constructors (enums) keep the cheap `DecidableEq` comparison.
-      if ((e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-        const rhs = e.right; // capture the narrowed node so it survives into the closure below
-        const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-        if (ctor && ctor.fields.length > 0) {
-          const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
-          return `(match ${emitExpr(e.left)} with | .${leanCtorName(rhs.name)} .. => ${yes} | _ => ${no})`;
+      // Discriminator test against a constructor that carries fields OR belongs
+      // to an inductive without `DecidableEq` (discriminated unions, opaque-tainted
+      // inductives — #471): emit a `Bool`-valued `match` instead of `=`, which
+      // would be a `Prop` with no `Decidable` instance. Plain string unions derive
+      // `DecidableEq` and keep the cheap `=` comparison.
+      if (e.op === "=" || e.op === "≠") {
+        const matchSide =
+          e.right.kind === "constructor" ? { ctorExpr: e.right, scrutinee: e.left }
+          : e.left.kind === "constructor" ? { ctorExpr: e.left, scrutinee: e.right }
+          : null;
+        if (matchSide) {
+          const ctor = ctorComparisonNeedsMatch(matchSide.ctorExpr);
+          if (ctor) {
+            const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
+            const pat = ctor.fields.length > 0
+              ? `.${leanCtorName(matchSide.ctorExpr.name)} ..`
+              : `.${leanCtorName(matchSide.ctorExpr.name)}`;
+            return `(match ${emitExpr(matchSide.scrutinee)} with | ${pat} => ${yes} | _ => ${no})`;
+          }
         }
       }
       // `k in m` (map/set membership) → `m.contains k` in Lean. Dafny has
@@ -1117,6 +1142,8 @@ function emitPureExpr(e: Expr, indent: number): string {
 export function resetLeanModule(): void {
   _resultName = "res";
   _unionCtors.clear();
+  _unionDeriving.clear();
+  _unionDecidableEq.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();
