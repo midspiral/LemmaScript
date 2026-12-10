@@ -71,7 +71,7 @@ export interface TypedInfoDafny {
   genHash?: string;
   /** Resolved path to the proof `.dfy` companion. */
   dfyPath?: string;
-  /** Dafny verifier flags matching `lsc check` (excluding `verify`, file paths, and `--verify-included-files`). */
+  /** Dafny verifier flags matching `lsc check` (excluding `verify` and file paths). */
   verifyFlags?: string[];
   /** Active `{:axiom}` declarations across emitted externs and built-in preambles. */
   axioms?: DafnyAxiomInfo[];
