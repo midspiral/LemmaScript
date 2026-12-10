@@ -521,7 +521,12 @@ function runFile(
         if (existsSync(dfyPath) && readFileSync(dfyPath, "utf8").includes("Std.")) {
           extraTexts.push("// Std.");
         }
-        const verifyResult = dafnyVerifyArgs([text, ...extraTexts].join("\n"));
+        const verifyResult = dafnyVerifyArgs(
+          [text, ...extraTexts].join("\n"),
+          undefined,
+          undefined,
+          preambleIncludes.length > 0,
+        );
         if (verifyResult.error) throw new Error(verifyResult.error);
 
         const axioms = emittedAxioms();

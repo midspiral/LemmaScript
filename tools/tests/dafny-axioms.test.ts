@@ -192,6 +192,7 @@ test("lsc info --typed reflects dafny-preambles: axiom-free removes axiom, overr
     const infoClean = runTypedInfo(tsPath, root);
     assert.equal(infoClean.dafny.error, undefined);
     assert.equal(infoClean.dafny.dfyPath, path.join(root, "proofs", "src", "use.dfy"));
+    assert.deepEqual(infoClean.dafny.verifyFlags, ["--verify-included-files", "--unicode-char:true"]);
     assert.deepEqual(infoClean.dafny.axioms, []);
     assert.deepEqual(infoClean.dafny.unprobedAxioms, []);
 
