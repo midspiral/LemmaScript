@@ -260,6 +260,8 @@ jobs:
             branch: lemmascript
           - repo: midspiral/mcp-sdk-lemmascript
             branch: lemmascript
+          - repo: midspiral/string-split-example-lemmascript
+            branch: main
     steps:
       - uses: actions/checkout@v6
 

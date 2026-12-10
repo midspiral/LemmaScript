@@ -6,7 +6,7 @@
 
 ## Motivation
 
-The Dafny emitter (`tools/src/dafny-emit.ts`) auto-injects helper preambles from `PREAMBLE_CODE` when a source file uses a corresponding JavaScript construct. Most helpers are proved inline, but a few — `StringSplit`, `SeqSort`, `SeqSortBy`, `StringToLower`, `StringToUpper` — are emitted as bodyless `{:axiom}` functions with deliberately minimal postconditions so ordinary proofs stay fast.
+The Dafny emitter (`tools/src/dafny-emit.ts`) auto-injects helper preambles from `PREAMBLE_CODE` (`tools/src/dafny-preambles.ts`) when a source file uses a corresponding JavaScript construct. Most helpers are proved inline, but a few — `StringSplit`, `SeqSort`, `SeqSortBy`, `StringToLower`, `StringToUpper` — are emitted as bodyless `{:axiom}` functions with deliberately minimal postconditions so ordinary proofs stay fast.
 
 That default creates two tensions surfaced by #451 and #101:
 
@@ -18,7 +18,7 @@ That default creates two tensions surfaced by #451 and #101:
 ## Requirements
 
 1. **Per-identifier override.** A project overrides individual entries of `PREAMBLE_CODE` by key (`StringSplit`, `StringToUpper`, …). Unlisted keys keep their built-in definitions byte for byte.
-2. **Declared once, validated strictly.** Valid keys derive from `PREAMBLE_CODE` in `dafny-emit.ts`. Unknown preamble keys, unknown entry fields, empty overrides, and invalid paths are errors.
+2. **Declared once, validated strictly.** Valid keys derive from `PREAMBLE_CODE` (`DAFNY_PREAMBLE_KEYS` in `tools/src/dafny-preambles.ts`). Unknown preamble keys, unknown entry fields, empty overrides, and invalid paths are errors.
 3. **Distinct `include` and `inline` mechanics.** Dafny requires `include` directives at the top of a file and rejects duplicate declarations. Multiple overridden preambles may share one `.dfy` file via `include` (emitted once, deduplicated), while `inline` snippets are emitted in the preamble's normal slot.
 4. **Verified includes.** Dafny's `dafny verify foo.dfy` does not verify declarations inside `include`d files by default. `lsc check` and `lsc regen` must verify included preamble files too so an override cannot silently hide an unproved lemma.
 5. **User-owned trust boundary.** Preamble overrides are explicit project configuration, not silent proof additions, so `{:axiom}` declarations remain allowed inside overrides. Users audit axioms with `dafny audit`.
@@ -52,7 +52,7 @@ Add a config-only option (`fileOverride: false` in `OPTION_SPECS`, like `proof-d
 ### Schema and validation
 
 - **Top-level value:** a JSON object mapping preamble identifier → override entry. Default: `{}`.
-- **Keys:** must be members of `PREAMBLE_KEYS` (exported from `dafny-emit.ts` as the keys of `PREAMBLE_CODE`). Unknown keys fail with the known key list.
+- **Keys:** must be members of `DAFNY_PREAMBLE_KEYS` (exported from `tools/src/dafny-preambles.ts` as the keys of `PREAMBLE_CODE`). Unknown keys fail with the known key list.
 - **Override entry:** a JSON object with at least one of:
   - `"include"`: non-empty relative path ending in `.dfy`, resolved from the directory containing `lemmascript.json` (same rules as `proof-files`: absolute paths rejected, normalized with `path.normalize`).
   - `"inline"`: non-empty `string`, or non-empty `string[]` (joined with `"\n"` so short multiline snippets stay readable in JSON).
@@ -94,7 +94,7 @@ project/src/parse.ts              source
 project/proofs/src/parse.dfy.gen  contains: include "../../dafny/string-split.dfy"
 ```
 
-Missing `include` target files are checked only for preambles actively used by the emitted module, right after `emitDafnyFile` and before `dafnyGen` writes anything to disk. That catches typos in `lsc gen`, `gen-check`, `check`, and `regen` with the `lemmascript.json` key name (and prevents `dafnyVerify` from hitting a raw `ENOENT` while scanning for `Std.`), without breaking `lsc extract`, `lsc info --typed`, `--backend=lean`, or files that do not use that preamble.
+Missing `include` target files — including transitive `include`s inside included preamble files — are checked only for preambles actively used by the emitted module, right after `emitDafnyFile` and before `dafnyGen` writes anything to disk. That catches typos in `lsc gen`, `gen-check`, `check`, and `regen` with the `lemmascript.json` key name (and prevents `dafnyVerify` from hitting a raw `ENOENT` while scanning for `Std.`), without breaking `lsc extract`, `lsc info --typed`, `--backend=lean`, or files that do not use that preamble.
 
 ## 3. Verification, trust boundary, and `regen`
 
@@ -123,10 +123,11 @@ Accordingly, when a file's emitted Dafny uses one or more `dafny-preambles` `inc
 
 | Module | Change |
 |---|---|
-| `tools/src/dafny-emit.ts` | Export `PREAMBLE_KEYS: ReadonlySet<string>` derived from `PREAMBLE_CODE`. Extend `emitDafnyFile` (or add a companion `emitDafnyFileWithMeta` / resolved-overrides parameter) to accept resolved overrides (`Record<string, { include?: string; inline?: string }>`) and return both emitted text and the active included file paths used by this module. Keep `emitDafnyFile(file, tsFileName, options)` backward compatible for programmatic callers. |
-| `tools/src/config.ts` | Add `"dafny-preambles"` (`type: "dafny-preambles"`, `default: {}`, `fileOverride: false`) to `OPTION_SPECS`. Validate keys against `PREAMBLE_KEYS`, validate `include` / `inline` fields, and export `resolveDafnyPreambles(configFile, artifactDir, options)` producing both artifact-relative include strings for emission and absolute file paths for verification/logging. |
-| `tools/src/lsc.ts` | In the Dafny branch of `runFile`, resolve `dafny-preambles` against `configFile` and `artifactDir`, verify referenced files exist, pass resolved overrides to `emitDafnyFile`, and thread the active included absolute paths to `RunLog` and `dafnyVerify` / `dafnyRegen`. In `lsc info --typed`, pass overrides with empty/normalized paths (no disk I/O needed since only `emittedNameMap()` is harvested). |
-| `tools/src/dafny-commands.ts` | Pass active preamble include files into `dafnyVerify` / `dafnyRegen`: scan their text for `Std.` (without running `proofAdditionViolations`) and pass `--verify-included-files` to `dafny verify` when non-empty. |
+| `tools/src/dafny-preambles.ts` | Single source of truth for `PREAMBLE_CODE`, `DafnyPreambleKey`, `DAFNY_PREAMBLE_KEYS`, and `renderPreamble`. |
+| `tools/src/dafny-emit.ts` | Import `PREAMBLE_CODE` / `DAFNY_PREAMBLE_KEYS` from `dafny-preambles.ts`. Extend `emitDafnyFile` to accept resolved overrides (`Record<string, { include?: string; inline?: string }>`) and export `activePreambleKeys()` for the keys emitted by the last call. Keep `emitDafnyFile(file, tsFileName, options)` backward compatible for programmatic callers. |
+| `tools/src/config.ts` | Add `"dafny-preambles"` (`type: "dafny-preambles"`, `default: {}`, `fileOverride: false`) to `OPTION_SPECS`. Validate keys against `DAFNY_PREAMBLE_KEYS`, validate `include` / `inline` fields, and export `resolveDafnyPreambles(configFile, artifactDir, options)` producing both artifact-relative include strings for emission and absolute file paths for verification/logging. |
+| `tools/src/lsc.ts` | In the Dafny branch of `runFile`, resolve `dafny-preambles` against `configFile` and `artifactDir`, verify active `include` files (and transitive includes via `readDafnyPreambleIncludes`) exist before writing artifacts, pass resolved overrides to `emitDafnyFile`, and thread the active included absolute paths to `RunLog` and `dafnyVerify` / `dafnyRegen`. In `lsc info --typed`, pass overrides with empty/normalized paths (no disk I/O needed since only `emittedNameMap()` is harvested). |
+| `tools/src/dafny-commands.ts` | Read active preamble includes transitively via `parseDafnyIncludes` / `readDafnyPreambleIncludes` (failing on missing targets), scan their text for `Std.` (without running `proofAdditionViolations`), and pass `--verify-included-files` to `dafny verify` in `dafnyVerify` and `dafnyRegen` when non-empty. |
 | `tools/src/run-log.ts` | Include active preamble include files in `RunLog`'s `dfyHash` alongside `proofFiles`. Without this, fixing a verification failure by editing an included preamble `.dfy` file would leave `tsHash` and `dfyHash` unchanged, causing `lsc runs` to misclassify the fix as `"flaky"` instead of `"proof"`. |
 | `tools/src/lean-emit.ts` | Unchanged (Dafny-only option, like `proof-dir` and `proof-files`). |
 

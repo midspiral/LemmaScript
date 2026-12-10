@@ -164,7 +164,8 @@ once (deduplicated) at the top of `.dfy.gen` relative to the artifact directory;
 code is emitted in the preamble's normal slot. When active `include` overrides are
 present, `lsc check` and `lsc regen` verify them with `--verify-included-files` and
 include them in the run log's proof hash. Overrides may contain `{:axiom}` declarations;
-use `dafny audit` to inspect axioms. See [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md).
+use `dafny audit` to inspect axioms. See [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and
+the worked zero-axiom example [string-split-example-lemmascript](https://github.com/midspiral/string-split-example-lemmascript).
 
 **Indexed callbacks.** In either library mode, `CallbackIndices(n)` constructs `[0, ..., n-1]` as a `seq<int>`:
 
