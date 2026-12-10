@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Project, ScriptTarget } from "ts-morph";
+import { Project, ScriptTarget, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -130,4 +130,48 @@ export function incOptional(x?: number): number {
   assert.match(bodyOpt, /\(x\)\.isSome = true/, bodyOpt);
   assert.match(bodyOpt, /let _x_val := \(x\)\.get/, bodyOpt);
   assert.doesNotMatch(bodyOpt, /Mode\.some/, bodyOpt);
+});
+
+test("Lean emits transitively referenced imported types before the union that uses them (#470)", () => {
+  const project = new Project({
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+      moduleResolution: ModuleResolutionKind.NodeJs,
+    },
+    useInMemoryFileSystem: true,
+  });
+  project.createSourceFile("/topics.ts", `
+export type Topic = "pool" | "help";
+
+export type Request =
+  | { command: "help"; topic: Topic | undefined }
+  | { command: "version" };
+
+export function route(word: string): Request {
+  if (word === "help") return { command: "help", topic: "pool" };
+  return { command: "version" };
+}
+`);
+  const caller = project.createSourceFile("/topics.test.ts", `
+import { route, type Request } from "./topics";
+
+//@ ensures \\result === 1
+export function check(): number {
+  const r: Request = route("version");
+  return 1;
+}
+`);
+  resetLeanModule();
+  const { typesFile } = transformModuleLean(narrowModule(resolveModule(extractModule(caller))));
+  assert.ok(typesFile);
+  const lean = emitLeanFile(peepholeModule(typesFile, "lean"));
+  const topicIdx = lean.indexOf("inductive Topic where");
+  const reqIdx = lean.indexOf("inductive Request where");
+  assert.notEqual(topicIdx, -1, lean);
+  assert.notEqual(reqIdx, -1, lean);
+  assert.ok(topicIdx < reqIdx, `Expected Topic before Request:\n${lean}`);
 });
