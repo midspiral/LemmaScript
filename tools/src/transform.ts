@@ -1551,7 +1551,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
-      const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      if (_opts.backend === "lean" && _inWhileCond && e.callKind === "method" && !_pureDefNames.has(e.fn.name)) {
+        throw new Error(
+          `Lean: cannot call non-pure function '${e.fn.name}' in a while condition (mark it //@ pure or hoist the call into a loop variable)`,
+        );
+      }
+      const usePurePrefix = _opts.backend === "lean" && (
+        e.callKind === "spec-pure"
+        || (_inWhileCond && e.callKind === "method" && _pureDefNames.has(e.fn.name))
+      );
+      const prefix = usePurePrefix ? "Pure." : "";
       const callArgs = e.args.map(a => lowerExpr(a, binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
@@ -2606,6 +2615,7 @@ let _cmpCounter = 0;
 // `decreases`, `doneWith`). Prevents executable-only rewrites like `#349` `let _cmp`
 // from firing inside specifications.
 let _inSpec = false;
+let _inWhileCond = false;
 
 function transformSpecExpr(e: TExpr): Expr {
   const prev = _inSpec;
@@ -2614,6 +2624,16 @@ function transformSpecExpr(e: TExpr): Expr {
     return transformExpr(e);
   } finally {
     _inSpec = prev;
+  }
+}
+
+function transformWhileCondExpr(e: TExpr): Expr {
+  const prev = _inWhileCond;
+  _inWhileCond = true;
+  try {
+    return transformExpr(e);
+  } finally {
+    _inWhileCond = prev;
   }
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
@@ -2999,7 +3019,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     case "while":
       return [{
         kind: "while",
-        cond: transformExpr(asCondition(s.cond)),
+        cond: transformWhileCondExpr(asCondition(s.cond)),
         invariants: s.invariants.map(transformSpecExpr),
         decreasing: s.decreases ? transformSpecExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
