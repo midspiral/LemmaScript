@@ -9,69 +9,9 @@
 import { existsSync, readFileSync } from "fs";
 import path from "path";
 import { ts } from "ts-morph";
+import { DAFNY_PREAMBLE_KEYS, type DafnyPreambleKey } from "./dafny-preambles.js";
 
-export const DAFNY_PREAMBLE_KEYS = [
-  "OptionType",
-  "NullishType",
-  "UnknownType",
-  "SetToSeq",
-  "Pow2",
-  "BitAnd",
-  "BitOr",
-  "JSFloorDiv",
-  "JSRem",
-  "JSTruncDiv",
-  "JSStringLt",
-  "CeilReal",
-  "FloorReal",
-  "IsSafeIntegerReal",
-  "TruncReal",
-  "SeqIndexOf",
-  "SeqFindIndex",
-  "SeqFindLastIndex",
-  "SeqFilter",
-  "SeqAll",
-  "SeqFoldLeft",
-  "SeqFilterSome",
-  "CallbackIndices",
-  "SeqFind",
-  "SeqFindLast",
-  "SeqFlatten",
-  "SeqJoin",
-  "SafeSlice",
-  "StringIndexOf",
-  "StringLastIndexOf",
-  "StringSearchPosition",
-  "StringStartsWithAt",
-  "StringEndsWithAt",
-  "StringSplit",
-  "SeqSort",
-  "SeqSortBy",
-  "StringTrim",
-  "StringIsAscii",
-  "StringToLower",
-  "StringToUpper",
-  "StringFromCharCode",
-  "StringRepeat",
-  "NatToString",
-  "IntToString",
-  "MathAbs",
-  "MathMin",
-  "MathMax",
-  "MathAbsReal",
-  "MathMinReal",
-  "MathMaxReal",
-  "MaxOfSeq",
-  "MinOfSeq",
-  "MaxOfSeqReal",
-  "MinOfSeqReal",
-  "SeqIntToReal",
-  "Perm",
-  "SetFromSeq",
-  "SeqDistinct",
-] as const;
-
-export type DafnyPreambleKey = (typeof DAFNY_PREAMBLE_KEYS)[number];
+export { DAFNY_PREAMBLE_KEYS, type DafnyPreambleKey };
 const DAFNY_PREAMBLE_KEY_SET: ReadonlySet<string> = new Set(DAFNY_PREAMBLE_KEYS);
 
 export interface DafnyPreambleOverride {
