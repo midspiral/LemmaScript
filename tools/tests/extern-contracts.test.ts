@@ -10,8 +10,9 @@ import { Project, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
-import { transformModuleDafny } from "../src/transform.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
 function resolve(source: string, dependencies: Record<string, string> = {}) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
@@ -112,4 +113,131 @@ export function caller(): number { return read(1); }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function compileBackends(source: string, dependencies: Record<string, string> = {}) {
+  const mod = narrowModule(resolve(source, dependencies));
+  const dafnyOut = transformModuleDafny(mod);
+  const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+  resetLeanModule();
+  const leanOut = transformModuleLean(mod);
+  const lean = [leanOut.typesFile ? emitLeanFile(leanOut.typesFile) : "", emitLeanFile(leanOut.defFile)].filter(Boolean).join("\n\n");
+  return { dafny, lean };
+}
+
+function verifyDafnyText(dafny: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-extern-verify-"));
+  try {
+    const file = join(dir, "main.dfy");
+    writeFileSync(file, dafny);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", file], {
+      encoding: "utf8", timeout: 120_000,
+    });
+    assert.ifError(res.error);
+    return { status: res.status, output: res.stdout + res.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("cross-file //@ type nat parameters and return overrides stay nat in Lean and Dafny (#469)", () => {
+  const dep = `
+export function natId(n: number): number {
+  //@ type n nat
+  //@ type \\result nat
+  //@ ensures \\result === n && \\result >= 0
+  return n;
+}
+`;
+  const caller = `
+import { natId } from "./natid";
+
+//@ ensures \\result === 0
+export function useIt(): number {
+  return natId(0);
+}
+`;
+  const { dafny, lean } = compileBackends(caller, { "natid.ts": dep });
+  assert.match(lean, /opaque natId \(n : Nat\) : Nat/, lean);
+  assert.match(lean, /@\[grind\] axiom natId_spec \(n : Nat\) :/, lean);
+  assert.match(dafny, /function \{:axiom\} natId\(n: nat\): nat/, dafny);
+  const ok = verifyDafnyText(dafny);
+  assert.equal(ok.status, 0, ok.output);
+});
+
+test("cross-file //@ type nat type aliases stay nat in extern signatures and reject unguarded int callers (#469)", () => {
+  const dep = `
+//@ type nat
+export type Count = number;
+export type Count2 = Count;
+
+//@ ensures \\result === n && \\result >= 0
+export function natId(n: Count): number {
+  return n;
+}
+
+//@ ensures \\result >= 0
+export function countChain(n: Count2, xs: Count[], opt: Count | undefined): Count {
+  return n;
+}
+`;
+  const badCaller = `
+import { natId } from "./cnt";
+
+//@ ensures \\result >= 0
+export function spot(k: number): number {
+  return natId(k);
+}
+`;
+  const bad = compileBackends(badCaller, { "cnt.ts": dep });
+  assert.match(bad.lean, /opaque natId \(n : Nat\) : Int/, bad.lean);
+  assert.match(bad.lean, /@\[grind\] axiom natId_spec \(n : Nat\) :/, bad.lean);
+  assert.match(bad.dafny, /function \{:axiom\} natId\(n: nat\): int/, bad.dafny);
+  const res = verifyDafnyText(bad.dafny);
+  assert.notEqual(res.status, 0, res.output);
+  assert.match(res.output, /subset constraints of 'nat'/, res.output);
+
+  const compoundCaller = `
+import { countChain } from "./cnt";
+
+//@ type k nat
+//@ ensures \\result >= 0
+export function useChain(k: number): number {
+  return countChain(k, [], undefined);
+}
+`;
+  const compound = compileBackends(compoundCaller, { "cnt.ts": dep });
+  assert.match(compound.lean, /opaque countChain \(n : Nat\) \(xs : Array Nat\) \(opt : Option Nat\) : Nat/, compound.lean);
+  assert.match(compound.dafny, /function \{:axiom\} countChain\(n: nat, xs: seq<nat>, opt: Option<nat>\): nat/, compound.dafny);
+});
+
+test("same-file //@ extern preserves //@ type overrides and //@ type aliases (#469)", () => {
+  const source = `
+//@ type nat
+export type Count = number;
+
+//@ extern
+//@ type n nat
+//@ ensures \\result >= 0
+export function extNat(n: number): number {
+  return n;
+}
+
+//@ extern
+//@ ensures \\result >= 0
+export function extCount(n: Count): number {
+  return n;
+}
+
+//@ type k nat
+//@ ensures \\result >= 0
+export function useBoth(k: number): number {
+  return extNat(k) + extCount(k);
+}
+`;
+  const { dafny, lean } = compileBackends(source);
+  assert.match(lean, /opaque extNat \(n : Nat\) : Int/, lean);
+  assert.match(lean, /opaque extCount \(n : Nat\) : Int/, lean);
+  assert.match(dafny, /function \{:axiom\} extNat\(n: nat\): int/, dafny);
+  assert.match(dafny, /function \{:axiom\} extCount\(n: nat\): int/, dafny);
 });
