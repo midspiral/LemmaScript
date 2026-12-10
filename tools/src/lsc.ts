@@ -6,6 +6,7 @@
  */
 
 import type { SourceFile } from "ts-morph";
+import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { createRequire } from "module";
@@ -18,11 +19,19 @@ import { autoHavocModule } from "./autohavoc.js";
 import { transformModuleLean, transformModuleDafny } from "./transform.js";
 import { peepholeModule } from "./peephole.js";
 import { emitLeanFile, resetLeanModule } from "./lean-emit.js";
-import { activePreambleKeys, emitDafnyFile, emittedNameMap } from "./dafny-emit.js";
+import {
+  activePreambleKeys,
+  emitDafnyFile,
+  emittedAxioms,
+  emittedNameMap,
+  emittedUnprobedAxioms,
+} from "./dafny-emit.js";
+import { findAxiomTokens } from "./dafny-axioms.js";
 import {
   dafnyGen,
   dafnyCheckDiff,
   dafnyVerify,
+  dafnyVerifyArgs,
   dafnyRegen,
   readDafnyPreambleIncludes,
   readDafnyProofFiles,
@@ -178,6 +187,9 @@ function main() {
   // stdout instead of writing the human-oriented foo.ts.json.
   // --bodies (info --typed only): include resolved TStmt[] function bodies
   // for satellites that analyze or lower pure bodies (e.g. lemmascript-quint).
+  // --axioms (info --typed only): resolve dafny-preambles includes and emit
+  // Dafny axiom/verification metadata (axioms, unprobedAxioms, genPath,
+  // genHash, dfyPath, verifyFlags) for satellites such as lemmascript-axiomcheck.
   let typedInfo = false;
   const typedIdx = args.indexOf("--typed");
   if (typedIdx >= 0) {
@@ -189,6 +201,12 @@ function main() {
   if (bodiesIdx >= 0) {
     includeBodies = true;
     args.splice(bodiesIdx, 1);
+  }
+  let includeAxioms = false;
+  const axiomsIdx = args.indexOf("--axioms");
+  if (axiomsIdx >= 0) {
+    includeAxioms = true;
+    args.splice(axiomsIdx, 1);
   }
 
   // Anything flag-shaped left over is a typo or a space-separated form
@@ -204,7 +222,7 @@ function main() {
   if (!cmd) {
     console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
     console.error("       lsc config [--config=path] [<file.ts>]");
-    console.error("       lsc info --typed [--bodies] <file.ts>   (machine-readable Typed IR contract to stdout)");
+    console.error("       lsc info --typed [--bodies] [--axioms] <file.ts>   (machine-readable Typed IR contract to stdout)");
     console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
     console.error("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
     console.error("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
@@ -226,6 +244,10 @@ function main() {
     console.error(`--bodies is only valid with \`lsc info --typed\` (got: ${cmd})`);
     process.exit(1);
   }
+  if (includeAxioms && !(cmd === "info" && typedInfo)) {
+    console.error(`--axioms is only valid with \`lsc info --typed\` (got: ${cmd})`);
+    process.exit(1);
+  }
   if (cmd === "config") {
     runConfig(filePath, configPath);
     return;
@@ -234,7 +256,7 @@ function main() {
     runBatch(cmd, backend, slow, timeLimit, extraFlags, configPath);
     return;
   }
-  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, includeBodies);
+  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, includeBodies, includeAxioms);
 }
 
 // LemmaScript-files.txt, parsed: `filepath [timeout_in_seconds] [extra dafny
@@ -337,6 +359,51 @@ function runBatch(
   }
 }
 
+function prepareDafnyModule(
+  typed: ReturnType<typeof autoHavocModule>,
+  absPath: string,
+  filePath: string,
+  configFile: string | null,
+  options: LscOptions,
+) {
+  let { typesFile, defFile } = transformModuleDafny(typed);
+  if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
+  defFile = peepholeModule(defFile, "dafny");
+  const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
+  const base = path.basename(filePath, ".ts");
+  const artifactDir = resolveDafnyArtifactDir(absPath, configFile, options);
+  const resolvedPreambles = resolveDafnyPreambles(configFile, artifactDir, options);
+  const text = emitDafnyFile(merged, path.basename(filePath), options, resolvedPreambles);
+
+  // Check only the `include` targets actively used by this module before writing any artifacts.
+  const activeIncludePaths: string[] = [];
+  const seenInclude = new Set<string>();
+  for (const key of activePreambleKeys()) {
+    const entry = resolvedPreambles[key];
+    if (!entry?.includeAbs) continue;
+    if (!existsSync(entry.includeAbs)) {
+      throw new Error(
+        `${configFile ?? "lemmascript.json"}: dafny-preambles['${key}'].include not found: ` +
+        `${entry.includeConfig} (resolved to ${entry.includeAbs})`,
+      );
+    }
+    if (!seenInclude.has(entry.includeAbs)) {
+      seenInclude.add(entry.includeAbs);
+      activeIncludePaths.push(entry.includeAbs);
+    }
+  }
+
+  return {
+    base,
+    artifactDir,
+    genPath: path.join(artifactDir, `${base}.dfy.gen`),
+    dfyPath: path.join(artifactDir, `${base}.dfy`),
+    basePath: path.join(artifactDir, `${base}.dfy.base`),
+    text,
+    preambleIncludes: readDafnyPreambleIncludes(activeIncludePaths),
+  };
+}
+
 function guardRelocatedDafnyProof(
   sourceDir: string,
   artifactDir: string,
@@ -369,6 +436,7 @@ function runFile(
   configPath?: string,
   projects = new SourceProjects(),
   includeBodies = false,
+  includeAxioms = false,
 ) {
   const absPath = path.resolve(filePath);
   if (!existsSync(absPath)) {
@@ -427,18 +495,55 @@ function runFile(
   const typed = autoHavocModule(narrowModule(resolved));
 
   if (cmd === "info") {
-    // --typed: the satellite contract. Run an in-memory Dafny emission purely
-    // to harvest the emitted-name map; the file is backend-neutral otherwise,
-    // so a failure here (e.g. Lean-only constructs) degrades to an error note
-    // rather than failing the command.
+    // --typed: the satellite contract. Run a lightweight in-memory Dafny
+    // emission to harvest emitted names (no disk reads of preamble includes or
+    // proof files). With `--axioms`, also resolve active `dafny-preambles`
+    // includes and emit axiom inventory, companion paths, genHash, and verifier
+    // flags; any failure degrades to `dafny.error` without failing the command.
     let dafnyInfo: TypedInfoDafny;
     try {
-      let { typesFile, defFile } = transformModuleDafny(typed);
-      if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
-      defFile = peepholeModule(defFile, "dafny");
-      const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
-      emitDafnyFile(merged, path.basename(filePath), options);
-      dafnyInfo = { emittedNames: Object.fromEntries(emittedNameMap()) };
+      if (!includeAxioms) {
+        let { typesFile, defFile } = transformModuleDafny(typed);
+        if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
+        defFile = peepholeModule(defFile, "dafny");
+        const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
+        emitDafnyFile(merged, path.basename(filePath), options);
+        dafnyInfo = { emittedNames: Object.fromEntries(emittedNameMap()) };
+      } else {
+        const { genPath, dfyPath, text, preambleIncludes } = prepareDafnyModule(
+          typed, absPath, filePath, configFile, options,
+        );
+        const proofFilePaths = resolveDafnyProofFiles(absPath, configFile, options).filter(existsSync);
+        const extraTexts = [
+          ...proofFilePaths.map(f => readFileSync(f, "utf8")),
+          ...preambleIncludes.map(p => p.text),
+        ];
+        if (existsSync(dfyPath) && readFileSync(dfyPath, "utf8").includes("Std.")) {
+          extraTexts.push("// Std.");
+        }
+        const verifyResult = dafnyVerifyArgs(
+          [text, ...extraTexts].join("\n"),
+          undefined,
+          undefined,
+          preambleIncludes.length > 0,
+        );
+        if (verifyResult.error) throw new Error(verifyResult.error);
+
+        const axioms = emittedAxioms();
+        const unprobedAxioms = [
+          ...emittedUnprobedAxioms(),
+          ...preambleIncludes.flatMap(p => findAxiomTokens(p.text, { file: p.file })),
+        ];
+        dafnyInfo = {
+          emittedNames: Object.fromEntries(emittedNameMap()),
+          genPath,
+          genHash: createHash("sha256").update(text).digest("hex"),
+          dfyPath,
+          verifyFlags: verifyResult.args.slice(1),
+          axioms,
+          unprobedAxioms,
+        };
+      }
     } catch (err) {
       dafnyInfo = { error: err instanceof Error ? err.message : String(err) };
     }
@@ -451,36 +556,9 @@ function runFile(
 
   // ── Dafny backend ─────────────────────────────────────────
   if (backend === "dafny") {
-    let { typesFile, defFile } = transformModuleDafny(typed);
-    if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
-    defFile = peepholeModule(defFile, "dafny");
-    const allDecls = [...(typesFile?.decls ?? []), ...defFile.decls];
-    const merged = { ...defFile, decls: allDecls };
-    const artifactDir = resolveDafnyArtifactDir(absPath, configFile, options);
-    const resolvedPreambles = resolveDafnyPreambles(configFile, artifactDir, options);
-    const text = emitDafnyFile(merged, path.basename(filePath), options, resolvedPreambles);
-
-    // Check only the `include` targets actively used by this module before writing any artifacts.
-    const activePreambleIncludePaths: string[] = [];
-    const seenInclude = new Set<string>();
-    for (const key of activePreambleKeys()) {
-      const entry = resolvedPreambles[key];
-      if (!entry?.includeAbs) continue;
-      if (!existsSync(entry.includeAbs)) {
-        throw new Error(
-          `${configFile ?? "lemmascript.json"}: dafny-preambles['${key}'].include not found: ` +
-          `${entry.includeConfig} (resolved to ${entry.includeAbs})`,
-        );
-      }
-      if (!seenInclude.has(entry.includeAbs)) {
-        seenInclude.add(entry.includeAbs);
-        activePreambleIncludePaths.push(entry.includeAbs);
-      }
-    }
-
-    const genPath = path.join(artifactDir, `${base}.dfy.gen`);
-    const dfyPath = path.join(artifactDir, `${base}.dfy`);
-    const basePath = path.join(artifactDir, `${base}.dfy.base`);
+    const { artifactDir, genPath, dfyPath, basePath, text, preambleIncludes } = prepareDafnyModule(
+      typed, absPath, filePath, configFile, options,
+    );
 
     guardRelocatedDafnyProof(dir, artifactDir, base, dfyPath);
     mkdirSync(artifactDir, { recursive: true });
@@ -488,7 +566,6 @@ function runFile(
     // Record check/regen runs in the run log. Created after the proof-dir guard
     // so an aborted run leaves no snapshot; each helper records the stage it detects.
     const proofFiles = resolveDafnyProofFiles(absPath, configFile, options);
-    const preambleIncludes = readDafnyPreambleIncludes(activePreambleIncludePaths);
     const loggedProofFiles = [...proofFiles, ...preambleIncludes.map(p => p.file)];
     const logCmd = cmd === "check" || cmd === "regen" ? cmd : null;
     const log = logCmd && runLogOn

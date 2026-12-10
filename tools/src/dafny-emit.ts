@@ -14,6 +14,12 @@ import {
   type ResolvedDafnyPreambles,
 } from "./config.js";
 import { DAFNY_PREAMBLE_KEYS, renderPreamble, type DafnyPreambleKey } from "./dafny-preambles.js";
+import {
+  BUILTIN_PREAMBLE_AXIOMS,
+  findAxiomTokens,
+  type DafnyAxiomInfo,
+  type UnprobedAxiom,
+} from "./dafny-axioms.js";
 
 /** Appended to a function's name for the lemma that carries its `//@ ensures`. */
 export const ENSURES_LEMMA_SUFFIX = "_ensures";
@@ -1115,20 +1121,45 @@ function emitDecl(d: Decl): string {
       // uninterpreted functions (deterministic/extensional); impure externs are
       // methods, so every invocation gets an independent arbitrary result
       // constrained only by its per-call contract.
+      const name = escapeName(d.name);
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const params = d.params.map(p => ({ name: escapeName(p.name), type: tyToDafny(p.type) }));
+      const returnType = tyToDafny(d.returnType);
       if (d.impure) {
         const scope = { requires: d.requires, ensures: d.ensures, body: [] as Stmt[] };
         const lines = [methodHeader(
-          `method {:axiom} ${escapeName(d.name)}${tp}`,
+          `method {:axiom} ${name}${tp}`,
           d.params, d.returnType, scope, true,
         )];
-        for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+        const reqs = d.requires.map(emitExpr);
+        for (const r of reqs) lines.push(`  requires ${r}`);
         for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+        _emittedExternAxioms.push({
+          name,
+          kind: "method",
+          source: "extern",
+          typeParams: [...d.typeParams],
+          params,
+          returnType,
+          returns: [{ name: _resultName, type: returnType }],
+          requires: reqs,
+        });
         return lines.join("\n");
       }
-      const lines = [`function {:axiom} ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
-      for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+      const lines = [`function {:axiom} ${name}${tp}(${paramList(d.params)}): ${returnType}`];
+      const reqs = d.requires.map(emitExpr);
+      for (const r of reqs) lines.push(`  requires ${r}`);
       for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+      _emittedExternAxioms.push({
+        name,
+        kind: "function",
+        source: "extern",
+        typeParams: [...d.typeParams],
+        params,
+        returnType,
+        returns: [],
+        requires: reqs,
+      });
       return lines.join("\n");
     }
 
@@ -1150,6 +1181,17 @@ function needPreamble(key: DafnyPreambleKey) { _neededPreambles.add(key); }
 /** Preamble keys required by the most recent `emitDafnyFile` call. */
 export function activePreambleKeys(): ReadonlySet<DafnyPreambleKey> {
   return new Set(_neededPreambles);
+}
+
+/** Declaration-level `{:axiom}` entries emitted by the most recent `emitDafnyFile` call. */
+let _emittedExternAxioms: DafnyAxiomInfo[] = [];
+let _emittedAxioms: DafnyAxiomInfo[] = [];
+let _emittedUnprobedAxioms: UnprobedAxiom[] = [];
+export function emittedAxioms(): DafnyAxiomInfo[] {
+  return [..._emittedAxioms];
+}
+export function emittedUnprobedAxioms(): UnprobedAxiom[] {
+  return [..._emittedUnprobedAxioms];
 }
 
 /** Effective JS-clamp semantics for `arr.slice(lo, hi)`, resolved from project
@@ -1306,6 +1348,9 @@ export function emitDafnyFile(
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();
+  _emittedExternAxioms = [];
+  _emittedAxioms = [];
+  _emittedUnprobedAxioms = [];
   _havocedTypeNames.clear();
   collectHavocedTypeNames(file.decls, _havocedTypeNames);
 
@@ -1318,11 +1363,13 @@ export function emitDafnyFile(
   // emitter state.
   const emitDeclTx = (d: Decl): string => {
     const saved = new Set(_neededPreambles);
+    const savedAxioms = _emittedExternAxioms.length;
     try {
       return emitDecl(d);
     } catch (e) {
       _neededPreambles.clear();
       for (const k of saved) _neededPreambles.add(k);
+      _emittedExternAxioms.length = savedAxioms;
       throw e;
     }
   };
@@ -1378,16 +1425,28 @@ export function emitDafnyFile(
     for (const inc of includes) lines.push(`include ${JSON.stringify(inc)}`);
   }
 
+  const emittedAxiomsList: DafnyAxiomInfo[] = [];
+  const unprobedList: UnprobedAxiom[] = [];
   for (const key of DAFNY_PREAMBLE_KEYS) {
     if (!_neededPreambles.has(key)) continue;
     const override = preambleOverrides[key];
     if (override) {
-      if (override.inline !== undefined) { lines.push(""); lines.push(override.inline); }
+      if (override.inline !== undefined) {
+        lines.push("");
+        lines.push(override.inline);
+        unprobedList.push(...findAxiomTokens(override.inline, { preamble: key }));
+      }
       continue;
     }
+    const rendered = renderPreamble(key, isUtf16());
     lines.push("");
-    lines.push(renderPreamble(key, isUtf16()));
+    lines.push(rendered);
+    const builtinAxioms = BUILTIN_PREAMBLE_AXIOMS[key];
+    if (builtinAxioms) emittedAxiomsList.push(...builtinAxioms);
   }
   lines.push(...declLines);
+  emittedAxiomsList.push(..._emittedExternAxioms);
+  _emittedAxioms = emittedAxiomsList;
+  _emittedUnprobedAxioms = unprobedList;
   return lines.join("\n") + "\n";
 }

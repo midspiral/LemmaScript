@@ -1458,11 +1458,20 @@ function and class method also includes its `body` as a `TStmt[]` after
 narrowing and autohavoc.
 
 The top-level `options` object is the effective config after file overrides. The
-`dafny` section carries `emittedNames`, the source-name → emitted-Dafny-name
-map from an in-memory Dafny emission (so consumers never re-derive mangling
-rules); if that emission fails, it degrades to `{ "error": … }` without failing
-the command. Backend-neutral otherwise; the file's `//@ backend` directive is
-reported as `backendDirective`.
+`dafny` section carries `emittedNames` (the source-name → emitted-Dafny-name
+map from an in-memory Dafny emission, so consumers never re-derive mangling
+rules). With `--axioms`, the `dafny` section also resolves active
+`dafny-preambles` includes and emits `genPath` / `dfyPath` (resolved companion
+paths respecting `proof-dir`), `genHash` (SHA-256 hex digest of the freshly
+emitted `.dfy.gen` text so external tools can detect stale artifacts),
+`verifyFlags` (the Dafny verifier flags matching `lsc check`), `axioms` (every
+active `{:axiom}` from emitted `extern`s and built-in preambles, with
+Dafny-level `kind`, `source`, `typeParams`, `params`, `returnType`, `returns`,
+and `requires`), and `unprobedAxioms` (line and file locations of any
+`{:axiom}` or `@Axiom` tokens inside user `dafny-preambles` overrides). If
+emission (or `--axioms` preamble resolution) fails, `dafny` degrades to
+`{ "error": … }` without failing the command. Backend-neutral otherwise; the
+file's `//@ backend` directive is reported as `backendDirective`.
 
 ### 7.6 Project configuration: `lemmascript.json`
 
