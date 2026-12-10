@@ -13,7 +13,7 @@ import {
   validateOptions,
 } from "../src/config.ts";
 import { activePreambleKeys, emitDafnyFile } from "../src/dafny-emit.ts";
-import { dafnyVerifyArgs, readDafnyPreambleIncludes } from "../src/dafny-commands.ts";
+import { dafnyVerifyArgs, parseDafnyIncludes, readDafnyPreambleIncludes } from "../src/dafny-commands.ts";
 import { readRecords } from "../src/run-log.ts";
 import type { Decl, Module } from "../src/ir.ts";
 
@@ -246,13 +246,32 @@ test("dafnyVerifyArgs adds --verify-included-files when requested without duplic
   assert.equal(dedup.args.filter(a => a === "--verify-included-files").length, 1);
 });
 
-test("readDafnyPreambleIncludes follows transitive local includes without cycling", () => {
+test("parseDafnyIncludes handles comments, newlines, verbatim strings, and ignores non-top-level text", () => {
+  const src = [
+    '// include "commented.dfy"',
+    '/* include "block.dfy" */',
+    'include /* model definitions */ "core.dfy"',
+    "include /* outer /* nested */ */",
+    '  "multiline.dfy"',
+    'include // trailing comment',
+    '  @"verbatim.dfy"',
+    'const s := "include \\"in-string.dfy\\"";',
+    "module M {",
+    '  const x := "not top-level";',
+    "}",
+    'include "after-module.dfy"',
+  ].join("\n");
+  assert.deepEqual(parseDafnyIncludes(src), ["core.dfy", "multiline.dfy", "verbatim.dfy", "after-module.dfy"]);
+});
+
+test("readDafnyPreambleIncludes follows transitive local includes across comments/newlines without cycling", () => {
   withTempProject(root => {
     mkdirSync(path.join(root, "dafny"));
-    writeFileSync(path.join(root, "dafny", "a.dfy"), 'include "b.dfy"\nfunction A(): int { 1 }\n');
+    writeFileSync(path.join(root, "dafny", "a.dfy"), 'include /* model defs */ "b.dfy"\ninclude\n  "c.dfy"\nfunction A(): int { 1 }\n');
     writeFileSync(path.join(root, "dafny", "b.dfy"), 'include "a.dfy"\nfunction B(): int { 2 }\n');
+    writeFileSync(path.join(root, "dafny", "c.dfy"), "function C(): int { 3 }\n");
     const files = readDafnyPreambleIncludes([path.join(root, "dafny", "a.dfy")]);
-    assert.deepEqual(files.map(f => path.basename(f.file)).sort(), ["a.dfy", "b.dfy"]);
+    assert.deepEqual(files.map(f => path.basename(f.file)).sort(), ["a.dfy", "b.dfy", "c.dfy"]);
   });
 });
 

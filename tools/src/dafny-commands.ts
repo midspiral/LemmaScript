@@ -172,6 +172,99 @@ export function dafnyVerifyArgs(
 type ProofFiles = readonly { file: string; text: string }[];
 
 /**
+ * Token-aware extraction of top-level Dafny `include` paths, skipping line and
+ * nested block comments, newlines between `include` and the filename, verbatim
+ * `@"..."` strings, and `{ ... }` bodies.
+ */
+export function parseDafnyIncludes(text: string): string[] {
+  const includes: string[] = [];
+  let i = text.startsWith("\uFEFF") ? 1 : 0;
+  let braceDepth = 0;
+
+  const isWord = (ch: string | undefined) => ch !== undefined && /[A-Za-z0-9_'?]/.test(ch);
+
+  const skipTrivia = () => {
+    while (i < text.length) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (/\s/.test(ch)) { i++; continue; }
+      if (ch === "/" && next === "/") {
+        const nl = text.indexOf("\n", i + 2);
+        i = nl < 0 ? text.length : nl + 1;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        let depth = 0;
+        while (i < text.length) {
+          if (text[i] === "/" && text[i + 1] === "*") { depth++; i += 2; }
+          else if (text[i] === "*" && text[i + 1] === "/") { depth--; i += 2; if (depth === 0) break; }
+          else i++;
+        }
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readVerbatimString = (): string => {
+    i += 2; // @"
+    let out = "";
+    while (i < text.length) {
+      if (text[i] === "\"" && text[i + 1] === "\"") { out += "\""; i += 2; }
+      else if (text[i] === "\"") { i++; break; }
+      else { out += text[i++]; }
+    }
+    return out;
+  };
+
+  const readQuotedString = (): string => {
+    i += 1; // "
+    let out = "";
+    while (i < text.length && text[i] !== "\"" && text[i] !== "\n") {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        const esc = text[i + 1];
+        out += esc === "n" ? "\n" : esc === "r" ? "\r" : esc === "t" ? "\t" : esc;
+        i += 2;
+      } else {
+        out += text[i++];
+      }
+    }
+    if (i < text.length && text[i] === "\"") i++;
+    return out;
+  };
+
+  while (i < text.length) {
+    skipTrivia();
+    if (i >= text.length) break;
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (ch === "{") { braceDepth++; i++; continue; }
+    if (ch === "}") { braceDepth = Math.max(0, braceDepth - 1); i++; continue; }
+    if (ch === "@" && next === "\"") { readVerbatimString(); continue; }
+    if (ch === "\"") { readQuotedString(); continue; }
+    if (ch === "'") {
+      const m = /^'(?:\\u\{[0-9A-Fa-f_]+\}|\\U\{[0-9A-Fa-f_]+\}|\\u[0-9A-Fa-f]{4}|\\.|[^'\\\n])'/u.exec(text.slice(i));
+      if (m) { i += m[0].length; continue; }
+    }
+    if (isWord(ch)) {
+      const start = i;
+      while (i < text.length && isWord(text[i])) i++;
+      const word = text.slice(start, i);
+      if (braceDepth === 0 && word === "include") {
+        skipTrivia();
+        if (text[i] === "@" && text[i + 1] === "\"") includes.push(readVerbatimString());
+        else if (text[i] === "\"") includes.push(readQuotedString());
+      }
+      continue;
+    }
+    i++;
+  }
+
+  return includes;
+}
+
+/**
  * Read active `dafny-preambles` include files and any local files they
  * transitively `include`, without running `proofAdditionViolations` (axioms
  * are permitted in explicit preamble overrides). Missing transitive targets
@@ -188,8 +281,8 @@ export function readDafnyPreambleIncludes(files: readonly string[]): ProofFiles 
     const text = readFileSync(file, "utf8");
     out.push({ file, text });
     const dir = path.dirname(file);
-    for (const match of text.matchAll(/^[ \t]*include[ \t]+"([^"]+)"/gm)) {
-      const next = path.resolve(dir, match[1]);
+    for (const target of parseDafnyIncludes(text)) {
+      const next = path.resolve(dir, target);
       if (!seen.has(next) && existsSync(next)) queue.push(next);
     }
   }
