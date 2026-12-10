@@ -41,7 +41,7 @@ export interface VerifyRecord {
   failed: string[];
   passed: string[];
   tsHash: string | null;
-  /** The main Dafny companion and any registered proof files. */
+  /** The main Dafny companion, registered proof files, and active preamble includes. */
   dfyHash: string | null;
   lsc: string | null;
 }

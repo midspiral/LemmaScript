@@ -81,7 +81,11 @@ collection helpers; the shared compatibility check requires `local` for UTF-16.
 See [DESIGN_STRINGS.md](DESIGN_STRINGS.md) for the model boundaries.
 
 `proof-dir` is consumed only by `lsc.ts`, which maps the complete Dafny companion
-set before calling the command helpers. `TransformOptions` remains separate
+set before calling the command helpers. `dafny-preambles` is resolved in `lsc.ts`
+against the config and artifact directories, passed into `emitDafnyFile` (deduplicated
+`include`s at the top, `inline` code in the preamble slot), checked for missing active
+`include` files before writing artifacts, and verified with `--verify-included-files`.
+`TransformOptions` remains separate
 backend-intrinsic pipeline configuration.
 
 ## Method Calls

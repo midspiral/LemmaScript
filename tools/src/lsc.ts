@@ -18,8 +18,15 @@ import { autoHavocModule } from "./autohavoc.js";
 import { transformModuleLean, transformModuleDafny } from "./transform.js";
 import { peepholeModule } from "./peephole.js";
 import { emitLeanFile, resetLeanModule } from "./lean-emit.js";
-import { emitDafnyFile, emittedNameMap } from "./dafny-emit.js";
-import { dafnyGen, dafnyCheckDiff, dafnyVerify, dafnyRegen, readDafnyProofFiles } from "./dafny-commands.js";
+import { activePreambleKeys, emitDafnyFile, emittedNameMap } from "./dafny-emit.js";
+import {
+  dafnyGen,
+  dafnyCheckDiff,
+  dafnyVerify,
+  dafnyRegen,
+  readDafnyPreambleIncludes,
+  readDafnyProofFiles,
+} from "./dafny-commands.js";
 import { leanGen, leanCheck } from "./lean-commands.js";
 import { runInfo, runTypedInfo, type TypedInfoDafny } from "./info-command.js";
 import { RunLog, resolveLogDir, runLogEnabled, safely } from "./run-log.js";
@@ -30,6 +37,7 @@ import {
   loadConfigOptions,
   parseFileOptions,
   resolveDafnyArtifactDir,
+  resolveDafnyPreambles,
   resolveDafnyProofFiles,
   resolveOptions,
   type LscOptions,
@@ -448,8 +456,28 @@ function runFile(
     defFile = peepholeModule(defFile, "dafny");
     const allDecls = [...(typesFile?.decls ?? []), ...defFile.decls];
     const merged = { ...defFile, decls: allDecls };
-    const text = emitDafnyFile(merged, path.basename(filePath), options);
     const artifactDir = resolveDafnyArtifactDir(absPath, configFile, options);
+    const resolvedPreambles = resolveDafnyPreambles(configFile, artifactDir, options);
+    const text = emitDafnyFile(merged, path.basename(filePath), options, resolvedPreambles);
+
+    // Check only the `include` targets actively used by this module before writing any artifacts.
+    const activePreambleIncludePaths: string[] = [];
+    const seenInclude = new Set<string>();
+    for (const key of activePreambleKeys()) {
+      const entry = resolvedPreambles[key];
+      if (!entry?.includeAbs) continue;
+      if (!existsSync(entry.includeAbs)) {
+        throw new Error(
+          `${configFile ?? "lemmascript.json"}: dafny-preambles['${key}'].include not found: ` +
+          `${entry.includeConfig} (resolved to ${entry.includeAbs})`,
+        );
+      }
+      if (!seenInclude.has(entry.includeAbs)) {
+        seenInclude.add(entry.includeAbs);
+        activePreambleIncludePaths.push(entry.includeAbs);
+      }
+    }
+
     const genPath = path.join(artifactDir, `${base}.dfy.gen`);
     const dfyPath = path.join(artifactDir, `${base}.dfy`);
     const basePath = path.join(artifactDir, `${base}.dfy.base`);
@@ -460,11 +488,13 @@ function runFile(
     // Record check/regen runs in the run log. Created after the proof-dir guard
     // so an aborted run leaves no snapshot; each helper records the stage it detects.
     const proofFiles = resolveDafnyProofFiles(absPath, configFile, options);
+    const preambleIncludes = readDafnyPreambleIncludes(activePreambleIncludePaths);
+    const loggedProofFiles = [...proofFiles, ...preambleIncludes.map(p => p.file)];
     const logCmd = cmd === "check" || cmd === "regen" ? cmd : null;
     const log = logCmd && runLogOn
       ? new RunLog({
         logDir: resolveLogDir(absPath, configFile), cmd: logCmd, sourcePath: absPath,
-        proofFiles, extraFlags, lscVersion: safely(lscVersion),
+        proofFiles: loggedProofFiles, extraFlags, lscVersion: safely(lscVersion),
       })
       : undefined;
 
@@ -478,10 +508,10 @@ function runFile(
     if (cmd === "check") {
       dafnyGen(genPath, dfyPath, text, basePath);
       if (!dafnyCheckDiff(genPath, dfyPath, log, basePath)) process.exit(1);
-      if (!dafnyVerify(dfyPath, artifactDir, timeLimit, extraFlags, log, proofs)) process.exit(1);
+      if (!dafnyVerify(dfyPath, artifactDir, timeLimit, extraFlags, log, proofs, preambleIncludes)) process.exit(1);
       return;
     }
-    if (cmd === "regen") { dafnyRegen(genPath, dfyPath, basePath, text, artifactDir, timeLimit, extraFlags, noVerify, log, proofs); return; }
+    if (cmd === "regen") { dafnyRegen(genPath, dfyPath, basePath, text, artifactDir, timeLimit, extraFlags, noVerify, log, proofs, preambleIncludes); return; }
     console.error(`Unknown command: ${cmd}`);
     process.exit(1);
   }
