@@ -16,6 +16,7 @@ import type { TFunction, TModule } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { LscOptions } from "./config.js";
+import type { DafnyAxiomInfo, UnprobedAxiom } from "./dafny-axioms.js";
 
 interface FnInfo {
   sig: string;
@@ -64,7 +65,19 @@ export function runInfo(raw: RawModule, outPath: string): void {
 export interface TypedInfoDafny {
   /** Source name → emitted Dafny name, from an in-memory Dafny emission. */
   emittedNames?: Record<string, string>;
-  /** Present when the Dafny emission failed (e.g. Lean-only constructs). */
+  /** Resolved path to the generated `.dfy.gen` companion. */
+  genPath?: string;
+  /** SHA-256 hex digest of the freshly emitted `.dfy.gen` content (for freshness checks). */
+  genHash?: string;
+  /** Resolved path to the proof `.dfy` companion. */
+  dfyPath?: string;
+  /** Dafny verifier flags matching `lsc check` (excluding `verify`, file paths, and `--verify-included-files`). */
+  verifyFlags?: string[];
+  /** Active `{:axiom}` declarations across emitted externs and built-in preambles. */
+  axioms?: DafnyAxiomInfo[];
+  /** `{:axiom}` / `@Axiom` tokens found in user `dafny-preambles` overrides (not parsed). */
+  unprobedAxioms?: UnprobedAxiom[];
+  /** Present when the Dafny emission or preamble resolution failed (e.g. Lean-only constructs). */
   error?: string;
 }
 
