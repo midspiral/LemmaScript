@@ -267,8 +267,8 @@ export function parseDafnyIncludes(text: string): string[] {
 /**
  * Read active `dafny-preambles` include files and any local files they
  * transitively `include`, without running `proofAdditionViolations` (axioms
- * are permitted in explicit preamble overrides). Missing transitive targets
- * are left for Dafny's own resolver to report.
+ * are permitted in explicit preamble overrides). Throws if any transitively
+ * included file does not exist.
  */
 export function readDafnyPreambleIncludes(files: readonly string[]): ProofFiles {
   const seen = new Set<string>();
@@ -283,7 +283,12 @@ export function readDafnyPreambleIncludes(files: readonly string[]): ProofFiles 
     const dir = path.dirname(file);
     for (const target of parseDafnyIncludes(text)) {
       const next = path.resolve(dir, target);
-      if (!seen.has(next) && existsSync(next)) queue.push(next);
+      if (!seen.has(next)) {
+        if (!existsSync(next)) {
+          throw new Error(`${file}: included Dafny file not found: ${target} (resolved to ${next})`);
+        }
+        queue.push(next);
+      }
     }
   }
   return out;

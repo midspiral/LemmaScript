@@ -275,6 +275,18 @@ test("readDafnyPreambleIncludes follows transitive local includes across comment
   });
 });
 
+test("readDafnyPreambleIncludes throws when a transitive include does not exist", () => {
+  withTempProject(root => {
+    mkdirSync(path.join(root, "dafny"));
+    const aPath = path.join(root, "dafny", "a.dfy");
+    writeFileSync(aPath, 'include "missing-core.dfy"\nfunction A(): int { 1 }\n');
+    assert.throws(
+      () => readDafnyPreambleIncludes([aPath]),
+      /included Dafny file not found: missing-core\.dfy/,
+    );
+  });
+});
+
 // ── End-to-end CLI + Dafny verification ──────────────────────
 
 test("end-to-end: verified include override with proof-dir, transitive include, and run-log dfyHash", () => {
