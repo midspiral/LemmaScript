@@ -1,6 +1,6 @@
 # LemmaScript — Implementation Specification
 
-**Version:** 0.6.19
+**Version:** 0.6.20
 **Date:** December 2026
 
 Backend-specific details:
