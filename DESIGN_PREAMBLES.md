@@ -1,8 +1,8 @@
 # DESIGN_PREAMBLES — Overridable Dafny preambles via `dafny-preambles`
 
-**Status:** proposed
+**Status:** implemented.
 **Date:** December 2026
-**Issues / PRs:** [#451](https://github.com/midspiral/LemmaScript/issues/451) (user control over axiomatic builtins), [#101](https://github.com/midspiral/LemmaScript/pull/101) (full verified `StringSplit`, revived as a standalone case study)
+**Issues / PRs:** [#451](https://github.com/midspiral/LemmaScript/issues/451) (user control over axiomatic builtins), [#101](https://github.com/midspiral/LemmaScript/pull/101) (full verified `StringSplit`, revived as [string-split-example-lemmascript](https://github.com/midspiral/string-split-example-lemmascript))
 
 ## Motivation
 
@@ -132,7 +132,7 @@ Accordingly, when a file's emitted Dafny uses one or more `dafny-preambles` `inc
 
 ## 5. Showcase case study: reviving PR #101
 
-Revive Aaron Elligsen's verified `Split` from [#101](https://github.com/midspiral/LemmaScript/pull/101) as a standalone case study repository (e.g. `string-split-example-lemmascript`) demonstrating both motivations at once — stronger postconditions and zero axioms:
+Revive Aaron Elligsen's verified `Split` from [#101](https://github.com/midspiral/LemmaScript/pull/101) as the standalone case study repository [string-split-example-lemmascript](https://github.com/midspiral/string-split-example-lemmascript) demonstrating both motivations at once — stronger postconditions and zero axioms:
 
 ```text
 string-split-example-lemmascript/
@@ -177,7 +177,7 @@ Why this is a sharp demonstration:
 - **SPEC_DAFNY.md §4:** add a short "Overriding preambles" subsection explaining `dafny-preambles`, `include` deduplication, and `dafny audit`.
 - **TOOLS.md:** update config/emitter flow notes.
 - **DESIGN_CONFIG.md:** add a cross-reference to `DESIGN_PREAMBLES.md`.
-- **CASE_STUDIES.md:** add the `string-split-example-lemmascript` entry once published.
+- **CASE_STUDIES.md:** add the [string-split-example-lemmascript](https://github.com/midspiral/string-split-example-lemmascript) entry.
 
 ## Non-goals and follow-ups
 
