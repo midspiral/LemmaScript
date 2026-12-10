@@ -346,6 +346,9 @@ test("end-to-end: verified include override with proof-dir, transitive include, 
     ].join("\n"));
     const checkFail = runLsc(["check", "--backend=dafny", tsPath], root);
     assert.notEqual(checkFail.status, 0, "expected failing lemma in transitive include to fail lsc check");
+    // `lsc regen` on an existing `.dfy` must also verify included preamble files.
+    const regenFail = runLsc(["regen", "--backend=dafny", tsPath], root);
+    assert.notEqual(regenFail.status, 0, "expected failing lemma in transitive include to fail lsc regen");
   });
 });
 

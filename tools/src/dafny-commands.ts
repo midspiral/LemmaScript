@@ -339,7 +339,7 @@ export function dafnyRegen(
   }
 
   // 7. Verify (skipped under --no-verify: caller verifies separately)
-  if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs)) {
+  if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes)) {
     // The clean merge already incorporated this generation into the proof
     // file. Keep that generation as the next merge anchor even though the
     // verifier rejected the current proof state; otherwise the next regen
