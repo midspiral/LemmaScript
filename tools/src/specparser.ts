@@ -21,6 +21,7 @@ type Token =
   | { type: "result"; value: undefined };
 
 const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "||"];
+const RESERVED_BINDERS = new Set(["true", "false", "null", "new"]);
 
 /** Numeric literals accepted in specs. BigInts are recognized first so their
  *  exact value never passes through Number; ordinary numbers additionally
@@ -133,6 +134,7 @@ class Parser {
   ) {}
 
   peek() { return this.tokens[this.pos]; }
+  peekAt(offset: number) { return this.tokens[this.pos + offset]; }
   advance() { return this.tokens[this.pos++]; }
   expect(type: string, value?: string) {
     const t = this.advance();
@@ -266,6 +268,24 @@ class Parser {
     return expr;
   }
 
+  private isNextQuantifierBinder(): boolean {
+    const t0 = this.peek();
+    const t1 = this.peekAt(1);
+    return t0?.type === "ident" && !RESERVED_BINDERS.has(t0.value) &&
+      t1?.type === "punc" && (t1.value === "," || t1.value === ":");
+  }
+
+  private parseQuantifierBinder(): { var: string; varType: string } {
+    const v = this.expect("ident").value as string;
+    if (RESERVED_BINDERS.has(v)) throw new Error(`Invalid quantifier binder name '${v}'`);
+    let varType: string = "int";
+    if (this.match("punc", ":")) {
+      varType = this.expect("ident").value as string;
+    }
+    this.expect("punc", ",");
+    return { var: v, varType };
+  }
+
   parseAtom(): Expr {
     const t = this.peek();
     if (!t) throw new Error("Unexpected end of expression");
@@ -304,19 +324,24 @@ class Parser {
         const q = t.value as "forall" | "exists";
         this.advance();
         this.expect("punc", "(");
-        const v = this.expect("ident").value as string;
-        let varType: string = "int";
-        if (this.match("punc", ":")) {
-          const ty = this.expect("ident").value as string;
-          varType = ty;
-        }
-        this.expect("punc", ",");
+        const binders: { var: string; varType: string }[] = [];
+        const seen = new Set<string>();
+        do {
+          const b = this.parseQuantifierBinder();
+          if (seen.has(b.var)) throw new Error(`Duplicate quantifier binder '${b.var}'`);
+          seen.add(b.var);
+          binders.push(b);
+        } while (this.isNextQuantifierBinder());
         const outer = this.bound;
-        this.bound = new Set([...outer, v]);
+        this.bound = new Set([...outer, ...seen]);
         const body = this.parseIff();
         this.bound = outer;
         this.expect("punc", ")");
-        return { kind: q, var: v, varType, body };
+        let result: Expr = body;
+        for (let i = binders.length - 1; i >= 0; i--) {
+          result = { kind: q, var: binders[i].var, varType: binders[i].varType, body: result };
+        }
+        return result;
       }
       if (!this.bound.has(t.value)) this.onFreeVariable?.(t.value, this.pos);
       this.advance();
