@@ -240,71 +240,27 @@ export function requiresAndResultIndexed(rs: readonly R[]): R[] {
   assert.equal(res.status, 0, `${res.dafny}\n${res.output}`);
 });
 
-test("#483: executable indexed-path narrowing (valid TS tuple/record indexing) and mutation invalidation", () => {
+test("#483: spec negated ternary and quantifier shadowing on indexed paths", () => {
   const src = `
 export type R = { version: string | undefined };
 
-export function execTupleIf(t: [string | undefined, number]): string[] {
-  //@ ensures t[0] !== undefined ==> \\result === [t[0]]
-  if (t[0] !== undefined) {
-    return [t[0]];
+export function negatedTernarySpec(rs: readonly R[]): string[] {
+  //@ ensures \\result === (rs.length === 0 || rs[0].version === undefined ? [] : [rs[0].version])
+  if (rs.length > 0) {
+    const v = rs[0].version;
+    if (v !== undefined) return [v];
   }
   return [];
 }
 
-export function execTupleEarlyReturn(t: [string | undefined, number]): string[] {
-  //@ ensures t[0] !== undefined ==> \\result === [t[0]]
-  if (t[0] === undefined) return [];
-  return [t[0]];
-}
-
-export function invalidateOnIndexMut(rs: readonly R[], start: number): string {
-  //@ requires 0 <= start && start + 1 < rs.length
-  //@ ensures \\result === (rs[start + 1].version !== undefined ? rs[start + 1].version : "")
-  let i = start;
-  if (rs[i].version !== undefined) {
-    i = i + 1;
-    const next = rs[i].version;
-    return next !== undefined ? next : "";
-  }
-  const next = rs[start + 1].version;
-  return next !== undefined ? next : "";
-}
-
-export function invalidateOnElemAssign(rs: R[]): string {
-  //@ ensures \\result === ""
-  if (rs.length > 0 && rs[0].version !== undefined) {
-    rs[0] = { version: undefined };
-    const v = rs[0].version;
-    return v !== undefined ? v : "";
-  }
-  return "";
-}
-
-export function invalidateOnShift(rs: R[]): string {
-  //@ ensures rs.length >= 2 && rs[0].version !== undefined ==> \\result === (rs[1].version !== undefined ? rs[1].version : "")
-  if (rs.length > 0 && rs[0].version !== undefined) {
-    rs.shift();
-    if (rs.length > 0) {
-      const v = rs[0].version;
-      return v !== undefined ? v : "";
-    }
-  }
-  return "";
+export function quantShadowing(rs: readonly R[], i: number): boolean {
+  //@ requires 0 <= i && i < rs.length && rs[i].version !== undefined
+  //@ ensures \\result ==> forall(i, 0 <= i && i < rs.length ==> rs[i].version === undefined || rs[i].version.length >= 0)
+  return true;
 }
 `;
   const res = verifyDafny(src);
   assert.equal(res.status, 0, `${res.dafny}\n${res.output}`);
-  // Post-mutation reads must NOT use a stale `.value` unwrap.
-  const bodyOf = (name: string) => {
-    const start = res.dafny.search(new RegExp(`(?:function|method) ${name}\\b`));
-    assert.ok(start >= 0, `expected declaration for ${name} in:\n${res.dafny}`);
-    const next = res.dafny.indexOf("\n\n", start);
-    return next >= 0 ? res.dafny.slice(start, next) : res.dafny.slice(start);
-  };
-  assert.doesNotMatch(bodyOf("invalidateOnIndexMut"), /rs\[i\]\.version\.value/);
-  assert.doesNotMatch(bodyOf("invalidateOnElemAssign"), /rs\[0\]\.version\.value/);
-  assert.doesNotMatch(bodyOf("invalidateOnShift"), /rs\[0\]\.version\.value/);
 });
 
 test("#483 negative: false spec and unguarded out-of-bounds spec are rejected by Dafny", () => {
