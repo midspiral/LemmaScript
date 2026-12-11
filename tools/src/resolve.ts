@@ -15,7 +15,7 @@ import { parseExpr } from "./specparser.js";
 import { freshName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
-import { presentFact, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
+import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
 
 // ── Environment ──────────────────────────────────────────────
 
@@ -87,41 +87,6 @@ type PathStep =
 interface AccessPath {
   rootVar: string;
   steps: PathStep[];
-}
-
-const PURE_INDEX_BINOPS = new Set(["+", "-", "*", "/", "%"]);
-
-function pureIndexKey(e: TExpr): { key: unknown; vars: string[] } | null {
-  switch (e.kind) {
-    case "var": return { key: ["v", e.name], vars: [e.name] };
-    case "num": return { key: ["n", e.value], vars: [] };
-    case "bigint": return { key: ["bi", e.value], vars: [] };
-    case "str": return { key: ["s", e.value], vars: [] };
-    case "bool": return { key: ["b", e.value], vars: [] };
-    case "checkedUnwrap": return pureIndexKey(e.expr);
-    case "field": {
-      const inner = pureIndexKey(e.obj);
-      return inner ? { key: ["f", inner.key, e.field], vars: inner.vars } : null;
-    }
-    case "index": {
-      const o = pureIndexKey(e.obj);
-      const k = pureIndexKey(e.idx);
-      return o && k ? { key: ["i", o.key, k.key], vars: [...o.vars, ...k.vars] } : null;
-    }
-    case "unop": {
-      if (e.op !== "-" && e.op !== "!") return null;
-      const inner = pureIndexKey(e.expr);
-      return inner ? { key: ["u", e.op, inner.key], vars: inner.vars } : null;
-    }
-    case "binop": {
-      if (!PURE_INDEX_BINOPS.has(e.op)) return null;
-      const l = pureIndexKey(e.left);
-      const r = pureIndexKey(e.right);
-      return l && r ? { key: ["bin", e.op, l.key, r.key], vars: [...l.vars, ...r.vars] } : null;
-    }
-    default:
-      return null;
-  }
 }
 
 function accessPathVars(p: AccessPath): Set<string> {

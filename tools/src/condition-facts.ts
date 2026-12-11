@@ -80,27 +80,39 @@ export interface PresentFact {
 
 const PURE_INDEX_BINOPS = new Set(["+", "-", "*", "/", "%"]);
 
-/** Pure expression allowed inside an index subscript of an indexed access path. */
-export function isPureIndexKey(e: TExpr): boolean {
+/** Structural key + free variables for a pure index subscript expression, or
+ *  null when the expression is not a pure index key. Callers serialize `key`
+ *  once (e.g. `JSON.stringify(k.key)`) for path equality. */
+export function pureIndexKey(e: TExpr): { key: unknown; vars: string[] } | null {
   switch (e.kind) {
-    case "var":
-    case "num":
-    case "bigint":
-    case "str":
-    case "bool":
-      return true;
-    case "checkedUnwrap":
-      return isPureIndexKey(e.expr);
-    case "field":
-      return isPureIndexKey(e.obj);
-    case "index":
-      return isPureIndexKey(e.obj) && isPureIndexKey(e.idx);
-    case "unop":
-      return (e.op === "-" || e.op === "!") && isPureIndexKey(e.expr);
-    case "binop":
-      return PURE_INDEX_BINOPS.has(e.op) && isPureIndexKey(e.left) && isPureIndexKey(e.right);
+    case "var": return { key: ["v", e.name], vars: [e.name] };
+    case "num": return { key: ["n", e.value], vars: [] };
+    case "bigint": return { key: ["bi", e.value], vars: [] };
+    case "str": return { key: ["s", e.value], vars: [] };
+    case "bool": return { key: ["b", e.value], vars: [] };
+    case "checkedUnwrap": return pureIndexKey(e.expr);
+    case "field": {
+      const inner = pureIndexKey(e.obj);
+      return inner ? { key: ["f", inner.key, e.field], vars: inner.vars } : null;
+    }
+    case "index": {
+      const o = pureIndexKey(e.obj);
+      const k = pureIndexKey(e.idx);
+      return o && k ? { key: ["i", o.key, k.key], vars: [...o.vars, ...k.vars] } : null;
+    }
+    case "unop": {
+      if (e.op !== "-" && e.op !== "!") return null;
+      const inner = pureIndexKey(e.expr);
+      return inner ? { key: ["u", e.op, inner.key], vars: inner.vars } : null;
+    }
+    case "binop": {
+      if (!PURE_INDEX_BINOPS.has(e.op)) return null;
+      const l = pureIndexKey(e.left);
+      const r = pureIndexKey(e.right);
+      return l && r ? { key: ["bin", e.op, l.key, r.key], vars: [...l.vars, ...r.vars] } : null;
+    }
     default:
-      return false;
+      return null;
   }
 }
 
@@ -113,7 +125,7 @@ export function isPureIndexedPath(e: TExpr): boolean {
     if (cur.kind === "field") {
       cur = cur.obj;
     } else if (cur.kind === "index") {
-      if (!isPureIndexKey(cur.idx)) return false;
+      if (pureIndexKey(cur.idx) === null) return false;
       sawIndex = true;
       cur = cur.obj;
     } else if (cur.kind === "checkedUnwrap") {
