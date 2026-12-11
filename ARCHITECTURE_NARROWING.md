@@ -47,10 +47,9 @@ unwrapped type. Following TS semantics, resolve only narrows simple shapes:
   through `==>` and split top-level conjunctions in spec contexts.
 
 Complex expressions (call results, and index ops in executable code) are
-**not** narrowed — matching TS, which requires the user to bind first:
-`const v = m.get(k); if (v !== undefined) use(v)`. This avoids the
-soundness hazard of retyping based on structural equality of impure calls
-or mutable containers.
+**not** narrowed — bind first (`const v = m.get(k); if (v !== undefined) use(v)`).
+This avoids the soundness hazard of retyping based on structural equality
+of impure calls or mutable containers.
 
 Resolve does **no structural rewriting** for narrowing: no substitution, no
 synthetic vars, no `match` generation. Its one rewriting step is
