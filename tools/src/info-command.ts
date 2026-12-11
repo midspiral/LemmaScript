@@ -126,7 +126,7 @@ function typedFn(fn: TFunction, rawFn: RawFunction | undefined, includeBodies = 
   };
 }
 
-export function runTypedInfo(
+export function buildTypedInfo(
   raw: RawModule,
   typed: TModule,
   version: string,
@@ -134,11 +134,11 @@ export function runTypedInfo(
   options: LscOptions,
   dafny: TypedInfoDafny,
   includeBodies = false,
-): void {
+) {
   const rawByName = new Map(raw.functions.map(f => [f.name, f]));
   const rawMethods = new Map(
     raw.classes.flatMap(c => c.methods.map(m => [`${c.name}.${m.name}`, m] as const)));
-  const out = {
+  return {
     schema: 1,
     lemmascript: version,
     file: typed.file,
@@ -155,5 +155,17 @@ export function runTypedInfo(
     })),
     dafny,
   };
+}
+
+export function runTypedInfo(
+  raw: RawModule,
+  typed: TModule,
+  version: string,
+  backendDirective: string | null,
+  options: LscOptions,
+  dafny: TypedInfoDafny,
+  includeBodies = false,
+): void {
+  const out = buildTypedInfo(raw, typed, version, backendDirective, options, dafny, includeBodies);
   console.log(JSON.stringify(out, null, 2));
 }

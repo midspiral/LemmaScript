@@ -2488,6 +2488,9 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   } finally {
     _synthArrayUnions = null;
     _trackCollisions = false;
+    _inFunctionExtraction = false;
+    _fnTypeOverrides = new Map();
+    _collapsedUnionMap = new Map();
     _symbolOwners = new Map();
     _localTypeSymbols = new Map();
     _importAliasMap = new Map();

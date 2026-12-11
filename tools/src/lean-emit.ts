@@ -1116,6 +1116,8 @@ function emitPureExpr(e: Expr, indent: number): string {
  *  (not between types and def — the def file reads the types file's registries). */
 export function resetLeanModule(): void {
   _resultName = "res";
+  _invariantIndex = 0;
+  _rangeIndex = 0;
   _unionCtors.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");

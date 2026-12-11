@@ -37,7 +37,7 @@ import {
   readDafnyProofFiles,
 } from "./dafny-commands.js";
 import { leanGen, leanCheck } from "./lean-commands.js";
-import { runInfo, runTypedInfo, type TypedInfoDafny } from "./info-command.js";
+import { buildTypedInfo, runInfo, type TypedInfoDafny } from "./info-command.js";
 import { RunLog, resolveLogDir, runLogEnabled, safely } from "./run-log.js";
 import { runRuns } from "./runs-command.js";
 import { runGuard } from "./guard-command.js";
@@ -208,6 +208,15 @@ function main() {
     includeAxioms = true;
     args.splice(axiomsIdx, 1);
   }
+  // --jsonl (extract, info --typed, gen): process one or more files sharing one
+  // SourceProjects, emitting one JSON object per file on stdout with per-file
+  // status and errors and no early stop.
+  let jsonl = false;
+  const jsonlIdx = args.indexOf("--jsonl");
+  if (jsonlIdx >= 0) {
+    jsonl = true;
+    args.splice(jsonlIdx, 1);
+  }
 
   // Anything flag-shaped left over is a typo or a space-separated form
   // (`--backend lean`): reject it rather than let it become a positional arg
@@ -218,11 +227,13 @@ function main() {
     process.exit(1);
   }
 
-  const [cmd, filePath] = args;
+  const [cmd, ...files] = args;
   if (!cmd) {
     console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
+    console.error("       lsc <extract|gen> --jsonl [--backend=lean|dafny] [--config=path] <file1.ts> [file2.ts…]");
+    console.error("       lsc gen [--backend=lean|dafny] [--config=path] <file1.ts> <file2.ts…>");
     console.error("       lsc config [--config=path] [<file.ts>]");
-    console.error("       lsc info --typed [--bodies] [--axioms] <file.ts>   (machine-readable Typed IR contract to stdout)");
+    console.error("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
     console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
     console.error("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
     console.error("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
@@ -248,15 +259,54 @@ function main() {
     console.error(`--axioms is only valid with \`lsc info --typed\` (got: ${cmd})`);
     process.exit(1);
   }
+  const supportsMultiFile = cmd === "extract" || (cmd === "info" && typedInfo) || cmd === "gen";
+  if (jsonl && !supportsMultiFile) {
+    console.error(`--jsonl is only valid with extract, info --typed, or gen (got: ${cmd})`);
+    process.exit(1);
+  }
   if (cmd === "config") {
-    runConfig(filePath, configPath);
+    if (files.length > 1) {
+      console.error(`Too many file arguments for config (got ${files.length}; expected at most 1)`);
+      process.exit(1);
+    }
+    runConfig(files[0], configPath);
     return;
   }
-  if (!filePath) {
+  if (files.length === 0) {
+    if (jsonl) {
+      console.error("--jsonl requires one or more file arguments");
+      process.exit(1);
+    }
     runBatch(cmd, backend, slow, timeLimit, extraFlags, configPath);
     return;
   }
-  runFile(cmd, filePath, backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, includeBodies, includeAxioms);
+  if (files.length > 1) {
+    if ((cmd === "extract" || (cmd === "info" && typedInfo)) && !jsonl) {
+      const label = cmd === "info" ? "info --typed" : cmd;
+      console.error(`Multiple files with \`${label}\` require --jsonl`);
+      process.exit(1);
+    }
+    if (!supportsMultiFile) {
+      console.error(`Too many file arguments for \`${cmd}\` (got ${files.length}; expected at most 1)`);
+      process.exit(1);
+    }
+  }
+  if (jsonl) {
+    runMultiFileJsonl(
+      cmd as "extract" | "info" | "gen",
+      files,
+      backend,
+      configPath,
+      includeBodies,
+      includeAxioms,
+    );
+    return;
+  }
+  if (files.length > 1) {
+    runMultiFileGen(files, backend, configPath);
+    return;
+  }
+  runFile(cmd, files[0], backend, timeLimit, extraFlags, noVerify, typedInfo, configPath, undefined, includeBodies, includeAxioms);
 }
 
 // LemmaScript-files.txt, parsed: `filepath [timeout_in_seconds] [extra dafny
@@ -328,6 +378,55 @@ function runConfig(filePath: string | undefined, configPath?: string): void {
   const { options, configFile } = effectiveOptions(sourcePath, sourceText, configPath);
   const artifactDir = resolveDafnyArtifactDir(sourcePath, configFile, options);
   console.log(JSON.stringify({ configFile, options, artifactDir }, null, 2));
+}
+
+// Multi-file JSONL mode for `extract`, `info --typed`, and `gen`: shares one
+// SourceProjects across all input files, keeps each file's result/error
+// isolated as one JSON line on stdout, and continues past per-file failures.
+function runMultiFileJsonl(
+  cmd: "extract" | "info" | "gen",
+  files: string[],
+  backend: "lean" | "dafny",
+  configPath: string | undefined,
+  includeBodies: boolean,
+  includeAxioms: boolean,
+): void {
+  const projects = new SourceProjects();
+  let failed = false;
+  for (const file of files) {
+    try {
+      const result = runFile(
+        cmd, file, backend, undefined, undefined, false, cmd === "info",
+        configPath, projects, includeBodies, includeAxioms, true,
+      );
+      console.log(JSON.stringify({ file, ok: true, exitCode: 0, result }));
+    } catch (err) {
+      failed = true;
+      const error = err instanceof Error ? err.message : String(err);
+      console.log(JSON.stringify({ file, ok: false, exitCode: 1, error }));
+    }
+  }
+  if (failed) process.exitCode = 1;
+}
+
+// Multi-file plain-text `lsc gen <file1> <file2> ...`: shares one SourceProjects
+// and continues past per-file failures.
+function runMultiFileGen(
+  files: string[],
+  backend: "lean" | "dafny",
+  configPath?: string,
+): void {
+  const projects = new SourceProjects();
+  let failed = false;
+  for (const file of files) {
+    try {
+      runFile("gen", file, backend, undefined, undefined, false, false, configPath, projects);
+    } catch (err) {
+      failed = true;
+      console.error(`ERROR (${file}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (failed) process.exitCode = 1;
 }
 
 // Batch over LemmaScript-files.txt. Without --slow or an explicit --time-limit,
@@ -437,11 +536,11 @@ function runFile(
   projects = new SourceProjects(),
   includeBodies = false,
   includeAxioms = false,
-) {
+  capture = false,
+): unknown {
   const absPath = path.resolve(filePath);
   if (!existsSync(absPath)) {
-    console.error(`File not found: ${absPath}`);
-    process.exit(1);
+    throw new Error(`File not found: ${absPath}`);
   }
 
   const sourceFile = projects.load(absPath);
@@ -455,6 +554,9 @@ function runFile(
   // `extract` and `info` are backend-neutral and always run.
   const backendDirective = fullText.match(/\/\/@ backend (\w+)/);
   if (cmd !== "extract" && cmd !== "info" && backendDirective && backendDirective[1] !== backend) {
+    if (capture) {
+      return { skipped: true, backendDirective: backendDirective[1], generated: [], created: [] };
+    }
     console.log(`Skipped: ${path.basename(filePath)} (//@ backend ${backendDirective[1]}, current: ${backend})`);
     return;
   }
@@ -476,6 +578,7 @@ function runFile(
   const raw = extractModule(sourceFile, options, validateDependency);
 
   if (cmd === "extract") {
+    if (capture) return raw;
     console.log(JSON.stringify(raw, null, 2));
     return;
   }
@@ -547,7 +650,9 @@ function runFile(
     } catch (err) {
       dafnyInfo = { error: err instanceof Error ? err.message : String(err) };
     }
-    runTypedInfo(raw, typed, lscVersion(), backendDirective ? backendDirective[1] : null, options, dafnyInfo, includeBodies);
+    const out = buildTypedInfo(raw, typed, lscVersion(), backendDirective ? backendDirective[1] : null, options, dafnyInfo, includeBodies);
+    if (capture) return out;
+    console.log(JSON.stringify(out, null, 2));
     return;
   }
 
@@ -575,7 +680,10 @@ function runFile(
       })
       : undefined;
 
-    if (cmd === "gen") { dafnyGen(genPath, dfyPath, text, basePath); return; }
+    if (cmd === "gen") {
+      const genResult = dafnyGen(genPath, dfyPath, text, basePath, capture);
+      return capture ? { skipped: false, ...genResult } : undefined;
+    }
     const proofs = readDafnyProofFiles(proofFiles, dfyPath, log);
     if (cmd === "gen-check") {
       dafnyGen(genPath, dfyPath, text, basePath);
@@ -598,8 +706,7 @@ function runFile(
   // LemmaScript has no UTF-16 encoding for it (DESIGN_STRINGS.md §4). Refuse
   // rather than emit scalar Lean for a code-unit claim.
   if (options["string-semantics"] === "javascript-utf16") {
-    console.error('ERROR: "string-semantics": "javascript-utf16" is not available for --backend=lean; use --backend=dafny or select "unicode-scalar" in lemmascript.json or a //@ option directive.');
-    process.exit(1);
+    throw new Error('"string-semantics": "javascript-utf16" is not available for --backend=lean; use --backend=dafny or select "unicode-scalar" in lemmascript.json or a //@ option directive.');
   }
   const leanBase = leanModuleOverride ?? base;
   const specPath = path.join(dir, `${leanBase}.spec.lean`);
@@ -614,7 +721,10 @@ function runFile(
   const defPath = path.join(dir, `${leanBase}.def.lean`);
   const defText = emitLeanFile(defFile);
 
-  if (cmd === "gen") { leanGen(typesPath, defPath, typesText, defText); return; }
+  if (cmd === "gen") {
+    const genResult = leanGen(typesPath, defPath, typesText, defText, capture);
+    return capture ? { skipped: false, ...genResult } : undefined;
+  }
   if (cmd === "check") {
     leanGen(typesPath, defPath, typesText, defText);
     if (!leanCheck(dir, leanBase)) process.exit(1);

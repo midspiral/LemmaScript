@@ -6,13 +6,28 @@ import { existsSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import path from "path";
 
-export function leanGen(typesPath: string | null, defPath: string, typesText: string | null, defText: string) {
+export interface LeanGenResult {
+  generated: string[];
+  created: string[];
+}
+
+export function leanGen(
+  typesPath: string | null,
+  defPath: string,
+  typesText: string | null,
+  defText: string,
+  quiet = false,
+): LeanGenResult {
+  const generated: string[] = [];
   if (typesPath && typesText) {
     writeFileSync(typesPath, typesText);
-    console.log(`Generated: ${typesPath}`);
+    generated.push(typesPath);
+    if (!quiet) console.log(`Generated: ${typesPath}`);
   }
   writeFileSync(defPath, defText);
-  console.log(`Generated: ${defPath}`);
+  generated.push(defPath);
+  if (!quiet) console.log(`Generated: ${defPath}`);
+  return { generated, created: [] };
 }
 
 /** Find the nearest ancestor containing either supported Lake configuration. */
