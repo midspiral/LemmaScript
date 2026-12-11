@@ -1173,6 +1173,138 @@ function isNumberType(type: Type): boolean {
   return members.every(m => (m.isNumber() || m.isNumberLiteral()) && !m.isEnumLiteral());
 }
 
+function hasMappedComponent(type: Type, seen = new Set<unknown>()): boolean {
+  if (seen.has(type.compilerType)) return false;
+  seen.add(type.compilerType);
+  const objectFlags = (type.compilerType as { objectFlags?: number }).objectFlags ?? 0;
+  if ((objectFlags & ts.ObjectFlags.Mapped) !== 0) return true;
+  if (type.isIntersection()) return type.getIntersectionTypes().some(t => hasMappedComponent(t, seen));
+  if (type.isUnion()) return type.getUnionTypes().some(t => hasMappedComponent(t, seen));
+  return false;
+}
+
+function collectKeyofSyntacticLiterals(
+  targetNode: TypeNode,
+  out: string[],
+  seen: Set<string>,
+  visiting: Set<TypeNode>,
+): boolean {
+  let cur = targetNode;
+  while (Node.isParenthesizedTypeNode(cur)) cur = cur.getTypeNode();
+  if (visiting.has(cur)) return false;
+  visiting.add(cur);
+  try {
+    if (Node.isTypeReference(cur)) {
+      const sym = unwrapAliasSymbol(cur.getTypeName().getSymbol());
+      const args = cur.getTypeArguments();
+      if (sym && isDefaultLibSymbol(sym)) {
+        const name = sym.getName();
+        if ((name === "Record" || name === "Pick") && args.length === 2) {
+          const keyArg = name === "Record" ? args[0] : args[1];
+          return collectSyntacticStringLiterals(keyArg, out, seen, visiting);
+        }
+        if ((name === "Partial" || name === "Required" || name === "Readonly") && args.length === 1) {
+          return collectKeyofSyntacticLiterals(args[0], out, seen, visiting);
+        }
+      }
+      if (args.length === 0) {
+        const targetDecl = sym?.getDeclarations().find(Node.isTypeAliasDeclaration);
+        const aliasNode = targetDecl?.getTypeNode();
+        if (aliasNode) {
+          return collectKeyofSyntacticLiterals(aliasNode, out, seen, visiting);
+        }
+      }
+    }
+    const target = cur.getType();
+    // Mapped types (Record, Pick, Omit, `{ [P in K]: V }`, …) synthesize their
+    // properties in checker union-interning order rather than declaration order.
+    if (hasMappedComponent(target)) return false;
+    const props = target.getProperties();
+    if (props.length > 0 && props.every(p => p.getDeclarations().length > 0)) {
+      for (const prop of props) {
+        const propName = prop.getName();
+        if (!seen.has(propName)) {
+          seen.add(propName);
+          out.push(propName);
+        }
+      }
+      return true;
+    }
+    return false;
+  } finally {
+    visiting.delete(cur);
+  }
+}
+
+/** Collect union member Types in syntactic source order (following direct alias
+ *  references) so discriminated-union variants and imported-type traversal do
+ *  not depend on TypeScript's cross-file union interning order. */
+function collectSyntacticUnionMembers(
+  tn: TypeNode,
+  byCompilerType: Map<unknown, Type>,
+  out: Type[],
+  seen: Set<unknown>,
+  visiting: Set<TypeNode> = new Set(),
+): boolean {
+  let cur = tn;
+  while (Node.isParenthesizedTypeNode(cur)) cur = cur.getTypeNode();
+  if (visiting.has(cur)) return false;
+  visiting.add(cur);
+  try {
+    if (Node.isUnionTypeNode(cur)) {
+      return cur.getTypeNodes().every(arm => collectSyntacticUnionMembers(arm, byCompilerType, out, seen, visiting));
+    }
+    const direct = byCompilerType.get(cur.getType().compilerType);
+    if (direct) {
+      if (!seen.has(direct.compilerType)) {
+        seen.add(direct.compilerType);
+        out.push(direct);
+      }
+      return true;
+    }
+    if (Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
+      const sym = unwrapAliasSymbol(cur.getTypeName().getSymbol());
+      const targetDecl = sym?.getDeclarations().find(Node.isTypeAliasDeclaration);
+      const targetNode = targetDecl?.getTypeNode();
+      if (targetNode) {
+        return collectSyntacticUnionMembers(targetNode, byCompilerType, out, seen, visiting);
+      }
+    }
+    return false;
+  } finally {
+    visiting.delete(cur);
+  }
+}
+
+function canonicalTypeSortKey(t: Type): string {
+  const sym = t.getAliasSymbol() ?? t.getSymbol();
+  if (sym) {
+    const canonical = unwrapAliasSymbol(sym) ?? sym;
+    const decl = canonical.getDeclarations()[0];
+    const filePath = decl?.getSourceFile().getFilePath() ?? "";
+    const start = String(decl?.getStart() ?? 0).padStart(10, "0");
+    return `1\0${filePath}\0${start}\0${canonical.getName()}`;
+  }
+  return `0\0${t.getText()}`;
+}
+
+function orderUnionMembers(typeNode: TypeNode | undefined, members: Type[]): Type[] {
+  if (members.length <= 1) return members;
+  if (typeNode) {
+    const byCompilerType = new Map<unknown, Type>(members.map(m => [m.compilerType, m]));
+    const ordered: Type[] = [];
+    if (collectSyntacticUnionMembers(typeNode, byCompilerType, ordered, new Set())
+        && ordered.length === byCompilerType.size) {
+      return ordered;
+    }
+  }
+  return [...members].sort((a, b) => {
+    const ka = canonicalTypeSortKey(a);
+    const kb = canonicalTypeSortKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+}
+
 /** Collect string-literal union members in syntactic / property-declaration
  *  order (following direct alias references, `keyof`, and `typeof tuple[number]`)
  *  so constructor ordering does not depend on the TS checker's cross-file
@@ -1203,17 +1335,7 @@ function collectSyntacticStringLiterals(
       }
     }
     if (Node.isTypeOperatorTypeNode(cur) && cur.getOperator() === SyntaxKind.KeyOfKeyword) {
-      const props = cur.getTypeNode().getType().getProperties();
-      if (props.length > 0) {
-        for (const prop of props) {
-          const propName = prop.getName();
-          if (!seen.has(propName)) {
-            seen.add(propName);
-            out.push(propName);
-          }
-        }
-        return true;
-      }
+      return collectKeyofSyntacticLiterals(cur.getTypeNode(), out, seen, visiting);
     }
     if (Node.isIndexedAccessTypeNode(cur) && cur.getIndexTypeNode().getType().isNumber()) {
       const objType = cur.getObjectTypeNode().getType();
@@ -1291,7 +1413,8 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
     if (members.every(m => m.isObject())) {
       const discriminant = findDiscriminant(members);
       if (discriminant) {
-        const variants: VariantInfo[] = members.map(m => {
+        const orderedMembers = orderUnionMembers(decl.getTypeNode(), members);
+        const variants: VariantInfo[] = orderedMembers.map(m => {
           const tagProp = m.getProperty(discriminant);
           const tagType = tagProp?.getTypeAtLocation(decl);
           const tag = tagType?.isStringLiteral() ? String(tagType.getLiteralValue())
@@ -3360,7 +3483,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Resolve imported types: extract types referenced in function signatures but not in this file
   const knownTypes = new Set([...typeDecls.map(d => d.name), ...classes.map(c => c.name)]);
   const visitedTypes = new Set<unknown>();
-  function resolveType(t: Type, locationNode: Node) {
+  function resolveType(t: Type, locationNode: Node, typeNode?: TypeNode) {
     // Enums are primitive values, not records of Number prototype methods.
     if (constEnumInfo(t)) return;
     // Resolve type aliases (e.g. string unions imported from other files).
@@ -3368,12 +3491,17 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // with and without its alias symbol (getTypeAtLocation drops it), and an
     // aliasless first visit must not suppress the alias extraction.
     const alias = preferLocalScriptSymbol(t.getAliasSymbol(), activeTypeCtx);
+    let aliasTypeNode: TypeNode | undefined;
     if (alias) {
       const canonicalAlias = unwrapAliasSymbol(alias) ?? alias;
       const deferredAliasErr = deferredTypeErrorsBySymbol.get(canonicalAlias.compilerSymbol);
       if (deferredAliasErr) throw deferredAliasErr;
       const aliasIsDefaultLib = isDefaultLibSymbol(canonicalAlias);
       if (!aliasIsDefaultLib) {
+        const decls = canonicalAlias.getDeclarations();
+        if (decls.length > 0 && Node.isTypeAliasDeclaration(decls[0])) {
+          aliasTypeNode = decls[0].getTypeNode();
+        }
         const aliasName = resolveImportAliasName(alias);
         // A //@ declare-type already defines the verification surface for this
         // alias. Don't walk the imported structure — its union members would
@@ -3381,7 +3509,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         // we don't model) into the output. See examples/declareTypeShadow.ts.
         if (declaredNames.has(aliasName)) return;
         if (!knownTypes.has(aliasName) && !aliasName.startsWith("__")) {
-          const decls = canonicalAlias.getDeclarations();
           if (decls.length > 0 && Node.isTypeAliasDeclaration(decls[0])) {
             const extra: TypeDeclInfo[] = [];
             const info = extractTypeDecl(decls[0], extra);
@@ -3414,7 +3541,16 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       }
     }
     // Unwrap arrays and generics to find user-defined types
-    if (isBuiltinArrayType(t)) { resolveType(t.getArrayElementTypeOrThrow(), locationNode); return; }
+    if (isBuiltinArrayType(t)) {
+      let elemTypeNode: TypeNode | undefined;
+      if (typeNode) {
+        let unwrapped = typeNode;
+        while (Node.isParenthesizedTypeNode(unwrapped)) unwrapped = unwrapped.getTypeNode();
+        if (Node.isArrayTypeNode(unwrapped)) elemTypeNode = unwrapped.getElementTypeNode();
+      }
+      resolveType(t.getArrayElementTypeOrThrow(), locationNode, elemTypeNode);
+      return;
+    }
     if (t.isUnion()) {
       // Discover the same named inner type that typeToString preserves. Walking
       // only individual literals would leave an imported optional enum opaque.
@@ -3423,7 +3559,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         resolveType(inner, locationNode);
         return;
       }
-      for (const u of t.getUnionTypes()) resolveType(u, locationNode);
+      for (const u of orderUnionMembers(aliasTypeNode ?? typeNode, t.getUnionTypes())) {
+        resolveType(u, locationNode);
+      }
       return;
     }
     for (const arg of t.getTypeArguments()) resolveType(arg, locationNode);
@@ -3448,8 +3586,12 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (info?.kind === "record") {
         for (const field of info.fields ?? []) {
           const prop = t.getProperty(field.name);
-          if (!prop || field.tsType === fieldTypeOverride(prop.getDeclarations()[0])) continue;
-          resolveType(prop.getTypeAtLocation(locationNode), locationNode);
+          const propDecl = prop?.getDeclarations()[0];
+          if (!prop || field.tsType === fieldTypeOverride(propDecl)) continue;
+          const propTypeNode = propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))
+            ? propDecl.getTypeNode()
+            : undefined;
+          resolveType(prop.getTypeAtLocation(locationNode), locationNode, propTypeNode);
         }
       }
     } else if (t.isObject() && (!name || name.startsWith("__")) && !symIsDefaultLib && t.getCallSignatures().length === 0) {
@@ -3458,7 +3600,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       // reference named types (`arms: MatchArm[]`) that downstream passes
       // need declared, so walk them.
       for (const prop of t.getProperties()) {
-        resolveType(prop.getTypeAtLocation(locationNode), locationNode);
+        const propDecl = prop.getDeclarations()[0];
+        const propTypeNode = propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))
+          ? propDecl.getTypeNode()
+          : undefined;
+        resolveType(prop.getTypeAtLocation(locationNode), locationNode, propTypeNode);
       }
     }
   }
@@ -3471,12 +3617,14 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const overriddenNames = effectiveTypeOverrides(fn);
     for (const p of f.node.getParameters()) {
       if (overriddenNames.has(p.getName())) continue;
-      resolveType(p.getType(), p);
+      resolveType(p.getType(), p, p.getTypeNode());
     }
-    if (f.owner && !overriddenNames.has("\\result")) resolveType(f.node.getReturnType(), f.node);
+    if (f.owner && !overriddenNames.has("\\result")) {
+      resolveType(f.node.getReturnType(), f.node, f.node.getReturnTypeNode());
+    }
   }
   for (const prop of classFields) {
-    if (!fieldTypeOverride(prop)) resolveType(prop.getType(), prop);
+    if (!fieldTypeOverride(prop)) resolveType(prop.getType(), prop, prop.getTypeNode());
   }
   // Extern signature types: see _externSigTypes.
   for (const r of _externSigTypes) resolveType(r.type, r.node);

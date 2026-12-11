@@ -432,3 +432,85 @@ export function check(a: TupleDir, b: Filtered): boolean {
     assert.equal(checkC.status, 0, checkC.stdout + checkC.stderr);
   });
 });
+
+test("multi-file gen matches single-file full output for keyof Record/mapped types and shared tagged-interface unions", () => {
+  const sharedTypes = `export interface East { kind: "east"; e: number; }
+export interface West { kind: "west"; w: number; }
+`;
+  const aSource = `import type { East, West } from "./types";
+export type Side = "west" | "east";
+export type A = West | East;
+export function fromA(s: Side, a: A): number {
+  if (s === "west") return a.kind === "west" ? a.w : a.e;
+  return 0;
+}
+`;
+  const bRecordKeySource = `interface Compass { east: number; west: number; north: number; }
+type CustomMap<K extends string> = { [P in K]: number };
+export type Key = keyof Record<"east" | "west", number>;
+export type PickKey = keyof Pick<Compass, "east" | "west">;
+export type OmitKey = keyof Omit<Compass, "north">;
+export type MappedKey = keyof CustomMap<"east" | "west">;
+export function isEast(k: Key, p: PickKey, o: OmitKey, m: MappedKey): boolean {
+  return k === "east" && p === "east" && o === "east" && m === "east";
+}
+`;
+  const bUnionSource = `import type { East, West } from "./types";
+export type B = East | West;
+export function score(x: B): number {
+  if (x.kind === "east") return x.e;
+  return x.w;
+}
+`;
+  const files = {
+    "tsconfig.json": tsconfig,
+    "types.ts": sharedTypes,
+    "a.ts": aSource,
+    "b-record.ts": bRecordKeySource,
+    "b-union.ts": bUnionSource,
+  };
+
+  for (const backend of ["dafny", "lean"] as const) {
+    const extensions = backend === "dafny" ? [".dfy.gen", ".dfy"] : [".types.lean", ".def.lean"];
+    const expected = new Map<string, string>();
+    withFiles(files, dir => {
+      for (const entry of ["b-record.ts", "b-union.ts"]) {
+        const single = runCli(dir, ["gen", `--backend=${backend}`, entry]);
+        assert.equal(single.status, 0, single.stderr);
+        for (const ext of extensions) {
+          const rel = entry.replace(/\.ts$/, ext);
+          const full = join(dir, rel);
+          if (existsSync(full)) expected.set(rel, readFileSync(full, "utf8"));
+        }
+      }
+    });
+
+    if (backend === "dafny") {
+      assert.match(expected.get("b-record.dfy.gen")!, /datatype Key = east \| west/);
+      assert.match(expected.get("b-record.dfy.gen")!, /datatype PickKey = east \| west/);
+      assert.match(expected.get("b-union.dfy.gen")!, /datatype B = east\(e: int\) \| west\(w: int\)/);
+      const unionGen = expected.get("b-union.dfy.gen")!;
+      assert.ok(unionGen.indexOf("datatype East =") < unionGen.indexOf("datatype West ="), unionGen);
+    }
+
+    withFiles(files, dir => {
+      const multi = runCli(dir, ["gen", `--backend=${backend}`, "--jsonl", "a.ts", "b-record.ts", "b-union.ts"]);
+      assert.equal(multi.status, 0, multi.stderr);
+      const records = parseJsonl(multi.stdout);
+      assert.equal(records.length, 3);
+      assert.ok(records.every(r => r.ok && r.exitCode === 0));
+
+      // Full generated-file parity (not just the union constructor line).
+      for (const [rel, text] of expected) {
+        assert.equal(readFileSync(join(dir, rel), "utf8"), text, `${backend}: ${rel}`);
+      }
+
+      if (backend === "dafny") {
+        for (const entry of ["b-record.ts", "b-union.ts"]) {
+          const check = runCli(dir, ["gen-check", entry]);
+          assert.equal(check.status, 0, `${entry}: ${check.stdout}${check.stderr}`);
+        }
+      }
+    });
+  }
+});
