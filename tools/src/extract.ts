@@ -563,6 +563,7 @@ function extractExpr(node: Expression): RawExpr {
       const info = tryExtractConstEnum(member.getParent());
       if (info) return { kind: "num", value: info.constEnumMembers!.find(m => m.name === enumMemberName(member))!.value };
     }
+    rejectAccessorSymbol(symbol, node.getText());
   }
 
   // Property access: x.foo or x?.foo
@@ -832,6 +833,9 @@ function extractExpr(node: Expression): RawExpr {
           const name = Node.isStringLiteral(nameNode) ? nameNode.getLiteralValue() : prop.getName();
           entries.push({ kind: "field", name, value: extractExpr(init) });
         }
+      } else if (Node.isGetAccessorDeclaration(prop) || Node.isSetAccessorDeclaration(prop)) {
+        const kind = Node.isGetAccessorDeclaration(prop) ? "get" : "set";
+        throw new Error(`Object literal ${kind} accessor '${prop.getName()}' is not supported`);
       }
     }
     return foldObjectLiteral(entries);
@@ -1264,6 +1268,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const fields: FieldInfo[] = [];
           for (const prop of m.getProperties()) {
             if (prop.getName() === discriminant) continue;
+            rejectAccessorSymbol(prop, `${name}.${prop.getName()}`);
             const propType = prop.getTypeAtLocation(decl);
             let tsType = typeToString(propType);
             const propDecl = prop.getDeclarations()[0];
@@ -1302,6 +1307,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const fields: FieldInfo[] = [];
           for (const prop of type.getProperties()) {
             if (prop.getName() === disc) continue;
+            rejectAccessorSymbol(prop, `${name}.${prop.getName()}`);
             const propType = prop.getTypeAtLocation(decl);
             fields.push({ name: prop.getName(), tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) });
           }
@@ -1397,12 +1403,25 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
   return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
 }
 
+function rejectAccessorSymbol(symbol: MorphSymbol | undefined, label: string): void {
+  if (!symbol || isDefaultLibSymbol(symbol)) return;
+  for (const d of symbol.getDeclarations()) {
+    if (Node.isGetAccessorDeclaration(d)) {
+      throw new Error(`Accessor '${label}' (get) is not supported — getters can have side effects and cannot be modeled as stored fields`);
+    }
+    if (Node.isSetAccessorDeclaration(d)) {
+      throw new Error(`Accessor '${label}' (set) is not supported — setters can have side effects and cannot be modeled as stored fields`);
+    }
+  }
+}
+
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
   const props = type.getProperties();
   if (props.length === 0) return null;
   const ctx = currentTypeCtx();
   const fields: FieldInfo[] = [];
   for (const prop of props) {
+    rejectAccessorSymbol(prop, `${name}.${prop.getName()}`);
     const propDecl = prop.getDeclarations()[0];
     const optionalKey = propDecl && (propDecl as any).hasQuestionToken?.() ? { optionalKey: true } : {};
     const override = overrides?.get(prop.getName());
@@ -2983,6 +3002,10 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     if (methodNodes.length === 0) { skipSpan(cls); continue; }
     for (const method of cls.getMethods()) if (!methodNodes.includes(method)) skipSpan(method);
     const name = cls.getName() ?? "Anonymous";
+    for (const acc of [...cls.getGetAccessors(), ...cls.getSetAccessors()]) {
+      const kind = Node.isGetAccessorDeclaration(acc) ? "get" : "set";
+      throw new Error(`Class '${name}' ${kind} accessor '${acc.getName()}' is not supported — accessors can have side effects and cannot be modeled as stored fields`);
+    }
     const methods = methodNodes.map(node => {
       const fn = extractFunction(node);
       selected.push({ node, fn, owner: name });
