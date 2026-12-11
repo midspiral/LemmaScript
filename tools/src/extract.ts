@@ -1173,9 +1173,10 @@ function isNumberType(type: Type): boolean {
   return members.every(m => (m.isNumber() || m.isNumberLiteral()) && !m.isEnumLiteral());
 }
 
-/** Collect string-literal union members in syntactic source order (following
- *  direct alias references) so constructor ordering does not depend on the TS
- *  checker's cross-file literal interning order in shared-Project batch runs. */
+/** Collect string-literal union members in syntactic / property-declaration
+ *  order (following direct alias references, `keyof`, and `typeof tuple[number]`)
+ *  so constructor ordering does not depend on the TS checker's cross-file
+ *  literal interning order in shared-Project batch runs. */
 function collectSyntacticStringLiterals(
   tn: TypeNode,
   out: string[],
@@ -1199,6 +1200,35 @@ function collectSyntacticStringLiterals(
           out.push(val);
         }
         return true;
+      }
+    }
+    if (Node.isTypeOperatorTypeNode(cur) && cur.getOperator() === SyntaxKind.KeyOfKeyword) {
+      const props = cur.getTypeNode().getType().getProperties();
+      if (props.length > 0) {
+        for (const prop of props) {
+          const propName = prop.getName();
+          if (!seen.has(propName)) {
+            seen.add(propName);
+            out.push(propName);
+          }
+        }
+        return true;
+      }
+    }
+    if (Node.isIndexedAccessTypeNode(cur) && cur.getIndexTypeNode().getType().isNumber()) {
+      const objType = cur.getObjectTypeNode().getType();
+      if (objType.isTuple()) {
+        const elems = objType.getTupleElements();
+        if (elems.length > 0 && elems.every(e => e.isStringLiteral())) {
+          for (const elem of elems) {
+            const val = elem.getLiteralValue() as string;
+            if (!seen.has(val)) {
+              seen.add(val);
+              out.push(val);
+            }
+          }
+          return true;
+        }
       }
     }
     if (Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
@@ -1241,16 +1271,21 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   if (type.isUnion()) {
     const members = type.getUnionTypes();
     if (members.every(m => m.isStringLiteral())) {
+      const memberValues = members.map(m => m.getLiteralValue() as string);
+      const memberSet = new Set(memberValues);
       const declNode = decl.getTypeNode();
       const syntacticValues: string[] = [];
       const useSyntactic = declNode
         && collectSyntacticStringLiterals(declNode, syntacticValues, new Set())
-        && syntacticValues.length === members.length;
+        && syntacticValues.length === memberSet.size
+        && syntacticValues.every(v => memberSet.has(v));
       return {
         name,
         typeParams: tpField,
         kind: "string-union",
-        values: useSyntactic ? syntacticValues : members.map(m => m.getLiteralValue() as string),
+        // Fall back to deterministic code-unit order rather than the checker's
+        // cross-file interning order so batch and single-file runs always agree.
+        values: useSyntactic ? syntacticValues : [...memberSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       };
     }
     if (members.every(m => m.isObject())) {

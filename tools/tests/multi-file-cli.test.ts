@@ -375,3 +375,60 @@ test("rejects extra positional arguments and invalid --jsonl combinations instea
     }
   });
 });
+
+test("multi-file gen preserves keyof and computed string-union constructor order across gen-check", () => {
+  const aSource = `export type Side = "west" | "east";
+export function isWest(s: Side): boolean {
+  return s === "west";
+}
+`;
+  const bSource = `interface Compass { east: number; west: number; }
+export type Other = keyof Compass;
+export function isEast(d: Other): boolean {
+  return d === "east";
+}
+`;
+  const cSource = `const DIRS = ["east", "west"] as const;
+export type TupleDir = (typeof DIRS)[number];
+export type Filtered = Exclude<"west" | "east" | "north", "north">;
+export function check(a: TupleDir, b: Filtered): boolean {
+  return a === "east" && b === "east";
+}
+`;
+  const files = {
+    "tsconfig.json": tsconfig,
+    "a.ts": aSource,
+    "b.ts": bSource,
+    "c.ts": cSource,
+  };
+
+  let singleB = "";
+  let singleC = "";
+  withFiles(files, dir => {
+    assert.equal(runCli(dir, ["gen", "b.ts"]).status, 0);
+    assert.equal(runCli(dir, ["gen", "c.ts"]).status, 0);
+    singleB = readFileSync(join(dir, "b.dfy.gen"), "utf8");
+    singleC = readFileSync(join(dir, "c.dfy.gen"), "utf8");
+  });
+
+  assert.match(singleB, /datatype Other = east \| west/);
+  assert.match(singleC, /datatype TupleDir = east \| west/);
+  assert.match(singleC, /datatype Filtered = east \| west/);
+
+  withFiles(files, dir => {
+    const multi = runCli(dir, ["gen", "--jsonl", "a.ts", "b.ts", "c.ts"]);
+    assert.equal(multi.status, 0, multi.stderr);
+    const records = parseJsonl(multi.stdout);
+    assert.equal(records.length, 3);
+    assert.ok(records.every(r => r.ok && r.exitCode === 0));
+
+    assert.equal(readFileSync(join(dir, "b.dfy.gen"), "utf8"), singleB);
+    assert.equal(readFileSync(join(dir, "c.dfy.gen"), "utf8"), singleC);
+
+    // Single-file gen-check immediately after multi-file gen must pass.
+    const checkB = runCli(dir, ["gen-check", "b.ts"]);
+    assert.equal(checkB.status, 0, checkB.stdout + checkB.stderr);
+    const checkC = runCli(dir, ["gen-check", "c.ts"]);
+    assert.equal(checkC.status, 0, checkC.stdout + checkC.stderr);
+  });
+});

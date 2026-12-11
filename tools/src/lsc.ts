@@ -59,7 +59,7 @@ function lscVersion(): string {
   return pkg.version as string;
 }
 
-function main() {
+async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
   // `lsc version` — print the package version. Machine consumers (satellites
@@ -292,7 +292,7 @@ function main() {
     }
   }
   if (jsonl) {
-    runMultiFileJsonl(
+    await runMultiFileJsonl(
       cmd as "extract" | "info" | "gen",
       files,
       backend,
@@ -380,31 +380,52 @@ function runConfig(filePath: string | undefined, configPath?: string): void {
   console.log(JSON.stringify({ configFile, options, artifactDir }, null, 2));
 }
 
+// Write one line to stdout, respecting pipe backpressure so large JSONL
+// batches do not buffer unboundedly in memory while downstream readers catch up.
+async function writeStdoutLine(line: string): Promise<void> {
+  if (process.stdout.write(line + "\n")) return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      process.stdout.off("drain", onDrain);
+      process.stdout.off("error", onError);
+      process.stdout.off("close", onClose);
+    };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onError = (err: Error) => { cleanup(); reject(err); };
+    const onClose = () => { cleanup(); resolve(); };
+    process.stdout.once("drain", onDrain);
+    process.stdout.once("error", onError);
+    process.stdout.once("close", onClose);
+  });
+}
+
 // Multi-file JSONL mode for `extract`, `info --typed`, and `gen`: shares one
 // SourceProjects across all input files, keeps each file's result/error
 // isolated as one JSON line on stdout, and continues past per-file failures.
-function runMultiFileJsonl(
+async function runMultiFileJsonl(
   cmd: "extract" | "info" | "gen",
   files: string[],
   backend: "lean" | "dafny",
   configPath: string | undefined,
   includeBodies: boolean,
   includeAxioms: boolean,
-): void {
+): Promise<void> {
   const projects = new SourceProjects();
   let failed = false;
   for (const file of files) {
+    let line: string;
     try {
       const result = runFile(
         cmd, file, backend, undefined, undefined, false, cmd === "info",
         configPath, projects, includeBodies, includeAxioms, true,
       );
-      console.log(JSON.stringify({ file, ok: true, exitCode: 0, result }));
+      line = JSON.stringify({ file, ok: true, exitCode: 0, result });
     } catch (err) {
       failed = true;
       const error = err instanceof Error ? err.message : String(err);
-      console.log(JSON.stringify({ file, ok: false, exitCode: 1, error }));
+      line = JSON.stringify({ file, ok: false, exitCode: 1, error });
     }
+    await writeStdoutLine(line);
   }
   if (failed) process.exitCode = 1;
 }
@@ -734,9 +755,7 @@ function runFile(
   process.exit(1);
 }
 
-try {
-  main();
-} catch (e) {
+main().catch(e => {
   console.error(`ERROR: ${e instanceof Error ? e.message : String(e)}`);
   process.exitCode = 1;
-}
+});
