@@ -91,33 +91,33 @@ interface AccessPath {
 
 const PURE_INDEX_BINOPS = new Set(["+", "-", "*", "/", "%"]);
 
-function pureIndexKey(e: TExpr): { key: string; vars: string[] } | null {
+function pureIndexKey(e: TExpr): { key: unknown; vars: string[] } | null {
   switch (e.kind) {
-    case "var": return { key: JSON.stringify(["v", e.name]), vars: [e.name] };
-    case "num": return { key: JSON.stringify(["n", e.value]), vars: [] };
-    case "bigint": return { key: JSON.stringify(["bi", e.value]), vars: [] };
-    case "str": return { key: JSON.stringify(["s", e.value]), vars: [] };
-    case "bool": return { key: JSON.stringify(["b", e.value]), vars: [] };
+    case "var": return { key: ["v", e.name], vars: [e.name] };
+    case "num": return { key: ["n", e.value], vars: [] };
+    case "bigint": return { key: ["bi", e.value], vars: [] };
+    case "str": return { key: ["s", e.value], vars: [] };
+    case "bool": return { key: ["b", e.value], vars: [] };
     case "checkedUnwrap": return pureIndexKey(e.expr);
     case "field": {
       const inner = pureIndexKey(e.obj);
-      return inner ? { key: JSON.stringify(["f", inner.key, e.field]), vars: inner.vars } : null;
+      return inner ? { key: ["f", inner.key, e.field], vars: inner.vars } : null;
     }
     case "index": {
       const o = pureIndexKey(e.obj);
       const k = pureIndexKey(e.idx);
-      return o && k ? { key: JSON.stringify(["i", o.key, k.key]), vars: [...o.vars, ...k.vars] } : null;
+      return o && k ? { key: ["i", o.key, k.key], vars: [...o.vars, ...k.vars] } : null;
     }
     case "unop": {
       if (e.op !== "-" && e.op !== "!") return null;
       const inner = pureIndexKey(e.expr);
-      return inner ? { key: JSON.stringify(["u", e.op, inner.key]), vars: inner.vars } : null;
+      return inner ? { key: ["u", e.op, inner.key], vars: inner.vars } : null;
     }
     case "binop": {
       if (!PURE_INDEX_BINOPS.has(e.op)) return null;
       const l = pureIndexKey(e.left);
       const r = pureIndexKey(e.right);
-      return l && r ? { key: JSON.stringify(["bin", e.op, l.key, r.key]), vars: [...l.vars, ...r.vars] } : null;
+      return l && r ? { key: ["bin", e.op, l.key, r.key], vars: [...l.vars, ...r.vars] } : null;
     }
     default:
       return null;
@@ -141,7 +141,7 @@ function extendAccessPathField(base: AccessPath | null, name: string): AccessPat
 function extendAccessPathIndex(base: AccessPath | null, idx: TExpr): AccessPath | null {
   if (!base) return null;
   const k = pureIndexKey(idx);
-  return k ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "index", key: k.key, vars: k.vars }] } : null;
+  return k ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "index", key: JSON.stringify(k.key), vars: k.vars }] } : null;
 }
 
 function accessPathsEqual(a: AccessPath, b: AccessPath): boolean {
@@ -2458,7 +2458,7 @@ function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TEx
     for (const clause of splitConj(parseExpr(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
-      clauseCtx = collectAndChainNarrowings(resolved, clauseCtx);
+      clauseCtx = withInAtoms(collectAndChainNarrowings(resolved, clauseCtx), extractInAtoms(resolved));
     }
     if (threadAcrossSpecs) specCtx = clauseCtx;
   }

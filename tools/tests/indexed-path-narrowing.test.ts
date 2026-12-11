@@ -228,12 +228,21 @@ export function aliasedArrayIndexed(rs: RList): string[] {
   return [];
 }
 
-// Requires threading across indexed paths and \\result indexed paths
+// Requires threading across indexed paths, map membership conjunctions, and \\result indexed paths
 export function requiresAndResultIndexed(rs: readonly R[]): R[] {
   //@ requires rs.length > 0 && rs[0].version !== undefined
   //@ requires rs[0].version.length > 0
   //@ ensures \\result.length > 0 && \\result[0].version !== undefined ==> \\result[0].version.length > 0
   return [rs[0]];
+}
+
+export function requiresMapAndField(m: Record<string, R>, k: string): string[] {
+  //@ requires k in m && m[k].version !== undefined
+  //@ requires m[k].version.length > 0
+  //@ ensures m[k].version !== undefined ==> \\result === [m[k].version]
+  const v = m[k].version;
+  if (v !== undefined) return [v];
+  return [];
 }
 `;
   const res = verifyDafny(src);
