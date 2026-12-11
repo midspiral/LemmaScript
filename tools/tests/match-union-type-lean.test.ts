@@ -131,3 +131,28 @@ export function incOptional(x?: number): number {
   assert.match(bodyOpt, /let _x_val := \(x\)\.get/, bodyOpt);
   assert.doesNotMatch(bodyOpt, /Mode\.some/, bodyOpt);
 });
+
+test("fieldless variant check on a discriminated union without DecidableEq lowers to match (#471)", () => {
+  const lean = compileLean(`
+export type Shape = { kind: "circle"; r: number } | { kind: "empty" };
+
+//@ ensures \\result === (s.kind === "empty")
+export function isEmpty(s: Shape): boolean {
+  return s.kind === "empty";
+}
+
+export function isNonEmpty(s: Shape): boolean {
+  return s.kind !== "empty";
+}
+
+export function isEmptyOrSmall(s: Shape, n: number): boolean {
+  return s.kind === "empty" || n < 0;
+}
+`, "nullary_variant.ts");
+
+  assert.match(lean, /def isEmpty \(s : Shape\) : Bool :=\n  \(match s with \| \.empty => true \| _ => false\)/, lean);
+  assert.match(lean, /def isNonEmpty \(s : Shape\) : Bool :=\n  \(match s with \| \.empty => false \| _ => true\)/, lean);
+  assert.match(lean, /def isEmptyOrSmall \(s : Shape\) \(n : Int\) : Bool :=\n  \(match s with \| \.empty => true \| _ => false\) \|\| n < 0/, lean);
+  assert.doesNotMatch(lean, /s = Shape\.empty/, lean);
+  assert.doesNotMatch(lean, /s ≠ Shape\.empty/, lean);
+});
