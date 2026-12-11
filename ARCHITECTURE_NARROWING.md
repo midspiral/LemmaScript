@@ -38,16 +38,19 @@ unwrapped type. Following TS semantics, resolve only narrows simple shapes:
 - **`env`** for simple variables. `if (x !== undefined)` extends the
   type environment with `x: T` for the then-branch.
 - **`narrowedPaths`** for any pure access path (`obj.field`, `a.b.c.d`,
-  any depth). Each entry pairs a path (root var + field chain) with the
-  unwrapped type. The field resolver computes the path of each access and
-  looks it up. `&&` chains accumulate narrowings so each premise is in
-  scope for later ones, matching TS narrowing through `&&`. The same
-  applies through `==>` in spec contexts (premise narrows conclusion).
+  any depth), plus pure indexed paths (`rs[0].version`, `xs[i]`,
+  `m[k].version`, `t[0]`) in **spec contexts** (`inSpec`). Each entry pairs
+  a path with the unwrapped type. Field and (in specs) index resolvers
+  compute the path of each access and look it up. `&&` chains accumulate
+  narrowings (and `k in m` map-membership atoms) so each premise is in scope
+  for later ones, matching TS narrowing through `&&`. The same applies
+  through `==>` and split top-level conjunctions in spec contexts.
 
-Complex expressions (call results, index ops) are **not** narrowed —
-matching TS, which requires the user to bind first:
+Complex expressions (call results, and index ops in executable code) are
+**not** narrowed — matching TS, which requires the user to bind first:
 `const v = m.get(k); if (v !== undefined) use(v)`. This avoids the
-soundness hazard of retyping based on structural equality of impure calls.
+soundness hazard of retyping based on structural equality of impure calls
+or mutable containers.
 
 Resolve does **no structural rewriting** for narrowing: no substitution, no
 synthetic vars, no `match` generation. Its one rewriting step is
@@ -228,16 +231,19 @@ pipeline while keeping `someMatch` for safe cases (preserving zero diff
 churn on existing proofs):
 
 1. **Checked reads (`checked-reads.ts`).** Runs at the end of `narrow` on
-   any variable or field path whose declared `storageTy` is `Option<T>`
-   (or `Nullish<T>`) but whose flow type was narrowed without an enclosing
-   `someMatch` (such as `while (cur !== undefined)`, definite assignment
-   `if (v === undefined) { v = 6; }`, `||` chains, or a branch that may
-   reassign the variable), wrapping those reads in `checkedUnwrap` (`.value` in
-   Dafny; `.get (by grind)` in Lean, with dependent `if _h : ...` guards).
-   Direct operands of `=== undefined` / `!== undefined` are never unwrapped.
-   `checked-reads.ts` also projects flow-narrowed reads of synthesized
-   array-unions (`ArrayBranch` / `NonArrayBranch`) to `.arr` / `.val`
-   directly on live storage.
+   any variable, field path, or spec indexed path whose declared `storageTy`
+   is `Option<T>` (or `Nullish<T>`) but whose flow type was narrowed without
+   an enclosing `someMatch` (such as `while (cur !== undefined)`, definite
+   assignment `if (v === undefined) { v = 6; }`, `||` chains, a branch that
+   may reassign the variable, or spec indexed paths like `rs[0].version` /
+   `xs[i]`, which stay off `someMatch` so leading bounds guards like
+   `rs.length > 0` are never reordered past the subscript), wrapping those
+   reads in `checkedUnwrap` (`.value` in Dafny; `.get (by grind)` in Lean,
+   with dependent `if _h : ...` / `∀ (_hN : ...)` guards). Direct operands of
+   `=== undefined` / `!== undefined` are never unwrapped. `checked-reads.ts`
+   also projects flow-narrowed reads of synthesized array-unions
+   (`ArrayBranch` / `NonArrayBranch`) to `.arr` / `.val` directly on live
+   storage.
 2. **Unified `Place` write-back (`places.ts`, `place-lowering.ts`, `transform.ts`).**
    In-place mutations (`arr.push`, `arr[i] = v`, nested field writes,
    optional `pop`/`shift`, `m.get(k)?.push`) inside a `someMatch` arm write
