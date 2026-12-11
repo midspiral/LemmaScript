@@ -514,3 +514,93 @@ export function score(x: B): number {
     });
   }
 });
+
+test("multi-file gen matches single-file full output for dual-tag discriminants, generic Exclude unions, and interfaces extending Record", () => {
+  const sharedTypes = `export interface DualEast { kind: "east"; role: "left"; e: number; }
+export interface DualWest { role: "right"; kind: "west"; w: number; }
+export interface ISide<K extends string> { kind: K; v: number; }
+export type TSide<K extends string> = { kind: K; v: number };
+`;
+  const aSource = `import type { DualEast, DualWest, ISide, TSide } from "./types";
+export type RevStr = "west" | "east";
+export type RevDual = DualWest | DualEast;
+export type RevISide = ISide<"west"> | ISide<"east">;
+export type RevTSide = TSide<"west"> | TSide<"east">;
+export function fromA(s: RevStr, d: RevDual, i: RevISide, t: RevTSide): number {
+  if (s === "west") return (d.role === "right" ? d.w : d.e) + i.v + t.v;
+  return 0;
+}
+`;
+  const bDiscSource = `import type { DualEast, DualWest } from "./types";
+export type B = DualEast | DualWest;
+export function score(x: B): number {
+  if (x.kind === "west") return x.w;
+  return x.e;
+}
+`;
+  const bGenericSource = `import type { ISide, TSide } from "./types";
+export type U1 = Exclude<ISide<"east"> | ISide<"west"> | undefined, undefined>;
+export type U2 = Exclude<TSide<"east"> | TSide<"west"> | undefined, undefined>;
+export function sum(a: U1, b: U2): number {
+  return (a.kind === "east" ? a.v : 0) + (b.kind === "east" ? b.v : 0);
+}
+`;
+  const bExtendsSource = `export interface Compass extends Record<"east" | "west", number> {}
+export interface LabeledCompass extends Record<"east" | "west", number> { label: string; }
+export function total(c: Compass, l: LabeledCompass): number {
+  return c.east + c.west + l.east + l.west;
+}
+`;
+  const files = {
+    "tsconfig.json": tsconfig,
+    "types.ts": sharedTypes,
+    "a.ts": aSource,
+    "b-disc.ts": bDiscSource,
+    "b-generic.ts": bGenericSource,
+    "b-extends.ts": bExtendsSource,
+  };
+  const targets = ["b-disc.ts", "b-generic.ts", "b-extends.ts"];
+
+  for (const backend of ["dafny", "lean"] as const) {
+    const extensions = backend === "dafny" ? [".dfy.gen", ".dfy"] : [".types.lean", ".def.lean"];
+    const expected = new Map<string, string>();
+    withFiles(files, dir => {
+      for (const entry of targets) {
+        const single = runCli(dir, ["gen", `--backend=${backend}`, entry]);
+        assert.equal(single.status, 0, single.stderr);
+        for (const ext of extensions) {
+          const rel = entry.replace(/\.ts$/, ext);
+          const full = join(dir, rel);
+          if (existsSync(full)) expected.set(rel, readFileSync(full, "utf8"));
+        }
+      }
+    });
+
+    if (backend === "dafny") {
+      assert.match(expected.get("b-disc.dfy.gen")!, /datatype B = east\([^)]*\) \| west\([^)]*\)/);
+      assert.match(expected.get("b-generic.dfy.gen")!, /datatype U1 = east\(v: int\) \| west\(v: int\)/);
+      assert.match(expected.get("b-generic.dfy.gen")!, /datatype U2 = east\(v: int\) \| west\(v: int\)/);
+      assert.match(expected.get("b-extends.dfy.gen")!, /datatype Compass = Compass\(east: int, west: int\)/);
+      assert.match(expected.get("b-extends.dfy.gen")!, /datatype LabeledCompass = LabeledCompass\(label_: string, east: int, west: int\)/);
+    }
+
+    withFiles(files, dir => {
+      const multi = runCli(dir, ["gen", `--backend=${backend}`, "--jsonl", "a.ts", ...targets]);
+      assert.equal(multi.status, 0, multi.stderr);
+      const records = parseJsonl(multi.stdout);
+      assert.equal(records.length, 4);
+      assert.ok(records.every(r => r.ok && r.exitCode === 0));
+
+      for (const [rel, text] of expected) {
+        assert.equal(readFileSync(join(dir, rel), "utf8"), text, `${backend}: ${rel}`);
+      }
+
+      if (backend === "dafny") {
+        for (const entry of targets) {
+          const check = runCli(dir, ["gen-check", entry]);
+          assert.equal(check.status, 0, `${entry}: ${check.stdout}${check.stderr}`);
+        }
+      }
+    });
+  }
+});
