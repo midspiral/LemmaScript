@@ -47,6 +47,8 @@
 
 import type { TExpr, TStmt, TModule, TFunction, Ty } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
+import { builtinSpec } from "./builtins.js";
+import { declOfDotted, tyBaseName } from "./typedecls.js";
 
 export type NarrowCheck = "unwrapped-optional" | "binder-collision";
 
@@ -128,12 +130,40 @@ export function pathKey(e: TExpr): string | null {
   return null;
 }
 
+function indexTy(e: Extract<TExpr, { kind: "index" }>, objTy: Ty, ctx: Ctx, depth = 0): Ty | null {
+  if (depth > 8) return null;
+  if (objTy.kind === "user") {
+    const decl = declOfDotted(ctx.mod.typeDecls, tyBaseName(objTy.name));
+    if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
+      return indexTy(e, decl.aliasOfTy, ctx, depth + 1);
+    }
+    return null;
+  }
+  if (objTy.kind === "array") return objTy.elem;
+  if (objTy.kind === "tuple") {
+    if (e.idx.kind === "num" && Number.isInteger(e.idx.value) && e.idx.value >= 0 && e.idx.value < objTy.elems.length) {
+      return objTy.elems[e.idx.value]!;
+    }
+    return null;
+  }
+  if (objTy.kind === "map") {
+    if (e.narrowedMapKey) return objTy.value;
+    return builtinSpec("map.get").ret(objTy, [e.idx], { inSpec: false });
+  }
+  return null;
+}
+
 function declaredTy(e: TExpr, scope: Scope, ctx: Ctx): Ty | null {
   if (e.kind === "checkedUnwrap") return e.ty;
   const key = pathKey(e);
   if (key !== null) {
     const bound = scope.types.get(key);
     if (bound) return bound;
+  }
+  if (e.kind === "index") {
+    const objTy = declaredTy(e.obj, scope, ctx);
+    if (!objTy || objTy.kind === "optional" || objTy.kind === "nullish") return null;
+    return indexTy(e, objTy, ctx);
   }
   if (e.kind !== "field") return null;
   const objTy = declaredTy(e.obj, scope, ctx);
@@ -143,10 +173,16 @@ function declaredTy(e: TExpr, scope: Scope, ctx: Ctx): Ty | null {
 
 function fieldTy(ty: Ty, field: string, ofVariant: string | undefined, ctx: Ctx, depth = 0): Ty | null {
   if (depth > 8 || ty.kind !== "user") return null;
-  const cls = ctx.mod.classes.find(c => c.name === ty.name);
+  const base = tyBaseName(ty.name);
+  const cls = ctx.mod.classes.find(c => c.name === base);
   if (cls) return cls.fields.find(f => f.name === field)?.ty ?? null;
-  const decl = ctx.mod.typeDecls.find(d => d.name === ty.name);
-  if (!decl || (decl.typeParams && decl.typeParams.length > 0)) return null;
+  const decl = declOfDotted(ctx.mod.typeDecls, base);
+  if (!decl) return null;
+  if (decl.typeParams && decl.typeParams.length > 0) {
+    if (decl.kind === "alias") return null;
+    const ft = fieldInfoTy(declField(decl, field, ofVariant));
+    return isOptional(ft) ? ft : null;
+  }
   if (decl.kind === "alias" && decl.aliasOfTy) return fieldTy(decl.aliasOfTy, field, ofVariant, ctx, depth + 1);
   return fieldInfoTy(declField(decl, field, ofVariant));
 }
@@ -250,11 +286,16 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
       }
       return;
     }
-    case "index":
+    case "index": {
       requireUnwrapped(e.obj, "an index receiver", scope, ctx);
       walkExpr(e.obj, scope, ctx);
       walkExpr(e.idx, scope, ctx);
+      const d = declaredTy(e, scope, ctx);
+      if (isOptional(d) && !isOptional(e.ty)) {
+        report(ctx, "unwrapped-optional", e, "optional by declaration but typed as unwrapped, with no someMatch binding it");
+      }
       return;
+    }
     case "binop":
       if (ARITH.has(e.op)) {
         requireUnwrapped(e.left, `an operand of ${e.op}`, scope, ctx);
@@ -327,6 +368,10 @@ function walkScrutinee(e: TExpr, scope: Scope, ctx: Ctx): void {
   if (e.kind === "field") {
     requireUnwrapped(e.obj, "a field receiver", scope, ctx);
     walkExpr(e.obj, scope, ctx);
+  } else if (e.kind === "index") {
+    requireUnwrapped(e.obj, "an index receiver", scope, ctx);
+    walkExpr(e.obj, scope, ctx);
+    walkExpr(e.idx, scope, ctx);
   } else if (e.kind !== "var") {
     walkExpr(e, scope, ctx);
   }

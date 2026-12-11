@@ -775,7 +775,7 @@ function emitExpr(e: Expr): string {
 
     case "checkedUnwrap": {
       const inner = emitExpr(e.expr);
-      const bare = e.expr.kind === "var" || e.expr.kind === "field" || e.expr.kind === "checkedUnwrap";
+      const bare = e.expr.kind === "var" || e.expr.kind === "field" || e.expr.kind === "index" || e.expr.kind === "checkedUnwrap";
       return bare ? `${inner}.value` : `(${inner}).value`;
     }
 

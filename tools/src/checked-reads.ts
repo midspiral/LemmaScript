@@ -16,6 +16,8 @@
 
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
+import { builtinSpec } from "./builtins.js";
+import { declOfDotted, tyBaseName } from "./typedecls.js";
 
 const ARITH = new Set(["+", "-", "*", "/", "%", "**"]);
 
@@ -61,14 +63,43 @@ function declField(decl: TypeDeclInfo, field: string, ofVariant: string | undefi
 
 function fieldStorageTy(ty: Ty, field: string, ofVariant: string | undefined, mod: TModule, depth = 0): Ty | null {
   if (depth > 8 || ty.kind !== "user") return null;
-  const cls = mod.classes.find(c => c.name === ty.name);
+  const base = tyBaseName(ty.name);
+  const cls = mod.classes.find(c => c.name === base);
   if (cls) return cls.fields.find(f => f.name === field)?.ty ?? null;
-  const decl = mod.typeDecls.find(d => d.name === ty.name);
-  if (!decl || (decl.typeParams && decl.typeParams.length > 0)) return null;
+  const decl = declOfDotted(mod.typeDecls, base);
+  if (!decl) return null;
+  if (decl.typeParams && decl.typeParams.length > 0) {
+    if (decl.kind === "alias") return null;
+    const ft = fieldInfoTy(declField(decl, field, ofVariant));
+    return isNullable(ft) ? ft : null;
+  }
   if (decl.kind === "alias" && decl.aliasOfTy) {
     return fieldStorageTy(decl.aliasOfTy, field, ofVariant, mod, depth + 1);
   }
   return fieldInfoTy(declField(decl, field, ofVariant));
+}
+
+function indexStorageTy(e: Extract<TExpr, { kind: "index" }>, objTy: Ty, mod: TModule, depth = 0): Ty | null {
+  if (depth > 8) return null;
+  if (objTy.kind === "user") {
+    const decl = declOfDotted(mod.typeDecls, tyBaseName(objTy.name));
+    if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
+      return indexStorageTy(e, decl.aliasOfTy, mod, depth + 1);
+    }
+    return null;
+  }
+  if (objTy.kind === "array") return objTy.elem;
+  if (objTy.kind === "tuple") {
+    if (e.idx.kind === "num" && Number.isInteger(e.idx.value) && e.idx.value >= 0 && e.idx.value < objTy.elems.length) {
+      return objTy.elems[e.idx.value]!;
+    }
+    return null;
+  }
+  if (objTy.kind === "map") {
+    if (e.narrowedMapKey) return objTy.value;
+    return builtinSpec("map.get").ret(objTy, [e.idx], { inSpec: false });
+  }
+  return null;
 }
 
 function storageTyOf(e: TExpr, scope: Scope, mod: TModule): Ty | null {
@@ -77,6 +108,11 @@ function storageTyOf(e: TExpr, scope: Scope, mod: TModule): Ty | null {
   if (key !== null) {
     const bound = scope.types.get(key);
     if (bound) return bound;
+  }
+  if (e.kind === "index") {
+    const objTy = storageTyOf(e.obj, scope, mod);
+    if (!objTy || objTy.kind === "optional" || objTy.kind === "nullish") return null;
+    return indexStorageTy(e, objTy, mod);
   }
   if (e.kind !== "field") return null;
   const objTy = storageTyOf(e.obj, scope, mod);
@@ -155,6 +191,14 @@ function rewritePresenceOperand(e: TExpr, scope: Scope, mod: TModule): TExpr {
     if (isNullable(fStorage)) return { ...updated, ty: fStorage };
     return updated;
   }
+  if (e.kind === "index") {
+    const obj = rewriteExpr(e.obj, scope, mod);
+    const idx = rewriteExpr(e.idx, scope, mod);
+    const updated: TExpr = obj === e.obj && idx === e.idx ? e : { ...e, obj, idx };
+    const iStorage = storageTyOf(updated, scope, mod);
+    if (isNullable(iStorage)) return { ...updated, ty: iStorage };
+    return updated;
+  }
   return rewriteExpr(e, scope, mod);
 }
 
@@ -207,8 +251,25 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       }
       return updated;
     }
-    case "index":
-      return { ...e, obj: rewriteExpr(e.obj, scope, mod), idx: rewriteExpr(e.idx, scope, mod) };
+    case "index": {
+      const obj = rewriteExpr(e.obj, scope, mod);
+      const idx = rewriteExpr(e.idx, scope, mod);
+      const updated: TExpr = obj === e.obj && idx === e.idx ? e : { ...e, obj, idx };
+      const storage = storageTyOf(updated, scope, mod);
+      if (isNullable(storage)) {
+        if (isDefinitelyUnwrappedStamp(updated.ty)) {
+          return { kind: "checkedUnwrap", expr: { ...updated, ty: storage }, ty: updated.ty };
+        }
+        if (storage.kind === "nullish" && updated.ty.kind === "optional" && updated.ty.fromNullish) {
+          return { ...updated, ty: storage };
+        }
+      }
+      const synthProj = synthArrayProjection(storage, updated.ty, mod);
+      if (synthProj && storage) {
+        return { kind: "field", obj: { ...updated, ty: storage }, field: synthProj.field, ty: updated.ty, ofVariant: synthProj.variant };
+      }
+      return updated;
+    }
     case "binop": {
       let left: TExpr;
       let right: TExpr;
@@ -300,9 +361,11 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       // or `(flag ? x : undefined)`).
       const scrutinee = e.scrutinee.kind === "field"
         ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod) }
-        : e.scrutinee.kind === "var"
-          ? e.scrutinee
-          : rewriteExpr(e.scrutinee, scope, mod);
+        : e.scrutinee.kind === "index"
+          ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod), idx: rewriteExpr(e.scrutinee.idx, scope, mod) }
+          : e.scrutinee.kind === "var"
+            ? e.scrutinee
+            : rewriteExpr(e.scrutinee, scope, mod);
       const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
       return {
         ...e,
@@ -407,7 +470,9 @@ function rewriteStmts(stmts: TStmt[], scope: Scope, mod: TModule): TStmt[] {
       case "someMatch": {
         const scrutinee = s.scrutinee.kind === "field"
           ? { ...s.scrutinee, obj: rewriteExpr(s.scrutinee.obj, cur, mod) }
-          : s.scrutinee;
+          : s.scrutinee.kind === "index"
+            ? { ...s.scrutinee, obj: rewriteExpr(s.scrutinee.obj, cur, mod), idx: rewriteExpr(s.scrutinee.idx, cur, mod) }
+            : s.scrutinee;
         const someScope = enterSomeMatch(cur, s.scrutinee, s.binder, s.binderTy);
         out.push({
           ...s,

@@ -15,7 +15,7 @@ import { parseExpr } from "./specparser.js";
 import { freshName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
-import { presentFact, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
+import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
 
 // ── Environment ──────────────────────────────────────────────
 
@@ -75,28 +75,60 @@ function refine(env: Env | null, name: string, ty: Ty): Env {
 }
 // ── Access paths ─────────────────────────────────────────────
 
-/** Pure access path — a chain of field accesses rooted at a variable.
- *  E.g. `a.b.c` → { rootVar: "a", fields: ["b", "c"] }. Empty fields
- *  means the path is just the var itself. */
+/** One step of a pure access path: a field projection or a pure subscript. */
+type PathStep =
+  | { kind: "field"; name: string }
+  | { kind: "index"; key: string; vars: string[] };
+
+/** Pure access path — a chain of field accesses (and optionally pure index
+ *  subscripts, when `allowIndex` is true) rooted at a variable.
+ *  E.g. `a.b.c` → `{ rootVar: "a", steps: [field("b"), field("c")] }`.
+ *  `rs[i].version` → `{ rootVar: "rs", steps: [index(i), field("version")] }`. */
 interface AccessPath {
   rootVar: string;
-  fields: string[];
+  steps: PathStep[];
 }
 
-function asRawAccessPath(e: RawExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
-  if (e.kind === "result") return { rootVar: "\\result", fields: [] };
-  if (e.kind === "field") {
-    const inner = asRawAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
+function accessPathVars(p: AccessPath): Set<string> {
+  const vars = new Set<string>([p.rootVar]);
+  for (const s of p.steps) {
+    if (s.kind === "index") {
+      for (const v of s.vars) vars.add(v);
+    }
   }
-  return null;
+  return vars;
+}
+
+function extendAccessPathField(base: AccessPath | null, name: string): AccessPath | null {
+  return base ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "field", name }] } : null;
+}
+
+function extendAccessPathIndex(base: AccessPath | null, idx: TExpr): AccessPath | null {
+  if (!base) return null;
+  const k = pureIndexKey(idx);
+  return k ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "index", key: JSON.stringify(k.key), vars: k.vars }] } : null;
 }
 
 function accessPathsEqual(a: AccessPath, b: AccessPath): boolean {
-  return a.rootVar === b.rootVar && a.fields.length === b.fields.length &&
-    a.fields.every((f, i) => f === b.fields[i]);
+  if (a.rootVar !== b.rootVar || a.steps.length !== b.steps.length) return false;
+  return a.steps.every((s, i) => {
+    const t = b.steps[i]!;
+    if (s.kind !== t.kind) return false;
+    return s.kind === "field"
+      ? s.name === (t as Extract<PathStep, { kind: "field" }>).name
+      : s.key === (t as Extract<PathStep, { kind: "index" }>).key;
+  });
+}
+
+function dropShadowedNarrowedPaths(paths: NarrowedPath[], names: Iterable<string>): NarrowedPath[] {
+  const shadowed = new Set(names);
+  if (shadowed.size === 0 || paths.length === 0) return paths;
+  return paths.filter(np => {
+    for (const v of accessPathVars(np.path)) {
+      if (shadowed.has(v)) return false;
+    }
+    return true;
+  });
 }
 
 // ── Context ──────────────────────────────────────────────────
@@ -340,10 +372,11 @@ function collectEarlyReturnPathNarrowings(cond: TExpr, ctx: Ctx): NarrowedPath[]
       ...collectEarlyReturnPathNarrowings(cond.right, ctx),
     ];
   }
-  // Negated field-path presence: `d.b === undefined` or `!d.b`
+  // Negated field-path presence (and indexed-path presence in specs):
+  // `d.b === undefined`, `rs[0].v === undefined`, or `!d.b`
   const f = presentFact(cond);
-  if (f && f.negated && f.scrutinee.kind === "field") {
-    const path = asTExprAccessPath(f.scrutinee);
+  if (f && f.negated && (f.scrutinee.kind === "field" || (ctx.inSpec && f.scrutinee.kind === "index"))) {
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) return [{ path, narrowedTy: f.innerTy }];
   }
   // Optional-chain comparison with non-undefined: `b?.tag !== 1` or `1 !== b?.tag`
@@ -405,7 +438,7 @@ function applyVariantNarrowing(ctx: Ctx, path: AccessPath, unionTy: Ty, variant:
   const payload = synthVariantPayloadTy(unionTy, variant, ctx);
   if (payload) {
     const nextPaths = [...ctx.narrowedPaths, { path, narrowedTy: payload, variant }];
-    if (path.fields.length === 0) {
+    if (path.steps.length === 0) {
       return { ...withEnv(ctx, refine(ctx.env, path.rootVar, payload)), narrowedPaths: nextPaths };
     }
     return { ...ctx, narrowedPaths: nextPaths };
@@ -501,14 +534,17 @@ function discriminantVariantWhen(cond: TExpr, truth: boolean, ctx: Ctx): Narrowe
   return rem ? { path, narrowedTy: field.obj.ty, variant: rem.name } : null;
 }
 
-/** TExpr → AccessPath. Counterpart to `asRawAccessPath` for resolved trees.
- *  Used by `extractInAtoms` when pulling atoms out of typed spec expressions. */
-function asTExprAccessPath(e: TExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
+/** TExpr → AccessPath. When `allowIndex` is true, also accepts pure index
+ *  subscripts (`rs[0].version`, `xs[i]`, `grid[i][j]`) for optional/nullish
+ *  path narrowing lowered via checked reads. */
+function asTExprAccessPath(e: TExpr, allowIndex = false): AccessPath | null {
+  if (e.kind === "var") return { rootVar: e.name, steps: [] };
+  if (e.kind === "checkedUnwrap") return asTExprAccessPath(e.expr, allowIndex);
   if (e.kind === "field") {
-    const inner = asTExprAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
+    return extendAccessPathField(asTExprAccessPath(e.obj, allowIndex), e.field);
+  }
+  if (allowIndex && e.kind === "index") {
+    return extendAccessPathIndex(asTExprAccessPath(e.obj, true), e.idx);
   }
   return null;
 }
@@ -571,7 +607,7 @@ function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     if (f.scrutinee.kind === "var") {
       return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
     }
-    const path = asTExprAccessPath(f.scrutinee);
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) {
       return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
     }
@@ -612,7 +648,7 @@ function collectOrChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     if (f.scrutinee.kind === "var") {
       return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
     }
-    const path = asTExprAccessPath(f.scrutinee);
+    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
     if (path) {
       return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
     }
@@ -1556,7 +1592,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let rightCtx = ctx;
       let rawRight = e.right;
       if (e.op === "&&" || e.op === "==>") {
-        rightCtx = collectAndChainNarrowings(left, ctx);
+        rightCtx = withInAtoms(collectAndChainNarrowings(left, ctx), extractInAtoms(left));
       } else if (e.op === "||") {
         // Preserve direct single-optional var comparisons (`opt === null || x < opt`,
         // `excludeTag === undefined || getTagId(t) !== excludeTag`) for transform's
@@ -1800,6 +1836,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // `if (k in m)`, or a loop invariant — narrow to V. Parallels how `narrowedPaths`
       // narrows `obj.field.field` under optional-undefined checks.
       let idxTy: Ty;
+      let narrowedMapKey: true | undefined;
       if (obj.ty.kind === "array") {
         idxTy = obj.ty.elem;
       } else if (obj.ty.kind === "string") {
@@ -1820,16 +1857,27 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
           n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
         ));
+        if (narrowed) narrowedMapKey = true;
         // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
         // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
         idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
-        return { kind: "index", obj, idx, ty: idxTy, ...(narrowed ? { narrowedMapKey: true as const } : {}) };
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;
         idxTy = { kind: "unknown" as const };
       }
-      return { kind: "index", obj, idx, ty: idxTy };
+      if (ctx.inSpec && ctx.narrowedPaths.length > 0) {
+        const myPath = extendAccessPathIndex(asTExprAccessPath(obj, true), idx);
+        if (myPath) {
+          for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
+            if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
+              idxTy = ctx.narrowedPaths[i]!.narrowedTy;
+              break;
+            }
+          }
+        }
+      }
+      return { kind: "index", obj, idx, ty: idxTy, ...(narrowedMapKey ? { narrowedMapKey } : {}) };
     }
 
     case "field": {
@@ -1841,11 +1889,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let isDiscriminant = false;
       let ty: Ty = { kind: "unknown" };
 
-      // Check narrowed path context (from conditional optional checks).
-      // Applies when the current field-access forms a pure access path AND
-      // that path is in the narrowedPaths list.
+      // Check narrowed path context (from conditional optional/nullish checks).
+      // Applies when the current field-access forms a pure access path (including
+      // pure index subscripts in spec contexts) present in `narrowedPaths`.
       if (ctx.narrowedPaths.length > 0) {
-        const myPath = asRawAccessPath(e);
+        const myPath = extendAccessPathField(asTExprAccessPath(obj, ctx.inSpec), e.field);
         if (myPath) {
           for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
             if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
@@ -1861,7 +1909,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // supplies the field's type when not already narrowed.
       let ofVariant: string | undefined;
       if (ctx.narrowedPaths.length > 0 && obj.ty.kind === "user") {
-        const objPath = asRawAccessPath(e.obj);
+        const objPath = asTExprAccessPath(obj);
         let np: NarrowedPath | undefined;
         if (objPath) {
           for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
@@ -2209,14 +2257,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
-      return { kind: "forall", var: bound.emittedName ?? e.var, varTy, body: resolveExpr(e.body, withEnv(ctx, bound)), ty: { kind: "bool" } };
+      const qName = bound.emittedName ?? e.var;
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      return { kind: "forall", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "exists": {
       const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
-      return { kind: "exists", var: bound.emittedName ?? e.var, varTy, body: resolveExpr(e.body, withEnv(ctx, bound)), ty: { kind: "bool" } };
+      const qName = bound.emittedName ?? e.var;
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      return { kind: "exists", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "arrayLiteral": {
@@ -2371,7 +2423,7 @@ function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TEx
     for (const clause of splitConj(parseExpr(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
-      clauseCtx = collectAndChainNarrowings(resolved, clauseCtx);
+      clauseCtx = withInAtoms(collectAndChainNarrowings(resolved, clauseCtx), extractInAtoms(resolved));
     }
     if (threadAcrossSpecs) specCtx = clauseCtx;
   }
@@ -2435,8 +2487,11 @@ function pathAtOrBelowTarget(npPath: AccessPath, target: string): boolean {
   const parts = target.split(".");
   if (npPath.rootVar !== parts[0]) return false;
   const targetFields = parts.slice(1);
-  if (npPath.fields.length < targetFields.length) return false;
-  return targetFields.every((f, i) => npPath.fields[i] === f);
+  if (npPath.steps.length < targetFields.length) return false;
+  return targetFields.every((f, i) => {
+    const step = npPath.steps[i]!;
+    return step.kind === "field" && step.name === f;
+  });
 }
 
 /** Collect whole-variable assignment roots and dotted field-write targets
@@ -2591,7 +2646,10 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
           fieldTy = lookupFieldTy(cur, parts[i]!, currentCtx).ty;
         }
         if ((fieldTy?.kind === "optional" || fieldTy?.kind === "nullish") && isDefinitelyPresent(fieldTy)) {
-          narrowedPaths = [...narrowedPaths, { path: { rootVar: root, fields: parts.slice(1) }, narrowedTy: fieldTy.inner }];
+          narrowedPaths = [...narrowedPaths, {
+            path: { rootVar: root, steps: parts.slice(1).map(name => ({ kind: "field" as const, name })) },
+            narrowedTy: fieldTy.inner,
+          }];
         }
       } else {
         narrowedPaths = narrowedPaths.filter(np => np.path.rootVar !== s.target);
@@ -2606,7 +2664,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
               const payload = synthVariantPayloadTy(storage, typed.value.fn.name, currentCtx);
               if (payload) {
                 env = refine(env, s.target, payload);
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, fields: [] }, narrowedTy: payload, variant: typed.value.fn.name }];
+                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: payload, variant: typed.value.fn.name }];
               } else {
                 env = refine(env, s.target, storage);
               }
@@ -2624,7 +2682,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
                 nextVariant = typed.value.ofVariant;
               }
               if (nextVariant) {
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, fields: [] }, narrowedTy: storage, variant: nextVariant }];
+                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: storage, variant: nextVariant }];
               }
             }
           }
@@ -2661,7 +2719,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
           env = refine(env, n.varName, n.innerTy);
         }
         for (const np of collectEarlyReturnPathNarrowings(typed.cond, currentCtx)) {
-          if (np.path.fields.length === 0) {
+          if (np.path.steps.length === 0) {
             env = refine(env, np.path.rootVar, np.narrowedTy);
           } else {
             narrowedPaths = [...narrowedPaths, np];
@@ -2779,7 +2837,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         const variants: (string | undefined)[] = [];
         let curTy: Ty | undefined = storageLookup(ctx.env, root);
         for (let i = 0; i < fields.length; i++) {
-          const v = lookupNarrowedVariant({ rootVar: root, fields: fields.slice(0, i) }, ctx);
+          const v = lookupNarrowedVariant({ rootVar: root, steps: fields.slice(0, i).map(name => ({ kind: "field" as const, name })) }, ctx);
           variants.push(v);
           if (curTy) {
             const unwrapped = (curTy.kind === "optional" || curTy.kind === "nullish") ? curTy.inner : curTy;

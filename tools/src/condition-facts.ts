@@ -70,6 +70,77 @@ export interface PresentFact {
    *  `narrow.ts` skips `someMatch` for these; `checked-reads.ts` lowers
    *  unwrapped reads to `checkedUnwrap` instead. */
   isNullish?: true;
+  /** True when `scrutinee` is a pure indexed access path (e.g. `rs[0].version`,
+   *  `xs[i]`, `obj.rs[i + 1].v`). `narrow.ts` skips `someMatch` for these so
+   *  leading bounds guards (`rs.length > 0`, `0 <= i && i < rs.length`) are
+   *  never reordered past the subscript; `checked-reads.ts` lowers narrowed
+   *  reads to `checkedUnwrap` instead. */
+  isIndexed?: true;
+}
+
+const PURE_INDEX_BINOPS = new Set(["+", "-", "*", "/", "%"]);
+
+/** Structural key + free variables for a pure index subscript expression, or
+ *  null when the expression is not a pure index key. Callers serialize `key`
+ *  once (e.g. `JSON.stringify(k.key)`) for path equality. */
+export function pureIndexKey(e: TExpr): { key: unknown; vars: string[] } | null {
+  switch (e.kind) {
+    case "var": return { key: ["v", e.name], vars: [e.name] };
+    case "num": return { key: ["n", e.value], vars: [] };
+    case "bigint": return { key: ["bi", e.value], vars: [] };
+    case "str": return { key: ["s", e.value], vars: [] };
+    case "bool": return { key: ["b", e.value], vars: [] };
+    case "checkedUnwrap": return pureIndexKey(e.expr);
+    case "field": {
+      const inner = pureIndexKey(e.obj);
+      return inner ? { key: ["f", inner.key, e.field], vars: inner.vars } : null;
+    }
+    case "index": {
+      const o = pureIndexKey(e.obj);
+      const k = pureIndexKey(e.idx);
+      return o && k ? { key: ["i", o.key, k.key], vars: [...o.vars, ...k.vars] } : null;
+    }
+    case "unop": {
+      if (e.op !== "-" && e.op !== "!") return null;
+      const inner = pureIndexKey(e.expr);
+      return inner ? { key: ["u", e.op, inner.key], vars: inner.vars } : null;
+    }
+    case "binop": {
+      if (!PURE_INDEX_BINOPS.has(e.op)) return null;
+      const l = pureIndexKey(e.left);
+      const r = pureIndexKey(e.right);
+      return l && r ? { key: ["bin", e.op, l.key, r.key], vars: [...l.vars, ...r.vars] } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** Pure access path containing at least one index step (`rs[0].version`,
+ *  `xs[i]`, `obj.rs[i + 1].meta.v`). */
+export function isPureIndexedPath(e: TExpr): boolean {
+  let sawIndex = false;
+  let cur: TExpr = e;
+  while (true) {
+    if (cur.kind === "field") {
+      cur = cur.obj;
+    } else if (cur.kind === "index") {
+      if (pureIndexKey(cur.idx) === null) return false;
+      sawIndex = true;
+      cur = cur.obj;
+    } else if (cur.kind === "checkedUnwrap") {
+      cur = cur.expr;
+    } else {
+      return sawIndex && cur.kind === "var";
+    }
+  }
+}
+
+function presentTarget(e: TExpr): { binder: string; isIndexed?: true } | null {
+  const hint = binderHintFor(e);
+  if (hint !== null) return { binder: freshName(hint) };
+  if (isPureIndexedPath(e)) return { binder: "", isIndexed: true };
+  return null;
 }
 
 /** Pure access paths: the raw var root followed by its field names;
@@ -122,18 +193,18 @@ export function presentFact(cond: TExpr): PresentFact | null {
   if (cond.kind === "unop" && cond.op === "!" && (cond.expr.ty.kind === "optional" || cond.expr.ty.kind === "nullish")) {
     const e = cond.expr;
     const innerTy = cond.expr.ty.inner;
-    const hint = binderHintFor(e);
-    if (hint === null) return null;
+    const target = presentTarget(e);
+    if (!target) return null;
     const isNullish = isNullishStorageTy(e.ty) ? true as const : undefined;
-    return { scrutinee: e, innerTy, negated: true, binder: freshName(hint), truthiness: true, ...(isNullish ? { isNullish } : {}) };
+    return { scrutinee: e, innerTy, negated: true, binder: target.binder, truthiness: true, ...(isNullish ? { isNullish } : {}), ...(target.isIndexed ? { isIndexed: true as const } : {}) };
   }
   if (cond.kind !== "binop" || !["!==", "===", "!=", "=="].includes(cond.op)) {
     // Bare nullable truthiness: `if (e)` where e: T | undefined | null.
     if (cond.ty.kind === "optional" || cond.ty.kind === "nullish") {
-      const hint = binderHintFor(cond);
-      if (hint === null) return null;
+      const target = presentTarget(cond);
+      if (!target) return null;
       const isNullish = isNullishStorageTy(cond.ty) ? true as const : undefined;
-      return { scrutinee: cond, innerTy: cond.ty.inner, negated: false, binder: freshName(hint), truthiness: true, ...(isNullish ? { isNullish } : {}) };
+      return { scrutinee: cond, innerTy: cond.ty.inner, negated: false, binder: target.binder, truthiness: true, ...(isNullish ? { isNullish } : {}), ...(target.isIndexed ? { isIndexed: true as const } : {}) };
     }
     return null;
   }
@@ -152,8 +223,8 @@ export function presentFact(cond: TExpr): PresentFact | null {
   const negated = cond.op === "===" || cond.op === "==";
 
   if (e.ty.kind === "nullish") {
-    const hint = binderHintFor(e);
-    if (hint === null) return null;
+    const target = presentTarget(e);
+    if (!target) return null;
     // Loose `== null` / `== undefined` checks BOTH sentinels, narrowing directly to T.
     // Strict `=== null` rules out null (leaving T | undefined); strict `=== undefined`
     // rules out undefined (leaving T | null).
@@ -162,7 +233,7 @@ export function presentFact(cond: TExpr): PresentFact | null {
       : sentinel === "null"
         ? { kind: "optional", inner: e.ty.inner, absent: "undefined", fromNullish: true }
         : { kind: "optional", inner: e.ty.inner, absent: "null", fromNullish: true };
-    return { scrutinee: e, innerTy, negated, binder: freshName(hint), truthiness: false, isNullish: true };
+    return { scrutinee: e, innerTy, negated, binder: target.binder, truthiness: false, isNullish: true, ...(target.isIndexed ? { isIndexed: true as const } : {}) };
   }
 
   if (e.ty.kind === "optional") {
@@ -170,20 +241,21 @@ export function presentFact(cond: TExpr): PresentFact | null {
     // never matches and does NOT narrow (`x: T | undefined; x !== null` leaves
     // x as T | undefined). Loose `==`/`!=` against either sentinel checks None.
     if (!isLoose && sentinel !== optAbsent(e.ty)) return null;
-    const hint = binderHintFor(e);
-    if (hint === null) return null;
+    const target = presentTarget(e);
+    if (!target) return null;
     const isNullish = e.ty.fromNullish ? true as const : undefined;
-    return { scrutinee: e, innerTy: e.ty.inner, negated, binder: freshName(hint), truthiness: false, ...(isNullish ? { isNullish } : {}) };
+    return { scrutinee: e, innerTy: e.ty.inner, negated, binder: target.binder, truthiness: false, ...(isNullish ? { isNullish } : {}), ...(target.isIndexed ? { isIndexed: true as const } : {}) };
   }
 
   return null;
 }
 
-/** Presence fact restricted to genuine `Option<T>` storage (excluding `Nullish<T>`
- *  and partially narrowed `fromNullish` values, which stay off `someMatch`). */
+/** Presence fact restricted to non-indexed genuine `Option<T>` storage
+ *  (excluding `Nullish<T>`, partially narrowed `fromNullish` values, and
+ *  indexed paths, which stay off `someMatch` and use `checkedUnwrap`). */
 export function optionalPresentFact(cond: TExpr): PresentFact | null {
   const f = presentFact(cond);
-  return f && !f.isNullish ? f : null;
+  return f && !f.isNullish && !f.isIndexed ? f : null;
 }
 
 /** Which types have falsy values in JS (`0`, `""`, `false`); everything else

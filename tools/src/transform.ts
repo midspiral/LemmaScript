@@ -471,10 +471,10 @@ function asCondition(e: TExpr): TExpr {
       right: { kind: "num", value: 0, ty: { kind: "nat" } }, ty: bool };
   if (e.ty.kind === "void" || e.ty.kind === "null")
     return { kind: "bool", value: false, ty: bool };
-  // Nullish<T> truthiness in `if (x)` / `while (x)` / `x ? a : b`:
-  // lower as `!(!x)` so `lowerExpr`'s nullish truthiness rule handles both
-  // falsy-capable inners (0, "", false) and always-truthy inners uniformly.
-  if (e.ty.kind === "nullish")
+  // Nullish<T> and indexed Option<T> truthiness in `if (x)` / `while (x)` /
+  // `x ? a : b` / `x ==> b`: lower as `!(!x)` so `lowerExpr`'s double-negation
+  // truthiness rule handles both falsy-capable and always-truthy inners uniformly.
+  if (e.ty.kind === "nullish" || e.ty.kind === "optional")
     return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
   // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
   // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
@@ -738,6 +738,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
+      // Double negation of Option<T> (synthesized by asCondition for indexed `if (rs[0].v)`
+      // or spec premise `rs[0].v ==> ...`): true iff `x` is Some(v) and `v` is truthy.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" && e.expr.expr.ty.kind === "optional") {
+        const innerExpr = lowerExpr(e.expr.expr, binds);
+        const bound = matchBinder("value");
+        const truthy = valueTruthyCond({ kind: "var", name: bound }, e.expr.expr.ty.inner);
+        return {
+          kind: "match", scrutinee: innerExpr,
+          arms: [
+            { pattern: pCtor("some", bound), body: truthy ?? { kind: "bool", value: true } },
+            { pattern: pCtor("none"), body: { kind: "bool", value: false } },
+          ],
+        };
+      }
       // Optional truthiness: !opt → None negates to `true`. The Some branch is
       // `!(value truthy)`: always-truthy inners (array/user) give a plain `false`,
       // while falsy-capable inners re-test the wrapped value (`!Some(0)` is `true`).
@@ -770,7 +784,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Spec-only — no lifting through premises/conclusion.
       if (e.op === "==>") {
         const { premises, conclusion } = flattenImpl(e);
-        return { kind: "implies", premises: premises.map(transformExpr), conclusion: transformExpr(conclusion) };
+        return {
+          kind: "implies",
+          premises: premises.map(p => transformExpr(p.ty.kind === "optional" || p.ty.kind === "nullish" ? asCondition(p) : p)),
+          conclusion: transformExpr(conclusion),
+        };
       }
       // Boolean connectives evaluate the RHS only if the left operand selects
       // it. Keep lifted calls in that branch instead of hoisting them eagerly.
