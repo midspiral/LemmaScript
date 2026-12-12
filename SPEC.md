@@ -736,7 +736,7 @@ The transform checks helper-function methods first, then dot-notation methods. I
 
 **Fix:** When returning a `Map` as a `Record`, wrap with `Object.fromEntries(result)`. LemmaScript strips `Object.fromEntries()` during extraction (identity — Map and Record are the same type in the backend), but at runtime it converts the Map to a plain object. This is necessary whenever a function uses the `new Map()` + `.set()` pattern to build a Record result.
 
-**Map and Set** (`Map<K,V>`, `Set<T>`) are immutable types in both backends. `const` declarations of collection types are automatically promoted to mutable bindings, since TS mutates in place but the backends require reassignment.
+**Map and Set** (`Map<K,V>`, `Set<T>`) are immutable types in both backends. `const` declarations of collection types are automatically promoted to mutable bindings, since TS mutates in place but the backends require reassignment. Executable `Set` element types and `Map` key types must have JavaScript value equality (primitives, string-union enums, primitive aliases, and optional/nullish wrappers thereof); reference-compared key types (arrays, tuples, records, discriminated unions, maps, sets, functions, `unknown`, and unconstrained generics) are rejected because Lean and Dafny compare keys by value while JavaScript compares them by reference (`//@ ghost` sets/maps are unrestricted).
 
 Mutating calls (`m.set(k, v)`, `s.add(x)`, `s.delete(x)`) are transformed into reassignments:
 ```typescript

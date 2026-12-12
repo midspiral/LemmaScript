@@ -1184,6 +1184,58 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
+/** Reject executable `Set`/`Map` types whose element/key type JavaScript
+ *  compares by reference (arrays, tuples, records, unions, maps, sets,
+ *  functions, unknown, unconstrained type params), since Lean/Dafny compare
+ *  them by value (#468). Recurses into compound and user-declared types. */
+function assertCollectionValueKeys(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<string>()): void {
+  switch (ty.kind) {
+    case "set":
+      if (!hasJsValueEquality(ty.elem, typeDecls)) {
+        throw new Error(
+          `Set element type ${tyToCanonical(ty.elem)} is compared by reference in JavaScript, ` +
+          `but by value in the verifier; use a primitive or string-union element type`,
+        );
+      }
+      assertCollectionValueKeys(ty.elem, typeDecls, seen);
+      return;
+    case "map":
+      if (!hasJsValueEquality(ty.key, typeDecls)) {
+        throw new Error(
+          `Map key type ${tyToCanonical(ty.key)} is compared by reference in JavaScript, ` +
+          `but by value in the verifier; use a primitive or string-union key type`,
+        );
+      }
+      assertCollectionValueKeys(ty.key, typeDecls, seen);
+      assertCollectionValueKeys(ty.value, typeDecls, seen);
+      return;
+    case "array":
+      assertCollectionValueKeys(ty.elem, typeDecls, seen);
+      return;
+    case "optional":
+    case "nullish":
+      assertCollectionValueKeys(ty.inner, typeDecls, seen);
+      return;
+    case "tuple":
+      for (const el of ty.elems) assertCollectionValueKeys(el, typeDecls, seen);
+      return;
+    case "fn":
+      for (const p of ty.params) assertCollectionValueKeys(p, typeDecls, seen);
+      assertCollectionValueKeys(ty.result, typeDecls, seen);
+      return;
+    case "user": {
+      if (seen.has(ty.name)) return;
+      const decl = declOfDotted(typeDecls, ty.name);
+      if (!decl) return;
+      const next = new Set([...seen, ty.name]);
+      if (decl.fields) for (const f of decl.fields) if (f.type) assertCollectionValueKeys(f.type, typeDecls, next);
+      if (decl.variants) for (const v of decl.variants) for (const f of v.fields) if (f.type) assertCollectionValueKeys(f.type, typeDecls, next);
+      if (decl.aliasOfTy) assertCollectionValueKeys(decl.aliasOfTy, typeDecls, next);
+      return;
+    }
+  }
+}
+
 /** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
  *  would silently conflate distinct JS values under a single backend representation
  *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
@@ -2323,6 +2375,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // function's), so return-position record literals in the body resolve to
       // their named type rather than an anonymous tuple.
       const lambdaReturnTy: Ty = e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" });
+      if (!ctx.inSpec) {
+        for (const p of params) assertCollectionValueKeys(p.ty, ctx.typeDecls);
+        assertCollectionValueKeys(lambdaReturnTy, ctx.typeDecls);
+      }
       const lambdaCtx = { ...withEnv(ctx, lambdaEnv), inLambda: true, returnTy: lambdaReturnTy };
       // Body: expression (wrap in return stmt) or statement block
       const body = Array.isArray(e.body)
@@ -2391,8 +2447,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      const setTy: Ty = { kind: "set", elem: arrTy.elem };
+      if (!ctx.inSpec) assertCollectionValueKeys(setTy, ctx.typeDecls);
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: setTy, callKind: "pure" };
     }
 
     case "spread":
@@ -2400,6 +2458,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
+      const isUntypedEmpty = (!e.initElems || e.initElems.length === 0) && (
+        (ty.kind === "set" && ty.elem.kind === "unknown") ||
+        (ty.kind === "map" && ty.key.kind === "unknown" && ty.value.kind === "unknown")
+      );
+      if (!ctx.inSpec && !isUntypedEmpty) assertCollectionValueKeys(ty, ctx.typeDecls);
       const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
       return { kind: "arrayLiteral", elems, ty };
     }
@@ -2760,6 +2823,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       if (s.tsType === null) {
         const init = resolveExpr(s.init, ctx);
         const ty = init.ty;
+        assertCollectionValueKeys(ty, ctx.typeDecls);
         const mutable = s.mutable || isRefMutableInTS(ty);
         return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];
       }
@@ -2813,6 +2877,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // Map indexing: TS says T, but access can fail → use Optional<T> from init
         ty = (declTy.kind !== "optional" && declTy.kind !== "nullish" && init.ty.kind === "optional") ? init.ty : declTy;
       }
+      assertCollectionValueKeys(ty, ctx.typeDecls);
       // const collections are mutable in value-semantics world (TS mutates in place, Dafny/Lean reassign)
       const mutable = s.mutable || isRefMutableInTS(ty);
       return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];
@@ -3207,6 +3272,8 @@ function resolveFunction(
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
   const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls) }));
   const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls);
+  for (const p of params) assertCollectionValueKeys(p.ty, typeDecls);
+  assertCollectionValueKeys(returnTy, typeDecls);
 
   let env: Env | null = null;
   // Module-level constants are in scope for every function body. Added before
@@ -3248,6 +3315,7 @@ function resolveFunction(
 
 function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map()): import("./typedir.js").TClass {
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
+  for (const f of fields) assertCollectionValueKeys(f.ty, typeDecls);
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
   const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, tsType: f.tsType, type: fields[i].ty })) };
@@ -3308,6 +3376,8 @@ export function resolveModule(raw: RawModule): TModule {
   for (const ext of raw.externs ?? []) {
     const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
+    for (const p of params) assertCollectionValueKeys(p, raw.typeDecls);
+    assertCollectionValueKeys(returnTy, raw.typeDecls);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
   }
@@ -3351,6 +3421,7 @@ export function resolveModule(raw: RawModule): TModule {
     const value = resolveExpr(c.value, valueCtx);
     // TypeScript's number defaults to int, but fractional initializers need real.
     const ty = declaredTy.kind === "int" && value.ty.kind === "real" ? value.ty : declaredTy;
+    assertCollectionValueKeys(ty, raw.typeDecls);
     constantEnv = extend(constantEnv, c.name, ty);
     return { name: c.name, ty, value: coerceToTargetTy(value, ty, raw.typeDecls) };
   });

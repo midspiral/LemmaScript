@@ -23,7 +23,7 @@ method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   }
 }
 
-datatype Item = Item(id: int, label_: string)
+datatype Item = alpha | beta
 
 datatype Holder = Holder(tags: set<string>, scores: map<string, int>)
 

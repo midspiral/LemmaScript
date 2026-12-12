@@ -11,14 +11,14 @@
  * The file contains:
  *   1. Pair — record type for an (i, j) pair of nat indices.
  *   2. allPairsImpl / goodPairsImpl / badPairsImpl — iterative
- *      reference specifications that build the sets explicitly.
- *      Marked //@ pure so they can appear in `ensures` clauses;
- *      LemmaScript emits each as a Dafny `function by method`,
- *      with the spec body filled in (in countBadPairs.dfy) as the
- *      matching set comprehension. Dafny verifies the imperative
- *      body produces the comprehension.
+ *      reference specifications that count pairs while tracking the
+ *      matching ghost `Set<Pair>` explicitly. Marked //@ pure so they
+ *      can appear in `ensures` clauses; LemmaScript emits each as a
+ *      Dafny `function by method`, with the spec body filled in (in
+ *      countBadPairs.dfy) as the matching set comprehension's size.
+ *      Dafny verifies the imperative body matches the comprehension.
  *   3. countBadPairsNaive (O(n^2)) and countBadPairs (O(n) via diffMap),
- *      both with `\result === badPairsImpl(nums).size` postcondition.
+ *      both with `\result === badPairsImpl(nums)` postcondition.
  *      The deep proof connecting the counter to |BadPairs(nums)|
  *      lives in countBadPairs.dfy.
  */
@@ -29,91 +29,103 @@ interface Pair {
 }
 
 //@ pure
-export function allPairsImpl(nums: number[]): Set<Pair> {
+export function allPairsImpl(nums: number[]): number {
   //@ type i nat
   //@ type j nat
-  let result = new Set<Pair>();
+  let count = 0;
+  //@ ghost let result = new Set<Pair>()
   let i = 0;
   while (i < nums.length) {
     //@ invariant 0 <= i && i <= nums.length
+    //@ invariant count === result.size
     //@ invariant forall(p: Pair, p in result ==> p.i < i && p.j < nums.length && p.i < p.j)
     //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y ==> {i: x, j: y} in result))
     //@ decreases nums.length - i
     let j = i + 1;
     while (j < nums.length) {
       //@ invariant i + 1 <= j && j <= nums.length
+      //@ invariant count === result.size
       //@ invariant forall(p: Pair, p in result ==> (p.i < i && p.j < nums.length && p.i < p.j) || (p.i === i && p.i < p.j && p.j < j))
       //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y ==> {i: x, j: y} in result))
       //@ invariant forall(y: nat, i < y && y < j ==> {i: i, j: y} in result)
       //@ decreases nums.length - j
-      result.add({ i: i, j: j });
+      //@ ghost result = result.add({i: i, j: j})
+      count = count + 1;
       j = j + 1;
     }
     i = i + 1;
   }
-  return result;
+  return count;
 }
 
 //@ pure
-export function goodPairsImpl(nums: number[]): Set<Pair> {
+export function goodPairsImpl(nums: number[]): number {
   //@ type i nat
   //@ type j nat
-  let result = new Set<Pair>();
+  let count = 0;
+  //@ ghost let result = new Set<Pair>()
   let i = 0;
   while (i < nums.length) {
     //@ invariant 0 <= i && i <= nums.length
+    //@ invariant count === result.size
     //@ invariant forall(p: Pair, p in result ==> p.i < i && p.j < nums.length && p.i < p.j && nums[p.j] - nums[p.i] === p.j - p.i)
     //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y && nums[y] - nums[x] === y - x ==> {i: x, j: y} in result))
     //@ decreases nums.length - i
     let j = i + 1;
     while (j < nums.length) {
       //@ invariant i + 1 <= j && j <= nums.length
+      //@ invariant count === result.size
       //@ invariant forall(p: Pair, p in result ==> (p.i < i && p.j < nums.length && p.i < p.j && nums[p.j] - nums[p.i] === p.j - p.i) || (p.i === i && p.i < p.j && p.j < j && nums[p.j] - nums[p.i] === p.j - p.i))
       //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y && nums[y] - nums[x] === y - x ==> {i: x, j: y} in result))
       //@ invariant forall(y: nat, i < y && y < j && nums[y] - nums[i] === y - i ==> {i: i, j: y} in result)
       //@ decreases nums.length - j
       if (nums[j] - nums[i] === j - i) {
-        result.add({ i: i, j: j });
+        //@ ghost result = result.add({i: i, j: j})
+        count = count + 1;
       }
       j = j + 1;
     }
     i = i + 1;
   }
-  return result;
+  return count;
 }
 
 //@ pure
-export function badPairsImpl(nums: number[]): Set<Pair> {
+export function badPairsImpl(nums: number[]): number {
   //@ type i nat
   //@ type j nat
-  let result = new Set<Pair>();
+  let count = 0;
+  //@ ghost let result = new Set<Pair>()
   let i = 0;
   while (i < nums.length) {
     //@ invariant 0 <= i && i <= nums.length
+    //@ invariant count === result.size
     //@ invariant forall(p: Pair, p in result ==> p.i < i && p.j < nums.length && p.i < p.j && nums[p.j] - nums[p.i] !== p.j - p.i)
     //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y && nums[y] - nums[x] !== y - x ==> {i: x, j: y} in result))
     //@ decreases nums.length - i
     let j = i + 1;
     while (j < nums.length) {
       //@ invariant i + 1 <= j && j <= nums.length
+      //@ invariant count === result.size
       //@ invariant forall(p: Pair, p in result ==> (p.i < i && p.j < nums.length && p.i < p.j && nums[p.j] - nums[p.i] !== p.j - p.i) || (p.i === i && p.i < p.j && p.j < j && nums[p.j] - nums[p.i] !== p.j - p.i))
       //@ invariant forall(x: nat, forall(y: nat, x < i && y < nums.length && x < y && nums[y] - nums[x] !== y - x ==> {i: x, j: y} in result))
       //@ invariant forall(y: nat, i < y && y < j && nums[y] - nums[i] !== y - i ==> {i: i, j: y} in result)
       //@ decreases nums.length - j
       if (nums[j] - nums[i] !== j - i) {
-        result.add({ i: i, j: j });
+        //@ ghost result = result.add({i: i, j: j})
+        count = count + 1;
       }
       j = j + 1;
     }
     i = i + 1;
   }
-  return result;
+  return count;
 }
 
 export function countBadPairsNaive(nums: number[]): number {
   //@ requires nums.length > 0
   //@ ensures \result >= 0
-  //@ ensures \result === badPairsImpl(nums).size
+  //@ ensures \result === badPairsImpl(nums)
   //@ type i nat
   //@ type k nat
   let count = 0;
@@ -145,7 +157,7 @@ export function countBadPairsNaive(nums: number[]): number {
 export function countBadPairs(nums: number[]): number {
   //@ requires nums.length > 0
   //@ ensures \result >= 0
-  //@ ensures \result === badPairsImpl(nums).size
+  //@ ensures \result === badPairsImpl(nums)
   //@ type i nat
   let goodCount = 0;
   const n = nums.length;

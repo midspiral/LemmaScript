@@ -10,10 +10,7 @@
 //@ option string-semantics javascript-utf16
 //@ option dafny-library local
 
-export interface Item {
-  id: number;
-  label: string;
-}
+export type Item = "alpha" | "beta";
 
 export interface Holder {
   tags: ReadonlySet<string>;

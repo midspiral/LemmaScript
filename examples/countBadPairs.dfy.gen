@@ -13,18 +13,20 @@ function JSFloorDiv(a: int, b: int): int
 
 datatype Pair = Pair(i: nat, j: nat)
 
-function allPairsImpl_fun_spec(nums: seq<int>): set<Pair>
+function allPairsImpl_fun_spec(nums: seq<int>): int
 
-function allPairsImpl(nums: seq<int>): set<Pair>
+function allPairsImpl(nums: seq<int>): int
 {
   allPairsImpl_fun_spec(nums)
 }
 by method {
-  var result: set<Pair> := {};
+  var count := 0;
+  ghost var result: set<Pair> := {};
   var i := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
+    invariant (count == |result|)
     invariant forall p: Pair :: ((p in result) ==> (((p.i < i) && (p.j < |nums|)) && (p.i < p.j)))
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
@@ -33,31 +35,35 @@ by method {
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
+      invariant (count == |result|)
       invariant forall p: Pair :: ((p in result) ==> ((((p.i < i) && (p.j < |nums|)) && (p.i < p.j)) || (((p.i == i) && (p.i < p.j)) && (p.j < j))))
       invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> (Pair(x, y) in result))
       invariant forall y: nat :: ((i < y) ==> (y < j) ==> (Pair(i, y) in result))
       decreases (|nums| - j)
     {
       result := (result + {Pair(i, j)});
+      count := (count + 1);
       j := (j + 1);
     }
     i := (i + 1);
   }
-  return result;
+  return count;
 }
 
-function goodPairsImpl_fun_spec(nums: seq<int>): set<Pair>
+function goodPairsImpl_fun_spec(nums: seq<int>): int
 
-function goodPairsImpl(nums: seq<int>): set<Pair>
+function goodPairsImpl(nums: seq<int>): int
 {
   goodPairsImpl_fun_spec(nums)
 }
 by method {
-  var result: set<Pair> := {};
+  var count := 0;
+  ghost var result: set<Pair> := {};
   var i := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
+    invariant (count == |result|)
     invariant forall p: Pair :: ((p in result) ==> ((((p.i < i) && (p.j < |nums|)) && (p.i < p.j)) && ((nums[p.j] - nums[p.i]) == (p.j - p.i))))
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) == (y - x)) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
@@ -66,6 +72,7 @@ by method {
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
+      invariant (count == |result|)
       invariant forall p: Pair :: ((p in result) ==> (((((p.i < i) && (p.j < |nums|)) && (p.i < p.j)) && ((nums[p.j] - nums[p.i]) == (p.j - p.i))) || ((((p.i == i) && (p.i < p.j)) && (p.j < j)) && ((nums[p.j] - nums[p.i]) == (p.j - p.i)))))
       invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) == (y - x)) ==> (Pair(x, y) in result))
       invariant forall y: nat :: ((i < y) ==> (y < j) ==> ((nums[y] - nums[i]) == (y - i)) ==> (Pair(i, y) in result))
@@ -73,26 +80,29 @@ by method {
     {
       if ((nums[j] - nums[i]) == (j - i)) {
         result := (result + {Pair(i, j)});
+        count := (count + 1);
       }
       j := (j + 1);
     }
     i := (i + 1);
   }
-  return result;
+  return count;
 }
 
-function badPairsImpl_fun_spec(nums: seq<int>): set<Pair>
+function badPairsImpl_fun_spec(nums: seq<int>): int
 
-function badPairsImpl(nums: seq<int>): set<Pair>
+function badPairsImpl(nums: seq<int>): int
 {
   badPairsImpl_fun_spec(nums)
 }
 by method {
-  var result: set<Pair> := {};
+  var count := 0;
+  ghost var result: set<Pair> := {};
   var i := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
+    invariant (count == |result|)
     invariant forall p: Pair :: ((p in result) ==> ((((p.i < i) && (p.j < |nums|)) && (p.i < p.j)) && ((nums[p.j] - nums[p.i]) != (p.j - p.i))))
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) != (y - x)) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
@@ -101,6 +111,7 @@ by method {
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
+      invariant (count == |result|)
       invariant forall p: Pair :: ((p in result) ==> (((((p.i < i) && (p.j < |nums|)) && (p.i < p.j)) && ((nums[p.j] - nums[p.i]) != (p.j - p.i))) || ((((p.i == i) && (p.i < p.j)) && (p.j < j)) && ((nums[p.j] - nums[p.i]) != (p.j - p.i)))))
       invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) != (y - x)) ==> (Pair(x, y) in result))
       invariant forall y: nat :: ((i < y) ==> (y < j) ==> ((nums[y] - nums[i]) != (y - i)) ==> (Pair(i, y) in result))
@@ -108,18 +119,19 @@ by method {
     {
       if ((nums[j] - nums[i]) != (j - i)) {
         result := (result + {Pair(i, j)});
+        count := (count + 1);
       }
       j := (j + 1);
     }
     i := (i + 1);
   }
-  return result;
+  return count;
 }
 
 method countBadPairsNaive(nums: seq<int>) returns (res: int)
   requires (|nums| > 0)
   ensures (res >= 0)
-  ensures (res == |badPairsImpl(nums)|)
+  ensures (res == badPairsImpl(nums))
 {
   var count := 0;
   var n := |nums|;
@@ -152,7 +164,7 @@ method countBadPairsNaive(nums: seq<int>) returns (res: int)
 method countBadPairs(nums: seq<int>) returns (res: int)
   requires (|nums| > 0)
   ensures (res >= 0)
-  ensures (res == |badPairsImpl(nums)|)
+  ensures (res == badPairsImpl(nums))
 {
   var goodCount := 0;
   var n := |nums|;
