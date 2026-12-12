@@ -175,3 +175,23 @@ export function check(): number {
   assert.notEqual(reqIdx, -1, lean);
   assert.ok(topicIdx < reqIdx, `Expected Topic before Request:\n${lean}`);
 });
+
+test("Lean orders type aliases and nullish references before dependent types (#470)", () => {
+  resetLeanModule();
+  const lean = emitLeanFile({
+    comment: "",
+    imports: [],
+    options: [],
+    decls: [
+      { kind: "structure", name: "Wrapper", fields: [{ name: "item", type: { kind: "nullish", inner: { kind: "user", name: "Alias" } } }], deriving: ["Repr"] },
+      { kind: "type-alias", name: "Alias", target: { kind: "user", name: "Leaf" } },
+      { kind: "opaque-type", name: "Leaf" },
+    ],
+  });
+  const leafIdx = lean.indexOf("opaque Leaf : Type");
+  const aliasIdx = lean.indexOf("abbrev Alias := Leaf");
+  const wrapperIdx = lean.indexOf("structure Wrapper where");
+  assert.ok(leafIdx !== -1 && aliasIdx !== -1 && wrapperIdx !== -1, lean);
+  assert.ok(leafIdx < aliasIdx && aliasIdx < wrapperIdx, `Expected Leaf < Alias < Wrapper:\n${lean}`);
+  assert.doesNotMatch(lean, /deriving Repr/, lean);
+});
