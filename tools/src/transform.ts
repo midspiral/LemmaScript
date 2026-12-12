@@ -261,10 +261,31 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
   return true;
 }
 
-/** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
- *  in a higher-order position resolves to the monadic method, so it must be
- *  redirected to the pure mirror. Set once per module transform. */
+/** Names of all same-file functions emitted as Velvet methods (Lean). */
+let _sameFileMethodNames: Set<string> = new Set();
+
+/** Names of functions with an emitted `Pure.` mirror (Lean). Used in
+ *  specification contexts (`_inSpec`) and pure mirror bodies (`_inPureDef`). */
 let _pureDefNames: Set<string> = new Set();
+
+/** Subset of `_pureDefNames` safe to use in Lean executable expressions:
+ *  pure mirrors with no direct or transitive `requires` preconditions (#491).
+ *  Lean `Pure.` defs drop `requires`, so executable contexts only redirect to
+ *  `Pure.` when a function is in this set. */
+let _execPureDefNames: Set<string> = new Set();
+
+/** True while lowering a `Pure.` mirror body (`transformPureBody`). */
+let _inPureDef = false;
+
+/** Lean array HOF methods that have monadic `*M` counterparts in lean-emit.ts. */
+const LEAN_MONADIC_ARRAY_HOFS = new Set(["map", "filter", "every", "some"]);
+
+/** True when Lean may redirect `name` to its `Pure.<name>` mirror in the
+ *  current lowering context: specs and `Pure.` def bodies allow any emitted
+ *  mirror; executable code only allows precondition-free mirrors (#491). */
+function canUseLeanPureMirror(name: string): boolean {
+  return (_inSpec || _inPureDef) ? _pureDefNames.has(name) : _execPureDefNames.has(name);
+}
 
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
  *  to another union's tag, passed as an argument, …). Each gets a generated
@@ -660,8 +681,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // `callKind: "method"` means a global var-fn call (classifyCall returns
   // "method" only for `fn.kind === "var"`). Receiver method calls have
   // callKind "unknown" and fall through to the regular case below where
-  // they become `methodCall`.
-  if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
+  // they become `methodCall`. On Lean, executable `spec-pure` calls (from
+  // lambdas) to same-file functions not in `_execPureDefNames` (e.g. carrying
+  // `requires`) must also be lifted as monadic method calls so preconditions
+  // are checked instead of bypassed via `Pure.` (#491).
+  const isBlockedExecSpecPure = _opts.backend === "lean" && !_inSpec && !_inPureDef &&
+    e.kind === "call" && e.callKind === "spec-pure" && e.fn.kind === "var" &&
+    _sameFileMethodNames.has(e.fn.name) && !_execPureDefNames.has(e.fn.name);
+  if (binds && e.kind === "call" && e.fn.kind === "var" &&
+      (e.callKind === "method" || isBlockedExecSpecPure)) {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map(a => lowerExpr(a, binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
@@ -1485,9 +1513,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const args = e.args.map((a, i) => {
           const lowered = lowerExpr(a, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
-          // method; redirect to its pure `Pure.` mirror.
-          if (_opts.backend === "lean" && isHOF &&
-              lowered.kind === "var" && _pureDefNames.has(lowered.name)) {
+          // method; redirect to its `Pure.` mirror when permitted in this context.
+          if (_opts.backend === "lean" && isHOF && i === 0 &&
+              lowered.kind === "var" && !_varTypes.has(lowered.name) && canUseLeanPureMirror(lowered.name)) {
             return { kind: "var" as const, name: `Pure.${lowered.name}` };
           }
           // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
@@ -1528,8 +1556,21 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             args[1] = { ...val, method: "getDirect" };
           }
         }
-        // Check if any lambda arg has monadic body
-        const needsMonadic = _opts.monadic && args.some(a => a.kind === "lambda" && isMonadicBody(a.body));
+        // Check if any callback arg is monadic (a monadic lambda, or on Lean an
+        // executable bare same-file Velvet method not redirected to `Pure.`).
+        const needsMonadic = _opts.monadic && !_inSpec && !_inPureDef && args.some((a, i) =>
+          (a.kind === "lambda" && isMonadicBody(a.body)) ||
+          (_opts.backend === "lean" && isHOF && i === 0 && a.kind === "var" &&
+            !_varTypes.has(a.name) && _sameFileMethodNames.has(a.name))
+        );
+        if (_opts.backend === "lean" && needsMonadic) {
+          if (e.fn.obj.ty.kind !== "array" || !LEAN_MONADIC_ARRAY_HOFS.has(method)) {
+            throw new Error(`Lean: monadic callback is not supported in .${method}()`);
+          }
+          if (!binds) {
+            throw new Error(`Lean: cannot use monadic .${method}() callback in this expression context`);
+          }
+        }
         const indexed = spec?.hof ? lowerIndexedCallback(recv, e.fn.obj.ty, method, args,
           spec.hof.shape, needsMonadic, _callbackCounter++) : null;
         const result: Expr = indexed ?? { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method, args, monadic: needsMonadic };
@@ -1569,7 +1610,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
-      const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      if (isBlockedExecSpecPure) {
+        throw new Error(`Lean: cannot call function '${e.fn.name}' with preconditions in this expression context`);
+      }
+      const usePurePrefix = _opts.backend === "lean" &&
+        e.callKind === "spec-pure" && canUseLeanPureMirror(e.fn.name);
+      const prefix = usePurePrefix ? "Pure." : "";
       const callArgs = e.args.map(a => lowerExpr(a, binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
@@ -3515,6 +3561,27 @@ function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolea
   });
 }
 
+/** Fixed-point propagation backwards through `pureDefs` bodies: returns `seed`
+ *  plus every pure def that directly or transitively references a name in it
+ *  (stripping any `Pure.` qualifier). */
+function propagatePureCallers(pureDefs: FnDef[], seed: Iterable<string>): Set<string> {
+  const tainted = new Set(seed);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const def of pureDefs) {
+      if (!tainted.has(def.name) && anyExpr(def.body, e => {
+        const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
+        return tainted.has(name.replace(/^Pure\./, ""));
+      })) {
+        tainted.add(def.name);
+        changed = true;
+      }
+    }
+  }
+  return tainted;
+}
+
 // ── Top-level transform ──────────────────────────────────────
 
 /** Transform for Lean backend — same logic, Lean options. */
@@ -3546,12 +3613,16 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
+  _inPureDef = false;
   _writeBackFrames = [];
+  _varTypes = new Map();
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
+  _sameFileMethodNames = new Set(mod.functions.map(f => f.name));
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
+  _execPureDefNames = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3568,7 +3639,14 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
-    const body = transformPureBody(fn.body, mod.typeDecls);
+    _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+    let body: Expr | null;
+    _inPureDef = true;
+    try {
+      body = transformPureBody(fn.body, mod.typeDecls);
+    } finally {
+      _inPureDef = false;
+    }
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
       const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
@@ -3606,27 +3684,32 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
   }
 
+  const callsOtherWithPrecond = new Set<string>();
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.
-    const checked = new Set(["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const def of pureDefs) {
-        if (!checked.has(def.name) && anyExpr(def.body, e => {
-          const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
-          return checked.has(name.replace(/^Pure\./, ""));
-        })) {
-          checked.add(def.name);
-          changed = true;
-        }
-      }
-    }
+    const checked = propagatePureCallers(pureDefs, ["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
     for (let i = pureDefs.length - 1; i >= 0; i--) {
       if (checked.has(pureDefs[i].name)) {
-        _pureDefNames.delete(pureDefs[i].name);
         pureDefs.splice(i, 1);
+      }
+    }
+    _pureDefNames = new Set(pureDefs.map(d => d.name));
+    // Executable contexts may only redirect to `Pure.` mirrors without direct
+    // or transitive `requires` preconditions (#491).
+    const withPrecond = propagatePureCallers(
+      pureDefs,
+      pureDefs.filter(d => d.requires.length > 0).map(d => d.name),
+    );
+    _execPureDefNames = new Set(pureDefs.filter(d => !withPrecond.has(d.name)).map(d => d.name));
+    // A pure method wrapper `return Pure.f ...` enforces `f`'s own `requires`,
+    // but would bypass the `requires` of any *other* pure callee inside `f`'s body.
+    for (const def of pureDefs) {
+      if (anyExpr(def.body, e => {
+        const name = (e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "").replace(/^Pure\./, "");
+        return name !== def.name && withPrecond.has(name);
+      })) {
+        callsOtherWithPrecond.add(def.name);
       }
     }
   }
@@ -3680,7 +3763,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _forofCounters.clear();
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    let body = pureDefNames.has(fn.name)
+    const delegatesToPure = pureDefNames.has(fn.name) &&
+      (_opts.backend !== "lean" || !callsOtherWithPrecond.has(fn.name));
+    let body = delegatesToPure
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
 
@@ -3691,7 +3776,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     // Dafny keeps the native forms. Breaking loops (including those synthesized
     // by rewrite 2) must carry a `//@ done_with` in the TS source — enforced here,
     // since loom's default loop-exit fact `¬guard` does not hold across a break.
-    if (_opts.backend === "lean" && !pureDefNames.has(fn.name)) {
+    if (_opts.backend === "lean" && !delegatesToPure) {
       body = matchToIfChains(body);
       const ensuresExprs = fn.ensures.map(e => transformSpecExpr(e));
       body = eliminateReturnInLoops(body, fn.returnTy, ensuresExprs);
