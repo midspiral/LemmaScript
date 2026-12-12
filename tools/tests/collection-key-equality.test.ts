@@ -150,6 +150,46 @@ test("rejects reference-compared Set elements and Map keys across types and posi
       `,
       pattern: /Map key type unknown is compared by reference/,
     },
+    {
+      name: "inline new Set().add([1]).has([1]) bypass (P1)",
+      code: `
+        //@ ensures \\result === true
+        export function f(): boolean {
+          return new Set().add([1]).has([1]);
+        }
+      `,
+      pattern: /Set element type .* compared by reference/,
+    },
+    {
+      name: "inline new Map().set([1], 1).has([1]) bypass (P1)",
+      code: `
+        //@ ensures \\result === true
+        export function f(): boolean {
+          return new Map().set([1], 1).has([1]);
+        }
+      `,
+      pattern: /Map key type .* compared by reference/,
+    },
+    {
+      name: "generic type param shadowing primitive alias (P1)",
+      code: `
+        type K = string;
+        export function single<K>(x: K): Set<K> {
+          return new Set<K>([x]);
+        }
+      `,
+      pattern: /Set element type K is compared by reference/,
+    },
+    {
+      name: "generic type param shadowing primitive alias in Set spread",
+      code: `
+        type K = string;
+        export function dedup<K>(xs: K[]): K[] {
+          return [...new Set(xs)];
+        }
+      `,
+      pattern: /Spreading new Set\(\.\.\.\) into an array requires value-equality elements/,
+    },
   ];
 
   for (const c of cases) {
@@ -161,7 +201,7 @@ test("rejects reference-compared Set elements and Map keys across types and posi
   }
 });
 
-test("accepts value-equality Set/Map keys, non-primitive Map values, contextual empty collections, and ghost Sets", () => {
+test("accepts value-equality Set/Map keys, non-primitive Map values, contextual empty collections (including new Set([])), and ghost Sets", () => {
   const mod = resolveTs(`
     type Color = "red" | "blue";
     type UserId = string;
@@ -175,10 +215,13 @@ test("accepts value-equality Set/Map keys, non-primitive Map values, contextual 
     }
 
     export function initState(): State {
+      const s: Set<string> = new Set([]);
+      const opt: Set<string> | undefined = s.size === 0 ? new Set([]) : undefined;
+      const _n = opt ? opt.size : 0;
       return {
         byUser: new Map(),
         byColor: new Map(),
-        flags: new Set(),
+        flags: new Set([]),
         nums: new Set([1, 2]),
         optKeys: new Set(),
       };
@@ -192,4 +235,18 @@ test("accepts value-equality Set/Map keys, non-primitive Map values, contextual 
   `, "valid-collections.ts");
 
   assert.equal(mod.functions.length, 2);
+});
+
+test("linear-time validation on deep diamond DAG of nested records (P2)", () => {
+  const depth = 22;
+  const decls = ["interface R0 { x: number; }"];
+  for (let i = 1; i <= depth; i++) {
+    decls.push(`interface R${i} { a: R${i - 1}; b: R${i - 1}; }`);
+  }
+  const code = `${decls.join("\n")}\nexport function f(r: R${depth}): number { return r.a.a ? 1 : 0; }\n`;
+  const start = performance.now();
+  const mod = resolveTs(code, "diamond-dag.ts");
+  const elapsedMs = performance.now() - start;
+  assert.equal(mod.functions.length, 1);
+  assert.ok(elapsedMs < 2000, `expected linear traversal on depth-${depth} DAG, took ${elapsedMs.toFixed(1)}ms`);
 });

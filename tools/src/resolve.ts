@@ -288,6 +288,21 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
       value = { ...value, then: then_, else: else_, ty: conditionalResultTy(then_.ty, else_.ty) };
     }
   }
+  // Contextual typing for empty `new Set()` / `new Set([])` / `new Map()` whose
+  // element/key type wasn't specified on the constructor itself.
+  const isUnresolvedColParam = (t: Ty) => t.kind === "unknown" || (t.kind === "user" && t.name === "never");
+  if (value.kind === "arrayLiteral" && value.elems.length === 0) {
+    if (payloadTy.kind === "set" && value.ty.kind === "set" && isUnresolvedColParam(value.ty.elem)) {
+      value = { ...value, ty: payloadTy };
+    } else if (payloadTy.kind === "map" && value.ty.kind === "map" &&
+               isUnresolvedColParam(value.ty.key) && isUnresolvedColParam(value.ty.value)) {
+      value = { ...value, ty: payloadTy };
+    }
+  } else if (value.kind === "conditional" && (payloadTy.kind === "set" || payloadTy.kind === "map")) {
+    const then_ = coerceToTargetTy(value.then, payloadTy, typeDecls);
+    const else_ = coerceToTargetTy(value.else, payloadTy, typeDecls);
+    value = { ...value, then: then_, else: else_, ty: conditionalResultTy(then_.ty, else_.ty) };
+  }
   if (targetTy.kind === "nullish") {
     if (value.ty.kind === "unknown") return value;
     if (value.kind === "var" && (value.name === "undefined" || value.name === "null")) {
@@ -680,9 +695,14 @@ function findDecl(ctx: Ctx, name: string): TypeDeclInfo | undefined {
  *  map, set, optional, or another user type). Primitive-typed aliases like
  *  `type TaskId = number` stay as `user("TaskId")` so the generated Dafny
  *  preserves the alias name. Recursive through compound types; cycle-safe. */
-function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+function expandAlias(
+  ty: Ty,
+  typeDecls: TypeDeclInfo[],
+  seen: Set<string> = new Set(),
+  typeParams: ReadonlySet<string> = new Set(),
+): Ty {
   if (ty.kind === "user") {
-    if (seen.has(ty.name)) return ty;
+    if (typeParams.has(ty.name) || seen.has(ty.name)) return ty;
     const dot = ty.name.lastIndexOf(".");
     const enumDecl = typeDecls.find(d => d.name === ty.name.slice(0, dot));
     if (dot > 0 && enumDecl?.constEnumMembers?.some(m => m.name === ty.name.slice(dot + 1))) return { kind: "int" };
@@ -692,13 +712,13 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
       if (decl.constEnumMembers) return { kind: "int" };
       const target = decl.aliasOfTy;
       if (target.kind === "array" || target.kind === "map" || target.kind === "set" || target.kind === "optional" || target.kind === "nullish" || target.kind === "user") {
-        return expandAlias(target, typeDecls, new Set([...seen, ty.name]));
+        return expandAlias(target, typeDecls, new Set([...seen, ty.name]), typeParams);
       }
     }
     return ty;
   }
   if (ty.kind === "optional") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, seen, typeParams);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") {
       const mergedNull = optAbsent(ty) === "null" || optAbsent(expanded) === "null";
@@ -709,15 +729,15 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
     return { ...ty, inner: expanded };
   }
   if (ty.kind === "nullish") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, seen, typeParams);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") return { kind: "nullish", inner: expanded.inner };
     return { kind: "nullish", inner: expanded };
   }
-  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen)) };
-  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
+  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen, typeParams) };
+  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen, typeParams)) };
+  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen, typeParams) };
+  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen, typeParams), value: expandAlias(ty.value, typeDecls, seen, typeParams) };
   return ty;
 }
 
@@ -726,13 +746,18 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
  *  negation, string comparison, and arithmetic lower with full primitive
  *  semantics (#434). Optional/nullish payloads need the same treatment for
  *  falsy-value checks; collection elements are resolved when read. */
-function primitiveValueType(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
-  if (ty.kind === "optional") return { ...ty, inner: primitiveValueType(ty.inner, typeDecls, seen) };
-  if (ty.kind === "nullish") return { kind: "nullish", inner: primitiveValueType(ty.inner, typeDecls, seen) };
-  if (ty.kind !== "user" || seen.has(ty.name)) return ty;
+function primitiveValueType(
+  ty: Ty,
+  typeDecls: TypeDeclInfo[],
+  seen: Set<string> = new Set(),
+  typeParams: ReadonlySet<string> = new Set(),
+): Ty {
+  if (ty.kind === "optional") return { ...ty, inner: primitiveValueType(ty.inner, typeDecls, seen, typeParams) };
+  if (ty.kind === "nullish") return { kind: "nullish", inner: primitiveValueType(ty.inner, typeDecls, seen, typeParams) };
+  if (ty.kind !== "user" || typeParams.has(ty.name) || seen.has(ty.name)) return ty;
   const decl = declOfDotted(typeDecls, ty.name);
   if (decl?.kind === "alias" && decl.aliasOfTy) {
-    const target = primitiveValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+    const target = primitiveValueType(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]), typeParams);
     if (target.kind === "int" || target.kind === "nat" || target.kind === "real" ||
         target.kind === "bool" || target.kind === "string") {
       return target;
@@ -1162,20 +1187,25 @@ function resolveMinMaxSequence(raw: RawExpr, ctx: Ctx, name: string): { expr: TE
 /** True when Dafny/Lean structural equality agrees with JS SameValueZero
  *  (primitives, string-union enums, and optional/nullish wrappers thereof).
  *  Reference types (arrays, records, unions, maps, sets, functions) and
- *  unconstrained generics/unknown fail closed. */
-function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<string>()): boolean {
+ *  generic type parameters / unknown fail closed. */
+function hasJsValueEquality(
+  ty: Ty,
+  typeDecls: TypeDeclInfo[],
+  typeParams: ReadonlySet<string> = new Set(),
+  seen = new Set<string>(),
+): boolean {
   switch (ty.kind) {
     case "int": case "nat": case "real": case "bool": case "string": case "void": case "null":
       return true;
     case "optional": case "nullish":
-      return hasJsValueEquality(ty.inner, typeDecls, seen);
+      return hasJsValueEquality(ty.inner, typeDecls, typeParams, seen);
     case "user": {
-      if (seen.has(ty.name)) return false;
+      if (typeParams.has(ty.name) || seen.has(ty.name)) return false;
       const decl = declOfDotted(typeDecls, ty.name);
       if (!decl) return false;
       if (decl.kind === "string-union") return true;
       if (decl.kind === "alias" && decl.aliasOfTy) {
-        return hasJsValueEquality(decl.aliasOfTy, typeDecls, new Set([...seen, ty.name]));
+        return hasJsValueEquality(decl.aliasOfTy, typeDecls, typeParams, new Set([...seen, ty.name]));
       }
       return false;
     }
@@ -1184,55 +1214,220 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
-/** Reject executable `Set`/`Map` types whose element/key type JavaScript
- *  compares by reference (arrays, tuples, records, unions, maps, sets,
- *  functions, unknown, unconstrained type params), since Lean/Dafny compare
- *  them by value (#468). Recurses into compound and user-declared types. */
-function assertCollectionValueKeys(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<string>()): void {
-  switch (ty.kind) {
-    case "set":
-      if (!hasJsValueEquality(ty.elem, typeDecls)) {
-        throw new Error(
-          `Set element type ${tyToCanonical(ty.elem)} is compared by reference in JavaScript, ` +
-          `but by value in the verifier; use a primitive or string-union element type`,
-        );
+/** Centralized post-resolution check: reject executable `Set`/`Map` types whose
+ *  element/key type JavaScript compares by reference (arrays, tuples, records,
+ *  unions, maps, sets, functions, unknown, generic type parameters), since
+ *  Lean/Dafny compare them by value (#468). Skips ghost statements and specs,
+ *  respects generic type-parameter shadowing, and uses a shared visited set
+ *  per type-parameter scope so DAGs of nested records run in linear time. */
+function validateCollectionKeys(mod: TModule): void {
+  const typeDecls = mod.typeDecls;
+  const baseTypeParamSet = (tps: string[]): ReadonlySet<string> =>
+    new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
+
+  const checkTy = (ty: Ty, typeParams: ReadonlySet<string>, visited: Set<string>): void => {
+    switch (ty.kind) {
+      case "set":
+        if (!hasJsValueEquality(ty.elem, typeDecls, typeParams)) {
+          throw new Error(
+            `Set element type ${tyToCanonical(ty.elem)} is compared by reference in JavaScript, ` +
+            `but by value in the verifier; use a primitive or string-union element type`,
+          );
+        }
+        checkTy(ty.elem, typeParams, visited);
+        return;
+      case "map":
+        if (!hasJsValueEquality(ty.key, typeDecls, typeParams)) {
+          throw new Error(
+            `Map key type ${tyToCanonical(ty.key)} is compared by reference in JavaScript, ` +
+            `but by value in the verifier; use a primitive or string-union key type`,
+          );
+        }
+        checkTy(ty.key, typeParams, visited);
+        checkTy(ty.value, typeParams, visited);
+        return;
+      case "array":
+        checkTy(ty.elem, typeParams, visited);
+        return;
+      case "optional":
+      case "nullish":
+        checkTy(ty.inner, typeParams, visited);
+        return;
+      case "tuple":
+        for (const el of ty.elems) checkTy(el, typeParams, visited);
+        return;
+      case "fn":
+        for (const p of ty.params) checkTy(p, typeParams, visited);
+        checkTy(ty.result, typeParams, visited);
+        return;
+      case "user": {
+        if (typeParams.has(ty.name) || visited.has(ty.name)) return;
+        visited.add(ty.name);
+        const decl = declOfDotted(typeDecls, ty.name);
+        if (!decl) return;
+        if (decl.fields) for (const f of decl.fields) if (f.type) checkTy(f.type, typeParams, visited);
+        if (decl.variants) for (const v of decl.variants) for (const f of v.fields) if (f.type) checkTy(f.type, typeParams, visited);
+        if (decl.aliasOfTy) checkTy(decl.aliasOfTy, typeParams, visited);
+        return;
       }
-      assertCollectionValueKeys(ty.elem, typeDecls, seen);
-      return;
-    case "map":
-      if (!hasJsValueEquality(ty.key, typeDecls)) {
-        throw new Error(
-          `Map key type ${tyToCanonical(ty.key)} is compared by reference in JavaScript, ` +
-          `but by value in the verifier; use a primitive or string-union key type`,
-        );
-      }
-      assertCollectionValueKeys(ty.key, typeDecls, seen);
-      assertCollectionValueKeys(ty.value, typeDecls, seen);
-      return;
-    case "array":
-      assertCollectionValueKeys(ty.elem, typeDecls, seen);
-      return;
-    case "optional":
-    case "nullish":
-      assertCollectionValueKeys(ty.inner, typeDecls, seen);
-      return;
-    case "tuple":
-      for (const el of ty.elems) assertCollectionValueKeys(el, typeDecls, seen);
-      return;
-    case "fn":
-      for (const p of ty.params) assertCollectionValueKeys(p, typeDecls, seen);
-      assertCollectionValueKeys(ty.result, typeDecls, seen);
-      return;
-    case "user": {
-      if (seen.has(ty.name)) return;
-      const decl = declOfDotted(typeDecls, ty.name);
-      if (!decl) return;
-      const next = new Set([...seen, ty.name]);
-      if (decl.fields) for (const f of decl.fields) if (f.type) assertCollectionValueKeys(f.type, typeDecls, next);
-      if (decl.variants) for (const v of decl.variants) for (const f of v.fields) if (f.type) assertCollectionValueKeys(f.type, typeDecls, next);
-      if (decl.aliasOfTy) assertCollectionValueKeys(decl.aliasOfTy, typeDecls, next);
-      return;
     }
+  };
+
+  const checkExpr = (e: TExpr, typeParams: ReadonlySet<string>, visited: Set<string>): void => {
+    checkTy(e.ty, typeParams, visited);
+    switch (e.kind) {
+      case "var": case "num": case "bigint": case "str": case "bool": case "havoc":
+        return;
+      case "binop":
+        checkExpr(e.left, typeParams, visited);
+        checkExpr(e.right, typeParams, visited);
+        return;
+      case "unop": case "seqDistinct": case "checkedUnwrap":
+        checkExpr(e.expr, typeParams, visited);
+        return;
+      case "call":
+        checkExpr(e.fn, typeParams, visited);
+        for (const a of e.args) checkExpr(a, typeParams, visited);
+        return;
+      case "index":
+        checkExpr(e.obj, typeParams, visited);
+        checkExpr(e.idx, typeParams, visited);
+        return;
+      case "field":
+        checkExpr(e.obj, typeParams, visited);
+        return;
+      case "record":
+        if (e.spread) checkExpr(e.spread, typeParams, visited);
+        for (const f of e.fields) checkExpr(f.value, typeParams, visited);
+        return;
+      case "arrayLiteral":
+        for (const el of e.elems) checkExpr(el, typeParams, visited);
+        return;
+      case "lambda":
+        for (const p of e.params) {
+          checkTy(p.ty, typeParams, visited);
+          if (p.defaultValue) checkExpr(p.defaultValue, typeParams, visited);
+        }
+        checkStmts(e.body, typeParams, visited);
+        return;
+      case "conditional":
+        checkExpr(e.cond, typeParams, visited);
+        checkExpr(e.then, typeParams, visited);
+        checkExpr(e.else, typeParams, visited);
+        return;
+      case "optChain":
+        checkExpr(e.obj, typeParams, visited);
+        for (const step of e.chain) {
+          checkTy(step.ty, typeParams, visited);
+          if (step.kind === "index") checkExpr(step.idx, typeParams, visited);
+          else if (step.kind === "call") for (const a of step.args) checkExpr(a, typeParams, visited);
+        }
+        return;
+      case "nullish":
+        checkExpr(e.left, typeParams, visited);
+        checkExpr(e.right, typeParams, visited);
+        return;
+      case "someMatch":
+        checkExpr(e.scrutinee, typeParams, visited);
+        checkTy(e.binderTy, typeParams, visited);
+        checkExpr(e.someBody, typeParams, visited);
+        checkExpr(e.noneBody, typeParams, visited);
+        return;
+      case "tagMatch":
+        checkExpr(e.scrutinee, typeParams, visited);
+        for (const c of e.cases) checkExpr(c.body, typeParams, visited);
+        if (e.fallthrough) checkExpr(e.fallthrough, typeParams, visited);
+        return;
+      case "forall": case "exists":
+        return;
+      default: {
+        const _exhaustive: never = e;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const checkStmts = (stmts: TStmt[], typeParams: ReadonlySet<string>, visited: Set<string>): void => {
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "ghostLet": case "ghostAssign": case "assert":
+        case "break": case "continue": case "throw":
+          break;
+        case "let":
+          checkTy(s.ty, typeParams, visited);
+          checkExpr(s.init, typeParams, visited);
+          break;
+        case "assign":
+          checkExpr(s.value, typeParams, visited);
+          break;
+        case "return":
+          checkExpr(s.value, typeParams, visited);
+          break;
+        case "expr":
+          checkExpr(s.expr, typeParams, visited);
+          break;
+        case "if":
+          checkExpr(s.cond, typeParams, visited);
+          checkStmts(s.then, typeParams, visited);
+          checkStmts(s.else, typeParams, visited);
+          break;
+        case "while":
+          checkExpr(s.cond, typeParams, visited);
+          checkStmts(s.body, typeParams, visited);
+          break;
+        case "switch":
+          checkExpr(s.expr, typeParams, visited);
+          for (const c of s.cases) checkStmts(c.body, typeParams, visited);
+          checkStmts(s.defaultBody, typeParams, visited);
+          break;
+        case "forof":
+          checkExpr(s.iterable, typeParams, visited);
+          for (const t of s.nameTypes) checkTy(t, typeParams, visited);
+          checkStmts(s.body, typeParams, visited);
+          break;
+        case "someMatch":
+          checkExpr(s.scrutinee, typeParams, visited);
+          checkTy(s.binderTy, typeParams, visited);
+          checkStmts(s.someBody, typeParams, visited);
+          checkStmts(s.noneBody, typeParams, visited);
+          break;
+        case "tagMatch":
+          checkExpr(s.scrutinee, typeParams, visited);
+          for (const c of s.cases) checkStmts(c.body, typeParams, visited);
+          checkStmts(s.fallthrough, typeParams, visited);
+          break;
+        default: {
+          const _exhaustive: never = s;
+          return _exhaustive;
+        }
+      }
+    }
+  };
+
+  const emptyParams: ReadonlySet<string> = new Set();
+  const sharedVisited = new Set<string>();
+
+  for (const c of mod.constants) {
+    checkTy(c.ty, emptyParams, sharedVisited);
+    checkExpr(c.value, emptyParams, sharedVisited);
+  }
+  for (const ext of mod.externs) {
+    const tps = baseTypeParamSet(ext.typeParams);
+    const vis = tps.size === 0 ? sharedVisited : new Set<string>();
+    for (const p of ext.params) checkTy(p.ty, tps, vis);
+    checkTy(ext.returnTy, tps, vis);
+  }
+  const checkFn = (fn: TFunction) => {
+    const tps = baseTypeParamSet(fn.typeParams);
+    const vis = tps.size === 0 ? sharedVisited : new Set<string>();
+    for (const p of fn.params) checkTy(p.ty, tps, vis);
+    checkTy(fn.returnTy, tps, vis);
+    checkStmts(fn.body, tps, vis);
+  };
+  for (const fn of mod.functions) checkFn(fn);
+  for (const cls of mod.classes) {
+    for (const f of cls.fields) checkTy(f.ty, emptyParams, sharedVisited);
+    for (const m of cls.methods) checkFn(m);
   }
 }
 
@@ -1267,12 +1462,16 @@ function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): s
 /** Normalize a value-equality element type for compatibility comparison:
  *  unwrap aliases (including primitive aliases like `type TaskId = number`) and
  *  widen `nat` to `int` while keeping `big`, `absent`, and `fromNullish` distinct. */
-function normalizeValueEqTy(ty: Ty, typeDecls: TypeDeclInfo[]): Ty {
-  const t = primitiveValueType(expandAlias(ty, typeDecls), typeDecls);
+function normalizeValueEqTy(
+  ty: Ty,
+  typeDecls: TypeDeclInfo[],
+  typeParams: ReadonlySet<string> = new Set(),
+): Ty {
+  const t = primitiveValueType(expandAlias(ty, typeDecls, new Set(), typeParams), typeDecls, new Set(), typeParams);
   if (t.kind === "nat") return t.big ? { kind: "int", big: true } : { kind: "int" };
   if (t.kind === "string") return { kind: "string" };
-  if (t.kind === "optional") return { ...t, inner: normalizeValueEqTy(t.inner, typeDecls) };
-  if (t.kind === "nullish") return { kind: "nullish", inner: normalizeValueEqTy(t.inner, typeDecls) };
+  if (t.kind === "optional") return { ...t, inner: normalizeValueEqTy(t.inner, typeDecls, typeParams) };
+  if (t.kind === "nullish") return { kind: "nullish", inner: normalizeValueEqTy(t.inner, typeDecls, typeParams) };
   return t;
 }
 
@@ -1299,20 +1498,25 @@ function setSpreadElemsCompatible(a: Ty, b: Ty): boolean {
 
 /** Verify that `[...new Set(arr)]` preserves JS SameValueZero distinctions across
  *  both TypeScript's inferred element type and every leaf segment of `arr`. */
-function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undefined, typeDecls: TypeDeclInfo[]): void {
+function assertSetSpreadPreservesJsEquality(
+  arr: TExpr,
+  inferredElem: Ty | undefined,
+  typeDecls: TypeDeclInfo[],
+  typeParams: ReadonlySet<string> = new Set(),
+): void {
   const err = (detail: string) =>
     new Error(`Spreading new Set(...) into an array requires value-equality elements (${detail})`);
-  const normInferred = inferredElem ? normalizeValueEqTy(inferredElem, typeDecls) : undefined;
-  if (normInferred && !hasJsValueEquality(normInferred, typeDecls)) {
+  const normInferred = inferredElem ? normalizeValueEqTy(inferredElem, typeDecls, typeParams) : undefined;
+  if (normInferred && !hasJsValueEquality(normInferred, typeDecls, typeParams)) {
     throw err(`got ${tyToCanonical(inferredElem!)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types`);
   }
   const leaves = collectArrayConcatLeaves(arr);
   let common: Ty | null = null;
   for (const leaf of leaves) {
-    const leafTy = expandAlias(leaf.ty, typeDecls);
+    const leafTy = expandAlias(leaf.ty, typeDecls, new Set(), typeParams);
     if (leafTy.kind !== "array") throw err(`got non-array segment ${tyToCanonical(leafTy)}`);
-    const elem = normalizeValueEqTy(leafTy.elem, typeDecls);
-    if (!hasJsValueEquality(elem, typeDecls)) {
+    const elem = normalizeValueEqTy(leafTy.elem, typeDecls, typeParams);
+    if (!hasJsValueEquality(elem, typeDecls, typeParams)) {
       throw err(`got ${tyToCanonical(leafTy.elem)}; JavaScript Set compares non-primitives by reference`);
     }
     if (normInferred?.kind === "nullish" && elem.kind !== "nullish") {
@@ -1338,7 +1542,7 @@ function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
     if (ty.kind !== "array") {
       throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
     }
-    assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
+    assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls, ctx.typeParams);
     return { kind: "seqDistinct", expr: arr, ty };
   };
   if (inner.kind === "setFromArray") {
@@ -2375,10 +2579,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // function's), so return-position record literals in the body resolve to
       // their named type rather than an anonymous tuple.
       const lambdaReturnTy: Ty = e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" });
-      if (!ctx.inSpec) {
-        for (const p of params) assertCollectionValueKeys(p.ty, ctx.typeDecls);
-        assertCollectionValueKeys(lambdaReturnTy, ctx.typeDecls);
-      }
       const lambdaCtx = { ...withEnv(ctx, lambdaEnv), inLambda: true, returnTy: lambdaReturnTy };
       // Body: expression (wrap in return stmt) or statement block
       const body = Array.isArray(e.body)
@@ -2447,10 +2647,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
-      const setTy: Ty = { kind: "set", elem: arrTy.elem };
-      if (!ctx.inSpec) assertCollectionValueKeys(setTy, ctx.typeDecls);
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: setTy, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
     }
 
     case "spread":
@@ -2458,11 +2656,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
-      const isUntypedEmpty = (!e.initElems || e.initElems.length === 0) && (
-        (ty.kind === "set" && ty.elem.kind === "unknown") ||
-        (ty.kind === "map" && ty.key.kind === "unknown" && ty.value.kind === "unknown")
-      );
-      if (!ctx.inSpec && !isUntypedEmpty) assertCollectionValueKeys(ty, ctx.typeDecls);
       const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
       return { kind: "arrayLiteral", elems, ty };
     }
@@ -2823,7 +3016,6 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       if (s.tsType === null) {
         const init = resolveExpr(s.init, ctx);
         const ty = init.ty;
-        assertCollectionValueKeys(ty, ctx.typeDecls);
         const mutable = s.mutable || isRefMutableInTS(ty);
         return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];
       }
@@ -2877,7 +3069,6 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // Map indexing: TS says T, but access can fail → use Optional<T> from init
         ty = (declTy.kind !== "optional" && declTy.kind !== "nullish" && init.ty.kind === "optional") ? init.ty : declTy;
       }
-      assertCollectionValueKeys(ty, ctx.typeDecls);
       // const collections are mutable in value-semantics world (TS mutates in place, Dafny/Lean reassign)
       const mutable = s.mutable || isRefMutableInTS(ty);
       return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];
@@ -3270,10 +3461,9 @@ function resolveFunction(
 ): TFunction {
 
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls) }));
-  const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls);
-  for (const p of params) assertCollectionValueKeys(p.ty, typeDecls);
-  assertCollectionValueKeys(returnTy, typeDecls);
+  const fnTypeParams = new Set(fn.typeParams);
+  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls, new Set(), fnTypeParams) }));
+  const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls, new Set(), fnTypeParams);
 
   let env: Env | null = null;
   // Module-level constants are in scope for every function body. Added before
@@ -3315,7 +3505,6 @@ function resolveFunction(
 
 function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map()): import("./typedir.js").TClass {
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
-  for (const f of fields) assertCollectionValueKeys(f.ty, typeDecls);
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
   const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, tsType: f.tsType, type: fields[i].ty })) };
@@ -3376,8 +3565,6 @@ export function resolveModule(raw: RawModule): TModule {
   for (const ext of raw.externs ?? []) {
     const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
-    for (const p of params) assertCollectionValueKeys(p, raw.typeDecls);
-    assertCollectionValueKeys(returnTy, raw.typeDecls);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
   }
@@ -3421,13 +3608,12 @@ export function resolveModule(raw: RawModule): TModule {
     const value = resolveExpr(c.value, valueCtx);
     // TypeScript's number defaults to int, but fractional initializers need real.
     const ty = declaredTy.kind === "int" && value.ty.kind === "real" ? value.ty : declaredTy;
-    assertCollectionValueKeys(ty, raw.typeDecls);
     constantEnv = extend(constantEnv, c.name, ty);
     return { name: c.name, ty, value: coerceToTargetTy(value, ty, raw.typeDecls) };
   });
   const moduleConstants = new Map<string, Ty>(constants.map(c => [c.name, c.ty]));
 
-  return {
+  const resolved: TModule = {
     file: raw.file,
     typeDecls: raw.typeDecls,
     externs: tExterns,
@@ -3435,4 +3621,6 @@ export function resolveModule(raw: RawModule): TModule {
     functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
     classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
   };
+  validateCollectionKeys(resolved);
+  return resolved;
 }
