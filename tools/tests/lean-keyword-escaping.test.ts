@@ -64,7 +64,7 @@ export interface Box {
   at: number;
 }
 
-export type KwTag = "prefix" | "at" | "opaque";
+export type KwTag = "private" | "until" | "prefix";
 
 export function impureStep(x: number): number {
   //@ verify
@@ -89,16 +89,16 @@ export function callPrefix(xs: number[]): number {
 
 export function tagValue(t: KwTag): number {
   //@ verify
-  return t === "prefix" ? 1 : t === "at" ? 2 : 3;
+  return t === "private" ? 1 : t === "until" ? 2 : 3;
 }
 `, "kw-all-positions.ts");
 
-  // Pure/types file: structure fields, inductive constructors, pure def name/params
+  // Pure/types file: structure fields and decl-modifier ctor escaped; non-modifier ctors stay clean
   assert.ok(types.includes("«prefix» : Int"), `structure field 'prefix' should be escaped:\n${types}`);
   assert.ok(types.includes("«at» : Int"), `structure field 'at' should be escaped:\n${types}`);
-  assert.ok(types.includes("| «prefix» : KwTag"), `ctor 'prefix' should be escaped:\n${types}`);
-  assert.ok(types.includes("| «at» : KwTag"), `ctor 'at' should be escaped:\n${types}`);
-  assert.ok(types.includes("| «opaque» : KwTag"), `ctor 'opaque' should be escaped:\n${types}`);
+  assert.ok(types.includes("| «private» : KwTag"), `decl-modifier ctor 'private' should be escaped:\n${types}`);
+  assert.ok(types.includes("| until : KwTag"), `non-modifier ctor 'until' should stay bare:\n${types}`);
+  assert.ok(types.includes("| prefix : KwTag"), `non-modifier ctor 'prefix' should stay bare:\n${types}`);
 
   // Def file: method name, params, quantifier binder, lambda param, let-bind, call site
   assert.ok(def.includes("method «prefix» («at» : Int)"), `method name and param should be escaped:\n${def}`);

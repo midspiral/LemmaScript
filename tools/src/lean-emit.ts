@@ -275,15 +275,24 @@ const LEAN_CTOR_MAP: Record<string, string> = {
   "nullishValue": "value",
 };
 
+// Lean `inductive` parses declaration modifiers right after `|`, so only these
+// 8 modifier tokens fail as bare constructor names; other keywords (such as
+// `until`, `prefix`, `at`) are valid bare constructors after `|` and `.`.
+const LEAN_CTOR_MODIFIERS = new Set([
+  "meta", "noncomputable", "nonrec", "partial",
+  "private", "protected", "public", "unsafe",
+]);
+
 /** Constructor names come from source strings (string-union values,
  *  discriminated-union tags) and may contain non-identifier characters
- *  ("spec-pure"); guillemet-quote those — exact and collision-free. */
+ *  ("spec-pure") or Lean decl-modifier keywords ("private"); guillemet-quote
+ *  those — exact and collision-free. */
 function leanCtorName(name: string): string {
   if (Object.hasOwn(LEAN_CTOR_MAP, name)) {
     _needsNullish = true;
     return LEAN_CTOR_MAP[name];
   }
-  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) && !LEAN_KEYWORDS.has(name) ? name : `«${name}»`;
+  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) && !LEAN_CTOR_MODIFIERS.has(name) ? name : `«${name}»`;
 }
 
 /** Render a match pattern to Lean syntax: `_`, a quoted literal, or `.ctor args`. */
