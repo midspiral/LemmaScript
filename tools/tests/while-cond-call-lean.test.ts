@@ -74,7 +74,7 @@ export function scanA(s: string): number {
   assert.match(lean, /while e < s\.length && Pure\.isA \(JSString\.slice s e \(e \+ 1\)\)/, lean);
 });
 
-test("Lean falls through to ordinary lowering for non-pure calls in while conditions (#465)", () => {
+test("Lean fails closed for non-pure same-file calls in while conditions (#465)", () => {
   const src = `
 export function hasPositive(xs: number[]): boolean {
   let i = 0;
@@ -98,13 +98,16 @@ export function spin(xs: number[]): number {
   return k;
 }
 `;
-  const lean = compile(src, "lean");
-  assert.match(lean, /while k < 1 && hasPositive xs/, lean);
-  assert.doesNotMatch(lean, /Pure\.hasPositive/, lean);
+  assert.throws(() => compile(src, "lean"), /non-pure function 'hasPositive' in a while condition/);
 });
 
-test("Lean does not rewrite pure while-condition calls with preconditions (#465)", () => {
-  const src = `
+test("Lean fails closed for pure while-condition calls with direct, transitive, or mixed-comparison preconditions (#465)", () => {
+  const helpers = `
+//@ pure
+export function small(k: number): boolean {
+  return k < 3;
+}
+
 //@ pure
 export function checkedSmall(k: number): boolean {
   //@ requires k >= 0
@@ -114,7 +117,8 @@ export function checkedSmall(k: number): boolean {
 export function checkWrapper(k: number): boolean {
   return checkedSmall(k);
 }
-
+`;
+  const directSrc = `${helpers}
 export function directCall(): number {
   let k = 0;
   while (checkedSmall(k)) {
@@ -124,7 +128,10 @@ export function directCall(): number {
   }
   return k;
 }
+`;
+  assert.throws(() => compile(directSrc, "lean"), /function 'checkedSmall' with preconditions in a while condition/);
 
+  const transitiveSrc = `${helpers}
 export function transitiveCall(): number {
   let k = 0;
   while (checkWrapper(k)) {
@@ -135,9 +142,20 @@ export function transitiveCall(): number {
   return k;
 }
 `;
-  const lean = compile(src, "lean");
-  assert.match(lean, /while checkedSmall k/, lean);
-  assert.doesNotMatch(lean, /while Pure\.checkedSmall/, lean);
-  assert.match(lean, /while checkWrapper k/, lean);
-  assert.doesNotMatch(lean, /while Pure\.checkWrapper/, lean);
+  assert.throws(() => compile(transitiveSrc, "lean"), /function 'checkWrapper' with preconditions in a while condition/);
+
+  // Regression: comparing two unlifted Velvet method calls (`Option Bool = Option Bool`)
+  // typechecks in Lean via DecidableEq and bypasses preconditions if allowed to fall through.
+  const mixedCmpSrc = `${helpers}
+export function mixedComparison(): number {
+  let k = -5;
+  while (small(k) && checkedSmall(k) === checkedSmall(k + 1)) {
+    //@ invariant k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  assert.throws(() => compile(mixedCmpSrc, "lean"), /function 'checkedSmall' with preconditions in a while condition/);
 });

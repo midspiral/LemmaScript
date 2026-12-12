@@ -261,6 +261,9 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
   return true;
 }
 
+/** Names of all same-file functions emitted as Velvet methods (Lean). */
+let _sameFileMethodNames: Set<string> = new Set();
+
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
@@ -1556,6 +1559,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             { pattern: pCtor("nullishUndefined"), body: { kind: "constructor", name: "none", type: "Option", args: [] } },
           ],
         };
+      }
+      if (_opts.backend === "lean" && _inWhileCond && e.callKind === "method" &&
+          _sameFileMethodNames.has(e.fn.name) && !_whileCondPureNames.has(e.fn.name)) {
+        // Same-file Velvet methods return `Option T`. Falling through unlifted
+        // is unsound: Lean accepts `f a = f b` via `DecidableEq (Option T)`,
+        // comparing monadic results without running `f` or checking `requires`.
+        const msg = _pureDefNames.has(e.fn.name)
+          ? `Lean: cannot call function '${e.fn.name}' with preconditions in a while condition (hoist the call into a loop variable)`
+          : `Lean: cannot call non-pure function '${e.fn.name}' in a while condition (mark it //@ pure or hoist the call into a loop variable)`;
+        throw new Error(msg);
       }
       const usePurePrefix = _opts.backend === "lean" && (
         e.callKind === "spec-pure"
@@ -3518,6 +3531,27 @@ function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolea
   });
 }
 
+/** Fixed-point propagation backwards through `pureDefs` bodies: returns `seed`
+ *  plus every pure def that directly or transitively references a name in it
+ *  (stripping any `Pure.` qualifier). */
+function propagatePureCallers(pureDefs: FnDef[], seed: Iterable<string>): Set<string> {
+  const tainted = new Set(seed);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const def of pureDefs) {
+      if (!tainted.has(def.name) && anyExpr(def.body, e => {
+        const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
+        return tainted.has(name.replace(/^Pure\./, ""));
+      })) {
+        tainted.add(def.name);
+        changed = true;
+      }
+    }
+  }
+  return tainted;
+}
+
 // ── Top-level transform ──────────────────────────────────────
 
 /** Transform for Lean backend — same logic, Lean options. */
@@ -3555,6 +3589,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
+  _sameFileMethodNames = new Set(mod.functions.map(f => f.name));
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   _whileCondPureNames = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
@@ -3614,43 +3649,19 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.
-    const checked = new Set(["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const def of pureDefs) {
-        if (!checked.has(def.name) && anyExpr(def.body, e => {
-          const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
-          return checked.has(name.replace(/^Pure\./, ""));
-        })) {
-          checked.add(def.name);
-          changed = true;
-        }
-      }
-    }
+    const checked = propagatePureCallers(pureDefs, ["LemmaScript.maxOfArray", "LemmaScript.minOfArray"]);
     for (let i = pureDefs.length - 1; i >= 0; i--) {
       if (checked.has(pureDefs[i].name)) {
-        _pureDefNames.delete(pureDefs[i].name);
         pureDefs.splice(i, 1);
       }
     }
     _pureDefNames = new Set(pureDefs.map(d => d.name));
     // Exclude pure mirrors with preconditions (or transitive calls to one)
     // from the while-condition rewrite so `requires` clauses are not dropped.
-    const withPrecond = new Set(pureDefs.filter(d => d.requires.length > 0).map(d => d.name));
-    let precondChanged = true;
-    while (precondChanged) {
-      precondChanged = false;
-      for (const def of pureDefs) {
-        if (!withPrecond.has(def.name) && anyExpr(def.body, e => {
-          const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
-          return withPrecond.has(name.replace(/^Pure\./, ""));
-        })) {
-          withPrecond.add(def.name);
-          precondChanged = true;
-        }
-      }
-    }
+    const withPrecond = propagatePureCallers(
+      pureDefs,
+      pureDefs.filter(d => d.requires.length > 0).map(d => d.name),
+    );
     _whileCondPureNames = new Set(pureDefs.filter(d => !withPrecond.has(d.name)).map(d => d.name));
   }
 
