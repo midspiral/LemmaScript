@@ -1342,6 +1342,7 @@ export function emitDafnyFile(
 ): string {
   // Programmatic callers share the CLI's compatibility checks.
   options = resolveOptions(options, tsFileName ?? "Dafny emission");
+  _resultName = "res";
   _useSafeSlice = options["safe-slice"];
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];

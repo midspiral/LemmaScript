@@ -9,12 +9,17 @@ import { DEFAULT_OPTIONS, parseOptionValue, type LscOptions } from "./config.js"
 import type { RunLog } from "./run-log.js";
 import { proofAdditionViolations } from "./dafny-proof-additions.js";
 
-function writeGen(genPath: string, text: string) {
-  writeFileSync(genPath, text);
-  console.log(`Generated: ${genPath}`);
+export interface GenResult {
+  generated: string[];
+  created: string[];
 }
 
-export function dafnyGen(genPath: string, dfyPath: string, text: string, basePath?: string) {
+function writeGen(genPath: string, text: string, quiet = false) {
+  writeFileSync(genPath, text);
+  if (!quiet) console.log(`Generated: ${genPath}`);
+}
+
+export function dafnyGen(genPath: string, dfyPath: string, text: string, basePath?: string, quiet = false): GenResult {
   // Preserve the previous generation as the three-way merge base when overwriting
   // a changed .dfy.gen beside an existing .dfy, so a later `lsc regen` still
   // merges from the generation the proof derives from.
@@ -22,11 +27,14 @@ export function dafnyGen(genPath: string, dfyPath: string, text: string, basePat
     const oldGen = readFileSync(genPath, "utf-8");
     if (oldGen !== text) writeFileSync(basePath, oldGen);
   }
-  writeGen(genPath, text);
+  writeGen(genPath, text, quiet);
+  const created: string[] = [];
   if (!existsSync(dfyPath)) {
     writeFileSync(dfyPath, text);
-    console.log(`Created: ${dfyPath}`);
+    created.push(dfyPath);
+    if (!quiet) console.log(`Created: ${dfyPath}`);
   }
+  return { generated: [genPath], created };
 }
 
 export function dafnyCheckDiff(genPath: string, dfyPath: string, log?: RunLog, basePath?: string): boolean {

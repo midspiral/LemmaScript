@@ -1387,22 +1387,22 @@ Both backends generate `match` for the body and ensures. Both verify automatical
 ## 7. `lsc` CLI
 
 ```
-lsc gen [--backend=lean|dafny] <file.ts>      — generate verification artifacts
-lsc gen-check [--backend=dafny] <file.ts>     — gen + additions-only check, no verify (Dafny only)
-lsc check [--backend=lean|dafny] <file.ts>    — gen + verify
-lsc regen --backend=dafny <file.ts>           — regenerate with three-way merge (Dafny only)
-lsc extract <file.ts>                          — print Raw IR JSON (debugging)
-lsc info <file.ts>                             — write a JSON summary of verified functions (backend-neutral)
-lsc info --typed <file.ts>                     — print the machine-readable Typed IR contract (stdout)
-lsc config [<file.ts>]                         — print discovered config and effective options
-lsc claimcheck [<file.ts>]                     — check //@ contract prose vs //@ ensures (forwards to lemmascript-claimcheck)
-lsc runs [--json]                              — report what verification caught, from the run log (§7.8)
-lsc version                                    — print the lemmascript package version
+lsc gen [--backend=lean|dafny] [--jsonl] <file.ts> [file2.ts…]   — generate verification artifacts
+lsc gen-check [--backend=dafny] <file.ts>                         — gen + additions-only check, no verify (Dafny only)
+lsc check [--backend=lean|dafny] <file.ts>                        — gen + verify
+lsc regen --backend=dafny <file.ts>                               — regenerate with three-way merge (Dafny only)
+lsc extract [--jsonl] <file.ts> [file2.ts…]                       — print Raw IR JSON (debugging)
+lsc info <file.ts>                                                — write a JSON summary of verified functions (backend-neutral)
+lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…] — print the machine-readable Typed IR contract (stdout)
+lsc config [<file.ts>]                                            — print discovered config and effective options
+lsc claimcheck [<file.ts>]                                        — check //@ contract prose vs //@ ensures (forwards to lemmascript-claimcheck)
+lsc runs [--json]                                                 — report what verification caught, from the run log (§7.8)
+lsc version                                                       — print the lemmascript package version
 ```
 
 Default backend is Dafny. `extract` and `info` are backend-neutral and always run, regardless of any `//@ backend` directive. With no `<file.ts>`, `gen`, `gen-check`, and `check` batch over the files listed in `LemmaScript-files.txt`.
 
-Within a batch, files in the same tsconfig's source graph share one fully loaded
+Within a batch or multi-file invocation, files in the same tsconfig's source graph share one fully loaded
 TypeScript project, including ambient declarations and module augmentations.
 Files outside that graph or without a tsconfig use isolated projects. Reuse lasts
 only for that CLI invocation; per-file LemmaScript options are still resolved separately.
@@ -1410,6 +1410,7 @@ only for that CLI invocation; per-file LemmaScript options are still resolved se
 **Flags:**
 - `--backend=lean|dafny` — select the backend (default Dafny).
 - `--config=<path>` — use a specific `lemmascript.json` instead of nearest-ancestor discovery.
+- `--jsonl` — valid with `extract`, `info --typed`, and `gen` (with one or more file arguments; required for multiple files with `extract` and `info --typed`). Prints one JSON object per input file to stdout in order: `{"file":…,"ok":true,"exitCode":0,"result":…}` on success or `{"file":…,"ok":false,"exitCode":1,"error":…}` on failure. Continues past per-file failures and exits `1` if any file failed.
 - `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`).
 - `--extra-flags=<string>` — extra flags forwarded verbatim to the backend prover.
 - `--slow` — in batch mode, verify entries whose manifest timeout exceeds 60s (otherwise those get `gen-check`, unless `--time-limit` is supplied).
