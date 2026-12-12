@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
+import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, Signature, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, TypeReferenceNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
@@ -17,7 +17,9 @@ import {
   hasIndexedAccessType,
   isAssertionSignature,
   isBuiltinArrayType,
+  isBuiltinCollectionRef,
   isDefaultLibSymbol,
+  isNullishTypeNode,
   isTrackableTypeSymbol,
   isVariadicOrRestTuple,
   preferLocalScriptSymbol,
@@ -128,6 +130,152 @@ function registerExternIfCrossFile(
   }
 }
 
+/** Parse `//@ type <name> <specType>` annotations (marking them read). */
+function parseTypeAnnotations(
+  annots: Annotation[],
+  expandNames?: (name: string) => string[],
+): { name: string; type: string }[] {
+  const result: { name: string; type: string }[] = [];
+  for (const a of annots) {
+    if (a.kind !== "type") continue;
+    const parts = a.expr.split(/\s+/);
+    if (parts.length !== 2) continue;
+    readExpr(a);
+    for (const name of expandNames?.(parts[0]) ?? [parts[0]]) {
+      result.push({ name, type: parts[1] });
+    }
+  }
+  return result;
+}
+
+/** Map `<name> -> <specType>` for value-type overrides, excluding type-parameter
+ *  constraints such as `(==)`. */
+function typeOverridesMap(typeAnnotations: readonly { name: string; type: string }[]): Map<string, string> {
+  const overrides = new Map<string, string>();
+  for (const a of typeAnnotations) {
+    if (!a.type.startsWith("(")) overrides.set(a.name, a.type);
+  }
+  return overrides;
+}
+
+/** Follow a `TypeReferenceNode` through alias declarations to find a leading
+ *  `//@ type <override>` annotation (e.g. `//@ type nat` on `export type Count = number`). */
+function typeAliasOverride(
+  tn: TypeReferenceNode,
+  ctx: ExtractTypeCtx,
+  seen: Set<ts.Symbol> = new Set(),
+): string | undefined {
+  if (tn.getTypeArguments().length > 0) return undefined;
+  const sym = resolveTypeRefSymbol(tn, ctx);
+  const target = unwrapAliasSymbol(sym) ?? sym;
+  if (!target || isDefaultLibSymbol(target) || seen.has(target.compilerSymbol)) return undefined;
+  seen.add(target.compilerSymbol);
+  for (const d of target.getDeclarations()) {
+    if (!Node.isTypeAliasDeclaration(d)) continue;
+    const override = firstAnnotExpr(parseAnnotations(d), "type");
+    if (override) return override;
+    const rhs = d.getTypeNode();
+    if (rhs && Node.isTypeReference(rhs)) {
+      const chained = typeAliasOverride(rhs, ctx, seen);
+      if (chained) return chained;
+    }
+  }
+  return undefined;
+}
+
+/** True when `tn` references a `//@ type`-annotated alias in a position modeled
+ *  by `lowerTypeNode` (excluding inline type literals, non-builtin generics,
+ *  and multi-arm non-nullish unions so those keep checker-based extraction). */
+function hasModelableAliasOverride(tn: TypeNode | undefined, ctx: ExtractTypeCtx): boolean {
+  if (!tn || hasIndexedAccessType(tn)) return false;
+  const refs = Node.isTypeReference(tn)
+    ? [tn, ...tn.getDescendantsOfKind(SyntaxKind.TypeReference)]
+    : tn.getDescendantsOfKind(SyntaxKind.TypeReference);
+  return refs.some(ref => {
+    if (!typeAliasOverride(ref, ctx)) return false;
+    for (let cur: Node | undefined = ref.getParent(); cur && cur !== tn.getParent(); cur = cur.getParent()) {
+      if (Node.isTypeLiteral(cur)) return false;
+      if (Node.isTypeReference(cur) && !isBuiltinCollectionRef(cur, ctx)) return false;
+      if (Node.isUnionTypeNode(cur) && cur.getTypeNodes().filter(arm => !isNullishTypeNode(arm)).length > 1) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/** Extract an extern param/return `Ty`: uses `extractTy`'s syntactic `lowerTypeNode`
+ *  via `ExtractTypeCtx.resolveTypeRef` when `tn` contains a `//@ type`-annotated
+ *  alias, and keeps checker-based `extractTy(checkerType, undefined, ctx)` otherwise. */
+function extractExternTy(checkerType: Type, tn: TypeNode | undefined, ctx: ExtractTypeCtx): Ty {
+  if (!tn || !hasModelableAliasOverride(tn, ctx)) {
+    return extractTy(checkerType, undefined, ctx);
+  }
+  const aliasCtx: ExtractTypeCtx = {
+    ...ctx,
+    resolveTypeRef: (ref, innerCtx) => {
+      const override = typeAliasOverride(ref, innerCtx);
+      return override ? parseSpecType(override) : extractTy(ref.getType(), undefined, ctx);
+    },
+  };
+  return extractTy(checkerType, tn, aliasCtx);
+}
+
+interface ExternDeclLike {
+  getParameters?: () => {
+    getName?: () => string;
+    getTypeNode?: () => TypeNode | undefined;
+    hasQuestionToken?: () => boolean;
+  }[];
+  getReturnTypeNode?: () => TypeNode | undefined;
+}
+
+/** Shared signature/contract extraction for both cross-file and same-file `//@ extern`. */
+function extractExternSignature(
+  sig: Signature,
+  srcDecl: ExternDeclLike,
+  annots: Annotation[],
+  locNode: Node,
+  formatType: (t: Type) => string,
+  ctx: ExtractTypeCtx,
+) {
+  const typeOverrides = typeOverridesMap(parseTypeAnnotations(annots));
+  const srcParams = (srcDecl.getParameters?.() ?? []).filter(sp => sp.getName?.() !== "this");
+  const rtn = srcDecl.getReturnTypeNode?.();
+  const params = sig.getParameters().map((p, i) => {
+    const name = p.getName();
+    const override = typeOverrides.get(name);
+    if (override) {
+      return { name, tsType: override, type: parseSpecType(override) };
+    }
+    const pt = p.getTypeAtLocation(locNode);
+    const sp = srcParams[i];
+    const tn = sp?.getTypeNode?.();
+    let type = extractExternTy(pt, tn, ctx);
+    if (sp?.hasQuestionToken?.()) type = wrapNullability(type, false, true);
+    return { name, tsType: formatType(pt), type };
+  });
+  const retT = sig.getReturnType();
+  const retOverride = typeOverrides.get("\\result");
+  const returnType = retOverride ?? formatType(retT);
+  const returnTy = retOverride
+    ? parseSpecType(retOverride)
+    : extractExternTy(retT, rtn, ctx);
+  const requires = annotExprs(annots, "requires");
+  const ensures = annotExprs(annots, "ensures");
+  return { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn };
+}
+
+function collectCrossFileAnnotations(externalDecl: Node, sigDecl: Node | undefined): Annotation[] {
+  const annots = collectFunctionAnnotations(externalDecl);
+  if (Node.isVariableDeclaration(externalDecl)) {
+    const stmt = enclosingVariableStatement(externalDecl);
+    if (stmt) annots.unshift(...parseAnnotations(stmt));
+    if (sigDecl && sigDecl !== externalDecl) annots.push(...collectFunctionAnnotations(sigDecl));
+  }
+  return annots;
+}
+
 function detectCrossFileExtern(
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
@@ -171,33 +319,29 @@ function detectCrossFileExtern(
   // union is unparseable and synthesizes an opaque decl named by its own text.
   const externTypeText = (t: Type) =>
     t.getText(callee, ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.NoTruncation);
-  const ctx = currentTypeCtx();
-  const params = sig.getParameters().map(p => {
-    const pt = p.getTypeAtLocation(callee);
-    return {
-      name: p.getName(),
-      tsType: externTypeText(pt),
-      type: extractTy(pt, undefined, ctx),
-    };
-  });
-  const retT = sig.getReturnType();
-  const returnType = externTypeText(retT);
-  const returnTy = extractTy(retT, undefined, ctx);
+  const sigDeclNode = sig.getDeclaration();
+  // Lift `//@ requires`/`//@ ensures`/`//@ type` from the source declaration so
+  // callers reason against the source's verified contract and parameter domains
+  // (e.g. `//@ type n nat` stays `nat`/`Nat`, not widened to `int`/`Int`).
+  const annots = collectCrossFileAnnotations(externalDecl, sigDeclNode);
+  const { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn } =
+    extractExternSignature(sig, (sigDeclNode ?? externalDecl) as ExternDeclLike, annots, callee, externTypeText, currentTypeCtx());
+  const retOverride = typeOverrides.has("\\result");
   for (const p of sig.getParameters()) {
+    if (typeOverrides.has(p.getName())) continue;
     sigTypesOut.push({ type: p.getTypeAtLocation(callee), node: callee });
   }
-  sigTypesOut.push({ type: sig.getReturnType(), node: callee });
+  if (!retOverride) sigTypesOut.push({ type: sig.getReturnType(), node: callee });
   // Also seed from the source declaration's syntactic type nodes: symbol-based
   // types can drop the alias symbol (the printed signature then names an alias
   // like `TypeDecls` that would otherwise synthesize opaque), while a type
   // node's type keeps it.
-  const srcDecl = externalDecl as { getParameters?: () => { getTypeNode?: () => Node | undefined }[]; getReturnTypeNode?: () => Node | undefined };
-  for (const sp of srcDecl.getParameters?.() ?? []) {
-    const tn = sp.getTypeNode?.();
+  sig.getParameters().forEach((p, i) => {
+    if (typeOverrides.has(p.getName())) return;
+    const tn = srcParams[i]?.getTypeNode?.();
     if (tn) sigTypesOut.push({ type: tn.getType(), node: tn });
-  }
-  const rtn = srcDecl.getReturnTypeNode?.();
-  if (rtn) sigTypesOut.push({ type: rtn.getType(), node: rtn });
+  });
+  if (!retOverride && rtn) sigTypesOut.push({ type: rtn.getType(), node: rtn });
   let qualified: string;
   if (Node.isPropertyAccessExpression(callee)) {
     qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
@@ -205,11 +349,6 @@ function detectCrossFileExtern(
     qualified = callee.getText();
   }
   const flat = qualified.replace(/\./g, "_");
-  // Lift `//@ requires`/`//@ ensures` from the source declaration so callers
-  // reason against the source's verified contract, not an unconstrained axiom.
-  const annots = collectFunctionAnnotations(externalDecl);
-  const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
-  const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
   const impure = externIsImpure(externalDecl, qualified);
   return { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure };
 }
@@ -1236,7 +1375,14 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
 
   // Numeric literal unions are numbers at runtime. Keeping the alias without
   // its numeric target would make conditions treat its values as objects.
-  if (isNumberType(type)) return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  if (isNumberType(type)) {
+    const rhs = decl.getTypeNode();
+    const chainedOverride = rhs && Node.isTypeReference(rhs) ? typeAliasOverride(rhs, ctx) : undefined;
+    if (chainedOverride) {
+      return { name, typeParams: tpField, kind: "alias", aliasOf: chainedOverride, aliasOfTy: parseSpecType(chainedOverride) };
+    }
+    return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  }
 
   if (type.isUnion()) {
     const members = type.getUnionTypes();
@@ -2309,22 +2455,11 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     ? (parentAnnotations ?? collectFunctionAnnotations(fn))
     : collectFunctionAnnotations(fn);
 
-  const typeAnnotations: { name: string; type: string }[] = [];
-  for (const a of annots) {
-    if (a.kind === "type") {
-      const parts = a.expr.split(/\s+/);
-      if (parts.length !== 2) continue;
-      readExpr(a);
-      for (const name of _lexicalNames?.typeNames(parts[0]) ?? [parts[0]]) {
-        typeAnnotations.push({ name, type: parts[1] });
-      }
-    }
-  }
-
-  const typeOverrideMap = new Map<string, string>();
-  for (const a of typeAnnotations) {
-    if (!a.type.startsWith("(")) typeOverrideMap.set(a.name, a.type);
-  }
+  const typeAnnotations = parseTypeAnnotations(
+    annots,
+    _lexicalNames ? name => _lexicalNames!.typeNames(name) : undefined,
+  );
+  const typeOverrideMap = typeOverridesMap(typeAnnotations);
   _fnTypeOverrides = typeOverrideMap;
 
   // Expression-body arrow: wrap in implicit return
@@ -2896,21 +3031,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // Normalize via typeToString (not raw getText): resolves declare-type
     // shadows and yields bare names, so a param typed by an unreachable import
     // becomes `AgentMessage`, not `import("/abs/path").AgentMessage`.
-    const externCtx = currentTypeCtx();
-    const params = sig.getParameters().map(p => {
-      const pt = p.getTypeAtLocation(f.node);
-      return {
-        name: p.getName(),
-        tsType: typeToString(pt),
-        type: extractTy(pt, undefined, externCtx),
-      };
-    });
-    const retT = sig.getReturnType();
-    const returnType = typeToString(retT);
-    const returnTy = extractTy(retT, undefined, externCtx);
-    const annots = collectFunctionAnnotations(f.node);
-    const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
-    const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
+    const annots = f.parentStmt
+      ? [...parseAnnotations(f.parentStmt), ...collectFunctionAnnotations(f.node)]
+      : collectFunctionAnnotations(f.node);
+    const { params, returnType, returnTy, requires, ensures } =
+      extractExternSignature(sig, f.node, annots, f.node, typeToString, currentTypeCtx());
     _externs.set(qualified, {
       qualified, flat, typeParams, params, returnType, returnTy, requires, ensures,
       impure: externIsImpure(f.node, qualified, f.parentStmt),
@@ -3099,15 +3224,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       return;
     }
   }
-  const effectiveTypeOverrides = (fn: RawFunction): Map<string, string> => {
-    const map = new Map<string, string>();
-    for (const a of fn.typeAnnotations) {
-      if (!a.type.startsWith("(")) map.set(a.name, a.type);
-    }
-    return map;
-  };
   for (const f of selected) {
-    const overriddenNames = effectiveTypeOverrides(f.fn);
+    const overriddenNames = typeOverridesMap(f.fn.typeAnnotations);
     for (const p of f.node.getParameters()) {
       if (overriddenNames.has(p.getName())) continue;
       resolveTypeNodeRefs(p.getTypeNode());
@@ -3118,7 +3236,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Resolve union param types: A | B → intersection of fields
   const typeDeclMap = new Map(typeDecls.map(d => [d.name, d]));
   for (const { fn } of selected) {
-    const paramOverrides = effectiveTypeOverrides(fn);
+    const paramOverrides = typeOverridesMap(fn.typeAnnotations);
     for (const p of fn.params) {
       if (paramOverrides.has(p.name)) continue;
       if (!p.tsType.includes(" | ")) continue;
@@ -3213,7 +3331,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // `Hunk` into the filter early and reorder output that resolveType re-adds).
     const sigTypes = new Set<string>();
     for (const { fn } of selected) {
-      const paramOverrides = effectiveTypeOverrides(fn);
+      const paramOverrides = typeOverridesMap(fn.typeAnnotations);
       for (const p of fn.params) {
         const modeledTsType = paramOverrides.get(p.name) ?? p.tsType;
         referencedNames.add(modeledTsType);
@@ -3433,7 +3551,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // — the verification works against the override, so cross-file resolving
     // the original type pulls in unused datatypes (often with unsupported
     // shapes the override exists precisely to avoid).
-    const overriddenNames = effectiveTypeOverrides(fn);
+    const overriddenNames = typeOverridesMap(fn.typeAnnotations);
     for (const p of f.node.getParameters()) {
       if (overriddenNames.has(p.getName())) continue;
       resolveType(p.getType(), p);
@@ -3448,7 +3566,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Resolve anonymous object return types into synthetic named types
   for (const f of selected) {
     const fn = f.fn;
-    if (effectiveTypeOverrides(fn).has("\\result")) continue;
+    if (typeOverridesMap(fn.typeAnnotations).has("\\result")) continue;
     const retType = f.node.getReturnType();
     // Preserve the source's local enum binding or member type. Restoring the
     // checker's canonical name here loses renamed imports.
