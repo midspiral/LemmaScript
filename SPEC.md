@@ -585,8 +585,8 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `"foo"` (enum context) | `.foo` | `Type.foo` |
 | `"foo"` (string context) | `"foo"` | `"foo"` |
 | `x.tag === "foo"` | `match` arm | `x.foo?` |
-| `forall(k, P)` / `forall(k1, k2, P)` | `∀ k : T, P'` | `forall k :: P'` / `forall k1, k2 :: P'` |
-| `exists(k, P)` / `exists(k1, k2, P)` | `∃ k : T, P'` | `exists k :: P'` / `exists k1, k2 :: P'` |
+| `forall(k1, ..., kn, P)` | `∀ k1 : T1, ..., ∀ kn : Tn, P'` | `forall k1, ..., kn :: P'` |
+| `exists(k1, ..., kn, P)` | `∃ k1 : T1, ..., ∃ kn : Tn, P'` | `exists k1, ..., kn :: P'` |
 
 ### 3.3 Nat-Typing Rules
 
