@@ -1565,10 +1565,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // Same-file Velvet methods return `Option T`. Falling through unlifted
         // is unsound: Lean accepts `f a = f b` via `DecidableEq (Option T)`,
         // comparing monadic results without running `f` or checking `requires`.
-        const msg = _pureDefNames.has(e.fn.name)
-          ? `Lean: cannot call function '${e.fn.name}' with preconditions in a while condition (hoist the call into a loop variable)`
-          : `Lean: cannot call non-pure function '${e.fn.name}' in a while condition (mark it //@ pure or hoist the call into a loop variable)`;
-        throw new Error(msg);
+        const kind = _pureDefNames.has(e.fn.name)
+          ? `function '${e.fn.name}' with preconditions`
+          : `non-pure function '${e.fn.name}'`;
+        throw new Error(`Lean: cannot call ${kind} in a while condition (hoist the call into a loop variable)`);
       }
       const usePurePrefix = _opts.backend === "lean" && (
         e.callKind === "spec-pure"
