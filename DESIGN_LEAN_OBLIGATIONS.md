@@ -584,20 +584,34 @@ does **not** fold `xs[0]` to `true`. `Pure.f` retains `xs[0]!`, and
 Every partial operation in an imperative Velvet `method` executes through the
 `Option` monad so violations evaluate to `none` (kernel-enforced by
 `Triple ... False`, with zero reliance on `assertGadget` or loop-invariant
-gadgets):
+gadgets).
+
+**Invariant (Executable Precondition Enforcement):**
+> Every executable call to a function with nontrivial preconditions must either
+> invoke its guarded method or explicitly guard the instantiated preconditions
+> at the call site. This includes contracted externs and higher-order
+> callbacks.
+
+Concretely:
 
 1. **Method entry preconditions:** every `method` with `requires` clauses emits
    `LemmaScript.requireProp (<req_k>)` at the top of its `do`-block (inside a
    `noncomputable section` in `foo.def.lean`), so unfolding the method can
    never bypass its preconditions.
-2. **Direct array reads:** lower to `let _tN ← LemmaScript.arrayGet arr idx`
+2. **Contracted extern calls:** extern declarations are emitted as `opaque`
+   Lean functions with no `method` body at which to place an entry guard. Every
+   executable call to a contracted extern with `requires` must therefore emit
+   call-site `LemmaScript.requireProp (<req_k>[args/params])` guards before
+   evaluating the extern call.
+3. **Direct array reads:** lower to `let _tN ← LemmaScript.arrayGet arr idx`
    (when `isStrictNatExpr(idx)`) or `let _tN ← LemmaScript.arrayGetInt arr idxInt`.
-3. **Short-circuiting `&&` / `||`:** when the right-hand side of `a && b` or
-   `a || b` contains monadic binds (including `arrayGet(Int)`), lower it inside
-   a conditional branch guarded by `a` (`let mut _branch := a'; if _branch then ...`),
-   so guards like `if (i < arr.length && arr[i] > 0)` only execute `arrayGet`
-   when `i < arr.length` holds.
-4. **`while` conditions with checked operations:**
+4. **Short-circuiting `&&` / `||`:** when the right-hand side of `a && b` or
+   `a || b` contains monadic binds (including `arrayGet(Int)` or `requireProp`),
+   lower it inside a conditional branch guarded by `a`
+   (`let mut _branch := a'; if _branch then ...`), so guards like
+   `if (i < arr.length && arr[i] > 0)` only execute checked operations when the
+   guard holds.
+5. **`while` conditions with checked operations:**
    Because loop-invariant gadgets in Velvet are erasable (`Velvet/Core/Loop/Gadgets.lean`),
    a `while (cond)` whose condition contains a checked operation must **not**
    rely on a loop-invariant gadget alone for soundness. Instead, lower `cond` in
@@ -612,11 +626,21 @@ gadgets):
      checked-condition `continue` lowering is implemented.
    Now an out-of-bounds read in `while (k < 1 && (j ?? xs[0]) > 0)` evaluates
    to `none` in the method body itself — impossible to bypass with tactics.
-5. **HOFs in `exec` mode:** `map`, `filter`, `every`, `some` with a monadic
-   callback lower to `mapM`, `filterM`, `allM`, `anyM` (using the `@[spec]`
-   rules in `LemmaScript/ArrayM.lean`). Unsupported HOFs (`find`, `reduce`)
-   with checked callbacks fail closed with a compiler diagnostic.
-6. **Unifying `minOfArray`/`maxOfArray`:** `MaxOfSeq`/`MinOfSeq` continue to
+6. **HOFs and higher-order callbacks in `exec` mode:**
+   - Currently, `xss.map(head)` lowers to `xss.map Pure.head` and
+     `xss.map(xs => head(xs))` lowers to `xss.map (fun xs => Pure.head xs)`,
+     both of which bypass `method head`'s entry guard.
+   - Whenever a callback invokes or passes a function (or contracted extern)
+     with nontrivial `requires`, or performs checked array reads, `exec` mode
+     must **never** redirect it to `Pure.<fn>`:
+     - For `map`, `filter`, `every`, `some`, promote to the monadic variant
+       (`xss.mapM head`, `xss.mapM (fun xs => do let _t ← head xs; return _t)`,
+       or call-site `requireProp` for contracted externs), using the `@[spec]`
+       rules in `LemmaScript/ArrayM.lean`.
+     - For unsupported HOFs (`find`, `reduce`) or bare higher-order values
+       carrying nontrivial preconditions, **fail closed** with a compiler
+       diagnostic.
+7. **Unifying `minOfArray`/`maxOfArray`:** `MaxOfSeq`/`MinOfSeq` continue to
    use `LemmaScript.maxOfArray`/`minOfArray` in `exec` mode, and `wfExpr`
    handles them in `pure` mode (`arg.size > 0`), eliminating the need for a
    separate pure-mirror stripping fixpoint.
@@ -767,30 +791,35 @@ Implementation PRs must include both TypeScript emitter tests and **actual
    from `caller(xs)` (`requires xs.length === 0`) fails in Lean's kernel even
    when `caller`'s proof unfolds `head`, because `LemmaScript.requireProp`
    evaluates to `none`.
-3. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
+3. **Contracted externs & higher-order callbacks in `exec` mode:** calling a
+   contracted `opaque` extern from an imperative method emits call-site
+   `LemmaScript.requireProp` guards; `xss.map(head)` and `xss.map(xs => head(xs))`
+   with precondition-bearing `head` lower to `mapM` (never `xss.map Pure.head`)
+   and reject unsupported HOFs cleanly.
+4. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
    and imperative functions.
-4. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
+5. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
    `read(xs.slice(1))` fails; valid recursive `sumTo(arr, n)` verifies.
-5. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
+6. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
    (`Array Int`) and `.def.lean` (`ensures wellformed: (∀ ...)`), verifies when
    guarded, and fails when unguarded.
-6. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
+7. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
    retains the read and emits `ensures wellformed: (0 < xs.size : Prop)`.
-7. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
+8. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
    `0 < a.size` on `.value`; `while (k < 1 && (j ?? xs[0]) > 0)` lowers the
    condition through `Option` so an out-of-bounds read fails in Lean's kernel
    even if loop-invariant gadgets are unfolded.
-8. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
+9. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
    is allowed and verifies when `i >= 1` is required, in both pure and
    imperative functions.
-9. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
-   verifies without requiring `i < xs.length` unconditionally.
-10. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
+10. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
+    verifies without requiring `i < xs.length` unconditionally.
+11. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
     with checked callbacks in `exec`, `continue` inside a checked-condition
     `while` loop, bare obligation-bearing lambda values) fail compilation with
     clear errors.
-11. **Proof coverage (PR 2):** omitting `prove_correct` for a generated method
+12. **Proof coverage (PR 2):** omitting `prove_correct` for a generated method
     or proving it with `sorry` fails `lsc check --backend=lean` via Lean's
     environment API.
-12. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
+13. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
     `pi`, `clear-split`, `colorwheel`) green.
