@@ -252,5 +252,9 @@ export function badChain(x: Tag): number {
   assert.match(bad.output, /Error: a postcondition could not be proved/, bad.output);
 
   const lean = compileInline(falseSrc, "lean");
-  assert.equal((lean.match(/match x with/g) ?? []).length, 2, lean);
+  const doIdx = lean.indexOf("  do\n");
+  assert.notEqual(doIdx, -1, lean);
+  const leanBody = lean.slice(doIdx);
+  assert.equal((leanBody.match(/match x with/g) ?? []).length, 2, lean);
+  assert.doesNotMatch(leanBody, /\belse if\b/, lean);
 });
