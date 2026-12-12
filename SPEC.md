@@ -76,12 +76,13 @@ mul      := unary (('*' | '/' | '%') unary)*
 unary    := '!' unary | '-' unary | postfix
 postfix  := atom ('.' ident | '[' expr ']' | '(' args ')')*
 atom     := NUMBER | BIGINT | STRING | IDENT | 'true' | 'false' | 'null' | 'undefined' | '\result'
-          | 'forall' '(' IDENT (':' TYPE)? ',' expr ')'
-          | 'exists' '(' IDENT (':' TYPE)? ',' expr ')'
+          | 'forall' '(' binder (',' binder)* ',' expr ')'
+          | 'exists' '(' binder (',' binder)* ',' expr ')'
           | 'perm' '(' expr ',' expr ')'        // permutation predicate (spec-only; Dafny backend)
           | '(' expr ')'
           | '[' (expr ',')* expr? ']'
           | '{' (IDENT ':' expr ',')* IDENT ':' expr '}'
+binder   := IDENT (':' TYPE)?
 TYPE     := IDENT                             // 'nat', 'int', 'string', user types
 ```
 
@@ -92,7 +93,7 @@ is described in §6.1.1.
 
 **`\result`** refers to the function's return value (following Frama-C/ACSL convention). It is only valid in `ensures` annotations. The `\` prefix distinguishes it from any TS variable named `result`.
 
-**`forall(k, P)`** accepts an optional explicit type annotation, which may be **any** type — `forall(k: nat, …)`, `forall(s: string, …)`, `forall(x: MyType, …)`. When `k` is unannotated, its type is inferred: if `k` is used as a collection key or element (e.g., `k in arr`, `map.has(k)`, `set.has(k)`, `arr.includes(k)`) → the collection's key/element type; otherwise `Int`/`int`. Same for `exists`.
+**`forall(k, P)`** accepts an optional explicit type annotation, which may be **any** type — `forall(k: nat, …)`, `forall(s: string, …)`, `forall(x: MyType, …)`. When `k` is unannotated, its type is inferred: if `k` is used as a collection key or element (e.g., `k in arr`, `map.has(k)`, `set.has(k)`, `arr.includes(k)`) → the collection's key/element type; otherwise `Int`/`int`. Multiple comma-separated binders (`forall(r: int, u: int, P)`) are shorthand for directly adjacent nested quantifiers (`forall(r: int, forall(u: int, P))`); duplicate names within one binder list are rejected. In Dafny, directly adjacent same-kind quantifiers collapse into a single joint quantifier (`forall r: int, u: int :: …`), allowing multi-argument terms like `cell(n, r, u)` to act as a joint trigger without `{:trigger}` attributes — prefer `forall(r: int, u: int, guard1 && guard2 ==> body)` over `forall(r: int, guard1 ==> forall(u: int, guard2 ==> body))`, where the intervening guard prevents merging and can produce missing-trigger warnings. Same for `exists`.
 
 **`perm(a, b)`** is a spec-only predicate holding iff arrays `a` and `b` are reorderings of each other (equal as multisets); both must be arrays of the same equality-supporting element type. It has no runtime counterpart, so it is rejected outside `//@` annotations. It lowers to Dafny's `multiset(a) == multiset(b)` (a transparent `Perm<T(==)>` predicate, so companion `.dfy` proofs can reason with `multiset` directly). **Dafny backend only** (`//@ backend dafny`). Canonical use: lifting a count's concatenation-homomorphism to permutation invariance. See [`examples/perm.ts`](examples/perm.ts).
 
@@ -584,8 +585,8 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `"foo"` (enum context) | `.foo` | `Type.foo` |
 | `"foo"` (string context) | `"foo"` | `"foo"` |
 | `x.tag === "foo"` | `match` arm | `x.foo?` |
-| `forall(k, P)` | `∀ k : T, P'` | `forall k :: P'` |
-| `exists(k, P)` | `∃ k : T, P'` | `exists k :: P'` |
+| `forall(k1, ..., kn, P)` | `∀ k1 : T1, ..., ∀ kn : Tn, P'` | `forall k1, ..., kn :: P'` |
+| `exists(k1, ..., kn, P)` | `∃ k1 : T1, ..., ∃ kn : Tn, P'` | `exists k1, ..., kn :: P'` |
 
 ### 3.3 Nat-Typing Rules
 
