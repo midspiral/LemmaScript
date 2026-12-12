@@ -6,6 +6,7 @@
 import type { RawExpr, RawObjectEntry } from "./rawir.js";
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { parseSpecType } from "./spec-type.js";
+import { decodeSpecStringEscape, isLineTerminatorCode } from "./spec-type-parser.js";
 
 export type Expr = RawExpr;
 
@@ -24,93 +25,6 @@ const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "|
 // Identifiers intercepted as literals, sentinels, or keywords by the spec parser
 // or resolver before lexical lookup (binding them would silently miscompile).
 const RESERVED_BINDERS = new Set(["true", "false", "null", "undefined", "new", "forall", "exists", "in"]);
-
-function hexDigitValue(c: number): number {
-  if (c >= 48 && c <= 57) return c - 48; // 0-9
-  if (c >= 65 && c <= 70) return c - 55; // A-F
-  if (c >= 97 && c <= 102) return c - 87; // a-f
-  return -1;
-}
-
-/**
- * Decode a single `\` escape in a spec string literal. The accepted set
- * mirrors TypeScript's own string-literal escapes so a literal in a `//@`
- * contract denotes the same character as the identical literal in the
- * function body. Returns the decoded text and the index just past the
- * escape. Malformed escapes fail closed rather than passing text through,
- * because the decoded value is re-escaped by the emitters on output.
- */
-function decodeStringEscape(input: string, i: number): { text: string; next: number } {
-  const esc = input[i + 1];
-  if (esc === undefined) {
-    throw new Error(`Unterminated string escape at ${i} in: ${input}`);
-  }
-  const simple = esc === "n" ? "\n" : esc === "r" ? "\r" : esc === "t" ? "\t"
-    : esc === "b" ? "\b" : esc === "f" ? "\f" : esc === "v" ? "\v"
-    : esc === "0" ? "\0" : esc === "\\" || esc === '"' || esc === "'" ? esc : null;
-  if (simple !== null) return { text: simple, next: i + 2 };
-
-  if (esc === "x") {
-    const hi = hexDigitValue(input.charCodeAt(i + 2));
-    const lo = hexDigitValue(input.charCodeAt(i + 3));
-    if (hi < 0 || lo < 0) throw new Error(`Invalid hex escape '\\x' at ${i} in: ${input}`);
-    return { text: String.fromCharCode(hi * 16 + lo), next: i + 4 };
-  }
-
-  if (esc === "u") {
-    // Read exactly four hex digits starting at `at`; null if any is missing
-    // or non-hex.
-    const readBmp = (at: number): number | null => {
-      const d0 = hexDigitValue(input.charCodeAt(at));
-      const d1 = hexDigitValue(input.charCodeAt(at + 1));
-      const d2 = hexDigitValue(input.charCodeAt(at + 2));
-      const d3 = hexDigitValue(input.charCodeAt(at + 3));
-      if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) return null;
-      return ((d0 * 16 + d1) * 16 + d2) * 16 + d3;
-    };
-
-    if (input[i + 2] === "{") {
-      let j = i + 3;
-      let codePoint = 0;
-      let digits = 0;
-      while (j < input.length && input[j] !== "}") {
-        const d = hexDigitValue(input.charCodeAt(j));
-        if (d < 0) throw new Error(`Invalid unicode code point escape at ${i} in: ${input}`);
-        codePoint = codePoint * 16 + d;
-        if (codePoint > 0x10ffff) {
-          throw new Error(`Unicode code point escape out of range at ${i} in: ${input}`);
-        }
-        digits++;
-        j++;
-      }
-      if (digits === 0 || j >= input.length || input[j] !== "}") {
-        throw new Error(`Invalid unicode code point escape at ${i} in: ${input}`);
-      }
-      if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
-        throw new Error(`Surrogate code point escape is not a character at ${i} in: ${input}`);
-      }
-      return { text: String.fromCodePoint(codePoint), next: j + 1 };
-    }
-
-    const code = readBmp(i + 2);
-    if (code === null) throw new Error(`Invalid unicode escape '\\u' at ${i} in: ${input}`);
-    // A high surrogate immediately followed by a `\uXXXX` low surrogate is a
-    // single supplementary code point, exactly as in a TypeScript literal.
-    if (code >= 0xd800 && code <= 0xdbff && input[i + 6] === "\\" && input[i + 7] === "u") {
-      const low = readBmp(i + 8);
-      if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
-        const codePoint = 0x10000 + (code - 0xd800) * 0x400 + (low - 0xdc00);
-        return { text: String.fromCodePoint(codePoint), next: i + 12 };
-      }
-    }
-    if (code >= 0xd800 && code <= 0xdfff) {
-      throw new Error(`Unpaired surrogate escape '\\u' at ${i} in: ${input}`);
-    }
-    return { text: String.fromCharCode(code), next: i + 6 };
-  }
-
-  throw new Error(`Unsupported string escape '\\${esc}' at ${i} in: ${input}`);
-}
 
 /** Numeric literals accepted in specs. BigInts are recognized first so their
  *  exact value never passes through Number; ordinary numbers additionally
@@ -142,16 +56,30 @@ function tokenize(input: string, spans?: { start: number; end: number }[]): Toke
       const quote = input[i];
       i++;
       let s = "";
-      while (i < input.length && input[i] !== quote) {
-        if (input[i] === "\\") {
-          const decoded = decodeStringEscape(input, i);
-          s += decoded.text;
+      let closed = false;
+      while (i < input.length) {
+        const ch = input.charCodeAt(i);
+        if (isLineTerminatorCode(ch)) {
+          throw new Error(`Unescaped line terminator in string literal at ${i} in: ${input}`);
+        }
+        if (ch === 92) {
+          const decoded = decodeSpecStringEscape(input, i);
+          if (decoded.kind === "err") {
+            throw new Error(`${decoded.error} at ${i} in: ${input}`);
+          }
+          s += String.fromCodePoint(decoded.codePoint);
           i = decoded.next;
+        } else if (input[i] === quote) {
+          i++;
+          closed = true;
+          break;
         } else {
           s += input[i++];
         }
       }
-      if (i < input.length) i++;
+      if (!closed) {
+        throw new Error(`Unterminated string literal at ${start} in: ${input}`);
+      }
       push({ type: "str", value: s });
       continue;
     }
