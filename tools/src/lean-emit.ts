@@ -68,7 +68,7 @@ function tyToLean(ty: Ty): string {
       const inner = tyToLean(ty.inner);
       return inner.includes(" ") ? `Nullish (${inner})` : `Nullish ${inner}`;
     }
-    case "user": return ty.name;
+    case "user": return escapeName(ty.name);
     case "fn": {
       const params = ty.params.length === 0 ? ["Unit"] : ty.params.map(p => {
         const s = tyToLean(p);
@@ -90,14 +90,31 @@ function tyToLean(ty: Ty): string {
 // ── Lean keyword escaping ────────────────────────────────────
 
 const LEAN_KEYWORDS = new Set([
-  "def", "theorem", "lemma", "example", "structure", "class", "instance",
-  "inductive", "where", "match", "with", "if", "then", "else", "do",
-  "let", "mut", "return", "for", "in", "while", "break", "continue",
-  "import", "open", "section", "namespace", "end", "set_option",
-  "variable", "axiom", "constant", "private", "protected", "noncomputable",
-  "partial", "unsafe", "macro", "syntax", "by", "fun", "have", "show",
-  "at", "from", "to", "deriving", "extends", "true", "false",
-  // Velvet command keywords also reserve otherwise ordinary TS identifiers.
+  // Declarations, modifiers, and module commands
+  "def", "abbrev", "theorem", "lemma", "example", "structure", "class", "instance",
+  "inductive", "coinductive", "opaque", "axiom", "constant", "universe", "variable",
+  "variables", "mutual", "attribute", "import", "export", "open", "section",
+  "namespace", "end", "set_option", "private", "protected", "public", "local",
+  "scoped", "noncomputable", "partial", "unsafe", "meta", "nonrec", "rec",
+  "where", "deriving", "extends", "omit", "include", "hiding", "renaming",
+  "generalizing", "initialize", "builtin_initialize",
+  // Syntax, notations, and metaprogramming
+  "prefix", "infix", "infixl", "infixr", "postfix", "notation", "macro",
+  "macro_rules", "syntax", "elab", "elab_rules", "declare_syntax_cat",
+  // Terms, control flow, and do-notation
+  "match", "matches", "nomatch", "nofun", "with", "if", "bif", "then", "else",
+  "do", "let", "letI", "let_fun", "let_delayed", "mut", "return", "for", "in",
+  "while", "break", "continue", "repeat", "until", "unless", "try", "catch",
+  "finally", "by", "fun", "forall", "exists", "have", "haveI", "show", "suffices",
+  "calc", "at", "from", "to", "sorry", "match_expr",
+  // Termination and fixpoints
+  "decreasing", "termination_by", "decreasing_by",
+  "partial_fixpoint", "inductive_fixpoint", "coinductive_fixpoint",
+  // Universes and Bool constructors (invalid as plain let-binders)
+  "Type", "Sort", "Prop", "true", "false",
+  // Common identifiers reserved by Mathlib syntax active under `import LemmaScript`
+  "alias", "assert", "deprecate", "says", "seal", "stacks", "sudo", "unseal", "using",
+  // Velvet command keywords
   "method", "returns", "given", "requires", "signals", "ensures", "prove_correct",
   "invariant", "done_with",
 ]);
@@ -113,6 +130,9 @@ function escapeName(name: string): string {
   // \result is carried through the IR as the var name "\\result"; render it
   // as the method's return-value identifier (matches `returns (res : T)`).
   if (name === "\\result") return _resultName;
+  if (name.includes(".")) {
+    return name.split(".").map(seg => LEAN_KEYWORDS.has(seg) ? `«${seg}»` : seg).join(".");
+  }
   return LEAN_KEYWORDS.has(name) ? `«${name}»` : name;
 }
 
@@ -218,22 +238,31 @@ const LEAN_CTOR_MAP: Record<string, string> = {
   "nullishValue": "value",
 };
 
+// Lean `inductive` parses declaration modifiers right after `|`, so only these
+// 8 modifier tokens fail as bare constructor names; other keywords (such as
+// `until`, `prefix`, `at`) are valid bare constructors after `|` and `.`.
+const LEAN_CTOR_MODIFIERS = new Set([
+  "meta", "noncomputable", "nonrec", "partial",
+  "private", "protected", "public", "unsafe",
+]);
+
 /** Constructor names come from source strings (string-union values,
  *  discriminated-union tags) and may contain non-identifier characters
- *  ("spec-pure"); guillemet-quote those — exact and collision-free. */
+ *  ("spec-pure") or Lean decl-modifier keywords ("private"); guillemet-quote
+ *  those — exact and collision-free. */
 function leanCtorName(name: string): string {
   if (Object.hasOwn(LEAN_CTOR_MAP, name)) {
     _needsNullish = true;
     return LEAN_CTOR_MAP[name];
   }
-  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) ? name : `«${name}»`;
+  return /^[A-Za-z_][A-Za-z0-9_'!?]*$/.test(name) && !LEAN_CTOR_MODIFIERS.has(name) ? name : `«${name}»`;
 }
 
 /** Render a match pattern to Lean syntax: `_`, a quoted literal, or `.ctor args`. */
 function renderLeanPattern(p: MatchPattern): string {
   if (p.kind === "wild") return "_";
   if (p.kind === "literal") return emitExpr({ kind: "str", value: p.value });
-  return "." + [leanCtorName(p.ctor), ...p.binders].join(" ");
+  return "." + [leanCtorName(p.ctor), ...p.binders.map(escapeName)].join(" ");
 }
 
 // A Bool-valued atom that does NOT coerce to Prop: an inlined union discriminator
@@ -377,7 +406,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // like `match ... | .none => Type.some x` where elaboration can't infer).
       // Without type: emit `.name` (dotted form; works in pattern positions
       // and where the expected type is clear from context).
-      const head = e.type ? `${e.type}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
+      const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a =>
         (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
@@ -453,7 +482,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "lambda": {
       const params = e.params.length === 0
         ? (e.typedParams ? "(_ : Unit)" : "()")
-        : e.params.map(p => e.typedParams ? `(${p.name} : ${tyToLean(p.type)})` : p.name).join(" ");
+        : e.params.map(p => e.typedParams ? `(${escapeName(p.name)} : ${tyToLean(p.type)})` : escapeName(p.name)).join(" ");
       // Single return statement → expression lambda
       if (e.body.length === 1 && e.body[0].kind === "return") {
         return `(fun ${params} => ${emitExpr(e.body[0].value)})`;
@@ -563,7 +592,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // the bare form, so its output is unaffected.)
       if (e.ctorOf) {
         const ctor = leanCtorName(e.fn);
-        return args.length ? `${e.ctorOf}.${ctor} ${args.join(" ")}` : `${e.ctorOf}.${ctor}`;
+        const base = escapeName(e.ctorOf);
+        return args.length ? `${base}.${ctor} ${args.join(" ")}` : `${base}.${ctor}`;
       }
       // Option constructors arrive Dafny-spelled from transform (`app "Some"`);
       // Lean core exports the lowercase forms as top-level names.
@@ -582,7 +612,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // which mathlib's `List.Perm` provides (reflexivity, symmetry,
       // `perm_append_comm`, and `Perm.count_eq` for the count-invariance payoff).
       if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
-      return args.length ? `${e.fn} ${args.join(" ")}` : e.fn;
+      const fnName = escapeName(e.fn);
+      return args.length ? `${fnName} ${args.join(" ")}` : fnName;
     }
 
     case "field": {
@@ -685,7 +716,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
               }
             });
             const patStr = pats.length > 0 ? `.${leanCtorName(c.name)} ${pats.join(" ")}` : `.${leanCtorName(c.name)}`;
-            const rhsStr = args.length > 0 ? `${e.ctorOf}.${leanCtorName(c.name)} ${args.join(" ")}` : `${e.ctorOf}.${leanCtorName(c.name)}`;
+            const base = escapeName(e.ctorOf!);
+            const rhsStr = args.length > 0 ? `${base}.${leanCtorName(c.name)} ${args.join(" ")}` : `${base}.${leanCtorName(c.name)}`;
             return `| ${patStr} => ${rhsStr}`;
           });
           const fallback = targetCtors.length < ctors.length ? " | _other => _other" : "";
@@ -721,14 +753,16 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(match ${scrut} with ${arms.join(" ")})`;
     }
 
-    case "forall": return `∀ ${e.var} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
-    case "exists": return `∃ ${e.var} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
+    case "forall": return `∀ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
+    case "exists": return `∃ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
 
-    case "let":
+    case "let": {
+      const letName = escapeName(e.name);
       if (e.name.startsWith("_cmp")) {
-        return `(let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
+        return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
-      return `let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
+      return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
+    }
     default: throw new Error(`Unsupported Lean expression: ${(e as Expr).kind}`);
   }
 }
@@ -812,7 +846,7 @@ function emitStmt(s: Stmt, indent: number): string {
       return `${pad}assertGadget (${wrapped})`;
     }
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
-    case "let-bind": return `${pad}let ${s.name} ← ${emitExpr(s.value)}`;
+    case "let-bind": return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
     case "break": return `${pad}break`;
     case "continue": return `${pad}continue`;
@@ -849,7 +883,7 @@ function emitStmt(s: Stmt, indent: number): string {
         const someArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some");
         const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
         if (someArm && noneArm) {
-          const boundVar = patternBinders(someArm.pattern)[0]; // ".some x" ⇒ "x"
+          const boundVar = escapeName(patternBinders(someArm.pattern)[0]); // ".some x" ⇒ "x"
           const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
           const lines = [
             `${pad}if ${hName} : (${scrut}).isSome = true then`,
@@ -962,31 +996,32 @@ function orderDeclsByDeps(decls: Decl[], refsOf: (d: Decl) => Iterable<string>):
 function emitDecl(d: Decl): string {
   switch (d.kind) {
     case "inductive": {
-      const lines = [`inductive ${d.name} where`];
+      const indName = escapeName(d.name);
+      const lines = [`inductive ${indName} where`];
       for (const c of d.constructors) {
         if (c.fields.length === 0) {
-          lines.push(`  | ${leanCtorName(c.name)} : ${d.name}`);
+          lines.push(`  | ${leanCtorName(c.name)} : ${indName}`);
         } else {
           const params = c.fields.map(f => `(${escapeName(f.name)} : ${tyToLean(f.type)})`).join(" ");
-          lines.push(`  | ${leanCtorName(c.name)} ${params} : ${d.name}`);
+          lines.push(`  | ${leanCtorName(c.name)} ${params} : ${indName}`);
         }
       }
       return lines.join("\n") + emitDeriving(d.name, d.deriving);
     }
 
     case "structure": {
-      const lines = [`structure ${d.name} where`];
+      const lines = [`structure ${escapeName(d.name)} where`];
       for (const f of d.fields) lines.push(`  ${escapeName(f.name)} : ${tyToLean(f.type)}`);
       return lines.join("\n") + emitDeriving(d.name, d.deriving);
     }
 
     case "type-alias": {
-      return `abbrev ${d.name} := ${tyToLean(d.target)}`;
+      return `abbrev ${escapeName(d.name)} := ${tyToLean(d.target)}`;
     }
 
     case "opaque-type": {
       // Abstract type — no definition. Never constructed or destructured.
-      return `opaque ${d.name} : Type`;
+      return `opaque ${escapeName(d.name)} : Type`;
     }
 
     case "def": {
@@ -1001,7 +1036,7 @@ function emitDecl(d: Decl): string {
       _boolCtx = tyToLean(d.returnType) === "Bool" && needsBoolConnectives(d.body);
       const body = emitPureExpr(d.body, 1);
       _boolCtx = prevBoolCtx;
-      let out = `def ${d.name} ${params} : ${tyToLean(d.returnType)} :=\n${body}`;
+      let out = `def ${escapeName(d.name)} ${params} : ${tyToLean(d.returnType)} :=\n${body}`;
       // A `//@ decreases` on a pure function marks it recursive and names its
       // termination measure — emit it as Lean's `termination_by`. This is
       // required when the recursion is on `arr.slice(...)` (→ `Array.extract`,
@@ -1030,7 +1065,7 @@ function emitDecl(d: Decl): string {
         usesNameInDecl(d.requires, d.ensures, d.body, n));
       _invariantIndex = 0;
       _rangeIndex = 0;
-      const lines = [`method ${d.name} ${params} returns (${_resultName} : ${tyToLean(d.returnType)})`];
+      const lines = [`method ${escapeName(d.name)} ${params} returns (${_resultName} : ${tyToLean(d.returnType)})`];
       d.requires.forEach((r, i) => lines.push(`  requires require_${i + 1}: (${emitExpr(r)} : Prop)`));
       d.ensures.forEach((e, i) => lines.push(`  ensures ensures_${i + 1}: (${emitExpr(e)} : Prop)`));
       lines.push("  do");
@@ -1041,9 +1076,10 @@ function emitDecl(d: Decl): string {
     }
 
     case "namespace": {
-      const lines = [`namespace ${d.name}`];
+      const nsName = escapeName(d.name);
+      const lines = [`namespace ${nsName}`];
       for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
-      lines.push("", `end ${d.name}`);
+      lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
 
@@ -1064,7 +1100,7 @@ function emitDecl(d: Decl): string {
       // only to the type being inhabited). Any `requires`/`ensures` the source
       // carried become a characterizing `axiom`; `\result` was already replaced
       // by the call expression in the transform, so ensures reference `name args`.
-      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.join(" ")} : Type}` : "";
+      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
       const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
       const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
       if (d.requires.length === 0 && d.ensures.length === 0) return sig;
@@ -1075,7 +1111,7 @@ function emitDecl(d: Decl): string {
       const hyps = d.requires.map(e => `(${emitExpr(e)})`);
       const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
       const axBody = [...hyps, concl].join(" → ");
-      const axiom = `@[grind] axiom ${escapeName(d.name)}_spec${params ? ` ${params}` : ""} : ${axBody}`;
+      const axiom = `@[grind] axiom ${escapeName(`${d.name}_spec`)}${params ? ` ${params}` : ""} : ${axBody}`;
       return `${sig}\n${axiom}`;
     }
   }
@@ -1104,7 +1140,7 @@ function emitPureExpr(e: Expr, indent: number): string {
       return lines.join("\n");
     }
     case "let":
-      return `${pad}let ${e.name}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitPureExpr(e.body, indent)}`;
+      return `${pad}let ${escapeName(e.name)}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitPureExpr(e.body, indent)}`;
     default:
       return `${pad}${emitExpr(e)}`;
   }
