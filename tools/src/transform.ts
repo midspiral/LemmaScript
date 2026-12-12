@@ -1568,7 +1568,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const kind = _pureDefNames.has(e.fn.name)
           ? `function '${e.fn.name}' with preconditions`
           : `non-pure function '${e.fn.name}'`;
-        throw new Error(`Lean: cannot call ${kind} in a while condition (hoist the call into a loop variable)`);
+        throw new Error(`Lean: cannot call ${kind} in a while condition (while guards require a precondition-free pure mirror)`);
       }
       const usePurePrefix = _opts.backend === "lean" && (
         e.callKind === "spec-pure"
