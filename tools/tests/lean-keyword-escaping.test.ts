@@ -50,9 +50,11 @@ export function fn_${i}(x: number): number {
 
   const { types, def } = compileLean(fns, "kw-pure-let.ts");
   for (const kw of ISSUE_482_KEYWORDS) {
-    assert.match(types, new RegExp(`let «${kw}» := x \\+ 1`), `pure def should escape let binder '${kw}'`);
-    assert.doesNotMatch(types, new RegExp(`let ${kw} :=`), `pure def must not emit unescaped let binder '${kw}'`);
-    assert.ok(types.includes(`«${kw}»`), `pure def should escape use of '${kw}'`);
+    assert.match(
+      types,
+      new RegExp(`let «${kw}» := x \\+ 1\\s+«${kw}»`),
+      `pure def should escape both let binder and use of '${kw}'`,
+    );
   }
   assert.ok(def.includes("method fn_0"), "def file should emit methods");
 });
@@ -108,20 +110,30 @@ export function tagValue(t: KwTag): number {
   assert.ok(def.includes("«prefix» 1 xs"), `call to keyword-named method should be escaped:\n${def}`);
 });
 
-test("extern axiom name does not glue guillemets to _spec suffix", () => {
+test("extern axiom name, extern type params, and constructor type names escape Lean keywords", () => {
   const { types } = compileLean(`
 //@ extern
 //@ pure
 //@ ensures \\result >= 0
 declare function prefix(x: number): number;
 
-export function useExt(x: number): number {
+//@ extern
+//@ pure
+declare function identity<prefix>(x: prefix): prefix;
+
+export type alias = "red" | "blue";
+
+export function useExt(x: number, c: alias): number {
   //@ verify
-  return prefix(x);
+  const y = identity<number>(x);
+  return c === "red" ? prefix(y) : 0;
 }
 `, "kw-extern.ts");
 
   assert.ok(types.includes("opaque «prefix» (x : Int) : Int"), `extern name should be escaped:\n${types}`);
   assert.ok(types.includes("axiom prefix_spec "), `extern axiom name should be valid Lean ident:\n${types}`);
   assert.ok(!types.includes("«prefix»_spec"), `must not emit invalid «prefix»_spec:\n${types}`);
+  assert.ok(types.includes("opaque identity {«prefix» : Type} (x : «prefix») : «prefix»"), `extern type param should be escaped:\n${types}`);
+  assert.ok(types.includes("inductive «alias» where"), `keyword-named union type should be escaped:\n${types}`);
+  assert.ok(types.includes("«alias».red"), `constructor enclosing type name should be escaped:\n${types}`);
 });

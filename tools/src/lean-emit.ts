@@ -406,7 +406,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // like `match ... | .none => Type.some x` where elaboration can't infer).
       // Without type: emit `.name` (dotted form; works in pattern positions
       // and where the expected type is clear from context).
-      const head = e.type ? `${e.type}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
+      const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a =>
         (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
@@ -1100,7 +1100,7 @@ function emitDecl(d: Decl): string {
       // only to the type being inhabited). Any `requires`/`ensures` the source
       // carried become a characterizing `axiom`; `\result` was already replaced
       // by the call expression in the transform, so ensures reference `name args`.
-      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.join(" ")} : Type}` : "";
+      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
       const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
       const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
       if (d.requires.length === 0 && d.ensures.length === 0) return sig;
