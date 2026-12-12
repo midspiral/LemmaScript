@@ -209,6 +209,33 @@ export function useChain(k: number): number {
   const compound = compileBackends(compoundCaller, { "cnt.ts": dep });
   assert.match(compound.lean, /opaque countChain \(n : Nat\) \(xs : Array Nat\) \(opt : Option Nat\) : Nat/, compound.lean);
   assert.match(compound.dafny, /function \{:axiom\} countChain\(n: nat, xs: seq<nat>, opt: Option<nat>\): nat/, compound.dafny);
+
+  // Mixed compound types (unannotated alias + annotated alias, readonly tuple,
+  // optional parameter) delegate to extract-types.ts's lowerTypeNode.
+  const depMixed = `
+type LocalKey = string;
+//@ type nat
+export type Count = number;
+export type Count2 = Count;
+
+//@ ensures \\result >= 0
+export function mixed(m: Map<LocalKey, Count>, pair: readonly [Count, string], opt?: Count2): Count2 {
+  return pair[0];
+}
+`;
+  const mixedCaller = `
+import { mixed } from "./mixed";
+
+//@ type k nat
+//@ ensures \\result >= 0
+export function useMixed(m: Map<string, number>, k: number): number {
+  //@ type m Map<string,nat>
+  return mixed(m, [k, "a"]);
+}
+`;
+  const mixedOut = compileBackends(mixedCaller, { "mixed.ts": depMixed });
+  assert.match(mixedOut.lean, /opaque mixed \(m : Std\.HashMap String Nat\) \(pair : Nat × String\) \(opt : Option Nat\) : Nat/, mixedOut.lean);
+  assert.match(mixedOut.dafny, /function \{:axiom\} mixed\(m: map<string, nat>, pair: \(nat, string\), opt: Option<nat>\): nat/, mixedOut.dafny);
 });
 
 test("same-file //@ extern preserves //@ type overrides and //@ type aliases (#469)", () => {

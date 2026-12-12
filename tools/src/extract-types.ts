@@ -30,6 +30,9 @@ export interface ExtractTypeCtx {
   synthArrayUnions?: TypeDeclInfo[] | null;
   /** Returns true when a ts-morph Type is a safe-integer numeric const enum. */
   isConstEnum?: (type: Type) => boolean;
+  /** Optional hook to override lowering of a non-builtin `TypeReferenceNode`
+   *  (e.g. resolving `//@ type <override>` type aliases in extern signatures). */
+  resolveTypeRef?: (tn: TypeReferenceNode, ctx: ExtractTypeCtx) => Ty | undefined;
 }
 
 const EMPTY_CTX: ExtractTypeCtx = {};
@@ -82,6 +85,19 @@ export function isDefaultLibCollectionSymbol(sym: MorphSymbol | undefined): bool
   const target = unwrapAliasSymbol(sym);
   if (!target || !BUILTIN_COLLECTION_NAMES.has(target.getName())) return false;
   return isDefaultLibSymbol(target);
+}
+
+/** True when a `TypeReferenceNode` lowers as a builtin collection
+ *  (`Array`/`ReadonlyArray`/`Set`/`ReadonlySet`/`Map`/`ReadonlyMap`/`Record`),
+ *  either from TypeScript's default lib or as an unbound/declaration-less global
+ *  (e.g. `Map<K, V>` in an ES5 scratch Project without ES2015 lib). */
+export function isBuiltinCollectionRef(tn: TypeReferenceNode, ctx: ExtractTypeCtx): boolean {
+  const sym = resolveTypeRefSymbol(tn, ctx);
+  const target = unwrapAliasSymbol(sym);
+  const canLowerBuiltin = !target || target.getDeclarations().length === 0 || isDefaultLibSymbol(target);
+  if (!canLowerBuiltin) return false;
+  const builtinName = target ? target.getName() : tn.getTypeName().getText();
+  return BUILTIN_COLLECTION_NAMES.has(builtinName);
 }
 
 /** True when `type` is a genuine default-library `Array<T>` or `ReadonlyArray<T>`.
@@ -614,6 +630,21 @@ function unwrapParenTypeNode(tn: TypeNode): TypeNode {
   return cur;
 }
 
+function isNullTypeNode(tn: TypeNode): boolean {
+  const u = unwrapParenTypeNode(tn);
+  return u.getKind() === SyntaxKind.NullKeyword
+    || (Node.isLiteralTypeNode(u) && u.getLiteral().getKind() === SyntaxKind.NullKeyword);
+}
+
+function isUndefTypeNode(tn: TypeNode): boolean {
+  return unwrapParenTypeNode(tn).getKind() === SyntaxKind.UndefinedKeyword;
+}
+
+/** True when a syntactic `TypeNode` is `null` or `undefined` (unwrapping parens). */
+export function isNullishTypeNode(tn: TypeNode): boolean {
+  return isNullTypeNode(tn) || isUndefTypeNode(tn);
+}
+
 function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
   if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx);
   // `readonly T[]`, `readonly [A, B]` — Readonly TypeOperator wrapping the inner type.
@@ -638,16 +669,8 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
       return Node.isLiteralTypeNode(u)
         && (u.getLiteral().getKind() === SyntaxKind.TrueKeyword || u.getLiteral().getKind() === SyntaxKind.FalseKeyword);
     };
-    const isNullNode = (a: TypeNode) => {
-      const u = unwrapParenTypeNode(a);
-      return u.getKind() === SyntaxKind.NullKeyword
-        || (Node.isLiteralTypeNode(u) && u.getLiteral().getKind() === SyntaxKind.NullKeyword);
-    };
-    const isUndefNode = (a: TypeNode) => unwrapParenTypeNode(a).getKind() === SyntaxKind.UndefinedKeyword;
-    const isNullish = (a: TypeNode) => isNullNode(a) || isUndefNode(a);
-
-    const hasNull = arms.some(isNullNode);
-    const hasUndef = arms.some(isUndefNode);
+    const hasNull = arms.some(isNullTypeNode);
+    const hasUndef = arms.some(isUndefTypeNode);
 
     const hasTrueLit = arms.some(a => Node.isLiteralTypeNode(a) && a.getLiteral().getKind() === SyntaxKind.TrueKeyword);
     const hasFalseLit = arms.some(a => Node.isLiteralTypeNode(a) && a.getLiteral().getKind() === SyntaxKind.FalseKeyword);
@@ -658,7 +681,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
 
     if (normalized.length === 1 && "syntheticBool" in normalized[0]) return { kind: "bool" };
 
-    const nonNullish = normalized.filter(a => "syntheticBool" in a || !isNullish(a.node));
+    const nonNullish = normalized.filter(a => "syntheticBool" in a || !isNullishTypeNode(a.node));
     if (nonNullish.length === 0) {
       if (hasNull && hasUndef) return { kind: "nullish", inner: { kind: "void" } };
       if (hasNull) return { kind: "null" };
@@ -796,18 +819,13 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     }
     const sym = resolveTypeRefSymbol(tn, ctx);
     const target = unwrapAliasSymbol(sym);
-    const loweredArgs = args.map(a => lowerTypeNode(a, ctx));
-    // Gate builtin collection lowering on genuine default-lib provenance when a
-    // symbol has a non-default-lib declaration so local or imported aliases
-    // named `Array`/`Set`/`Map`/`Record` cannot be misclassified as builtin
-    // collections. Unbound or declaration-less globals (e.g. `Set<string>` in an
-    // ES5 scratch Project without ES2015 lib) still lower as builtins.
-    const canLowerBuiltin = !target || target.getDeclarations().length === 0 || isDefaultLibSymbol(target);
-    if (canLowerBuiltin) {
+    if (isBuiltinCollectionRef(tn, ctx)) {
       const builtinName = target ? target.getName() : rawName;
-      const builtin = lowerBuiltinCollection(builtinName, loweredArgs);
+      const builtin = lowerBuiltinCollection(builtinName, args.map(a => lowerTypeNode(a, ctx)));
       if (builtin) return builtin;
     }
+    const custom = ctx.resolveTypeRef?.(tn, ctx);
+    if (custom) return custom;
     if (sym) {
       const resolvedName = resolveSymbolName(sym, ctx);
       if (Node.isIdentifier(typeName)) {
