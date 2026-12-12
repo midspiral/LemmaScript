@@ -195,3 +195,18 @@ test("Lean orders type aliases and nullish references before dependent types (#4
   assert.ok(leafIdx < aliasIdx && aliasIdx < wrapperIdx, `Expected Leaf < Alias < Wrapper:\n${lean}`);
   assert.doesNotMatch(lean, /deriving Repr/, lean);
 });
+
+test("Lean emitter preserves duplicate type declaration names instead of dropping them", () => {
+  resetLeanModule();
+  const lean = emitLeanFile({
+    comment: "",
+    imports: [],
+    options: [],
+    decls: [
+      { kind: "opaque-type", name: "Dup" },
+      { kind: "type-alias", name: "Dup", target: { kind: "nat" } },
+    ],
+  });
+  assert.match(lean, /opaque Dup : Type/, lean);
+  assert.match(lean, /abbrev Dup := Nat/, lean);
+});

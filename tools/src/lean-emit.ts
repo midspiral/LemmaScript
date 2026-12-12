@@ -934,10 +934,11 @@ function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
- *  references another is emitted after it. Cycles are left in place (they would
- *  need a `mutual` block). */
+ *  references another is emitted after it. Cycles and duplicate names are left
+ *  in place so Lean can report them. */
 function orderDeclsByDeps(decls: Decl[], refsOf: (d: Decl) => Iterable<string>): Decl[] {
   const byName = new Map(decls.map(d => [d.name, d]));
+  if (byName.size !== decls.length) return decls;
   const deps = new Map<string, string[]>();
   for (const d of decls) {
     deps.set(d.name, [...refsOf(d)].filter(r => r !== d.name && byName.has(r)));
