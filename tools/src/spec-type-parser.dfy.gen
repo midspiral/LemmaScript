@@ -14,6 +14,8 @@ datatype SpecTypeToken = SpecTypeToken(kind: SpecTokenKind, text: string, strVal
 
 datatype TokenizeResult = ok(tokens: seq<SpecTypeToken>) | err(error: string)
 
+datatype SpecStringEscapeResult = ok(codePoint: int, next: int) | err(error: string)
+
 datatype SpecTy = bool_ | nat_ | int_ | bigint | real_ | string_ | stringUnion(values: seq<string>) | void | null_ | array_(elem: SpecTy) | tuple(elems: seq<SpecTy>) | map_(key: SpecTy, value: SpecTy) | set_(elem: SpecTy) | optionalUndef(inner: SpecTy) | optionalNull(inner: SpecTy) | nullish(inner: SpecTy) | user(name: string) | fn(params: seq<SpecTy>, result: SpecTy) | unknown
 
 datatype SpecParseResult = ok(ty: SpecTy, raw: string, nextPos: int) | err(error: string)
@@ -69,6 +71,11 @@ function isWhitespaceCode(c: int): bool
   ((((c == 32) || (c == 9)) || (c == 10)) || (c == 13))
 }
 
+function isLineTerminatorCode(c: int): bool
+{
+  ((((c == 10) || (c == 13)) || (c == 8232)) || (c == 8233))
+}
+
 function isDigitCode(c: int): bool
 {
   ((c >= 48) && (c <= 57))
@@ -101,6 +108,28 @@ function hexDigitValue(c: int): int
 lemma hexDigitValue_ensures(c: int)
   ensures (-1 <= hexDigitValue(c))
   ensures (hexDigitValue(c) <= 15)
+{
+}
+
+function readHex4(input: string, at: int): int
+  requires (0 <= at)
+{
+  if ((at + 3) >= |input|) then
+    -1
+  else
+    var h0 := hexDigitValue((input[at] as int));
+    var h1 := hexDigitValue((input[(at + 1)] as int));
+    var h2 := hexDigitValue((input[(at + 2)] as int));
+    var h3 := hexDigitValue((input[(at + 3)] as int));
+    if ((((h0 < 0) || (h1 < 0)) || (h2 < 0)) || (h3 < 0)) then
+      -1
+    else
+      ((((((h0 * 16) + h1) * 16) + h2) * 16) + h3)
+}
+
+lemma readHex4_ensures(input: string, at: int)
+  requires (0 <= at)
+  ensures ((readHex4(input, at) == -1) || (((0 <= readHex4(input, at)) && (readHex4(input, at) <= 65535)) && ((at + 4) <= |input|)))
 {
 }
 
@@ -149,17 +178,134 @@ function makeUnionArm(tokens: seq<SpecTypeToken>, armStart: int, armEnd: int, ty
   UnionArm(ty, raw, isBoolTrue, isBoolFalse, isNullLit, isUndefLit, isStrLit, strLitVal)
 }
 
+method decodeSpecStringEscape(input: string, i: int) returns (res: SpecStringEscapeResult)
+  requires (0 <= i)
+  requires (i < |input|)
+  requires ((input[i] as int) == 92)
+  ensures (match res { case ok(i_result_codePoint, i_result_next) => ((i < i_result_next) && (i_result_next <= |input|)) case _ => true })
+  ensures (match res { case ok(i_result_codePoint, i_result_next) => ((0 <= i_result_codePoint) && (i_result_codePoint <= 1114111)) case _ => true })
+  ensures (match res { case ok(i_result_codePoint, i_result_next) => ((i_result_codePoint < 55296) || (i_result_codePoint > 57343)) case _ => true })
+{
+  if ((i + 1) >= |input|) {
+    return SpecStringEscapeResult.err("Unterminated string escape");
+  }
+  var escCode := (input[(i + 1)] as int);
+  if (escCode == 92) {
+    return SpecStringEscapeResult.ok(92, (i + 2));
+  }
+  if (escCode == 34) {
+    return SpecStringEscapeResult.ok(34, (i + 2));
+  }
+  if (escCode == 39) {
+    return SpecStringEscapeResult.ok(39, (i + 2));
+  }
+  if (escCode == 110) {
+    return SpecStringEscapeResult.ok(10, (i + 2));
+  }
+  if (escCode == 114) {
+    return SpecStringEscapeResult.ok(13, (i + 2));
+  }
+  if (escCode == 116) {
+    return SpecStringEscapeResult.ok(9, (i + 2));
+  }
+  if (escCode == 98) {
+    return SpecStringEscapeResult.ok(8, (i + 2));
+  }
+  if (escCode == 102) {
+    return SpecStringEscapeResult.ok(12, (i + 2));
+  }
+  if (escCode == 118) {
+    return SpecStringEscapeResult.ok(11, (i + 2));
+  }
+  if (escCode == 48) {
+    var i_branch0 := ((i + 2) < |input|);
+    if i_branch0 {
+      var i_t0 := isDigitCode((input[(i + 2)] as int));
+      i_branch0 := i_t0;
+    }
+    if i_branch0 {
+      return SpecStringEscapeResult.err("Legacy octal escape is not supported");
+    }
+    return SpecStringEscapeResult.ok(0, (i + 2));
+  }
+  if (escCode == 120) {
+    if ((i + 3) >= |input|) {
+      return SpecStringEscapeResult.err("Invalid hex escape '\\x'");
+    }
+    var i_t1 := hexDigitValue((input[(i + 2)] as int));
+    var h0 := i_t1;
+    var i_t2 := hexDigitValue((input[(i + 3)] as int));
+    var h1 := i_t2;
+    if ((h0 < 0) || (h1 < 0)) {
+      return SpecStringEscapeResult.err("Invalid hex escape '\\x'");
+    }
+    return SpecStringEscapeResult.ok(((h0 * 16) + h1), (i + 4));
+  }
+  if (escCode == 117) {
+    if (((i + 2) < |input|) && ((input[(i + 2)] as int) == 123)) {
+      var j := (i + 3);
+      var cp := 0;
+      var digits := 0;
+      while ((j < |input|) && ((input[j] as int) != 125))
+        invariant ((i + 3) <= j)
+        invariant (j <= |input|)
+        invariant (0 <= cp)
+        invariant (cp <= 1114111)
+        decreases (|input| - j)
+      {
+        var i_t3 := hexDigitValue((input[j] as int));
+        var d := i_t3;
+        if (d < 0) {
+          return SpecStringEscapeResult.err("Invalid unicode code point escape");
+        }
+        var nextCp := ((cp * 16) + d);
+        if (nextCp > 1114111) {
+          return SpecStringEscapeResult.err("Unicode code point escape out of range");
+        }
+        cp := nextCp;
+        digits := (digits + 1);
+        j := (j + 1);
+      }
+      if (((digits == 0) || (j >= |input|)) || ((input[j] as int) != 125)) {
+        return SpecStringEscapeResult.err("Invalid unicode code point escape");
+      }
+      if ((cp >= 55296) && (cp <= 57343)) {
+        return SpecStringEscapeResult.err("Surrogate code point escape is not supported");
+      }
+      return SpecStringEscapeResult.ok(cp, (j + 1));
+    }
+    var i_t4 := readHex4(input, (i + 2));
+    var code := i_t4;
+    if (code < 0) {
+      return SpecStringEscapeResult.err("Invalid unicode escape '\\u'");
+    }
+    if (((((code >= 55296) && (code <= 56319)) && ((i + 7) < |input|)) && ((input[(i + 6)] as int) == 92)) && ((input[(i + 7)] as int) == 117)) {
+      var i_t5 := readHex4(input, (i + 8));
+      var low := i_t5;
+      if ((low >= 56320) && (low <= 57343)) {
+        var cp := ((65536 + ((code - 55296) * 1024)) + (low - 56320));
+        return SpecStringEscapeResult.ok(cp, (i + 12));
+      }
+    }
+    if ((code >= 55296) && (code <= 57343)) {
+      return SpecStringEscapeResult.err("Unpaired surrogate escape '\\u'");
+    }
+    return SpecStringEscapeResult.ok(code, (i + 6));
+  }
+  return SpecStringEscapeResult.err((("Unsupported escape sequence '\\" + input[(i + 1)..(i + 2)]) + "'"));
+}
+
 method scanRadixDigits(input: string, start: int, radix: int) returns (res: int)
   requires (0 <= start)
   requires (start <= |input|)
   ensures ((res == -1) || ((start < res) && (res <= |input|)))
 {
-  var i_branch0 := (start >= |input|);
-  if !(i_branch0) {
-    var i_t0 := isDigitForRadix((input[start] as int), radix);
-    i_branch0 := !(i_t0);
+  var i_branch1 := (start >= |input|);
+  if !(i_branch1) {
+    var i_t6 := isDigitForRadix((input[start] as int), radix);
+    i_branch1 := !(i_t6);
   }
-  if i_branch0 {
+  if i_branch1 {
     return -1;
   }
   var i := (start + 1);
@@ -170,8 +316,8 @@ method scanRadixDigits(input: string, start: int, radix: int) returns (res: int)
     decreases (|input| - i)
   {
     var c := (input[i] as int);
-    var i_t1 := isDigitForRadix(c, radix);
-    if i_t1 {
+    var i_t7 := isDigitForRadix(c, radix);
+    if i_t7 {
       prevUnderscore := false;
       i := (i + 1);
     } else if (c == 95) {
@@ -200,12 +346,12 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
     decreases (|input| - i)
   {
     var c := (input[i] as int);
-    var i_t2 := isWhitespaceCode(c);
-    if i_t2 {
+    var i_t8 := isWhitespaceCode(c);
+    if i_t8 {
       i := (i + 1);
     } else {
-      var i_t3 := isIdentStartCode(c);
-      if i_t3 {
+      var i_t9 := isIdentStartCode(c);
+      if i_t9 {
         var start := i;
         i := (i + 1);
         while ((i < |input|) && isIdentPartCode((input[i] as int)))
@@ -217,40 +363,40 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
         }
         tokens := (tokens + [SpecTypeToken(SpecTokenKind.ident, input[start..i], "")]);
       } else {
-        var i_t4 := isDigitCode(c);
-        if i_t4 {
+        var i_t10 := isDigitCode(c);
+        if i_t10 {
           var start := i;
           var isBigInt := false;
           var isRadixInt := false;
           if ((c == 48) && ((i + 1) < |input|)) {
             var next := (input[(i + 1)] as int);
             if ((next == 120) || (next == 88)) {
-              var i_t5 := scanRadixDigits(input, (i + 2), 16);
-              var end := i_t5;
+              var i_t11 := scanRadixDigits(input, (i + 2), 16);
+              var end := i_t11;
               if (end < 0) {
                 return TokenizeResult.err("Invalid hexadecimal literal in type annotation");
               }
               i := end;
               isRadixInt := true;
             } else if ((next == 98) || (next == 66)) {
-              var i_t6 := scanRadixDigits(input, (i + 2), 2);
-              var end := i_t6;
+              var i_t12 := scanRadixDigits(input, (i + 2), 2);
+              var end := i_t12;
               if (end < 0) {
                 return TokenizeResult.err("Invalid binary literal in type annotation");
               }
               i := end;
               isRadixInt := true;
             } else if ((next == 111) || (next == 79)) {
-              var i_t7 := scanRadixDigits(input, (i + 2), 8);
-              var end := i_t7;
+              var i_t13 := scanRadixDigits(input, (i + 2), 8);
+              var end := i_t13;
               if (end < 0) {
                 return TokenizeResult.err("Invalid octal literal in type annotation");
               }
               i := end;
               isRadixInt := true;
             } else {
-              var i_t8 := isDigitCode(next);
-              if (i_t8 || (next == 95)) {
+              var i_t14 := isDigitCode(next);
+              if (i_t14 || (next == 95)) {
                 return TokenizeResult.err("Invalid leading-zero numeric literal in type annotation");
               }
             }
@@ -264,8 +410,8 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
             if (c == 48) {
               i := (start + 1);
             } else {
-              var i_t9 := scanRadixDigits(input, start, 10);
-              var end := i_t9;
+              var i_t15 := scanRadixDigits(input, start, 10);
+              var end := i_t15;
               if (end < 0) {
                 return TokenizeResult.err("Invalid numeric literal in type annotation");
               }
@@ -278,14 +424,14 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
               if ((i < |input|) && ((input[i] as int) == 95)) {
                 return TokenizeResult.err("Invalid numeric separator after '.' in type annotation");
               }
-              var i_branch1 := (i < |input|);
-              if i_branch1 {
-                var i_t10 := isDigitCode((input[i] as int));
-                i_branch1 := i_t10;
+              var i_branch2 := (i < |input|);
+              if i_branch2 {
+                var i_t16 := isDigitCode((input[i] as int));
+                i_branch2 := i_t16;
               }
-              if i_branch1 {
-                var i_t11 := scanRadixDigits(input, i, 10);
-                var fracEnd := i_t11;
+              if i_branch2 {
+                var i_t17 := scanRadixDigits(input, i, 10);
+                var fracEnd := i_t17;
                 if (fracEnd < 0) {
                   return TokenizeResult.err("Invalid fractional numeric literal in type annotation");
                 }
@@ -298,8 +444,8 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
               if ((i < |input|) && (((input[i] as int) == 43) || ((input[i] as int) == 45))) {
                 i := (i + 1);
               }
-              var i_t12 := scanRadixDigits(input, i, 10);
-              var expEnd := i_t12;
+              var i_t18 := scanRadixDigits(input, i, 10);
+              var expEnd := i_t18;
               if (expEnd < 0) {
                 return TokenizeResult.err("Invalid exponent in numeric literal type");
               }
@@ -313,12 +459,12 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
               i := (i + 1);
             }
           }
-          var i_branch2 := (i < |input|);
-          if i_branch2 {
-            var i_t13 := isIdentPartCode((input[i] as int));
-            i_branch2 := (i_t13 || ((input[i] as int) == 46));
+          var i_branch3 := (i < |input|);
+          if i_branch3 {
+            var i_t19 := isIdentPartCode((input[i] as int));
+            i_branch3 := (i_t19 || ((input[i] as int) == 46));
           }
-          if i_branch2 {
+          if i_branch3 {
             return TokenizeResult.err((("Invalid numeric literal '" + input[start..(i + 1)]) + "' in type annotation"));
           }
           tokens := (tokens + [SpecTypeToken((if isBigInt then SpecTokenKind.bigint else SpecTokenKind.number), input[start..i], "")]);
@@ -334,125 +480,22 @@ method tokenizeSpecType(input: string) returns (res: TokenizeResult)
             decreases (|input| - i)
           {
             var ch := (input[i] as int);
-            if ((((ch == 10) || (ch == 13)) || (ch == 8232)) || (ch == 8233)) {
+            var i_t20 := isLineTerminatorCode(ch);
+            if i_t20 {
               return TokenizeResult.err("Unescaped line terminator in string literal type");
             }
             if (ch == 92) {
-              if ((i + 1) >= |input|) {
-                return TokenizeResult.err("Unterminated escape in string literal type");
-              }
-              var escCode := (input[(i + 1)] as int);
-              if (escCode == 92) {
-                val := (val + "\\");
-                i := (i + 2);
-              } else if (escCode == 34) {
-                val := (val + "\"");
-                i := (i + 2);
-              } else if (escCode == 39) {
-                val := (val + "'");
-                i := (i + 2);
-              } else if (escCode == 110) {
-                val := (val + "\n");
-                i := (i + 2);
-              } else if (escCode == 114) {
-                val := (val + "\r");
-                i := (i + 2);
-              } else if (escCode == 116) {
-                val := (val + "\t");
-                i := (i + 2);
-              } else if (escCode == 98) {
-                val := (val + StringFromCharCode(8));
-                i := (i + 2);
-              } else if (escCode == 102) {
-                val := (val + StringFromCharCode(12));
-                i := (i + 2);
-              } else if (escCode == 118) {
-                val := (val + StringFromCharCode(11));
-                i := (i + 2);
-              } else if (escCode == 48) {
-                var i_branch3 := ((i + 2) < |input|);
-                if i_branch3 {
-                  var i_t14 := isDigitCode((input[(i + 2)] as int));
-                  i_branch3 := i_t14;
-                }
-                if i_branch3 {
-                  return TokenizeResult.err("Legacy octal escape in string literal type is not supported");
-                }
-                val := (val + StringFromCharCode(0));
-                i := (i + 2);
-              } else if (escCode == 120) {
-                if ((i + 3) >= |input|) {
-                  return TokenizeResult.err("Invalid hex escape in string literal type");
-                }
-                var i_t15 := hexDigitValue((input[(i + 2)] as int));
-                var h0 := i_t15;
-                var i_t16 := hexDigitValue((input[(i + 3)] as int));
-                var h1 := i_t16;
-                if ((h0 < 0) || (h1 < 0)) {
-                  return TokenizeResult.err("Invalid hex escape in string literal type");
-                }
-                val := (val + StringFromCharCode(((h0 * 16) + h1)));
-                i := (i + 4);
-              } else if (escCode == 117) {
-                if (((i + 2) < |input|) && ((input[(i + 2)] as int) == 123)) {
-                  var j := (i + 3);
-                  var cp := 0;
-                  var digits := 0;
-                  while ((j < |input|) && ((input[j] as int) != 125))
-                    invariant ((i + 3) <= j)
-                    invariant (j <= |input|)
-                    invariant (0 <= cp)
-                    invariant (cp <= 1114111)
-                    decreases (|input| - j)
-                  {
-                    var i_t17 := hexDigitValue((input[j] as int));
-                    var d := i_t17;
-                    if (d < 0) {
-                      return TokenizeResult.err("Invalid unicode code point escape in string literal type");
-                    }
-                    var nextCp := ((cp * 16) + d);
-                    if (nextCp > 1114111) {
-                      return TokenizeResult.err("Unicode code point escape out of range in string literal type");
-                    }
-                    cp := nextCp;
-                    digits := (digits + 1);
-                    j := (j + 1);
-                  }
-                  if (((digits == 0) || (j >= |input|)) || ((input[j] as int) != 125)) {
-                    return TokenizeResult.err("Invalid unicode code point escape in string literal type");
-                  }
-                  if ((cp >= 55296) && (cp <= 57343)) {
-                    return TokenizeResult.err("Surrogate code point escape in string literal type is not supported");
-                  }
-                  if (cp > 65535) {
+              var i_t21 := decodeSpecStringEscape(input, i);
+              var esc := i_t21;
+              match esc {
+                case err(_) =>
+                  return TokenizeResult.err((esc.error + " in string literal type"));
+                case ok(_, _) =>
+                  if (esc.codePoint > 65535) {
                     return TokenizeResult.err("Non-BMP unicode code point escape in string literal type is not supported");
                   }
-                  val := (val + StringFromCharCode(cp));
-                  i := (j + 1);
-                } else {
-                  if ((i + 5) >= |input|) {
-                    return TokenizeResult.err("Invalid unicode escape in string literal type");
-                  }
-                  var i_t18 := hexDigitValue((input[(i + 2)] as int));
-                  var h0 := i_t18;
-                  var i_t19 := hexDigitValue((input[(i + 3)] as int));
-                  var h1 := i_t19;
-                  var i_t20 := hexDigitValue((input[(i + 4)] as int));
-                  var h2 := i_t20;
-                  var i_t21 := hexDigitValue((input[(i + 5)] as int));
-                  var h3 := i_t21;
-                  if ((((h0 < 0) || (h1 < 0)) || (h2 < 0)) || (h3 < 0)) {
-                    return TokenizeResult.err("Invalid unicode escape in string literal type");
-                  }
-                  var code := ((((((h0 * 16) + h1) * 16) + h2) * 16) + h3);
-                  if ((code >= 55296) && (code <= 57343)) {
-                    return TokenizeResult.err("Surrogate unicode escape in string literal type is not supported");
-                  }
-                  val := (val + StringFromCharCode(code));
-                  i := (i + 6);
-                }
-              } else {
-                return TokenizeResult.err((("Unsupported escape sequence '\\" + input[(i + 1)..(i + 2)]) + "' in string literal type"));
+                  val := (val + StringFromCharCode(esc.codePoint));
+                  i := esc.next;
               }
             } else if (ch == quote) {
               i := (i + 1);

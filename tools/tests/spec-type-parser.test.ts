@@ -415,6 +415,7 @@ test("fail-closed: parseSpecType rejects unsupported, malformed, surrogate, and 
     String.raw`"\u{1234567}" | "b"`,
     String.raw`"\u{110000}" | "b"`,
     String.raw`"\u{1F600}" | "b"`,
+    String.raw`"\uD83D\uDE00" | "b"`,
     String.raw`"\uD800" | "b"`,
     String.raw`"\uDC00" | "b"`,
     String.raw`"\u{D800}" | "b"`,
