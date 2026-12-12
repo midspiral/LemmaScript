@@ -74,7 +74,7 @@ export function scanA(s: string): number {
   assert.match(lean, /while e < s\.length && Pure\.isA \(JSString\.slice s e \(e \+ 1\)\)/, lean);
 });
 
-test("Lean rejects non-pure same-file method call inside a while condition (#465)", () => {
+test("Lean falls through to ordinary lowering for non-pure calls in while conditions (#465)", () => {
   const src = `
 export function hasPositive(xs: number[]): boolean {
   let i = 0;
@@ -98,5 +98,46 @@ export function spin(xs: number[]): number {
   return k;
 }
 `;
-  assert.throws(() => compile(src, "lean"), /non-pure function 'hasPositive' in a while condition/);
+  const lean = compile(src, "lean");
+  assert.match(lean, /while k < 1 && hasPositive xs/, lean);
+  assert.doesNotMatch(lean, /Pure\.hasPositive/, lean);
+});
+
+test("Lean does not rewrite pure while-condition calls with preconditions (#465)", () => {
+  const src = `
+//@ pure
+export function checkedSmall(k: number): boolean {
+  //@ requires k >= 0
+  return k < 3;
+}
+
+export function checkWrapper(k: number): boolean {
+  return checkedSmall(k);
+}
+
+export function directCall(): number {
+  let k = 0;
+  while (checkedSmall(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+
+export function transitiveCall(): number {
+  let k = 0;
+  while (checkWrapper(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compile(src, "lean");
+  assert.match(lean, /while checkedSmall k/, lean);
+  assert.doesNotMatch(lean, /while Pure\.checkedSmall/, lean);
+  assert.match(lean, /while checkWrapper k/, lean);
+  assert.doesNotMatch(lean, /while Pure\.checkWrapper/, lean);
 });

@@ -266,6 +266,12 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
 
+/** Subset of `_pureDefNames` eligible for Lean `while`-condition rewriting:
+ *  functions with an emitted `Pure.` mirror and no preconditions (direct or
+ *  transitive among pure mirrors). Lean `Pure.` defs drop `requires`, so
+ *  restricting this rewrite avoids silently dropping preconditions. */
+let _whileCondPureNames: Set<string> = new Set();
+
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
  *  to another union's tag, passed as an argument, …). Each gets a generated
  *  `<Union>_<disc>` discriminator function beside its datatype, returning
@@ -1551,14 +1557,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
-      if (_opts.backend === "lean" && _inWhileCond && e.callKind === "method" && !_pureDefNames.has(e.fn.name)) {
-        throw new Error(
-          `Lean: cannot call non-pure function '${e.fn.name}' in a while condition (mark it //@ pure or hoist the call into a loop variable)`,
-        );
-      }
       const usePurePrefix = _opts.backend === "lean" && (
         e.callKind === "spec-pure"
-        || (_inWhileCond && e.callKind === "method" && _pureDefNames.has(e.fn.name))
+        || (_inWhileCond && e.callKind === "method" && _whileCondPureNames.has(e.fn.name))
       );
       const prefix = usePurePrefix ? "Pure." : "";
       const callArgs = e.args.map(a => lowerExpr(a, binds));
@@ -3548,12 +3549,14 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
+  _inWhileCond = false;
   _writeBackFrames = [];
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
+  _whileCondPureNames = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3631,6 +3634,24 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         pureDefs.splice(i, 1);
       }
     }
+    _pureDefNames = new Set(pureDefs.map(d => d.name));
+    // Exclude pure mirrors with preconditions (or transitive calls to one)
+    // from the while-condition rewrite so `requires` clauses are not dropped.
+    const withPrecond = new Set(pureDefs.filter(d => d.requires.length > 0).map(d => d.name));
+    let precondChanged = true;
+    while (precondChanged) {
+      precondChanged = false;
+      for (const def of pureDefs) {
+        if (!withPrecond.has(def.name) && anyExpr(def.body, e => {
+          const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
+          return withPrecond.has(name.replace(/^Pure\./, ""));
+        })) {
+          withPrecond.add(def.name);
+          precondChanged = true;
+        }
+      }
+    }
+    _whileCondPureNames = new Set(pureDefs.filter(d => !withPrecond.has(d.name)).map(d => d.name));
   }
 
   const base = mod.file.split("/").pop()?.replace(/\.ts$/, "") ?? "module";
