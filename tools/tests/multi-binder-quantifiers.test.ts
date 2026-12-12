@@ -127,7 +127,10 @@ test("malformed multi-binder quantifiers are rejected", () => {
   assert.throws(() => parseExpr("forall(r: int, r: int, r >= 0)"), /Duplicate quantifier binder 'r'/);
   assert.throws(() => parseExpr("exists(r, u, r, r === u)"), /Duplicate quantifier binder 'r'/);
   assert.throws(() => parseExpr("forall(true, x >= 0)"), /Invalid quantifier binder name 'true'/);
-  assert.throws(() => parseExpr("forall(r, false, r >= 0)"), /Expected punc '\)'/);
+  assert.throws(() => parseExpr("forall(undefined: int, undefined >= 0)"), /Invalid quantifier binder name 'undefined'/);
+  assert.throws(() => parseExpr("forall(i: int, undefined: int, i !== undefined)"), /Invalid quantifier binder name 'undefined'/);
+  assert.throws(() => parseExpr("forall(forall: int, true)"), /Invalid quantifier binder name 'forall'/);
+  assert.throws(() => parseExpr("forall(r, false, r >= 0)"), /Invalid quantifier binder name 'false'/);
   assert.throws(() => parseExpr("forall(r: int, u: int)"), /Expected punc ','/);
   assert.throws(() => parseExpr("forall(r, u,)"), /Unexpected/);
 });

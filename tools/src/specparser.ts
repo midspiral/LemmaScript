@@ -21,7 +21,9 @@ type Token =
   | { type: "result"; value: undefined };
 
 const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "||"];
-const RESERVED_BINDERS = new Set(["true", "false", "null", "new"]);
+// Identifiers intercepted as literals, sentinels, or keywords by the spec parser
+// or resolver before lexical lookup (binding them would silently miscompile).
+const RESERVED_BINDERS = new Set(["true", "false", "null", "undefined", "new", "forall", "exists", "in"]);
 
 /** Numeric literals accepted in specs. BigInts are recognized first so their
  *  exact value never passes through Number; ordinary numbers additionally
@@ -271,8 +273,7 @@ class Parser {
   private isNextQuantifierBinder(): boolean {
     const t0 = this.peek();
     const t1 = this.peekAt(1);
-    return t0?.type === "ident" && !RESERVED_BINDERS.has(t0.value) &&
-      t1?.type === "punc" && (t1.value === "," || t1.value === ":");
+    return t0?.type === "ident" && t1?.type === "punc" && (t1.value === "," || t1.value === ":");
   }
 
   private parseQuantifierBinder(): { var: string; varType: string } {
