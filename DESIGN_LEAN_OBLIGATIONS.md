@@ -25,9 +25,17 @@ Velvet gadgets:
    evaluate to `none`, no tactic can unfold away the obligation. Even `while`
    conditions with checked operations evaluate through `Option` rather than
    relying on loop-invariant gadgets (§7).
-2. **Pure functions** keep their existing total Lean `Pure.f` definitions in
+2. **Semantic precondition guards at method entry:** Every generated `method`
+   with `requires` clauses begins by executing `LemmaScript.requireProp` for
+   each precondition (§2.2). Every transition from imperative execution into a
+   callee (pure or imperative) therefore checks its domain of definition
+   semantically in `Option`: unfolding a callee inside a handwritten caller
+   proof evaluates to `none` whenever a precondition fails, closing the
+   unfold-bypass hole.
+3. **Pure functions** keep their existing total Lean `Pure.f` definitions in
    `foo.types.lean`, while their generated Velvet wrapper `method f` in
-   `foo.def.lean` carries a first-class postcondition:
+   `foo.def.lean` guards entry with `LemmaScript.requireProp` (when `requires`
+   is non-empty) and carries a first-class postcondition:
    ```lean
    ensures wellformed: (<wf_f> : Prop)
    ```
@@ -36,10 +44,11 @@ Velvet gadgets:
    operation, and callee `requires` (including self-recursive calls). Because
    `wellformed` is part of the theorem statement itself (`f.spec_triple`), it
    is kernel-checked and independent of the tactics used to prove it.
-3. **Proof coverage enforcement:** `lsc check --backend=lean` must verify not
-   only that `lake build` succeeds, but that every generated `method` in
-   `foo.def.lean` has a verified `prove_correct` theorem in `foo.proof.lean`
-   with no `sorryAx` or unapproved axioms (§8.2).
+4. **Proof coverage enforcement (dedicated follow-up PR):** `lsc check --backend=lean`
+   and CI must verify via Lean's environment API that every IR-declared
+   `method` in a verified module has a `prove_correct` theorem with no
+   `sorryAx` or unapproved axioms, with compilation-only examples explicitly
+   distinguished in CI (§8.2, §10).
 
 ### Explicit trust boundary and comparison of models
 
@@ -127,18 +136,25 @@ concrete issues that this design resolves:
    `allHarmonyHues`, `applyGeneratePalette` → `validBaseHue`/`validRandomSeeds`),
    pure helpers without `ensures` became opaque `let _t ← f ...` binds, losing
    `_t = Pure.f ...` and exploding pure predicates into `_branch` chains.
-6. **Velvet `assertGadget` and loop-invariant gadgets are not kernel-enforced.**
+6. **Velvet `assertGadget`, loop-invariant gadgets, and unguarded method bodies
+   are not kernel-enforced against unfolding.**
    In Velvet `lemma2` (`Velvet/Core/Specs.lean`), `assertGadget` is defined as
    `def assertGadget (_assertion : Pred) : m PUnit := pure ⟨⟩`, and loop
    invariant gadgets (`Velvet/Core/Loop/Gadgets.lean`) are similarly erasable.
-   A handwritten proof can unfold them and bypass the obligation entirely.
+   Furthermore, if `method head` has `requires xs.size > 0` and body
+   `return Pure.head xs` with no semantic guard, an imperative caller can
+   unfold `head`, bypass its contract, and read the defaulted `Pure.head` value
+   even when `xs.size = 0`.
 
 ---
 
 ## 2. Lean runtime primitives
 
-For imperative methods, define checked `Option`-monadic primitives in
-[LemmaScript/ArrayM.lean](LemmaScript/ArrayM.lean):
+Define the checked `Option`-monadic primitives in
+[LemmaScript/ArrayM.lean](LemmaScript/ArrayM.lean) (or a dedicated
+`LemmaScript/Obligations.lean` re-exported by `LemmaScript`):
+
+### 2.1 Bounds-checked array reads
 
 ```lean
 namespace LemmaScript
@@ -168,6 +184,44 @@ total-correctness `Triple` uses `False` as its error postcondition, any
 out-of-bounds read makes the theorem statement unprovable in Lean's kernel
 regardless of tactics. Their postconditions equate `result` to `xs[i]!` /
 `xs[i.toNat]!` so downstream specs and invariants unify cleanly.
+
+### 2.2 Semantic precondition guard (`LemmaScript.requireProp`)
+
+```lean
+namespace LemmaScript
+
+/-- Semantic precondition guard for entering a method with `requires`.
+Returns `none` when `p` does not hold, so unfolding a callee can never
+bypass its precondition in Lean's kernel. -/
+noncomputable def requireProp (p : Prop) : Option Unit :=
+  open Classical in
+  if p then some () else none
+
+@[spec]
+theorem requireProp_spec (p : Prop) :
+    Triple (requireProp p) p (fun _ => True) False := by
+  constructor
+  intro hp
+  simp [requireProp, hp, WP.wp, WP.wpTrans]
+
+end LemmaScript
+```
+
+Key properties:
+- **Arbitrary `Prop` support:** using `Classical.propDecidable` works for
+  quantified and non-decidable preconditions (`∀ k : Nat, ...`, opaque extern
+  predicates) without requiring `Decidable` instances.
+- **Computability isolation:** `noncomputable section` is emitted only in
+  `foo.def.lean` (when `LemmaScript.requireProp` is used), never in
+  `foo.types.lean`. `Pure.` definitions remain computable so proofs like
+  `by decide` over `Pure.init` continue to work unchanged.
+- **Entry guard:** every generated `method` with `requires` clauses emits
+  `LemmaScript.requireProp (<req_k>)` at the top of its `do`-block (one per
+  clause). Inside `prove_correct` of the method itself, `velvet_vcgen`
+  discharges each `requireProp` trivially from the matching `require_k`
+  hypothesis. Inside any imperative caller, normal verification uses the
+  callee's `@[spec]`, and unfolding the callee hits `requireProp` and evaluates
+  to `none` whenever a precondition fails.
 
 ---
 
@@ -261,8 +315,11 @@ and from `exec` lowering.
 **Design invariant (Obligation Preservation):**
 > In `pure` and `exec` modes, no lowering shortcut, constant-folding pass, or
 > peephole rewrite may discard or skip evaluating a subexpression that could
-> carry a proof obligation (array reads, calls with `requires`, checked
-> unwraps, checked `min`/`max` spreads, or division/modulo).
+> carry a proof obligation. In the initial scope, obligation-bearing
+> expressions are array reads, calls to functions or externs with `requires`,
+> checked `min`/`max` spreads, and `checkedUnwrap` (`Option.get` /
+> `Nullish.get`). Future partial operations (such as division/modulo by zero or
+> string indexing) follow the same rule when added.
 
 Concretely:
 - `canFoldAlwaysTruthyExpr(e)` must return `false` unless `e` is guaranteed
@@ -313,7 +370,8 @@ obligations, and callee preconditions. `env` maps each in-module pure function
 | `binop("&&" \| "∧", l, r)` | `wf(l) ∧ (asProp(l) → wf(r))` (preserves short-circuiting) |
 | `binop("||" \| "∨", l, r)` | `wf(l) ∧ (¬asProp(l) → wf(r))` (preserves short-circuiting) |
 | `binop(op, l, r)` (other ops) | `wf(l) ∧ wf(r)` |
-| `unop(_, x)`, `toNat(x)`, `toInt(x)`, `toReal(x)`, `checkedUnwrap(x)`, `seqDistinct(x)`, `arrayRange(x)`, `field(x, _)`, `tupleProj(x, _, _)` | `wf(x)` |
+| `unop(_, x)`, `toNat(x)`, `toInt(x)`, `toReal(x)`, `seqDistinct(x)`, `arrayRange(x)`, `field(x, _)`, `tupleProj(x, _, _)` | `wf(x)` |
+| `checkedUnwrap(x)` | `wf(x)` (`Option.get (by grind)` / `Nullish.get (by grind)` is already kernel-checked by Lean's typechecker at the `get` site) |
 | `if(c, t, f)` | `wf(c) ∧ (if c then wf(t) else wf(f))` |
 | `let(x, ty, v, body)` | `wf(v) ∧ (let x := v; wf(body))` |
 | `match(scrut, arms)` | `wf(scrut) ∧ (match scrut with \| p_i => wf(b_i))` |
@@ -352,21 +410,27 @@ For a pure function `f` with `Pure.f` body `body`:
 
 1. Compute `wf = simplifyWf(wfExpr(body, env))`.
 2. In `foo.types.lean`, emit `Pure.f` unchanged.
-3. In `foo.def.lean`, append a named postcondition when `wf` is nontrivial:
+3. In `foo.def.lean`, guard entry with `LemmaScript.requireProp` for each
+   `requires` clause (if any) and append `ensures wellformed:` when `wf` is
+   nontrivial:
    ```lean
    method f (params...) returns (res : RetType)
-     requires ...
+     requires require_1: (<req_1> : Prop)
      ensures ...
      ensures wellformed: (<wf> : Prop)
      do
+       LemmaScript.requireProp (<req_1>)
        return Pure.f params...
    ```
 
-Why `ensures wellformed:` instead of `assertGadget`:
-- **Kernel-checked:** `wellformed` is part of `f.spec_triple` itself — no
-  handwritten proof can unfold a gadget to skip it.
-- **No body perturbation:** `method f` stays `do return Pure.f params...`,
-  matching every existing pure-method proof pattern (`velvet_vcgen [f] with finish [Pure.f]`).
+Why `ensures wellformed:` + `LemmaScript.requireProp` instead of `assertGadget`:
+- **Kernel-checked postcondition:** `wellformed` is part of `f.spec_triple`
+  itself — no handwritten proof can unfold a gadget to skip it.
+- **Kernel-checked entry domain:** `LemmaScript.requireProp` ensures that no
+  imperative caller can unfold `method f` to enter `Pure.f` outside `requires`.
+- **No body perturbation for proofs:** `velvet_vcgen [f] with finish [Pure.f]`
+  discharges each `requireProp` directly from `require_k` and proves `ensures`
+  + `wellformed` against `Pure.f`.
 - **Composable:** `wellformed` does not reference `res`, and existing user
   `ensures_1`, `ensures_2`, … names are completely unaffected (avoiding any
   name collision with user-written postconditions).
@@ -394,12 +458,51 @@ method third (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = 0 : Prop)
   ensures wellformed: (3 < xs.size : Prop)
   do
+    LemmaScript.requireProp (xs.size = 0)
     return Pure.third xs
 ```
 `third.spec_triple` requires proving `xs.size = 0 → 3 < xs.size`, which is
 unprovable in Lean's kernel regardless of tactics.
 
-### 6.2 Recursive call bypass
+### 6.2 Imperative caller unfolding a pure callee
+
+```ts
+function head(xs: number[]): number {
+  //@ requires xs.length > 0
+  return xs[0];
+}
+function caller(xs: number[]): number {
+  //@ requires xs.length === 0
+  let y = 0;
+  y = head(xs);
+  return y;
+}
+```
+
+```lean
+noncomputable section
+method head (xs : Array Int) returns (res : Int)
+  requires require_1: (xs.size > 0 : Prop)
+  ensures wellformed: (0 < xs.size : Prop)
+  do
+    LemmaScript.requireProp (xs.size > 0)
+    return Pure.head xs
+
+method caller (xs : Array Int) returns (res : Int)
+  requires require_1: (xs.size = 0 : Prop)
+  do
+    LemmaScript.requireProp (xs.size = 0)
+    let mut y : Int := 0
+    y ← head xs
+    return y
+end
+```
+Even if a handwritten proof of `caller` unfolds `head` to bypass `head.spec`,
+`LemmaScript.requireProp (xs.size > 0)` evaluates to `none` under `xs.size = 0`,
+so `caller xs = none` and `Triple (caller xs) (xs.size = 0) _ False` is
+unprovable in Lean's kernel.
+
+### 6.3 Recursive call bypass
 
 ```ts
 function read(xs: number[]): number {
@@ -415,12 +518,13 @@ method read (xs : Array Int) returns (res : Int)
   requires require_1: (xs.size = 1 : Prop)
   ensures wellformed: (if xs.size = 0 then 0 < xs.size else (xs.extract 1 xs.size).size = 1 : Prop)
   do
+    LemmaScript.requireProp (xs.size = 1)
     return Pure.read xs
 ```
 Under `xs.size = 1`, the `else` branch demands `(xs.extract 1 xs.size).size = 1`
 (`0 = 1`) → unprovable.
 
-### 6.3 Recursive `sumTo` and `step` (`clear-split-lemmascript`)
+### 6.4 Recursive `sumTo` and `step` (`clear-split-lemmascript`)
 
 ```ts
 //@ pure
@@ -437,16 +541,18 @@ method sumTo (arr : Array Int) (n : Nat) returns (res : Int)
   requires require_1: (n ≤ arr.size : Prop)
   ensures wellformed: (if n = 0 then True else n - 1 ≤ arr.size ∧ (0 ≤ (↑n : Int) - 1 ∧ (↑n : Int) - 1 < arr.size) : Prop)
   do
+    LemmaScript.requireProp (n ≤ arr.size)
     return Pure.sumTo arr n
 ```
 - Under `n ≤ arr.size`, both `n - 1 ≤ arr.size` and `0 ≤ ↑n - 1 < arr.size`
   discharge automatically via `omega`.
-- In `step`, `method step` keeps `return Pure.step model action` and gets an
-  `ensures wellformed:` checking `model.memberCount ≤ e.shares.size` on the
-  branch after `if (e.shares.length !== model.memberCount) return model`, with
-  full `Pure.sumTo` transparency preserved.
+- In `step`, `method step` keeps `return Pure.step model action` (guarded by
+  `LemmaScript.requireProp (Pure.inv model)`) and gets an `ensures wellformed:`
+  checking `model.memberCount ≤ e.shares.size` on the branch after
+  `if (e.shares.length !== model.memberCount) return model`, with full
+  `Pure.sumTo` transparency preserved.
 
-### 6.4 Pure lambda (`idxs.map(i => ys[i])`)
+### 6.5 Pure lambda (`idxs.map(i => ys[i])`)
 
 - `foo.types.lean`: `def mapLambda (idxs : Array Int) (ys : Array Int) : Array Int := idxs.map (fun i => ys[i.toNat]!)` (well-typed `Array Int`).
 - `foo.def.lean`:
@@ -457,13 +563,13 @@ method sumTo (arr : Array Int) (n : Nat) returns (res : Int)
       return Pure.mapLambda idxs ys
   ```
 
-### 6.5 Constant-folded truthiness (`xs[0] ? 1 : 2`)
+### 6.6 Constant-folded truthiness (`xs[0] ? 1 : 2`)
 
 With the Obligation Preservation Invariant (§4.2), `canFoldAlwaysTruthyExpr`
 does **not** fold `xs[0]` to `true`. `Pure.f` retains `xs[0]!`, and
 `method f` emits `ensures wellformed: (0 < xs.size : Prop)`.
 
-### 6.6 Optional chaining and `Nat` subtraction
+### 6.7 Optional chaining and `Nat` subtraction
 
 - `xs?.[0] ?? 42` lowers in `pure` mode to a `match` on `Nullish` containing
   `index(a, 0, { kind: "nat", idx: 0 })`; `wfExpr` emits
@@ -480,14 +586,18 @@ Every partial operation in an imperative Velvet `method` executes through the
 `Triple ... False`, with zero reliance on `assertGadget` or loop-invariant
 gadgets):
 
-1. **Direct array reads:** lower to `let _tN ← LemmaScript.arrayGet arr idx`
+1. **Method entry preconditions:** every `method` with `requires` clauses emits
+   `LemmaScript.requireProp (<req_k>)` at the top of its `do`-block (inside a
+   `noncomputable section` in `foo.def.lean`), so unfolding the method can
+   never bypass its preconditions.
+2. **Direct array reads:** lower to `let _tN ← LemmaScript.arrayGet arr idx`
    (when `isStrictNatExpr(idx)`) or `let _tN ← LemmaScript.arrayGetInt arr idxInt`.
-2. **Short-circuiting `&&` / `||`:** when the right-hand side of `a && b` or
+3. **Short-circuiting `&&` / `||`:** when the right-hand side of `a && b` or
    `a || b` contains monadic binds (including `arrayGet(Int)`), lower it inside
    a conditional branch guarded by `a` (`let mut _branch := a'; if _branch then ...`),
    so guards like `if (i < arr.length && arr[i] > 0)` only execute `arrayGet`
    when `i < arr.length` holds.
-3. **`while` conditions with checked operations:**
+4. **`while` conditions with checked operations:**
    Because loop-invariant gadgets in Velvet are erasable (`Velvet/Core/Loop/Gadgets.lean`),
    a `while (cond)` whose condition contains a checked operation must **not**
    rely on a loop-invariant gadget alone for soundness. Instead, lower `cond` in
@@ -502,11 +612,11 @@ gadgets):
      checked-condition `continue` lowering is implemented.
    Now an out-of-bounds read in `while (k < 1 && (j ?? xs[0]) > 0)` evaluates
    to `none` in the method body itself — impossible to bypass with tactics.
-4. **HOFs in `exec` mode:** `map`, `filter`, `every`, `some` with a monadic
+5. **HOFs in `exec` mode:** `map`, `filter`, `every`, `some` with a monadic
    callback lower to `mapM`, `filterM`, `allM`, `anyM` (using the `@[spec]`
    rules in `LemmaScript/ArrayM.lean`). Unsupported HOFs (`find`, `reduce`)
    with checked callbacks fail closed with a compiler diagnostic.
-5. **Unifying `minOfArray`/`maxOfArray`:** `MaxOfSeq`/`MinOfSeq` continue to
+6. **Unifying `minOfArray`/`maxOfArray`:** `MaxOfSeq`/`MinOfSeq` continue to
    use `LemmaScript.maxOfArray`/`minOfArray` in `exec` mode, and `wfExpr`
    handles them in `pure` mode (`arg.size > 0`), eliminating the need for a
    separate pure-mirror stripping fixpoint.
@@ -517,12 +627,18 @@ gadgets):
 
 ### 8.1 Module-level soundness claim
 
-**Premises:**
-1. Every generated `method f` in `foo.def.lean` has a verified `f.spec`
-   theorem (`prove_correct f`) in `foo.proof.lean` depending only on Lean's
-   standard axioms (`propext`, `Classical.choice`, `Quot.sound`) — no `sorryAx`
-   and no extra axioms beyond generated extern spec axioms.
-2. Every recursive `Pure.f` passes Lean's termination check (`termination_by`).
+**Premises (including compiler TCB):**
+1. **Compiler TCB:** Lowering, obligation preservation (§4.2), and obligation
+   extraction (`transform.ts`, `wfExpr`, `lean-emit.ts`) are assumed correct
+   and complete for the supported TypeScript fragment. Lean's kernel checks the
+   generated obligations, while completeness of obligation generation remains
+   part of the compiler's trusted computing base.
+2. **Proof coverage:** Every generated `method f` in `foo.def.lean` has a
+   verified `f.spec : f.spec_triple` theorem in `foo.proof.lean` depending only
+   on Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`) plus
+   the module's declared extern spec axioms (no `sorryAx` or extra axioms).
+3. **Termination:** Every recursive `Pure.f` passes Lean's termination check
+   (`termination_by`).
 
 **Guarantee:** For any verified function `f` in the module and input `x`
 satisfying `requires_f(x)`, executing `f(x)` under JavaScript semantics (within
@@ -533,42 +649,44 @@ LemmaScript's existing integer/collection model):
 3. returns `Pure.f x` (for pure functions) or satisfies `ensures_f` (for
    imperative methods).
 
-**Why recursion is sound:** Every pure recursive function `f` terminates on a
-well-founded measure verified by Lean's `termination_by`. Because `f.spec`
-proves `requires_f(x) → wfExpr(body_f, x)` as a kernel-checked postcondition,
-and `wfExpr` includes `requires_f(x')` at every reachable recursive call
-`f(x')`, well-founded induction on the termination measure establishes that no
-recursive call violates `requires_f` or performs an out-of-bounds read.
-
-**Why imperative methods are sound:** Every checked operation in `exec` mode
-(including inside `while` conditions) evaluates in `Option` and returns `none`
-on failure. `f.spec` proves `Triple (f x) (requires_f x) (ensures_f x) False`
-in Lean's kernel, which guarantees `f x ≠ none`.
+**Why every transition is kernel-enforced:**
+- **Imperative → Imperative / Pure:** Every checked operation in `exec` mode
+  (including checked `while` conditions) returns `none` on violation, and every
+  callee `method` with `requires` executes `LemmaScript.requireProp` at entry.
+  Because `f.spec` proves `Triple (f x) (requires_f x) (ensures_f x) False` in
+  Lean's kernel, neither unfolding a callee nor unfolding Velvet gadgets can
+  bypass a precondition or bounds check.
+- **Pure → Pure (including self-recursion):** Every pure recursive function `f`
+  terminates on a well-founded measure verified by Lean's `termination_by`.
+  Because `f.spec` proves `requires_f(x) → wfExpr(body_f, x)` as a
+  kernel-checked postcondition (`ensures wellformed:`), and `wfExpr` includes
+  `requires_f(x')` at every reachable recursive call `f(x')`, well-founded
+  induction establishes that no recursive call violates `requires_f` or
+  performs an out-of-bounds read.
 
 ### 8.2 Enforcing proof coverage in `leanCheck`
 
 Currently, `leanCheck` ([tools/src/lean-commands.ts](tools/src/lean-commands.ts#L48))
 only checks that `foo.proof.lean` exists and `lake build` succeeds. A proof
 file that omits `prove_correct f` (or proves it with `sorry`) currently passes
-`lsc check --backend=lean`!
+`lsc check --backend=lean`.
 
-As a prerequisite for claiming module-level soundness, `leanCheck` (and CI's
-`tools/check.sh lean`) must enforce **kernel-level proof coverage** for every
-generated `method` in `foo.def.lean`:
+As a prerequisite for claiming module-level soundness, `leanCheck` (and CI)
+should enforce **kernel-level proof coverage** without parsing generated Lean
+source text or `#print axioms` stdout:
 
-1. Extract the list of generated `method` names from `foo.def.lean`.
-2. Run a tiny generated/ephemeral Lean check (via `lake env lean --stdin`) that
-   imports `«foo.proof»` and, for every generated method `m`:
-   - verifies that `m.spec` (the theorem produced by `prove_correct m`) exists
-     and has the exact expected type `m.spec_triple` (via `#check (m.spec : m.spec_triple)`
-     or `example : m.spec_triple := m.spec`), and
-   - inspects its axioms (`#print axioms m.spec`) to reject `sorryAx` and any
-     unexpected axiom (allowing only `propext`, `Classical.choice`,
-     `Quot.sound`, plus the module's declared `*_spec` extern axioms).
+1. Obtain the expected list of `method` names and declared extern spec axiom
+   names directly from the **generated IR** (`Module.decls`, filtering
+   `d.kind === "method"` and `d.kind === "extern"`).
+2. Run a small Lean meta check via `lake env lean` that imports `«foo.proof»`
+   and inspects Lean's environment API directly (`getEnv`, `Environment.find?`,
+   `isDefEq` checking `m.spec`'s type against `m.spec_triple`, and
+   `Lean.collectAxioms` verifying that every transitive axiom of `m.spec` is in
+   `{propext, Classical.choice, Quot.sound}` or the module's IR-declared extern
+   spec axioms).
 
-This requires zero edits to user `.proof.lean` files, runs in milliseconds
-against the already-built `.olean` files, and guarantees that no generated
-method — pure or imperative — can silently go unverified.
+This requires zero edits to user `.proof.lean` files, avoids fragile text
+parsing, and guarantees that no generated method can silently go unverified.
 
 ---
 
@@ -584,16 +702,40 @@ method — pure or imperative — can silently go unverified.
   `arr[i] = v`, `arr.with(i, v)`, `arr.includes(x, from)`, and
   `arr.indexOf(x, from)` — tracked separately (same `Option` + `wfExpr`
   framework extends cleanly to writes and JS relative-index normalization).
-- **String indexing (`JSString.index`)** and **general `Nat` subtraction
-  underflow** outside array indices.
+- **Division/modulo by zero (`/` and `%`)**, **string indexing
+  (`JSString.index`)**, and **general `Nat` subtraction underflow** outside
+  array indices.
 
 ---
 
-## 10. Expected impact on examples and case studies
+## 10. Phased rollout and case-study impact
 
+An audit of existing `examples/` found 220 generated Lean methods, of which 60
+lack a `prove_correct` (18 in files that already have a `.proof.lean`
+companion, and the rest in intentionally compilation-only examples). To keep
+PRs reviewable and avoid mixing a large example migration with the core
+compiler changes, implement this design in two PRs:
+
+- **PR 1 — Obligation lowering and runtime primitives:**
+  - Add `LemmaScript.arrayGet`, `LemmaScript.arrayGetInt`, and
+    `LemmaScript.requireProp` (with `@[spec]` triples).
+  - Introduce explicit `LowerCtx`, strict non-subtracting `Nat` index typing,
+    the obligation preservation fix in `canFoldAlwaysTruthyExpr`, unified
+    `wfExpr` + `ensures wellformed:` on pure methods, `requireProp` entry
+    guards on methods with `requires`, and `Option`-checked `while` conditions.
+  - Update the four Lean case studies on staging branches (`node-casbin`, `pi`,
+    `clear-split`, `colorwheel`) and affected `examples/`.
+- **PR 2 — Proof coverage enforcement:**
+  - Implement the IR + Lean environment API coverage checker in `leanCheck`
+    (§8.2).
+  - Explicitly distinguish compilation-only examples from verified examples in
+    CI (e.g., an explicit manifest/CI list) and add `prove_correct` for the
+    remaining uncovered methods in verified example companions.
+
+Expected case-study impact in PR 1:
 - **`examples/` and `node-casbin-lemmascript`:** Imperative array reads lower
-  to `arrayGet`/`arrayGetInt`; `node-casbin` verified with zero proof edits in
-  the prototype, and `examples/` needed only a minor adjustment in
+  to `arrayGet`/`arrayGetInt`; `node-casbin` already verified with zero proof
+  edits in the prototype, and `examples/` needed only a minor adjustment in
   `examples/perm.proof.lean`.
 - **`pi-lemmascript`:** `compaction-cli.proof.lean` replaces brittle
   `cases a_1` with name-independent `rcases` on `ensures_1_2` and handles
@@ -601,14 +743,14 @@ method — pure or imperative — can silently go unverified.
 - **`clear-split-lemmascript`:** `sumTo`, `balanceOverExpenses`,
   `balanceOverSettlements`, `validExpense`, `allExpensesValid`, `inv`,
   `validAction`, and `step` all stay `return Pure.<f> ...` with
-  `ensures wellformed:`. Existing `step` and conservation proofs stay intact;
-  `logic.proof.lean` adds `prove_correct` for the helper methods (which proof
-  coverage in §8.2 will also require).
+  `LemmaScript.requireProp` + `ensures wellformed:`. Existing `step` and
+  conservation proofs stay intact.
 - **`colorwheel-lemmascript`:** All pure helpers and transitions stay
-  `return Pure.<f> ...` with `ensures wellformed:`. Because `Pure.allHarmonyHues`,
-  `Pure.validBaseHue`, and `Pure.validRandomSeeds` remain directly visible in
-  `wellformed`, proofs discharge callee preconditions using standard `Pure.`
-  lemmas without opaque Velvet `@[spec]` bridges or `_branch` explosion.
+  `return Pure.<f> ...` with `LemmaScript.requireProp` + `ensures wellformed:`.
+  Because `Pure.allHarmonyHues`, `Pure.validBaseHue`, and
+  `Pure.validRandomSeeds` remain directly visible in `wellformed`, proofs
+  discharge callee preconditions using standard `Pure.` lemmas without opaque
+  Velvet `@[spec]` bridges or `_branch` explosion.
 
 ---
 
@@ -621,29 +763,34 @@ Implementation PRs must include both TypeScript emitter tests and **actual
 1. **#463 repro (`third`):** `prove_correct third` fails because `wellformed`
    (`3 < xs.size`) is in `third.spec_triple` and cannot be bypassed even by
    unfolding `assertGadget`.
-2. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
+2. **Unfold-bypass repro (`head` / `caller`):** calling `head(xs)` (`requires xs.length > 0`)
+   from `caller(xs)` (`requires xs.length === 0`) fails in Lean's kernel even
+   when `caller`'s proof unfolds `head`, because `LemmaScript.requireProp`
+   evaluates to `none`.
+3. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
    and imperative functions.
-3. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
+4. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
    `read(xs.slice(1))` fails; valid recursive `sumTo(arr, n)` verifies.
-4. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
+5. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
    (`Array Int`) and `.def.lean` (`ensures wellformed: (∀ ...)`), verifies when
    guarded, and fails when unguarded.
-5. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
+6. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
    retains the read and emits `ensures wellformed: (0 < xs.size : Prop)`.
-6. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
+7. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
    `0 < a.size` on `.value`; `while (k < 1 && (j ?? xs[0]) > 0)` lowers the
    condition through `Option` so an out-of-bounds read fails in Lean's kernel
    even if loop-invariant gadgets are unfolded.
-7. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
+8. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
    is allowed and verifies when `i >= 1` is required, in both pure and
    imperative functions.
-8. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
+9. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
    verifies without requiring `i < xs.length` unconditionally.
-9. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
-   with checked callbacks in `exec`, `continue` inside a checked-condition
-   `while` loop, bare obligation-bearing lambda values) fail compilation with
-   clear errors.
-10. **Proof coverage:** omitting `prove_correct` for a generated method or
-    proving it with `sorry` fails `lsc check --backend=lean`.
-11. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
+10. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
+    with checked callbacks in `exec`, `continue` inside a checked-condition
+    `while` loop, bare obligation-bearing lambda values) fail compilation with
+    clear errors.
+11. **Proof coverage (PR 2):** omitting `prove_correct` for a generated method
+    or proving it with `sorry` fails `lsc check --backend=lean` via Lean's
+    environment API.
+12. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
     `pi`, `clear-split`, `colorwheel`) green.
