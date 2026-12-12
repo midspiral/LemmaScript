@@ -42,6 +42,10 @@ export type TokenizeResult =
   | { kind: "ok"; tokens: SpecTypeToken[] }
   | { kind: "err"; error: string };
 
+export type SpecStringEscapeResult =
+  | { kind: "ok"; codePoint: number; next: number }
+  | { kind: "err"; error: string };
+
 export type SpecTy =
   | { kind: "bool" }
   | { kind: "nat" }
@@ -84,6 +88,10 @@ function isWhitespaceCode(c: number): boolean {
   return c === 32 || c === 9 || c === 10 || c === 13;
 }
 
+export function isLineTerminatorCode(c: number): boolean {
+  return c === 10 || c === 13 || c === 8232 || c === 8233;
+}
+
 function isDigitCode(c: number): boolean {
   return c >= 48 && c <= 57;
 }
@@ -102,6 +110,123 @@ function hexDigitValue(c: number): number {
   if (c >= 65 && c <= 70) return c - 55;
   if (c >= 97 && c <= 102) return c - 87;
   return -1;
+}
+
+/**
+ * Read 4 hexadecimal digits starting at `at`, returning the 16-bit value
+ * (`0..65535`) or `-1` if out of bounds or any character is not a hex digit.
+ */
+function readHex4(input: string, at: number): number {
+  //@ requires 0 <= at
+  //@ ensures \result === -1 || (0 <= \result && \result <= 65535 && at + 4 <= input.length)
+  if (at + 3 >= input.length) return -1;
+  const h0 = hexDigitValue(input.charCodeAt(at));
+  const h1 = hexDigitValue(input.charCodeAt(at + 1));
+  const h2 = hexDigitValue(input.charCodeAt(at + 2));
+  const h3 = hexDigitValue(input.charCodeAt(at + 3));
+  if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return -1;
+  return ((h0 * 16 + h1) * 16 + h2) * 16 + h3;
+}
+
+/**
+ * Decode a single `\` escape sequence starting at index `i` in `input`
+ * (where `input.charCodeAt(i) === 92`).
+ *
+ * Mirrors TypeScript's strict-mode string-literal escapes (`\\`, `\"`, `\'`,
+ * `\n`, `\r`, `\t`, `\b`, `\f`, `\v`, `\0` not followed by a decimal digit,
+ * `\xHH`, `\uHHHH` including surrogate pairs, and `\u{H...}`). Returns a valid
+ * Unicode scalar code point (`0..0x10FFFF`, excluding surrogates) and the
+ * index immediately past the escape, or fails closed with an error.
+ *
+ * Shared by both the self-verified spec-type tokenizer (`tokenizeSpecType`)
+ * and the spec expression tokenizer (`specparser.ts`).
+ */
+export function decodeSpecStringEscape(input: string, i: number): SpecStringEscapeResult {
+  //@ requires 0 <= i && i < input.length
+  //@ requires input.charCodeAt(i) === 92
+  //@ ensures \result.kind === "ok" ==> i < \result.next && \result.next <= input.length
+  //@ ensures \result.kind === "ok" ==> 0 <= \result.codePoint && \result.codePoint <= 1114111
+  //@ ensures \result.kind === "ok" ==> (\result.codePoint < 55296 || \result.codePoint > 57343)
+  if (i + 1 >= input.length) {
+    return { kind: "err", error: "Unterminated string escape" };
+  }
+  const escCode = input.charCodeAt(i + 1);
+  if (escCode === 92) return { kind: "ok", codePoint: 92, next: i + 2 };
+  if (escCode === 34) return { kind: "ok", codePoint: 34, next: i + 2 };
+  if (escCode === 39) return { kind: "ok", codePoint: 39, next: i + 2 };
+  if (escCode === 110) return { kind: "ok", codePoint: 10, next: i + 2 };
+  if (escCode === 114) return { kind: "ok", codePoint: 13, next: i + 2 };
+  if (escCode === 116) return { kind: "ok", codePoint: 9, next: i + 2 };
+  if (escCode === 98) return { kind: "ok", codePoint: 8, next: i + 2 };
+  if (escCode === 102) return { kind: "ok", codePoint: 12, next: i + 2 };
+  if (escCode === 118) return { kind: "ok", codePoint: 11, next: i + 2 };
+  if (escCode === 48) {
+    if (i + 2 < input.length && isDigitCode(input.charCodeAt(i + 2))) {
+      return { kind: "err", error: "Legacy octal escape is not supported" };
+    }
+    return { kind: "ok", codePoint: 0, next: i + 2 };
+  }
+  if (escCode === 120) {
+    // \xHH
+    if (i + 3 >= input.length) {
+      return { kind: "err", error: "Invalid hex escape '\\x'" };
+    }
+    const h0 = hexDigitValue(input.charCodeAt(i + 2));
+    const h1 = hexDigitValue(input.charCodeAt(i + 3));
+    if (h0 < 0 || h1 < 0) {
+      return { kind: "err", error: "Invalid hex escape '\\x'" };
+    }
+    return { kind: "ok", codePoint: h0 * 16 + h1, next: i + 4 };
+  }
+  if (escCode === 117) {
+    if (i + 2 < input.length && input.charCodeAt(i + 2) === 123) {
+      // \u{H...}
+      let j = i + 3;
+      let cp = 0;
+      let digits = 0;
+      while (j < input.length && input.charCodeAt(j) !== 125) {
+        //@ invariant i + 3 <= j && j <= input.length
+        //@ invariant 0 <= cp && cp <= 1114111
+        //@ decreases input.length - j
+        const d = hexDigitValue(input.charCodeAt(j));
+        if (d < 0) {
+          return { kind: "err", error: "Invalid unicode code point escape" };
+        }
+        const nextCp = cp * 16 + d;
+        if (nextCp > 1114111) {
+          return { kind: "err", error: "Unicode code point escape out of range" };
+        }
+        cp = nextCp;
+        digits = digits + 1;
+        j = j + 1;
+      }
+      if (digits === 0 || j >= input.length || input.charCodeAt(j) !== 125) {
+        return { kind: "err", error: "Invalid unicode code point escape" };
+      }
+      if (cp >= 55296 && cp <= 57343) {
+        return { kind: "err", error: "Surrogate code point escape is not supported" };
+      }
+      return { kind: "ok", codePoint: cp, next: j + 1 };
+    }
+    // \uHHHH (including high + low surrogate pair as one supplementary code point)
+    const code = readHex4(input, i + 2);
+    if (code < 0) {
+      return { kind: "err", error: "Invalid unicode escape '\\u'" };
+    }
+    if (code >= 55296 && code <= 56319 && i + 7 < input.length &&
+        input.charCodeAt(i + 6) === 92 && input.charCodeAt(i + 7) === 117) {
+      const low = readHex4(input, i + 8);
+      if (low >= 56320 && low <= 57343) {
+        const cp = 65536 + (code - 55296) * 1024 + (low - 56320);
+        return { kind: "ok", codePoint: cp, next: i + 12 };
+      }
+    }
+    if (code >= 55296 && code <= 57343) {
+      return { kind: "err", error: "Unpaired surrogate escape '\\u'" };
+    }
+    return { kind: "ok", codePoint: code, next: i + 6 };
+  }
+  return { kind: "err", error: "Unsupported escape sequence '\\" + input.slice(i + 1, i + 2) + "'" };
 }
 
 function isDigitForRadix(c: number, radix: number): boolean {
@@ -262,115 +387,19 @@ export function tokenizeSpecType(input: string): TokenizeResult {
         //@ invariant start < i && i <= input.length
         //@ decreases input.length - i
         const ch = input.charCodeAt(i);
-        if (ch === 10 || ch === 13 || ch === 8232 || ch === 8233) {
+        if (isLineTerminatorCode(ch)) {
           return { kind: "err", error: "Unescaped line terminator in string literal type" };
         }
         if (ch === 92) {
-          // Strict JS string escape decoding — unknown or malformed escapes fail closed.
-          if (i + 1 >= input.length) {
-            return { kind: "err", error: "Unterminated escape in string literal type" };
+          const esc = decodeSpecStringEscape(input, i);
+          if (esc.kind === "err") {
+            return { kind: "err", error: esc.error + " in string literal type" };
           }
-          const escCode = input.charCodeAt(i + 1);
-          if (escCode === 92) {
-            val = val + "\\";
-            i = i + 2;
-          } else if (escCode === 34) {
-            val = val + "\"";
-            i = i + 2;
-          } else if (escCode === 39) {
-            val = val + "'";
-            i = i + 2;
-          } else if (escCode === 110) {
-            val = val + "\n";
-            i = i + 2;
-          } else if (escCode === 114) {
-            val = val + "\r";
-            i = i + 2;
-          } else if (escCode === 116) {
-            val = val + "\t";
-            i = i + 2;
-          } else if (escCode === 98) {
-            val = val + String.fromCharCode(8);
-            i = i + 2;
-          } else if (escCode === 102) {
-            val = val + String.fromCharCode(12);
-            i = i + 2;
-          } else if (escCode === 118) {
-            val = val + String.fromCharCode(11);
-            i = i + 2;
-          } else if (escCode === 48) {
-            if (i + 2 < input.length && isDigitCode(input.charCodeAt(i + 2))) {
-              return { kind: "err", error: "Legacy octal escape in string literal type is not supported" };
-            }
-            val = val + String.fromCharCode(0);
-            i = i + 2;
-          } else if (escCode === 120) {
-            // \xHH
-            if (i + 3 >= input.length) {
-              return { kind: "err", error: "Invalid hex escape in string literal type" };
-            }
-            const h0 = hexDigitValue(input.charCodeAt(i + 2));
-            const h1 = hexDigitValue(input.charCodeAt(i + 3));
-            if (h0 < 0 || h1 < 0) {
-              return { kind: "err", error: "Invalid hex escape in string literal type" };
-            }
-            val = val + String.fromCharCode(h0 * 16 + h1);
-            i = i + 4;
-          } else if (escCode === 117) {
-            if (i + 2 < input.length && input.charCodeAt(i + 2) === 123) {
-              // \u{H...}
-              let j = i + 3;
-              let cp = 0;
-              let digits = 0;
-              while (j < input.length && input.charCodeAt(j) !== 125) {
-                //@ invariant i + 3 <= j && j <= input.length
-                //@ invariant 0 <= cp && cp <= 1114111
-                //@ decreases input.length - j
-                const d = hexDigitValue(input.charCodeAt(j));
-                if (d < 0) {
-                  return { kind: "err", error: "Invalid unicode code point escape in string literal type" };
-                }
-                const nextCp = cp * 16 + d;
-                if (nextCp > 1114111) {
-                  return { kind: "err", error: "Unicode code point escape out of range in string literal type" };
-                }
-                cp = nextCp;
-                digits = digits + 1;
-                j = j + 1;
-              }
-              if (digits === 0 || j >= input.length || input.charCodeAt(j) !== 125) {
-                return { kind: "err", error: "Invalid unicode code point escape in string literal type" };
-              }
-              if (cp >= 55296 && cp <= 57343) {
-                return { kind: "err", error: "Surrogate code point escape in string literal type is not supported" };
-              }
-              if (cp > 65535) {
-                return { kind: "err", error: "Non-BMP unicode code point escape in string literal type is not supported" };
-              }
-              val = val + String.fromCharCode(cp);
-              i = j + 1;
-            } else {
-              // \uHHHH
-              if (i + 5 >= input.length) {
-                return { kind: "err", error: "Invalid unicode escape in string literal type" };
-              }
-              const h0 = hexDigitValue(input.charCodeAt(i + 2));
-              const h1 = hexDigitValue(input.charCodeAt(i + 3));
-              const h2 = hexDigitValue(input.charCodeAt(i + 4));
-              const h3 = hexDigitValue(input.charCodeAt(i + 5));
-              if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
-                return { kind: "err", error: "Invalid unicode escape in string literal type" };
-              }
-              const code = ((h0 * 16 + h1) * 16 + h2) * 16 + h3;
-              if (code >= 55296 && code <= 57343) {
-                return { kind: "err", error: "Surrogate unicode escape in string literal type is not supported" };
-              }
-              val = val + String.fromCharCode(code);
-              i = i + 6;
-            }
-          } else {
-            return { kind: "err", error: "Unsupported escape sequence '\\" + input.slice(i + 1, i + 2) + "' in string literal type" };
+          if (esc.codePoint > 65535) {
+            return { kind: "err", error: "Non-BMP unicode code point escape in string literal type is not supported" };
           }
+          val = val + String.fromCharCode(esc.codePoint);
+          i = esc.next;
         } else if (ch === quote) {
           i = i + 1;
           closed = true;
