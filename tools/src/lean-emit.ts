@@ -151,7 +151,7 @@ function collectUserRefs(ty: Ty, into: Set<string>): void {
   switch (ty.kind) {
     case "array": case "set": collectUserRefs(ty.elem, into); break;
     case "tuple": ty.elems.forEach(el => collectUserRefs(el, into)); break;
-    case "optional": collectUserRefs(ty.inner, into); break;
+    case "optional": case "nullish": collectUserRefs(ty.inner, into); break;
     case "map": collectUserRefs(ty.key, into); collectUserRefs(ty.value, into); break;
     case "fn": ty.params.forEach(p => collectUserRefs(p, into)); collectUserRefs(ty.result, into); break;
     case "user": into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name); break;
@@ -169,6 +169,10 @@ function registerInductives(decls: Decl[]): void {
     } else if (d.kind === "structure") {
       const refs = new Set<string>();
       for (const f of d.fields) collectUserRefs(f.type, refs);
+      _typeRefs.set(d.name, refs);
+    } else if (d.kind === "type-alias") {
+      const refs = new Set<string>();
+      collectUserRefs(d.target, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "opaque-type") {
       _opaqueNames.add(d.name);
@@ -919,29 +923,25 @@ function emitStmt(s: Stmt, indent: number): string {
 
 /** Collect every function/variable name an IR tree references (stripping any
  *  `Pure.` qualifier), via a generic walk over `app`/`var` nodes. */
-function collectRefNames(node: unknown, into: Set<string>): void {
-  if (node === null || typeof node !== "object") return;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return; }
+function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
+  if (node === null || typeof node !== "object") return into;
+  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return into; }
   const n = node as { kind?: string; fn?: unknown; name?: unknown };
   if (n.kind === "app" && typeof n.fn === "string") into.add(n.fn.replace(/^Pure\./, ""));
   if (n.kind === "var" && typeof n.name === "string") into.add(n.name.replace(/^Pure\./, ""));
   for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into);
+  return into;
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
- *  references another is emitted after it. Cycles are left in place (they would
- *  need a `mutual` block). Bails to the original order if any decl is unnamed. */
-function orderDeclsByDeps(decls: Decl[]): Decl[] {
-  const named = decls.filter((d): d is Decl & { name: string } => typeof (d as { name?: unknown }).name === "string");
-  if (named.length !== decls.length) return decls;
-  const names = new Set(named.map(d => d.name));
-  const byName = new Map(named.map(d => [d.name, d]));
+ *  references another is emitted after it. Cycles and duplicate names are left
+ *  in place so Lean can report them. */
+function orderDeclsByDeps(decls: Decl[], refsOf: (d: Decl) => Iterable<string>): Decl[] {
+  const byName = new Map(decls.map(d => [d.name, d]));
+  if (byName.size !== decls.length) return decls;
   const deps = new Map<string, string[]>();
-  for (const d of named) {
-    const refs = new Set<string>();
-    collectRefNames(d, refs);
-    refs.delete(d.name);
-    deps.set(d.name, [...refs].filter(r => names.has(r)));
+  for (const d of decls) {
+    deps.set(d.name, [...refsOf(d)].filter(r => r !== d.name && byName.has(r)));
   }
   const sorted: Decl[] = [];
   const done = new Set<string>();
@@ -955,7 +955,7 @@ function orderDeclsByDeps(decls: Decl[]): Decl[] {
     const def = byName.get(name);
     if (def) sorted.push(def);
   };
-  for (const d of named) visit(d.name);
+  for (const d of decls) visit(d.name);
   return sorted;
 }
 
@@ -1042,7 +1042,7 @@ function emitDecl(d: Decl): string {
 
     case "namespace": {
       const lines = [`namespace ${d.name}`];
-      for (const inner of orderDeclsByDeps(d.decls)) lines.push("", emitDecl(inner));
+      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
       lines.push("", `end ${d.name}`);
       return lines.join("\n");
     }
@@ -1131,6 +1131,9 @@ export function resetLeanModule(): void {
   _boolCtx = false;
 }
 
+const isTypeDecl = (d: Decl): boolean =>
+  d.kind === "inductive" || d.kind === "structure" || d.kind === "type-alias" || d.kind === "opaque-type";
+
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
   _needsNullish = false;
@@ -1138,8 +1141,12 @@ export function emitLeanFile(file: Module): string {
   _depIfCounter = 0;
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
+  const decls = [
+    ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),
+    ...file.decls.filter(d => !isTypeDecl(d)),
+  ];
   const declLines: string[] = [];
-  for (const decl of file.decls) {
+  for (const decl of decls) {
     declLines.push("");
     declLines.push(emitDecl(decl));
   }

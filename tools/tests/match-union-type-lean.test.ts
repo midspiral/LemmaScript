@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Project, ScriptTarget } from "ts-morph";
+import { Project, ScriptTarget, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -130,4 +130,83 @@ export function incOptional(x?: number): number {
   assert.match(bodyOpt, /\(x\)\.isSome = true/, bodyOpt);
   assert.match(bodyOpt, /let _x_val := \(x\)\.get/, bodyOpt);
   assert.doesNotMatch(bodyOpt, /Mode\.some/, bodyOpt);
+});
+
+test("Lean emits transitively referenced imported types before the union that uses them (#470)", () => {
+  const project = new Project({
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+      moduleResolution: ModuleResolutionKind.NodeJs,
+    },
+    useInMemoryFileSystem: true,
+  });
+  project.createSourceFile("/topics.ts", `
+export type Topic = "pool" | "help";
+
+export type Request =
+  | { command: "help"; topic: Topic | undefined }
+  | { command: "version" };
+
+export function route(word: string): Request {
+  if (word === "help") return { command: "help", topic: "pool" };
+  return { command: "version" };
+}
+`);
+  const caller = project.createSourceFile("/topics.test.ts", `
+import { route, type Request } from "./topics";
+
+//@ ensures \\result === 1
+export function check(): number {
+  const r: Request = route("version");
+  return 1;
+}
+`);
+  resetLeanModule();
+  const { typesFile } = transformModuleLean(narrowModule(resolveModule(extractModule(caller))));
+  assert.ok(typesFile);
+  const lean = emitLeanFile(peepholeModule(typesFile, "lean"));
+  const topicIdx = lean.indexOf("inductive Topic where");
+  const reqIdx = lean.indexOf("inductive Request where");
+  assert.notEqual(topicIdx, -1, lean);
+  assert.notEqual(reqIdx, -1, lean);
+  assert.ok(topicIdx < reqIdx, `Expected Topic before Request:\n${lean}`);
+});
+
+test("Lean orders type aliases and nullish references before dependent types (#470)", () => {
+  resetLeanModule();
+  const lean = emitLeanFile({
+    comment: "",
+    imports: [],
+    options: [],
+    decls: [
+      { kind: "structure", name: "Wrapper", fields: [{ name: "item", type: { kind: "nullish", inner: { kind: "user", name: "Alias" } } }], deriving: ["Repr"] },
+      { kind: "type-alias", name: "Alias", target: { kind: "user", name: "Leaf" } },
+      { kind: "opaque-type", name: "Leaf" },
+    ],
+  });
+  const leafIdx = lean.indexOf("opaque Leaf : Type");
+  const aliasIdx = lean.indexOf("abbrev Alias := Leaf");
+  const wrapperIdx = lean.indexOf("structure Wrapper where");
+  assert.ok(leafIdx !== -1 && aliasIdx !== -1 && wrapperIdx !== -1, lean);
+  assert.ok(leafIdx < aliasIdx && aliasIdx < wrapperIdx, `Expected Leaf < Alias < Wrapper:\n${lean}`);
+  assert.doesNotMatch(lean, /deriving Repr/, lean);
+});
+
+test("Lean emitter preserves duplicate type declaration names instead of dropping them", () => {
+  resetLeanModule();
+  const lean = emitLeanFile({
+    comment: "",
+    imports: [],
+    options: [],
+    decls: [
+      { kind: "opaque-type", name: "Dup" },
+      { kind: "type-alias", name: "Dup", target: { kind: "nat" } },
+    ],
+  });
+  assert.match(lean, /opaque Dup : Type/, lean);
+  assert.match(lean, /abbrev Dup := Nat/, lean);
 });
