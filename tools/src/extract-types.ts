@@ -91,7 +91,7 @@ export function isDefaultLibCollectionSymbol(sym: MorphSymbol | undefined): bool
  *  (`Array`/`ReadonlyArray`/`Set`/`ReadonlySet`/`Map`/`ReadonlyMap`/`Record`),
  *  either from TypeScript's default lib or as an unbound/declaration-less global
  *  (e.g. `Map<K, V>` in an ES5 scratch Project without ES2015 lib). */
-export function isBuiltinCollectionRef(tn: TypeReferenceNode, ctx: ExtractTypeCtx): boolean {
+function isBuiltinCollectionRef(tn: TypeReferenceNode, ctx: ExtractTypeCtx): boolean {
   const sym = resolveTypeRefSymbol(tn, ctx);
   const target = unwrapAliasSymbol(sym);
   const canLowerBuiltin = !target || target.getDeclarations().length === 0 || isDefaultLibSymbol(target);
@@ -641,7 +641,7 @@ function isUndefTypeNode(tn: TypeNode): boolean {
 }
 
 /** True when a syntactic `TypeNode` is `null` or `undefined` (unwrapping parens). */
-export function isNullishTypeNode(tn: TypeNode): boolean {
+function isNullishTypeNode(tn: TypeNode): boolean {
   return isNullTypeNode(tn) || isUndefTypeNode(tn);
 }
 
@@ -704,9 +704,12 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     }
 
     // Numeric literal unions (`0 | 1 | 2`, `-1 | 0 | 1`) lower to `int`.
+    // Probe arms without resolveTypeRef / onSymbolName so speculative checks on
+    // multi-arm unions cannot trigger alias-override hooks or symbol claims.
+    const armProbeCtx: ExtractTypeCtx = { ...ctx, resolveTypeRef: undefined, onSymbolName: undefined };
     if (nonNullish.length >= 2 && nonNullish.every(a => {
       if ("syntheticBool" in a) return false;
-      const ty = lowerTypeNode(a.node, ctx);
+      const ty = lowerTypeNode(a.node, armProbeCtx);
       return ty.kind === "int" && !ty.big;
     })) {
       return wrapNullability({ kind: "int" }, hasNull, hasUndef);
@@ -715,7 +718,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     // BigInt literal unions (`0n | 1n`, `-1n | 0n | 1n`) lower to `int (big: true)`.
     if (nonNullish.length >= 2 && nonNullish.every(a => {
       if ("syntheticBool" in a) return false;
-      const ty = lowerTypeNode(a.node, ctx);
+      const ty = lowerTypeNode(a.node, armProbeCtx);
       return ty.kind === "int" && !!ty.big;
     })) {
       return wrapNullability({ kind: "int", big: true }, hasNull, hasUndef);

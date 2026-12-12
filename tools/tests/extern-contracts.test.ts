@@ -268,3 +268,177 @@ export function useBoth(k: number): number {
   assert.match(dafny, /function \{:axiom\} extNat\(n: nat\): int/, dafny);
   assert.match(dafny, /function \{:axiom\} extCount\(n: nat\): int/, dafny);
 });
+
+test("cross-file const arrow never imports another function's contract via typeof or value alias (#469)", () => {
+  const dep = `
+//@ ensures \\result >= 0
+function zero(n: number): number { return 0; }
+
+export const f: typeof zero = (n: number): number => n;
+export const g = zero;
+`;
+  for (const name of ["f", "g"]) {
+    const caller = `
+import { ${name} } from "./dep";
+
+//@ ensures \\result >= 0
+export function bad(): number {
+  return ${name}(-1);
+}
+`;
+    const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+    assert.match(dafny, new RegExp(`function \\{:axiom\\} ${name}\\(n: int\\): int`), dafny);
+    assert.doesNotMatch(dafny, new RegExp(`ensures.*${name}\\(`), dafny);
+    assert.doesNotMatch(lean, new RegExp(`axiom ${name}_spec`), lean);
+    const res = verifyDafnyText(dafny);
+    assert.notEqual(res.status, 0, `${name}(-1) >= 0 must fail verification:\n${res.output}`);
+  }
+});
+
+test("cross-file const arrow preserves //@ type overrides and aliases across parameter renaming (#469)", () => {
+  const dep = `
+//@ type nat
+export type Count = number;
+
+//@ type n nat
+//@ ensures \\result >= 0
+export const f: (x: number) => number = (n: number): number => n;
+
+export const fb: (x: number) => number = (n: number): number => {
+  //@ type n nat
+  //@ ensures \\result === n && \\result >= 0
+  return n;
+};
+
+//@ ensures \\result >= 0
+export const fc: (x: number) => number = (n: Count): number => n;
+`;
+  for (const name of ["f", "fb", "fc"]) {
+    const badCaller = `
+import { ${name} } from "./dep";
+
+//@ ensures \\result >= 0
+export function bad(): number {
+  return ${name}(-1);
+}
+`;
+    const bad = compileBackends(badCaller, { "dep.ts": dep });
+    assert.match(bad.dafny, new RegExp(`function \\{:axiom\\} ${name}\\(n: nat\\): int`), bad.dafny);
+    assert.match(bad.lean, new RegExp(`opaque ${name} \\(n : Nat\\) : Int`), bad.lean);
+    assert.match(bad.lean, new RegExp(`@\\[grind\\] axiom ${name}_spec \\(n : Nat\\) :`), bad.lean);
+    const badRes = verifyDafnyText(bad.dafny);
+    assert.notEqual(badRes.status, 0, `${name}(-1) must fail verification:\n${badRes.output}`);
+    assert.match(badRes.output, /subset constraints of 'nat'/, badRes.output);
+
+    const goodCaller = `
+import { ${name} } from "./dep";
+
+//@ ensures \\result >= 0
+export function ok(): number {
+  return ${name}(0);
+}
+`;
+    const good = compileBackends(goodCaller, { "dep.ts": dep });
+    const goodRes = verifyDafnyText(good.dafny);
+    assert.equal(goodRes.status, 0, goodRes.output);
+  }
+});
+
+test("cross-file block-body arrow ignores unread outer variable-statement contract (#469)", () => {
+  const dep = `
+//@ ensures \\result >= 0
+export const f = (n: number): number => {
+  return n;
+};
+`;
+  const caller = `
+import { f } from "./dep";
+
+//@ ensures \\result >= 0
+export function bad(): number {
+  return f(-1);
+}
+`;
+  const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+  assert.doesNotMatch(dafny, /ensures.*f\(/, dafny);
+  assert.doesNotMatch(lean, /axiom f_spec/, lean);
+  const res = verifyDafnyText(dafny);
+  assert.notEqual(res.status, 0, res.output);
+});
+
+test("cross-file extern fails closed when contracted implementation does not correspond to call signature (#469)", () => {
+  const cases: [string, string, string][] = [
+    [
+      "arity mismatch on typed arrow",
+      `
+//@ type n nat
+//@ ensures \\result >= 0
+export const f: (a: number, b: number) => number = (n: number): number => n;
+`,
+      `import { f } from "./dep"; export function c(): number { return f(-1, 0); }`,
+    ],
+    [
+      "mutable let arrow with contract",
+      `
+//@ ensures \\result >= 0
+export let f = (n: number): number => 0;
+`,
+      `import { f } from "./dep"; export function c(): number { return f(-1); }`,
+    ],
+    [
+      "overloaded function with contract",
+      `
+export function f(n: number): number;
+export function f(n: string): string;
+//@ type n nat
+//@ ensures \\result >= 0
+export function f(n: number | string): number | string { return 0; }
+`,
+      `import { f } from "./dep"; export function c(): number { return f(-1); }`,
+    ],
+  ];
+  for (const [label, dep, caller] of cases) {
+    assert.throws(
+      () => compileBackends(caller, { "dep.ts": dep }),
+      /cannot establish 1-to-1 correspondence/,
+      label,
+    );
+  }
+
+  // Unannotated overloaded or mismatched-arity callees still degrade to
+  // unconstrained externs without lifting any contract.
+  const plainDep = `
+export const f: (a: number, b: number) => number = (n: number): number => n;
+`;
+  const plainCaller = `
+import { f } from "./dep";
+export function c(x: number): number { return f(x, 0); }
+`;
+  const { dafny } = compileBackends(plainCaller, { "dep.ts": plainDep });
+  assert.match(dafny, /function \{:axiom\} f\(a: int, b: int\): int/, dafny);
+});
+
+test("cross-file extern falls back cleanly when //@ type alias appears in non-modeled union, generic, or inline object (#469)", () => {
+  const dep = `
+//@ type nat
+export type Count = number;
+export type Box<T> = { value: T };
+
+export function unionWithCount(x: Count | number): number { return x; }
+export function genericWithCount(b: Box<Count>): number { return b.value; }
+export function inlineObjWithCount(o: { n: Count }): number { return o.n; }
+`;
+  const caller = `
+import { unionWithCount, genericWithCount, inlineObjWithCount, type Box } from "./dep";
+
+export function useUnion(x: number): number { return unionWithCount(x); }
+export function useBox(b: Box<number>): number { return genericWithCount(b); }
+export function useObj(o: { n: number }): number { return inlineObjWithCount(o); }
+`;
+  const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+  assert.match(dafny, /function \{:axiom\} unionWithCount\(x: int\): int/, dafny);
+  assert.match(lean, /opaque unionWithCount \(x : Int\) : Int/, lean);
+  assert.match(dafny, /function \{:axiom\} genericWithCount\(b: Box<number>\): int/, dafny);
+  assert.match(dafny, /function \{:axiom\} inlineObjWithCount\(o: i__type\): int/, dafny);
+  assert.doesNotMatch(dafny, /\{ n: Count \}/, dafny);
+});
