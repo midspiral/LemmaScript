@@ -7,7 +7,6 @@ prove_correct transition by
 
 prove_correct runSession by
   velvet_vcgen [runSession] with (expose_names; try finish)
-  · clear invariant_2; grind
   · intro _ hev
     exact ensures_1 (by simpa using hev)
 
@@ -21,6 +20,5 @@ theorem runSession_timeout_resets (events : Array Event)
   velvet_vcgen [runSession] with (expose_names; try finish)
   · have hidx : ((i : Int) - 1).toNat = events.size - 1 := by omega
     grind
-  · clear invariant_2; grind
   · intro _ hev
     exact ensures_1 (by simpa using hev)

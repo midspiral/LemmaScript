@@ -14,7 +14,7 @@ method countOdds (xs : Array Int) returns (res : Int)
     while i < xs.size
       invariant invariant_1: (i ≤ xs.size : Prop)
       invariant invariant_2: (n ≤ i : Prop)
-      decreasing Int.toNat ((xs.size : Int) - (i : Int))
+      decreasing xs.size - i
     do
       if Int.tmod xs[i]! 2 = 0 then
         i := i + 1
@@ -31,7 +31,7 @@ method copyNonzero (xs : Array Int) returns (res : Array Int)
     while i < xs.size
       invariant invariant_1: (i ≤ xs.size : Prop)
       invariant invariant_2: (out.size ≤ i : Prop)
-      decreasing Int.toNat ((xs.size : Int) - (i : Int))
+      decreasing xs.size - i
     do
       let v := xs[i]!
       if v = 0 then
@@ -51,7 +51,7 @@ method countPositivesNonNested (grid : Array (Array Int)) returns (res : Int)
     while i < grid.size
       invariant invariant_1: (i ≤ grid.size : Prop)
       invariant invariant_2: (total ≥ 0 : Prop)
-      decreasing Int.toNat ((grid.size : Int) - (i : Int))
+      decreasing grid.size - i
     do
       let mut row : Array Int := grid[i]!
       let _rangeStop0 : Nat := row.size
@@ -115,7 +115,7 @@ method countKeep (items : Array Item) returns (res : Int)
       invariant invariant_4: (count ≤ i : Prop)
       invariant invariant_5: (∀ (_h0 : (_loopRet.isSome) = true), 0 ≤ ((_loopRet).get (by grind)) : Prop)
       invariant invariant_6: (∀ (_h1 : (_loopRet.isSome) = true), ((_loopRet).get (by grind)) ≤ items.size : Prop)
-      decreasing Int.toNat ((items.size : Int) - (i : Int))
+      decreasing items.size - i
       done_with (true : Prop)
     do
       if (items[i]!).kind = Kind.skip then

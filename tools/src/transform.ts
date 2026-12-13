@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { containsNat, isBigInt, optAbsent, tyEqual } from "./typedir.js";
+import { containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -2650,18 +2650,54 @@ function transformSpecExpr(e: TExpr): Expr {
   }
 }
 
-/** Lower a loop `decreasing` or pure recursive `termination_by` measure.
- *  Lean requires a well-founded `Nat` measure, so signed `Int` expressions
- *  (including `arr.length - i`, now signed `Int` per #429) convert via `Int.toNat`.
- *  Using prefix `Int.toNat (...)` rather than `.toNat` supplies an expected `Int`
- *  type, so measures whose lowered Lean term is still `Nat` (e.g. `Math.floor(xs.length)`
- *  → `xs.size`) coerce cleanly instead of failing with `Nat.toNat` not found. */
-function transformDecreasesExpr(e: TExpr): Expr {
-  const lowered = transformSpecExpr(e);
-  if (_opts.backend === "lean" && e.ty.kind === "int") {
-    return { kind: "app", fn: "Int.toNat", args: [lowered] };
+/** Resolve a named type alias in `typeDecls` to its underlying type. */
+function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
+  const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+  return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
+}
+
+/** Try to lower a spec expression directly as a Lean `Nat` when its value is
+ *  extensionally identical to `Int.toNat (transformSpecExpr(e))`:
+ *  - any `nat`-typed expression (following named type aliases),
+ *  - `a - b` where `a` lowers directly to `Nat` and `b` is `nat`
+ *    (`Int.toNat (a - b) = Int.toNat a - b` in `Nat`),
+ *  - `c ? t : f` where both branches lower directly to `Nat`.
+ *  Returns `null` when a signed `Int` value can affect the result
+ *  (e.g. `(a - b) + 1`, `a - (b - c)`, or an `Int`-typed variable). */
+function tryLowerAsNat(e: TExpr): Expr | null {
+  if (unwrapAlias(e.ty, resolveAliasInModule).kind === "nat") {
+    return transformSpecExpr(e);
   }
-  return lowered;
+  if (e.kind === "binop" && e.op === "-" && unwrapAlias(e.right.ty, resolveAliasInModule).kind === "nat") {
+    const left = tryLowerAsNat(e.left);
+    if (left) return { kind: "binop", op: "-", left, right: transformSpecExpr(e.right) };
+  }
+  if (e.kind === "conditional") {
+    const t = tryLowerAsNat(e.then);
+    const f = tryLowerAsNat(e.else);
+    if (t && f) return { kind: "if", cond: transformSpecExpr(asCondition(e.cond)), then: t, else: f };
+  }
+  return null;
+}
+
+/** Lower a loop `decreasing` or pure recursive `termination_by` measure.
+ *  Lean requires a well-founded `Nat` measure. When `tryLowerAsNat` succeeds,
+ *  emit the equivalent `Nat` term directly for readability and simpler VCs.
+ *  Otherwise, signed `Int` measures convert via prefix `Int.toNat (...)`,
+ *  which supplies an expected `Int` type so measures whose lowered Lean term
+ *  is still `Nat` (e.g. `Math.floor(xs.length)` → `xs.size`) coerce cleanly
+ *  instead of failing with `Nat.toNat` not found. */
+function transformDecreasesExpr(e: TExpr): Expr {
+  if (_opts.backend === "lean") {
+    const natExpr = tryLowerAsNat(e);
+    if (natExpr) return natExpr;
+    const lowered = transformSpecExpr(e);
+    if (e.ty.kind === "int") {
+      return { kind: "app", fn: "Int.toNat", args: [lowered] };
+    }
+    return lowered;
+  }
+  return transformSpecExpr(e);
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
@@ -3316,10 +3352,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         // Preserve explicit `nat` annotations (including named `nat` aliases) on
         // immutable pure locals so Lean enforces the Nat type rather than silently
         // inferring Int (#429).
-        const resolveAliasTy = (name: string): Ty | undefined => {
-          const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
-          return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
-        };
+        const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
         const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }

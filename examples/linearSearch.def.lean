@@ -19,7 +19,7 @@ method linearSearch (arr : Array Int) (target : Int) returns (res : Int)
       invariant invariant_2: (i ≤ arr.size : Prop)
       invariant invariant_3: (∀ k : Nat, k < i → arr[k]! ≠ target : Prop)
       invariant invariant_4: (result = -1 ∨ result ≥ 0 ∧ result < arr.size ∧ arr[result.toNat]! = target : Prop)
-      decreasing Int.toNat ((arr.size : Int) - (i : Int))
+      decreasing arr.size - i
       done_with (result ≠ -1 ∨ ¬(i < arr.size) : Prop)
     do
       if arr[i]! = target then

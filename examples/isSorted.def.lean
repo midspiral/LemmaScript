@@ -17,7 +17,7 @@ method isSorted (arr : Array Int) returns (res : Bool)
       invariant invariant_1: (i < arr.size : Prop)
       invariant invariant_2: (result = true → ∀ k : Nat, k < i → arr[k]! ≤ arr[k + 1]! : Prop)
       invariant invariant_3: (result = false → ∃ k : Nat, k + 1 < arr.size ∧ arr[k]! > arr[k + 1]! : Prop)
-      decreasing Int.toNat ((arr.size : Int) - (i : Int))
+      decreasing arr.size - i
       done_with (result = false ∨ ¬(i + 1 < arr.size) : Prop)
     do
       if arr[i]! > arr[i + 1]! then

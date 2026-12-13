@@ -15,7 +15,7 @@ method arraySum (arr : Array Int) returns (res : Int)
       invariant invariant_1: (0 ≤ i : Prop)
       invariant invariant_2: (i ≤ arr.size : Prop)
       invariant invariant_3: (sum = sumTo arr i : Prop)
-      decreasing Int.toNat ((arr.size : Int) - (i : Int))
+      decreasing arr.size - i
     do
       sum := sum + arr[i]!
       i := i + 1

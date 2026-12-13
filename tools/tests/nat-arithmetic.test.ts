@@ -222,7 +222,9 @@ export function natDec(): number {
 });
 
 test("Lean wraps Int decreases/termination_by and index subtractions in .toNat, preserving .pop() (#429)", () => {
-  const src = `//@ verify
+  const src = `//@ type nat
+type Count = number;
+//@ verify
 export function recCount(arr: number[], i: number): boolean {
   //@ type i nat
   //@ decreases arr.length - i
@@ -249,6 +251,29 @@ export function loopIdx(arr: number[]): number {
   return acc;
 }
 //@ verify
+export function loopAliasSub(hi: Count, lo: Count): number {
+  let i: Count = lo;
+  while (i < hi) {
+    //@ decreases hi - i
+    i = i + 1;
+  }
+  return i;
+}
+//@ verify
+export function loopChainedAndNestedSub(n: Count, a: Count, b: Count): number {
+  let i: Count = 0;
+  while (i < n) {
+    //@ decreases (n - 1) - i
+    i = i + 1;
+  }
+  let j: Count = 0;
+  while (j < a) {
+    //@ decreases a - (b - j)
+    j = j + 1;
+  }
+  return i + j;
+}
+//@ verify
 export function withLast(arr: number[]): number[] {
   return arr.with(arr.length - 1, 0);
 }
@@ -268,9 +293,14 @@ export function popLast(arr: number[]): number | undefined {
   return last;
 }`;
   const lean = compile(src, "lean");
-  assert.match(lean, /termination_by Int\.toNat \(\(arr\.size : Int\) - \(i : Int\)\)/, lean);
+  // `nat - nat` measures keep native Nat subtraction (extensionally equal to Int.toNat).
+  assert.match(lean, /termination_by arr\.size - i/, lean);
   assert.match(lean, /termination_by Int\.toNat xs\.size/, lean);
-  assert.match(lean, /decreasing Int\.toNat \(\(arr\.size : Int\) - \(i : Int\)\)/, lean);
+  assert.match(lean, /decreasing arr\.size - i/, lean);
+  assert.match(lean, /decreasing hi - i/, lean);
+  // Left-nested `nat` subtraction simplifies cleanly; right-nested stays signed under Int.toNat.
+  assert.match(lean, /decreasing n - 1 - i/, lean);
+  assert.match(lean, /decreasing Int\.toNat \(\(a : Int\) - \(\(b : Int\) - \(j : Int\)\)\)/, lean);
   assert.match(lean, /arr\[\(\(i : Int\) - \(1 : Int\)\)\.toNat\]!/, lean);
   assert.match(lean, /arr\.set! \(\(arr\.size : Int\) - \(1 : Int\)\)\.toNat 0/, lean);
   assert.doesNotMatch(lean, /\.toNat\.toNat/, lean);

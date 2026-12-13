@@ -18,7 +18,7 @@ method maxElement (arr : Array Int) returns (res : Int)
       invariant invariant_2: (i ≤ arr.size : Prop)
       invariant invariant_3: (∀ k : Nat, k < i → arr[k]! ≤ max : Prop)
       invariant invariant_4: (∃ k : Nat, k < i ∧ arr[k]! = max : Prop)
-      decreasing Int.toNat ((arr.size : Int) - (i : Int))
+      decreasing arr.size - i
     do
       if arr[i]! > max then
         max := arr[i]!
