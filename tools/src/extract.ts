@@ -224,6 +224,7 @@ function extractExternTy(checkerType: Type, tn: TypeNode | undefined, ctx: Extra
 interface ExternDeclLike {
   getParameters?: () => {
     getName?: () => string;
+    getNameNode?: () => Node;
     getTypeNode?: () => TypeNode | undefined;
     hasQuestionToken?: () => boolean;
   }[];
@@ -233,23 +234,25 @@ interface ExternDeclLike {
 /** Shared signature/contract extraction for both cross-file and same-file `//@ extern`. */
 function extractExternSignature(
   sig: Signature,
-  srcDecl: ExternDeclLike,
+  srcDecl: ExternDeclLike | undefined,
   annots: Annotation[],
   locNode: Node,
   formatType: (t: Type) => string,
   ctx: ExtractTypeCtx,
 ) {
   const typeOverrides = typeOverridesMap(parseTypeAnnotations(annots));
-  const srcParams = (srcDecl.getParameters?.() ?? []).filter(sp => sp.getName?.() !== "this");
-  const rtn = srcDecl.getReturnTypeNode?.();
-  const params = sig.getParameters().map((p, i) => {
-    const name = p.getName();
+  const rawSrcParams = (srcDecl?.getParameters?.() ?? []).filter(sp => sp.getName?.() !== "this");
+  const sigParams = sig.getParameters();
+  const srcParams = rawSrcParams.length === sigParams.length ? rawSrcParams : [];
+  const rtn = srcDecl?.getReturnTypeNode?.();
+  const params = sigParams.map((p, i) => {
+    const sp = srcParams[i];
+    const name = sp?.getNameNode && Node.isIdentifier(sp.getNameNode()) ? sp.getName!() : p.getName();
     const override = typeOverrides.get(name);
     if (override) {
       return { name, tsType: override, type: parseSpecType(override) };
     }
     const pt = p.getTypeAtLocation(locNode);
-    const sp = srcParams[i];
     const tn = sp?.getTypeNode?.();
     let type = extractExternTy(pt, tn, ctx);
     if (sp?.hasQuestionToken?.()) type = wrapNullability(type, false, true);
@@ -266,14 +269,18 @@ function extractExternSignature(
   return { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn };
 }
 
-function collectCrossFileAnnotations(externalDecl: Node, sigDecl: Node | undefined): Annotation[] {
-  const annots = collectFunctionAnnotations(externalDecl);
+/** Resolve the implementation node and annotations for a cross-file declaration
+ *  using the same rule as ordinary function extraction (never reading contracts
+ *  from `sig.getDeclaration()`, which may belong to another function via `typeof`). */
+function crossFileSource(externalDecl: Node): { srcDecl?: ExternDeclLike; annots: Annotation[] } {
   if (Node.isVariableDeclaration(externalDecl)) {
+    const init = externalDecl.getInitializer();
+    if (!init || !Node.isArrowFunction(init)) return { annots: [] };
     const stmt = enclosingVariableStatement(externalDecl);
-    if (stmt) annots.unshift(...parseAnnotations(stmt));
-    if (sigDecl && sigDecl !== externalDecl) annots.push(...collectFunctionAnnotations(sigDecl));
+    const parentAnnots = stmt ? parseAnnotations(stmt) : undefined;
+    return { srcDecl: init, annots: collectDeclarationAnnotations(init, parentAnnots) };
   }
-  return annots;
+  return { srcDecl: externalDecl as ExternDeclLike, annots: collectDeclarationAnnotations(externalDecl) };
 }
 
 function detectCrossFileExtern(
@@ -319,25 +326,24 @@ function detectCrossFileExtern(
   // union is unparseable and synthesizes an opaque decl named by its own text.
   const externTypeText = (t: Type) =>
     t.getText(callee, ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.NoTruncation);
-  const sigDeclNode = sig.getDeclaration();
-  // Lift `//@ requires`/`//@ ensures`/`//@ type` from the source declaration so
-  // callers reason against the source's verified contract and parameter domains
-  // (e.g. `//@ type n nat` stays `nat`/`Nat`, not widened to `int`/`Int`).
-  const annots = collectCrossFileAnnotations(externalDecl, sigDeclNode);
+  // Lift `//@ requires`/`//@ ensures`/`//@ type` from the actual implementation
+  // declaration so callers reason against the source's verified contract and
+  // parameter domains (e.g. `//@ type n nat` stays `nat`/`Nat`, not widened to `int`/`Int`).
+  const { srcDecl, annots } = crossFileSource(externalDecl);
   const { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn } =
-    extractExternSignature(sig, (sigDeclNode ?? externalDecl) as ExternDeclLike, annots, callee, externTypeText, currentTypeCtx());
+    extractExternSignature(sig, srcDecl, annots, callee, externTypeText, currentTypeCtx());
   const retOverride = typeOverrides.has("\\result");
-  for (const p of sig.getParameters()) {
-    if (typeOverrides.has(p.getName())) continue;
+  sig.getParameters().forEach((p, i) => {
+    if (typeOverrides.has(params[i].name)) return;
     sigTypesOut.push({ type: p.getTypeAtLocation(callee), node: callee });
-  }
+  });
   if (!retOverride) sigTypesOut.push({ type: sig.getReturnType(), node: callee });
   // Also seed from the source declaration's syntactic type nodes: symbol-based
   // types can drop the alias symbol (the printed signature then names an alias
   // like `TypeDecls` that would otherwise synthesize opaque), while a type
   // node's type keeps it.
-  sig.getParameters().forEach((p, i) => {
-    if (typeOverrides.has(p.getName())) return;
+  sig.getParameters().forEach((_p, i) => {
+    if (typeOverrides.has(params[i].name)) return;
     const tn = srcParams[i]?.getTypeNode?.();
     if (tn) sigTypesOut.push({ type: tn.getType(), node: tn });
   });
@@ -1176,6 +1182,18 @@ function collectLoopAnnotations(body: Node[]): Annotation[] {
   return body.length > 0 ? parseAnnotations(body[0]).map(a =>
     ["invariant", "decreases", "done_with"].includes(a.kind)
       ? { ...a, expr: _lexicalNames?.spec(a.expr, body[0]) ?? a.expr } : a) : [];
+}
+
+/** Collect annotations for an extracted function or arrow declaration using the
+ *  exact rule of ordinary function extraction: expression-body arrows read from
+ *  their parent variable statement; block-body functions/arrows/methods (and
+ *  bodyless declarations) read from the declaration itself and its first body
+ *  statement. */
+function collectDeclarationAnnotations(fn: Node, parentAnnotations?: Annotation[]): Annotation[] {
+  const body = (fn as { getBody?: () => Node | undefined }).getBody?.();
+  return body && !Node.isBlock(body)
+    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
+    : collectFunctionAnnotations(fn);
 }
 
 /** All `//@ ` annotations for a function-like node, regardless of whether its
@@ -2451,9 +2469,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     throw new Error(`${(fn as any).getName?.() ?? "arrow"}: function has no body`);
   }
 
-  const annots: Annotation[] = !Node.isBlock(body)
-    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
-    : collectFunctionAnnotations(fn);
+  const annots: Annotation[] = collectDeclarationAnnotations(fn, parentAnnotations);
 
   const typeAnnotations = parseTypeAnnotations(
     annots,

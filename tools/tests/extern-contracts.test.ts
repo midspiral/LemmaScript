@@ -268,3 +268,72 @@ export function useBoth(k: number): number {
   assert.match(dafny, /function \{:axiom\} extNat\(n: nat\): int/, dafny);
   assert.match(dafny, /function \{:axiom\} extCount\(n: nat\): int/, dafny);
 });
+
+test("cross-file block-body arrow ignores unread outer variable-statement contract (#469)", () => {
+  const dep = `
+//@ ensures \\result >= 0
+export const f = (n: number): number => {
+  return n;
+};
+
+export const g = (n: number): number => {
+  //@ type n nat
+  //@ ensures \\result === n && \\result >= 0
+  return n;
+};
+`;
+  const badCaller = `
+import { f } from "./dep";
+
+//@ ensures \\result >= 0
+export function bad(): number {
+  return f(-1);
+}
+`;
+  const { dafny, lean } = compileBackends(badCaller, { "dep.ts": dep });
+  assert.doesNotMatch(dafny, /ensures.*f\(/, dafny);
+  assert.doesNotMatch(lean, /axiom f_spec/, lean);
+  const res = verifyDafnyText(dafny);
+  assert.notEqual(res.status, 0, res.output);
+
+  const innerCaller = `
+import { g } from "./dep";
+
+//@ ensures \\result >= 0
+export function ok(): number {
+  return g(0);
+}
+`;
+  const inner = compileBackends(innerCaller, { "dep.ts": dep });
+  assert.match(inner.dafny, /function \{:axiom\} g\(n: nat\): int/, inner.dafny);
+  assert.match(inner.lean, /opaque g \(n : Nat\) : Int/, inner.lean);
+  assert.match(inner.lean, /@\[grind\] axiom g_spec \(n : Nat\) :/, inner.lean);
+  const innerRes = verifyDafnyText(inner.dafny);
+  assert.equal(innerRes.status, 0, innerRes.output);
+});
+
+test("cross-file const arrow never imports another function's contract via typeof or value alias (#469)", () => {
+  const dep = `
+//@ ensures \\result >= 0
+function zero(n: number): number { return 0; }
+
+export const f: typeof zero = (n: number): number => n;
+export const g = zero;
+`;
+  for (const name of ["f", "g"]) {
+    const caller = `
+import { ${name} } from "./dep";
+
+//@ ensures \\result >= 0
+export function bad(): number {
+  return ${name}(-1);
+}
+`;
+    const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+    assert.match(dafny, new RegExp(`function \\{:axiom\\} ${name}\\(n: int\\): int`), dafny);
+    assert.doesNotMatch(dafny, new RegExp(`ensures.*${name}\\(`), dafny);
+    assert.doesNotMatch(lean, new RegExp(`axiom ${name}_spec`), lean);
+    const res = verifyDafnyText(dafny);
+    assert.notEqual(res.status, 0, `${name}(-1) >= 0 must fail verification:\n${res.output}`);
+  }
+});
