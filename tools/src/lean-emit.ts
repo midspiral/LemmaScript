@@ -157,7 +157,7 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 // process (types first), we accumulate the registry across calls rather than
 // clearing it per file.
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
-const _unionCtors = new Map<string, CtorInfo[]>();
+const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
 
 // Types that transitively reference an `opaque` type can't derive `Repr` or
 // `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
@@ -183,7 +183,7 @@ function collectUserRefs(ty: Ty, into: Set<string>): void {
 function registerInductives(decls: Decl[]): void {
   for (const d of decls) {
     if (d.kind === "inductive") {
-      _unionCtors.set(d.name, d.constructors);
+      _unionDecls.set(d.name, d);
       const refs = new Set<string>();
       for (const c of d.constructors) for (const f of c.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
@@ -272,14 +272,19 @@ function renderLeanPattern(p: MatchPattern): string {
 // `match` used as a Bool — neither has a `Decidable` instance Lean can synthesize
 // through the `match`. Under a Prop connective (∧/∨/¬) such an operand is a type
 // error, so its presence forces the whole body to Bool connectives.
+/** Constructor tests need no equality on payloads. Keep enum equality stable
+ *  when the emitted type actually derives DecidableEq. */
+function matchDiscriminator(e: Expr): CtorInfo | undefined {
+  if (e.kind !== "binop" || (e.op !== "=" && e.op !== "≠") || e.right.kind !== "constructor") return;
+  const rhs = e.right;
+  const decl = rhs.type ? _unionDecls.get(rhs.type) : undefined;
+  if (!decl) return;
+  const ctor = decl.constructors.find(c => c.name === rhs.name);
+  if (ctor && (ctor.fields.length > 0 || !decl.deriving.includes("DecidableEq") || _taintedTypes.has(decl.name))) return ctor;
+}
+
 function isNonCoercibleBoolAtom(e: Expr): boolean {
-  if (e.kind === "match") return true;
-  if (e.kind === "binop" && (e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-    const rhs = e.right; // capture the narrowed node so it survives the closure below
-    const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-    return !!ctor && ctor.fields.length > 0;
-  }
-  return false;
+  return e.kind === "match" || matchDiscriminator(e) !== undefined;
 }
 
 // A ∧/∨/¬ connective with a non-coercible operand — the specific node that would
@@ -514,19 +519,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "binop": {
-      // Discriminator test against a constructor that carries fields:
-      // `x = .Ctor` → `(match x with | .Ctor .. => true | _ => false)`. A
-      // multi-field constructor is a function, not a value, so a bare
-      // `x = Type.Ctor` is ill-typed. The Bool result coerces to Prop in spec
-      // positions, mirroring how the backend already treats decidable atoms.
-      // Nullary constructors (enums) keep the cheap `DecidableEq` comparison.
-      if ((e.op === "=" || e.op === "≠") && e.right.kind === "constructor") {
-        const rhs = e.right; // capture the narrowed node so it survives into the closure below
-        const ctor = rhs.type ? _unionCtors.get(rhs.type)?.find(c => c.name === rhs.name) : undefined;
-        if (ctor && ctor.fields.length > 0) {
-          const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
-          return `(match ${emitExpr(e.left)} with | .${leanCtorName(rhs.name)} .. => ${yes} | _ => ${no})`;
-        }
+      const discriminator = matchDiscriminator(e);
+      if (discriminator) {
+        const [yes, no] = e.op === "=" ? ["true", "false"] : ["false", "true"];
+        const fields = discriminator.fields.length > 0 ? " .." : "";
+        return `(match ${emitExpr(e.left)} with | .${leanCtorName(discriminator.name)}${fields} => ${yes} | _ => ${no})`;
       }
       // `k in m` (map/set membership) → `m.contains k` in Lean. Dafny has
       // native `in`; Lean uses the method form for HashMap/HashSet.
@@ -639,7 +636,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // Other constructors fall to `default` — the source guards every such
       // access with a discriminator test, so that branch is never reached.
       if (e.fromUnion) {
-        const ctors = _unionCtors.get(e.fromUnion);
+        const ctors = _unionDecls.get(e.fromUnion)?.constructors;
         // Pin the owning ctor when given (field names repeat across variants
         // with distinct types or narrowed provenance); otherwise project the
         // field from every constructor carrying it with a common Lean type so
@@ -706,8 +703,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.spread && e.fields.length === 0) {
         return emitExpr(e.spread);
       }
-      if (e.spread && e.ctorOf && _unionCtors.has(e.ctorOf)) {
-        const ctors = _unionCtors.get(e.ctorOf)!;
+      if (e.spread && e.ctorOf && _unionDecls.has(e.ctorOf)) {
+        const ctors = _unionDecls.get(e.ctorOf)!.constructors;
         const hasAllFields = (c: CtorInfo) => e.fields.every(f => c.fields.some(cf => cf.name === f.name));
         const targetCtors = (e.ctor ? ctors.filter(c => c.name === e.ctor) : ctors).filter(hasAllFields);
         if (targetCtors.length > 0) {
@@ -1175,7 +1172,7 @@ export function resetLeanModule(): void {
   _resultName = "res";
   _invariantIndex = 0;
   _rangeIndex = 0;
-  _unionCtors.clear();
+  _unionDecls.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();
