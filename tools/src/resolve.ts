@@ -1197,32 +1197,53 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
-/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
- *  would silently conflate distinct JS values under a single backend representation
- *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
- *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
-function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
-  const a = primitiveValueType(expandAlias(rawA, typeDecls), typeDecls);
-  const b = primitiveValueType(expandAlias(rawB, typeDecls), typeDecls);
-  const absentKind = (t: Ty): "null" | "undefined" | "both" | null =>
+type ConflationClasses = {
+  absent: "null" | "undefined" | "both" | null;
+  numeric: "number" | "bigint" | null;
+};
+
+/** Classify an element type along the two representation axes that can silently
+ *  conflate distinct JS values under a single backend representation:
+ *   - sentinel representation (`null` | `undefined` | `both`)
+ *   - numeric representation (`number` | `bigint`, including wrapped payloads) */
+function classifyConflation(raw: Ty, typeDecls: TypeDeclInfo[]): ConflationClasses {
+  const t = primitiveValueType(expandAlias(raw, typeDecls), typeDecls);
+  const absent: ConflationClasses["absent"] =
     t.kind === "nullish" || (t.kind === "optional" && t.fromNullish) ? "both"
     : t.kind === "optional" ? optAbsent(t)
     : t.kind === "null" ? "null"
     : t.kind === "void" ? "undefined"
     : null;
-  const absA = absentKind(a);
-  const absB = absentKind(b);
-  if (absA && absB && absA !== absB) {
+  const u = (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
+  const numeric: ConflationClasses["numeric"] =
+    isBigInt(u) ? "bigint"
+    : (u.kind === "int" || u.kind === "nat" || u.kind === "real") ? "number"
+    : null;
+  return { absent, numeric };
+}
+
+function conflationFromClasses(
+  rawA: Ty, a: ConflationClasses,
+  rawB: Ty, b: ConflationClasses,
+): string | null {
+  if (a.absent && b.absent && a.absent !== b.absent) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates null and undefined`;
   }
-  const unwrap = (t: Ty): Ty => (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
-  const ua = unwrap(a);
-  const ub = unwrap(b);
-  const isNum = (t: Ty) => (t.kind === "int" || t.kind === "nat" || t.kind === "real") && !isBigInt(t);
-  if ((isNum(ua) && isBigInt(ub)) || (isBigInt(ua) && isNum(ub))) {
+  if (a.numeric && b.numeric && a.numeric !== b.numeric) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates number and bigint`;
   }
   return null;
+}
+
+/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
+ *  would silently conflate distinct JS values under a single backend representation
+ *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
+ *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
+function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
+  return conflationFromClasses(
+    rawA, classifyConflation(rawA, typeDecls),
+    rawB, classifyConflation(rawB, typeDecls),
+  );
 }
 
 /** Normalize a value-equality element type for compatibility comparison:
@@ -2491,19 +2512,34 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const coerceTy = elemTy && elemTy.kind !== "unknown" ? elemTy : null;
       const elems = e.initElems ? resolveCoercedElems(e.initElems, coerceTy, ctx) : [];
       if (hasInitElems) {
-        for (let i = 0; i < elems.length; i++) {
-          const el = elems[i];
+        const targetClass = coerceTy ? classifyConflation(coerceTy, ctx.typeDecls) : null;
+        let firstAbsent: { raw: Ty; kind: NonNullable<ConflationClasses["absent"]> } | null = null;
+        let firstNumeric: { raw: Ty; kind: NonNullable<ConflationClasses["numeric"]> } | null = null;
+        for (const el of elems) {
           assertSetElemHasJsValueEquality(el.ty, ctx.typeDecls);
-          if (coerceTy) {
-            const conflation = arrayConcatConflation(el.ty, coerceTy, ctx.typeDecls);
+          const cls = classifyConflation(el.ty, ctx.typeDecls);
+          if (coerceTy && targetClass) {
+            const conflation = conflationFromClasses(el.ty, cls, coerceTy, targetClass);
             if (conflation) {
               throw new Error(`Cannot construct new Set(...): ${conflation}`);
             }
           }
-          for (let j = i + 1; j < elems.length; j++) {
-            const conflation = arrayConcatConflation(el.ty, elems[j].ty, ctx.typeDecls);
-            if (conflation) {
-              throw new Error(`Cannot construct new Set(...): ${conflation}`);
+          if (cls.absent) {
+            if (!firstAbsent) {
+              firstAbsent = { raw: el.ty, kind: cls.absent };
+            } else if (firstAbsent.kind !== cls.absent) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstAbsent.raw)} and ${tyToCanonical(el.ty)} conflates null and undefined`,
+              );
+            }
+          }
+          if (cls.numeric) {
+            if (!firstNumeric) {
+              firstNumeric = { raw: el.ty, kind: cls.numeric };
+            } else if (firstNumeric.kind !== cls.numeric) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstNumeric.raw)} and ${tyToCanonical(el.ty)} conflates number and bigint`,
+              );
             }
           }
         }
