@@ -6,9 +6,9 @@
  */
 
 import path from "path";
-import { Project, Node, ArrowFunction, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, Signature, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, TypeReferenceNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
+import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, Signature, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, TypeReferenceNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
-import { type Ty, tyEqual } from "./typedir.js";
+import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import {
   eraseTypeText,
@@ -17,7 +17,9 @@ import {
   hasIndexedAccessType,
   isAssertionSignature,
   isBuiltinArrayType,
+  isBuiltinCollectionRef,
   isDefaultLibSymbol,
+  isNullishTypeNode,
   isTrackableTypeSymbol,
   isVariadicOrRestTuple,
   preferLocalScriptSymbol,
@@ -181,45 +183,42 @@ function typeAliasOverride(
   return undefined;
 }
 
-/** Extract an extern param/return `Ty`: delegates syntactic lowering to
- *  `extractTy`/`lowerTypeNode` via `ExtractTypeCtx.resolveTypeRef` so any
- *  `//@ type`-annotated alias in a position modeled by `lowerTypeNode` is
- *  preserved, and falls back cleanly to checker-based extraction (discarding
- *  speculative symbol claims and synth unions) when no alias override applies. */
-function extractExternTy(checkerType: Type, tn: TypeNode | undefined, ctx: ExtractTypeCtx): Ty {
-  if (!tn) return extractTy(checkerType, undefined, ctx);
-  let usedOverride = false;
-  const pendingSynths: TypeDeclInfo[] = [];
-  const pendingClaims: [string, MorphSymbol][] = [];
-  const speculativeCtx: ExtractTypeCtx = {
-    ...ctx,
-    synthArrayUnions: ctx.synthArrayUnions ? pendingSynths : ctx.synthArrayUnions,
-    onSymbolName: ctx.onSymbolName ? (name, sym) => pendingClaims.push([name, sym]) : undefined,
-  };
-  const aliasCtx: ExtractTypeCtx = {
-    ...speculativeCtx,
-    resolveTypeRef: (ref, innerCtx) => {
-      const override = typeAliasOverride(ref, innerCtx);
-      if (override) {
-        usedOverride = true;
-        return parseSpecType(override);
-      }
-      return extractTy(ref.getType(), undefined, speculativeCtx);
-    },
-  };
-  const lowered = extractTy(checkerType, tn, aliasCtx);
-  if (!usedOverride) return extractTy(checkerType, undefined, ctx);
-  if (ctx.onSymbolName) {
-    for (const [name, sym] of pendingClaims) ctx.onSymbolName(name, sym);
-  }
-  if (ctx.synthArrayUnions) {
-    for (const decl of pendingSynths) {
-      if (!ctx.synthArrayUnions.some(d => d.name === decl.name)) {
-        ctx.synthArrayUnions.push(decl);
+/** True when `tn` references a `//@ type`-annotated alias in a position modeled
+ *  by `lowerTypeNode` (excluding inline type literals, non-builtin generics,
+ *  and multi-arm non-nullish unions so those keep checker-based extraction). */
+function hasModelableAliasOverride(tn: TypeNode | undefined, ctx: ExtractTypeCtx): boolean {
+  if (!tn || hasIndexedAccessType(tn)) return false;
+  const refs = Node.isTypeReference(tn)
+    ? [tn, ...tn.getDescendantsOfKind(SyntaxKind.TypeReference)]
+    : tn.getDescendantsOfKind(SyntaxKind.TypeReference);
+  return refs.some(ref => {
+    if (!typeAliasOverride(ref, ctx)) return false;
+    for (let cur: Node | undefined = ref.getParent(); cur && cur !== tn.getParent(); cur = cur.getParent()) {
+      if (Node.isTypeLiteral(cur)) return false;
+      if (Node.isTypeReference(cur) && !isBuiltinCollectionRef(cur, ctx)) return false;
+      if (Node.isUnionTypeNode(cur) && cur.getTypeNodes().filter(arm => !isNullishTypeNode(arm)).length > 1) {
+        return false;
       }
     }
+    return true;
+  });
+}
+
+/** Extract an extern param/return `Ty`: uses `extractTy`'s syntactic `lowerTypeNode`
+ *  via `ExtractTypeCtx.resolveTypeRef` when `tn` contains a `//@ type`-annotated
+ *  alias, and keeps checker-based `extractTy(checkerType, undefined, ctx)` otherwise. */
+function extractExternTy(checkerType: Type, tn: TypeNode | undefined, ctx: ExtractTypeCtx): Ty {
+  if (!tn || !hasModelableAliasOverride(tn, ctx)) {
+    return extractTy(checkerType, undefined, ctx);
   }
-  return lowered;
+  const aliasCtx: ExtractTypeCtx = {
+    ...ctx,
+    resolveTypeRef: (ref, innerCtx) => {
+      const override = typeAliasOverride(ref, innerCtx);
+      return override ? parseSpecType(override) : extractTy(ref.getType(), undefined, ctx);
+    },
+  };
+  return extractTy(checkerType, tn, aliasCtx);
 }
 
 interface ExternDeclLike {
@@ -234,23 +233,23 @@ interface ExternDeclLike {
 /** Shared signature/contract extraction for both cross-file and same-file `//@ extern`. */
 function extractExternSignature(
   sig: Signature,
-  srcDecl: ExternDeclLike | undefined,
+  srcDecl: ExternDeclLike,
   annots: Annotation[],
   locNode: Node,
   formatType: (t: Type) => string,
   ctx: ExtractTypeCtx,
 ) {
   const typeOverrides = typeOverridesMap(parseTypeAnnotations(annots));
-  const srcParams = (srcDecl?.getParameters?.() ?? []).filter(sp => sp.getName?.() !== "this");
-  const rtn = srcDecl?.getReturnTypeNode?.();
+  const srcParams = (srcDecl.getParameters?.() ?? []).filter(sp => sp.getName?.() !== "this");
+  const rtn = srcDecl.getReturnTypeNode?.();
   const params = sig.getParameters().map((p, i) => {
-    const sp = srcParams[i];
-    const name = sp?.getName?.() ?? p.getName();
+    const name = p.getName();
     const override = typeOverrides.get(name);
     if (override) {
       return { name, tsType: override, type: parseSpecType(override) };
     }
     const pt = p.getTypeAtLocation(locNode);
+    const sp = srcParams[i];
     const tn = sp?.getTypeNode?.();
     let type = extractExternTy(pt, tn, ctx);
     if (sp?.hasQuestionToken?.()) type = wrapNullability(type, false, true);
@@ -267,146 +266,14 @@ function extractExternSignature(
   return { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn };
 }
 
-type CrossFileImplDecl = FunctionDeclaration | MethodDeclaration | ArrowFunction;
-
-function hasAnyTypeAliasOverride(tn: TypeNode, ctx: ExtractTypeCtx): boolean {
-  const refs = Node.isTypeReference(tn)
-    ? [tn, ...tn.getDescendantsOfKind(SyntaxKind.TypeReference)]
-    : tn.getDescendantsOfKind(SyntaxKind.TypeReference);
-  return refs.some(ref => typeAliasOverride(ref, ctx) !== undefined);
-}
-
-function hasExternContractOrRefinement(
-  implDecls: readonly CrossFileImplDecl[],
-  annots: readonly Annotation[],
-  ctx: ExtractTypeCtx,
-): boolean {
-  if (annots.some(a => a.kind === "requires" || a.kind === "ensures")) return true;
-  if (typeOverridesMap(parseTypeAnnotations([...annots])).size > 0) return true;
-  for (const decl of implDecls) {
-    for (const p of decl.getParameters()) {
-      if (p.getName() === "this") continue;
-      const tn = p.getTypeNode();
-      if (tn && hasAnyTypeAliasOverride(tn, ctx)) return true;
-    }
-    const rtn = decl.getReturnTypeNode();
-    if (rtn && hasAnyTypeAliasOverride(rtn, ctx)) return true;
+function collectCrossFileAnnotations(externalDecl: Node, sigDecl: Node | undefined): Annotation[] {
+  const annots = collectFunctionAnnotations(externalDecl);
+  if (Node.isVariableDeclaration(externalDecl)) {
+    const stmt = enclosingVariableStatement(externalDecl);
+    if (stmt) annots.unshift(...parseAnnotations(stmt));
+    if (sigDecl && sigDecl !== externalDecl) annots.push(...collectFunctionAnnotations(sigDecl));
   }
-  return false;
-}
-
-/** Verify that a cross-file implementation declaration corresponds 1-to-1 with
- *  the call-site signature `sig` so its parameter names, modeled parameter/return
- *  types, and contract can be lifted soundly. */
-function implCorrespondsToSignature(
-  implDecl: CrossFileImplDecl,
-  sigs: readonly Signature[],
-  sig: Signature,
-  locNode: Node,
-  ctx: ExtractTypeCtx,
-): boolean {
-  if (sigs.length !== 1) return false;
-  const sigTypeParams = sig.getTypeParameters().map(tp => tp.getText().split(/\s+extends\s+/)[0].trim());
-  const implTypeParams = implDecl.getTypeParameters().map(tp => tp.getName());
-  if (sigTypeParams.length !== implTypeParams.length) return false;
-  if (sigTypeParams.some((tp, i) => tp !== implTypeParams[i])) return false;
-
-  const sigParams = sig.getParameters();
-  const implParams = implDecl.getParameters().filter(p => p.getName() !== "this");
-  if (sigParams.length !== implParams.length) return false;
-  if (implParams.some(p => !Node.isIdentifier(p.getNameNode()))) return false;
-
-  if (sig.getDeclaration() === implDecl) return true;
-
-  const plainCtx: ExtractTypeCtx = {
-    ...ctx,
-    synthArrayUnions: null,
-    onSymbolName: undefined,
-    resolveTypeRef: undefined,
-  };
-  for (let i = 0; i < sigParams.length; i++) {
-    const sp = implParams[i];
-    const p = sigParams[i];
-    const sigParamDecl = p.getValueDeclaration();
-    const sigIsRest = Boolean(sigParamDecl && Node.isParameterDeclaration(sigParamDecl) && sigParamDecl.isRestParameter());
-    if (sp.isRestParameter() !== sigIsRest) return false;
-    if (sp.hasInitializer()) return false;
-    if (sp.hasQuestionToken() !== p.isOptional()) return false;
-    const sigTy = extractTy(p.getTypeAtLocation(locNode), undefined, plainCtx);
-    const implTy = extractTy(sp.getType(), undefined, plainCtx);
-    if (!tyEqual(sigTy, implTy)) return false;
-  }
-  const sigRetTy = extractTy(sig.getReturnType(), undefined, plainCtx);
-  const implRetTy = extractTy(implDecl.getReturnType(), undefined, plainCtx);
-  return tyEqual(sigRetTy, implRetTy);
-}
-
-/** Resolve the actual implementation declaration and annotations for a cross-file
- *  callee using the same rules as ordinary function extraction — never reading
- *  contracts from `sig.getDeclaration()` (which may belong to another function
- *  via `typeof otherFn` or a type annotation with renamed parameters).
- *  Fails closed when a contracted or type-refined implementation cannot be
- *  matched 1-to-1 to the call-site signature. */
-function resolveCrossFileContractSource(
-  externalDecls: readonly Node[],
-  sigs: readonly Signature[],
-  sig: Signature,
-  locNode: Node,
-  qualified: string,
-  ctx: ExtractTypeCtx,
-): { srcDecl?: CrossFileImplDecl; annots: Annotation[] } {
-  const failOrUnconstrained = (implDecls: readonly CrossFileImplDecl[], annots: readonly Annotation[]) => {
-    if (hasExternContractOrRefinement(implDecls, annots, ctx)) {
-      throw new Error(
-        `Cross-file extern '${qualified}': cannot establish 1-to-1 correspondence between call signature and implementation declaration`,
-      );
-    }
-    return { annots: [] as Annotation[] };
-  };
-
-  const fnDecls = externalDecls.filter(Node.isFunctionDeclaration);
-  if (fnDecls.length > 0) {
-    if (fnDecls.length > 1) {
-      return failOrUnconstrained(fnDecls, fnDecls.flatMap(d => collectDeclarationAnnotations(d)));
-    }
-    const impl = fnDecls[0];
-    const annots = collectDeclarationAnnotations(impl);
-    return implCorrespondsToSignature(impl, sigs, sig, locNode, ctx)
-      ? { srcDecl: impl, annots }
-      : failOrUnconstrained([impl], annots);
-  }
-
-  const methodDecls = externalDecls.filter(Node.isMethodDeclaration);
-  if (methodDecls.length > 0) {
-    if (methodDecls.length > 1) {
-      return failOrUnconstrained(methodDecls, methodDecls.flatMap(d => collectDeclarationAnnotations(d)));
-    }
-    const impl = methodDecls[0];
-    const annots = collectDeclarationAnnotations(impl);
-    return implCorrespondsToSignature(impl, sigs, sig, locNode, ctx)
-      ? { srcDecl: impl, annots }
-      : failOrUnconstrained([impl], annots);
-  }
-
-  if (externalDecls.length === 1 && Node.isVariableDeclaration(externalDecls[0])) {
-    const varDecl = externalDecls[0];
-    const init = varDecl.getInitializer();
-    const stmt = varDecl.getVariableStatement();
-    if (!init || !Node.isArrowFunction(init) || !stmt || !Node.isSourceFile(stmt.getParent())) {
-      return { annots: [] };
-    }
-    const stmtAnnots = parseAnnotations(stmt);
-    const annots = collectDeclarationAnnotations(init, stmtAnnots);
-    const isConst = stmt.getDeclarationKind() === VariableDeclarationKind.Const;
-    const isSoleDecl = stmt.getDeclarationList().getDeclarations().length === 1;
-    const ambiguousExprStmt = !Node.isBlock(init.getBody()) && !isSoleDecl;
-    if (!isConst || ambiguousExprStmt || !implCorrespondsToSignature(init, sigs, sig, locNode, ctx)) {
-      return failOrUnconstrained([init], annots);
-    }
-    return { srcDecl: init, annots };
-  }
-
-  return { annots: [] };
+  return annots;
 }
 
 function detectCrossFileExtern(
@@ -427,14 +294,12 @@ function detectCrossFileExtern(
   // A declaration in the current file is authoritative — don't resolve to a
   // same-named definition in another file.
   if (decls.some(d => d.getSourceFile().getFilePath() === currentPath)) return null;
-  const externalDecls = decls.filter(d => d.getSourceFile().getFilePath() !== currentPath);
-  const externalDecl = externalDecls[0];
+  const externalDecl = decls.find(d => d.getSourceFile().getFilePath() !== currentPath);
   if (!externalDecl) return null;
   // Skip stdlib / typings — those have built-in dispatch elsewhere or are
   // genuinely out of LS's verification model.
   if (externalDecl.getSourceFile().getFilePath().endsWith(".d.ts")) return null;
-  const sigs = callee.getType().getCallSignatures();
-  const sig = sigs[0];
+  const sig = callee.getType().getCallSignatures()[0];
   if (!sig) return null;
   if (isAssertionSignature(sig)) {
     throw new Error(`Imported assertion function '${callee.getText()}' is not supported`);
@@ -454,6 +319,29 @@ function detectCrossFileExtern(
   // union is unparseable and synthesizes an opaque decl named by its own text.
   const externTypeText = (t: Type) =>
     t.getText(callee, ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.NoTruncation);
+  const sigDeclNode = sig.getDeclaration();
+  // Lift `//@ requires`/`//@ ensures`/`//@ type` from the source declaration so
+  // callers reason against the source's verified contract and parameter domains
+  // (e.g. `//@ type n nat` stays `nat`/`Nat`, not widened to `int`/`Int`).
+  const annots = collectCrossFileAnnotations(externalDecl, sigDeclNode);
+  const { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn } =
+    extractExternSignature(sig, (sigDeclNode ?? externalDecl) as ExternDeclLike, annots, callee, externTypeText, currentTypeCtx());
+  const retOverride = typeOverrides.has("\\result");
+  for (const p of sig.getParameters()) {
+    if (typeOverrides.has(p.getName())) continue;
+    sigTypesOut.push({ type: p.getTypeAtLocation(callee), node: callee });
+  }
+  if (!retOverride) sigTypesOut.push({ type: sig.getReturnType(), node: callee });
+  // Also seed from the source declaration's syntactic type nodes: symbol-based
+  // types can drop the alias symbol (the printed signature then names an alias
+  // like `TypeDecls` that would otherwise synthesize opaque), while a type
+  // node's type keeps it.
+  sig.getParameters().forEach((p, i) => {
+    if (typeOverrides.has(p.getName())) return;
+    const tn = srcParams[i]?.getTypeNode?.();
+    if (tn) sigTypesOut.push({ type: tn.getType(), node: tn });
+  });
+  if (!retOverride && rtn) sigTypesOut.push({ type: rtn.getType(), node: rtn });
   let qualified: string;
   if (Node.isPropertyAccessExpression(callee)) {
     qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
@@ -461,29 +349,6 @@ function detectCrossFileExtern(
     qualified = callee.getText();
   }
   const flat = qualified.replace(/\./g, "_");
-  const ctx = currentTypeCtx();
-  // Lift `//@ requires`/`//@ ensures`/`//@ type` from the actual implementation
-  // declaration so callers reason against the source's verified contract and
-  // parameter domains (e.g. `//@ type n nat` stays `nat`/`Nat`).
-  const { srcDecl, annots } = resolveCrossFileContractSource(externalDecls, sigs, sig, callee, qualified, ctx);
-  const { params, returnType, returnTy, requires, ensures, typeOverrides, srcParams, rtn } =
-    extractExternSignature(sig, srcDecl, annots, callee, externTypeText, ctx);
-  const retOverride = typeOverrides.has("\\result");
-  sig.getParameters().forEach((p, i) => {
-    if (typeOverrides.has(params[i].name)) return;
-    sigTypesOut.push({ type: p.getTypeAtLocation(callee), node: callee });
-  });
-  if (!retOverride) sigTypesOut.push({ type: sig.getReturnType(), node: callee });
-  // Also seed from the source declaration's syntactic type nodes: symbol-based
-  // types can drop the alias symbol (the printed signature then names an alias
-  // like `TypeDecls` that would otherwise synthesize opaque), while a type
-  // node's type keeps it.
-  sig.getParameters().forEach((_p, i) => {
-    if (typeOverrides.has(params[i].name)) return;
-    const tn = srcParams[i]?.getTypeNode?.();
-    if (tn) sigTypesOut.push({ type: tn.getType(), node: tn });
-  });
-  if (!retOverride && rtn) sigTypesOut.push({ type: rtn.getType(), node: rtn });
   const impure = externIsImpure(externalDecl, qualified);
   return { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure };
 }
@@ -1311,18 +1176,6 @@ function collectLoopAnnotations(body: Node[]): Annotation[] {
   return body.length > 0 ? parseAnnotations(body[0]).map(a =>
     ["invariant", "decreases", "done_with"].includes(a.kind)
       ? { ...a, expr: _lexicalNames?.spec(a.expr, body[0]) ?? a.expr } : a) : [];
-}
-
-/** Collect annotations for an extracted function or arrow declaration using the
- *  exact rule of ordinary function extraction: expression-body arrows read from
- *  their parent variable statement; block-body functions/arrows/methods (and
- *  bodyless declarations) read from the declaration itself and its first body
- *  statement. */
-function collectDeclarationAnnotations(fn: Node, parentAnnotations?: Annotation[]): Annotation[] {
-  const body = (fn as { getBody?: () => Node | undefined }).getBody?.();
-  return body && !Node.isBlock(body)
-    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
-    : collectFunctionAnnotations(fn);
 }
 
 /** All `//@ ` annotations for a function-like node, regardless of whether its
@@ -2598,7 +2451,9 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     throw new Error(`${(fn as any).getName?.() ?? "arrow"}: function has no body`);
   }
 
-  const annots: Annotation[] = collectDeclarationAnnotations(fn, parentAnnotations);
+  const annots: Annotation[] = !Node.isBlock(body)
+    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
+    : collectFunctionAnnotations(fn);
 
   const typeAnnotations = parseTypeAnnotations(
     annots,
