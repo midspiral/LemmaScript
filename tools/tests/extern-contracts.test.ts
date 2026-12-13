@@ -659,4 +659,43 @@ export function ok(): boolean { ${body} }
     const res = verifyDafnyText(dafny);
     assert.equal(res.status, 0, `${label}:\n${res.output}`);
   }
+
+  // 5. Project-wide global helper (declared in globals.ts) resolves to the same declaration on both sides.
+  {
+    const mod = narrowModule(resolve(`
+import { read } from "./provider";
+//@ ensures \\result
+export function ok(): boolean { return nonneg(read()); }
+`, {
+      "globals.ts": `function nonneg(n: number): boolean { return n >= 0; }`,
+      "provider.ts": `//@ ensures nonneg(\\result)\nexport function read(): number { return 1; }`,
+    }));
+    assert.ok(mod.externs.some(e => e.flat === "nonneg"), "project global nonneg extern expected");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 6. Explicit bare //@ extern exported by the caller and imported by the provider matches.
+  {
+    const mod = narrowModule(resolve(`
+import { read } from "./provider";
+//@ extern
+export function tag(n: number): boolean { return n >= 0; }
+//@ ensures \\result
+export function ok(): boolean { return tag(read()); }
+`, {
+      "provider.ts": `
+import { tag } from "./main";
+//@ ensures tag(\\result)
+export function read(): number { return 1; }
+`,
+    }));
+    assert.ok(mod.externs.some(e => e.flat === "tag"), "caller //@ extern tag expected");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
 });
