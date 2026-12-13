@@ -12,6 +12,7 @@ import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import {
   eraseTypeText,
+  extractSetElemTy,
   extractTy,
   extractTyFromNode,
   hasIndexedAccessType,
@@ -896,17 +897,27 @@ function extractExpr(node: Expression): RawExpr {
     if (name === "Map" || name === "Set") {
       const typeArgs = node.getTypeArguments();
       const colCtx = currentTypeCtx({ eraseGenerics: true });
-      // Use explicit type args if present, otherwise infer from TS type system
+      // Use explicit type args if present, otherwise infer from TS type system.
+      // For `Set`, extract the checker's instantiated element type so aliases
+      // (`type M = string | N | U`, `type Maybe<T> = T | undefined`) resolve to
+      // their actual `Option<T>` / `Nullish<T>` storage type.
       const tsType = typeArgs && typeArgs.length > 0
         ? `${name}<${typeArgs.map(t => t.getText()).join(", ")}>`
         : _eraseGenerics(typeToString(node.getType()));
-      const colTy: Ty = typeArgs && typeArgs.length > 0
-        ? (name === "Map" && typeArgs.length === 2
-            ? { kind: "map", key: extractTyFromNode(typeArgs[0], undefined, colCtx), value: extractTyFromNode(typeArgs[1], undefined, colCtx) }
-            : name === "Set" && typeArgs.length === 1
-              ? { kind: "set", elem: extractTyFromNode(typeArgs[0], undefined, colCtx) }
-              : extractTy(node.getType(), undefined, colCtx))
-        : extractTy(node.getType(), undefined, colCtx);
+      const checkerSetElem = name === "Set"
+        ? (typeArgs && typeArgs.length === 1
+            ? typeArgs[0].getType()
+            : node.getType().getTypeArguments()[0])
+        : undefined;
+      const colTy: Ty = name === "Set" && checkerSetElem
+        ? { kind: "set", elem: extractSetElemTy(checkerSetElem, typeArgs && typeArgs.length === 1 ? typeArgs[0] : undefined, colCtx) }
+        : typeArgs && typeArgs.length > 0
+          ? (name === "Map" && typeArgs.length === 2
+              ? { kind: "map", key: extractTyFromNode(typeArgs[0], undefined, colCtx), value: extractTyFromNode(typeArgs[1], undefined, colCtx) }
+              : name === "Set" && typeArgs.length === 1
+                ? { kind: "set", elem: extractTyFromNode(typeArgs[0], undefined, colCtx) }
+                : extractTy(node.getType(), undefined, colCtx))
+          : extractTy(node.getType(), undefined, colCtx);
       const args = node.getArguments();
       // new Map(source) — clone existing map or build from entries
       if (name === "Map" && args && args.length === 1) {
@@ -922,15 +933,17 @@ function extractExpr(node: Expression): RawExpr {
       // new Set([a, b, c]) — set with initial elements
       if (name === "Set" && args && args.length === 1) {
         const arg = args[0] as Expression;
+        const setElemTy = colTy.kind === "set" ? colTy.elem : undefined;
         if (Node.isArrayLiteralExpression(arg) && !arg.getElements().some(e => Node.isSpreadElement(e))) {
           return { kind: "emptyCollection", collectionType: "Set", tsType, type: colTy, initElems: arg.getElements().map(e => extractExpr(e as Expression)) };
         }
-        // new Set(existingSet) — identity (sets are value types), marked freshClone.
+        // new Set(existingSet) — identity (sets are value types), marked freshClone,
+        // carrying the constructor's element type so resolve checks widening/equality.
         if (extractTy(arg.getType(), undefined, colCtx).kind === "set") {
-          return markFreshClone(extractExpr(arg));
+          return { kind: "setClone", expr: extractExpr(arg), elemType: setElemTy, freshClone: true };
         }
         // new Set(arr) — build a deduplicated set from the array's elements
-        return { kind: "setFromArray", expr: extractExpr(arg), elemType: colTy.kind === "set" ? colTy.elem : undefined };
+        return { kind: "setFromArray", expr: extractExpr(arg), elemType: setElemTy };
       }
       return { kind: "emptyCollection", collectionType: name as "Map" | "Set", tsType, type: colTy };
     }
@@ -1336,25 +1349,6 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
         return { name, typeParams: tpField, kind: "discriminated-union", discriminant, variants };
       }
     }
-    // Nullable / nullish type aliases (`type MaybeStr = string | null | undefined`,
-    // `type MaybeNum = number | null`, `type Empty = null | undefined`): preserve
-    // their `optional`/`nullish` target so `expandAlias` sees the full storage type.
-    if (members.some(m => m.isNull() || m.isUndefined())) {
-      const typeNode = decl.getTypeNode();
-      const aliasOfTy = typeNode ? extractTyFromNode(typeNode, type, ctx) : extractTy(type, undefined, ctx);
-      if (
-        (aliasOfTy.kind === "optional" || aliasOfTy.kind === "nullish") &&
-        !(aliasOfTy.inner.kind === "user" && aliasOfTy.inner.name.includes("|"))
-      ) {
-        return {
-          name,
-          typeParams: tpField,
-          kind: "alias",
-          aliasOf: typeNode ? typeNode.getText() : typeToString(type),
-          aliasOfTy,
-        };
-      }
-    }
   }
 
   // Single-variant discriminated union: type X = | { kind: 'Foo', ... }
@@ -1571,7 +1565,7 @@ function markFreshClone(e: RawExpr): RawExpr {
     return { ...e, expr: markFreshClone(e.expr) };
   }
   if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call" ||
-      e.kind === "spread" || e.kind === "setFromArray") {
+      e.kind === "spread" || e.kind === "setFromArray" || e.kind === "setClone") {
     return { ...e, freshClone: true };
   }
   return e;
@@ -3341,7 +3335,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
       if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
       if (e.kind === "nonNull" || e.kind === "spread") { collectNamesExpr(e.expr); }
-      if (e.kind === "setFromArray") { collectTyNames(e.elemType); collectNamesExpr(e.expr); }
+      if (e.kind === "setFromArray" || e.kind === "setClone") { collectTyNames(e.elemType); collectNamesExpr(e.expr); }
       if (e.kind === "optChain") { collectNamesExpr(e.obj); for (const c of e.chain) { if (c.kind === "call") c.args.forEach(collectNamesExpr); if (c.kind === "index") collectNamesExpr(c.idx); } }
       if (e.kind === "lambda") {
         e.params.forEach(p => { if (p.defaultValue) collectNamesExpr(p.defaultValue); });

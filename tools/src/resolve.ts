@@ -301,13 +301,11 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
     if (value.ty.kind === "void" || value.ty.kind === "null") {
       // Preserve evaluation of non-literal void/null expressions (e.g. calls
       // with preconditions or checked reads) before producing the sentinel.
-      const helper = value.ty.kind === "null" ? "__nullToNullish" : "__voidToNullish";
       return {
-        kind: "call",
-        fn: { kind: "var", name: helper, ty: targetTy },
-        args: [value],
+        kind: "nullishSentinel",
+        expr: value,
+        sentinel: value.ty.kind === "null" ? "null" : "undefined",
         ty: targetTy,
-        callKind: "pure",
       };
     }
     if (value.ty.kind === "nullish") return value;
@@ -1291,17 +1289,67 @@ function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undef
   }
 }
 
+/** Verify that a `Set` element type uses JS value equality (SameValueZero
+ *  agrees with structural backend equality). Rejects objects, arrays, tuples,
+ *  records, unions, functions, `unknown`, and unconstrained generics. */
+function assertSetElemHasJsValueEquality(elemTy: Ty, typeDecls: TypeDeclInfo[]): void {
+  const norm = normalizeValueEqTy(elemTy, typeDecls);
+  if (!hasJsValueEquality(norm, typeDecls)) {
+    throw new Error(
+      `new Set(...) requires value-equality elements (got ${tyToCanonical(elemTy)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types)`,
+    );
+  }
+}
+
+/** Verify that constructing `new Set<targetElem>(source)` from an array or
+ *  existing `Set` preserves JS value equality and does not silently widen a
+ *  narrower storage representation (e.g. `Option<T>` into `Nullish<T>`). */
+function assertSetSourceCompatible(
+  sourceElem: Ty,
+  targetElem: Ty | undefined,
+  typeDecls: TypeDeclInfo[],
+  sourceKind: "array" | "Set",
+  allowEmpty = false,
+): void {
+  const expandedTarget = targetElem ? expandAlias(targetElem, typeDecls) : undefined;
+  if (expandedTarget) {
+    assertSetElemHasJsValueEquality(expandedTarget, typeDecls);
+  }
+  if (allowEmpty) return;
+  const expandedSource = expandAlias(sourceElem, typeDecls);
+  assertSetElemHasJsValueEquality(expandedSource, typeDecls);
+  if (expandedTarget) {
+    const conflation = arrayConcatConflation(expandedSource, expandedTarget, typeDecls);
+    if (conflation) {
+      throw new Error(`Cannot widen ${sourceKind} into new Set(...): ${conflation}`);
+    }
+    if (expandedTarget.kind === "nullish" && expandedSource.kind !== "nullish") {
+      throw new Error(
+        `Cannot widen ${sourceKind} of ${tyToCanonical(sourceElem)} into Set<${tyToCanonical(targetElem!)}> without converting elements to Nullish`,
+      );
+    }
+  }
+}
+
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
  *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
  *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
  *  modeled equality agrees with JS SameValueZero. */
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
-  const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  let inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  const setCloneTargets: Ty[] = [];
+  while (inner.kind === "setClone") {
+    if (inner.elemType) setCloneTargets.push(inner.elemType);
+    inner = inner.expr.kind === "nonNull" ? inner.expr.expr : inner.expr;
+  }
   const distinct = (arr: TExpr, ty: Ty, inferredElem?: Ty): TExpr => {
     if (ty.kind !== "array") {
       throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
     }
     assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
+    for (const target of setCloneTargets) {
+      assertSetSourceCompatible(inferredElem ?? ty.elem, target, ctx.typeDecls, "Set");
+    }
     return { kind: "seqDistinct", expr: arr, ty };
   };
   if (inner.kind === "setFromArray") {
@@ -2412,24 +2460,21 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
-      if (targetElem && targetElem.kind !== "unknown") {
-        const arrElem = expandAlias(arrTy.elem, ctx.typeDecls);
-        const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
-        if (!isEmptyLit) {
-          const conflation = arrayConcatConflation(arrElem, targetElem, ctx.typeDecls);
-          if (conflation) {
-            throw new Error(`Cannot widen array into new Set(...): ${conflation}`);
-          }
-          if (targetElem.kind === "nullish" && arrElem.kind !== "nullish" && arrElem.kind !== "unknown") {
-            throw new Error(
-              `Cannot widen ${tyToCanonical(arrTy.elem)}[] into Set<${tyToCanonical(e.elemType!)}> without converting elements to Nullish`,
-            );
-          }
-        }
-      }
+      const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
+      assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
       const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
       return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+    }
+
+    case "setClone": {
+      const inner = resolveExpr(e.expr, ctx);
+      const innerTy = expandAlias(inner.ty, ctx.typeDecls);
+      if (innerTy.kind !== "set") {
+        throw new Error(`new Set(...) clone expects a Set argument (got ${innerTy.kind})`);
+      }
+      assertSetSourceCompatible(innerTy.elem, e.elemType, ctx.typeDecls, "Set");
+      return inner;
     }
 
     case "spread":
@@ -2438,8 +2483,24 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
       const setTy = expandAlias(ty, ctx.typeDecls);
-      const elemTy = setTy.kind === "set" && setTy.elem.kind !== "unknown" ? setTy.elem : null;
-      const elems = e.initElems ? resolveCoercedElems(e.initElems, elemTy, ctx) : [];
+      const hasInitElems = !!(e.initElems && e.initElems.length > 0);
+      const elemTy = setTy.kind === "set" ? setTy.elem : null;
+      if (hasInitElems && elemTy) {
+        assertSetElemHasJsValueEquality(elemTy, ctx.typeDecls);
+      }
+      const coerceTy = elemTy && elemTy.kind !== "unknown" ? elemTy : null;
+      const elems = e.initElems ? resolveCoercedElems(e.initElems, coerceTy, ctx) : [];
+      if (hasInitElems) {
+        for (const el of elems) {
+          assertSetElemHasJsValueEquality(el.ty, ctx.typeDecls);
+          if (coerceTy) {
+            const conflation = arrayConcatConflation(el.ty, coerceTy, ctx.typeDecls);
+            if (conflation) {
+              throw new Error(`Cannot construct new Set(...): ${conflation}`);
+            }
+          }
+        }
+      }
       return { kind: "arrayLiteral", elems, ty };
     }
 
@@ -2483,7 +2544,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "var": return names.has(e.name);
     case "num": case "bigint": case "str": case "bool": case "havoc": return false;
     case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": case "spread": case "setFromArray": return rawExprMentionsAny(e.expr, names);
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": return rawExprMentionsAny(e.expr, names);
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
@@ -3111,7 +3172,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": case "nonNull": case "spread": case "setFromArray": collectCallsExpr(e.expr, fns, out); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":

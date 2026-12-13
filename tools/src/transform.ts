@@ -168,6 +168,7 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
+    case "nullishSentinel": return { ...e, expr: r(e.expr) };
     case "tagMatch": return { ...e, scrutinee: r(e.scrutinee),
       cases: e.cases.map(c => ({ ...c, body: r(c.body) })),
       fallthrough: e.fallthrough ? r(e.fallthrough) : null };
@@ -1556,16 +1557,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.fn.name === "NullishValue" && e.args.length === 1) {
         return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)] };
       }
-      if ((e.fn.name === "__voidToNullish" || e.fn.name === "__nullToNullish") && e.args.length === 1) {
-        const ctor = e.fn.name === "__nullToNullish" ? "nullishNull" : "nullishUndefined";
-        const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
-        const bindsBefore = binds?.length ?? 0;
-        const lowered = lowerExpr(e.args[0], binds);
-        if (binds && binds.length > bindsBefore && lowered.kind === "var") {
-          return ctorExpr;
-        }
-        return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
-      }
       if ((e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
         const bound = matchBinder("value");
         const noneCtor = e.fn.name === "__optNullToNullish" ? "nullishNull" : "nullishUndefined";
@@ -1952,6 +1943,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "seqDistinct":
       return { kind: "seqDistinct", expr: lowerExpr(e.expr, binds) };
+
+    case "nullishSentinel": {
+      const ctor = e.sentinel === "null" ? "nullishNull" : "nullishUndefined";
+      const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+      const bindsBefore = binds?.length ?? 0;
+      const lowered = lowerExpr(e.expr, binds);
+      if (binds && binds.length > bindsBefore && lowered.kind === "var") {
+        return ctorExpr;
+      }
+      return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
+    }
 
     case "someMatch": {
       let someBody: Expr;
@@ -2721,7 +2723,7 @@ function hasPreconditionExpr(e: TExpr): boolean {
       return true;
     case "checkedUnwrap":
       return true;
-    case "seqDistinct":
+    case "seqDistinct": case "nullishSentinel":
       return hasPreconditionExpr(e.expr);
     case "binop":
       return e.op === "/" || e.op === "%" || hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
