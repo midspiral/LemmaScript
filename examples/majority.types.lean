@@ -10,6 +10,6 @@ def occOf (arr : Array Int) (x : Int) (n : Int) : Int :=
     0
   else
     occOf arr x ((n : Int) - (1 : Int)) + (if arr[((n : Int) - (1 : Int)).toNat]! = x then 1 else 0)
-termination_by n.toNat
+termination_by Int.toNat n
 
 end Pure

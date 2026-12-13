@@ -165,6 +165,7 @@ const _unionCtors = new Map<string, CtorInfo[]>();
 // "Unknown" (the `any`/`unknown` carrier) is opaque by construction.
 const _opaqueNames = new Set<string>(["Unknown"]);
 const _typeRefs = new Map<string, Set<string>>();
+const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
@@ -191,6 +192,7 @@ function registerInductives(decls: Decl[]): void {
       for (const f of d.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "type-alias") {
+      _typeAliases.set(d.name, d.target);
       const refs = new Set<string>();
       collectUserRefs(d.target, refs);
       _typeRefs.set(d.name, refs);
@@ -496,11 +498,15 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(fun ${params} => do\n${emitStmts(e.body, 2)})`;
     }
 
-    case "unop":
+    case "unop": {
       if (e.op === "¬") return _boolCtx ? `!(${emitExpr(e.expr)})` : `¬(${emitExpr(e.expr)})`;
       if (e.op !== "-") throw new Error(`Unsupported Lean unary operator: ${e.op}`);
-      return (e.expr.kind === "num" || e.expr.kind === "bigint")
-        ? `-${e.expr.value}` : `(-${emitExpr(e.expr)})`;
+      if (e.expr.kind === "num" || e.expr.kind === "bigint") return `-${e.expr.value}`;
+      const inner = emitExpr(e.expr);
+      const needsParen = e.expr.kind !== "var" && e.expr.kind !== "toInt" &&
+        e.expr.kind !== "field" && e.expr.kind !== "index" && e.expr.kind !== "match";
+      return needsParen ? `(-(${inner}))` : `(-${inner})`;
+    }
 
     case "binop": {
       // Discriminator test against a constructor that carries fields:
@@ -824,10 +830,13 @@ function emitStmt(s: Stmt, indent: number): string {
       // Immutable lets are ascribed when the initializer is a `match` (the `??` /
       // Option-unwrap lowerings: Velvet's WP elaboration runs backwards, so an
       // un-ascribed metavariable can be pinned to ℕ before the ℤ arms elaborate),
-      // or when the declared type contains `nat` (so `//@ type n nat` is enforced
-      // rather than silently inferred as Int, #429). Other shapes stay bare to
-      // keep previously generated artifacts byte-stable.
-      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type);
+      // or when the declared type contains `nat` (directly or through a named
+      // `nat` alias, so `//@ type n nat` / `type Count = nat` is enforced rather
+      // than silently inferred as Int, #429). Other shapes stay bare to keep
+      // previously generated artifacts byte-stable.
+      const resolveAliasTy = (name: string): Ty | undefined =>
+        _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
+      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
@@ -1162,6 +1171,7 @@ export function resetLeanModule(): void {
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();
+  _typeAliases.clear();
   _taintedTypes.clear();
   _needsJSString = false;
   _needsNullish = false;

@@ -2652,11 +2652,14 @@ function transformSpecExpr(e: TExpr): Expr {
 
 /** Lower a loop `decreasing` or pure recursive `termination_by` measure.
  *  Lean requires a well-founded `Nat` measure, so signed `Int` expressions
- *  (including `arr.length - i`, now signed `Int` per #429) convert via `.toNat`. */
+ *  (including `arr.length - i`, now signed `Int` per #429) convert via `Int.toNat`.
+ *  Using prefix `Int.toNat (...)` rather than `.toNat` supplies an expected `Int`
+ *  type, so measures whose lowered Lean term is still `Nat` (e.g. `Math.floor(xs.length)`
+ *  → `xs.size`) coerce cleanly instead of failing with `Nat.toNat` not found. */
 function transformDecreasesExpr(e: TExpr): Expr {
   const lowered = transformSpecExpr(e);
   if (_opts.backend === "lean" && e.ty.kind === "int") {
-    return { kind: "toNat", expr: lowered };
+    return { kind: "app", fn: "Int.toNat", args: [lowered] };
   }
   return lowered;
 }
@@ -3310,9 +3313,14 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         }
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        // Preserve explicit `nat` annotations on immutable pure locals so Lean
-        // enforces the Nat type rather than silently inferring Int (#429).
-        const type = _opts.backend === "lean" && containsNat(s.ty) ? s.ty : undefined;
+        // Preserve explicit `nat` annotations (including named `nat` aliases) on
+        // immutable pure locals so Lean enforces the Nat type rather than silently
+        // inferring Int (#429).
+        const resolveAliasTy = (name: string): Ty | undefined => {
+          const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+          return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
+        };
+        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {

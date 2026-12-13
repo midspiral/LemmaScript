@@ -27,7 +27,7 @@ method allVersionsNonEmpty (rs : Array R) returns (res : Bool)
     while i < rs.size
       invariant invariant_1: (i ≤ rs.size : Prop)
       invariant invariant_2: (∀ (_h11 : (ok) = true), ∀ j : Int, ∀ (_h10 : 0 ≤ j), ∀ (_h9 : j < i), ∀ (_h8 : ((match (rs[j.toNat]!).version with | .some _ => true | .none => false)) = true), ((((rs[j.toNat]!).version).get (by grind))).length > 0 : Prop)
-      decreasing ((rs.size : Int) - (i : Int)).toNat
+      decreasing Int.toNat ((rs.size : Int) - (i : Int))
     do
       let v := (rs[i]!).version
       if h_v : (v).isSome = true then

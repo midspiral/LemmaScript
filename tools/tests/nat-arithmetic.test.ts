@@ -128,6 +128,10 @@ export function negLen(arr: number[]): boolean {
   return -arr.length < 0;
 }
 //@ verify
+export function negSub(a: number, b: number): number {
+  return -(a - b);
+}
+//@ verify
 export function chainedSub(a: number, b: number, c: number): number {
   //@ type a nat
   //@ type b nat
@@ -140,6 +144,8 @@ export function chainedSub(a: number, b: number, c: number): number {
   assert.match(lean, /\(xs\[0\]! : Int\) - \(3 : Int\) < 0/, lean);
   assert.match(lean, /assertGadget \(\(n : Int\) - \(3 : Int\) ≥ 0\)/, lean);
   assert.match(lean, /\(-\(arr\.size : Int\)\) < 0/, lean);
+  // Unary negation of a subtraction keeps parentheses around the whole operand.
+  assert.match(lean, /\(-\(\(a : Int\) - \(b : Int\)\)\)/, lean);
   // Chained subtraction avoids redundant double-casting on the inner `-`.
   assert.match(lean, /\(a : Int\) - \(b : Int\) - \(c : Int\)/, lean);
   assert.doesNotMatch(lean, /: Int\) : Int\)/, lean);
@@ -168,7 +174,32 @@ export function subRemImpure(): number {
   return n % 3;
 }`, "lean");
   assert.match(impureSubRem, /let n : Nat := \(0 : Int\) - \(1 : Int\)/, impureSubRem);
-  assert.match(impureSubRem, /decreasing \(\(1 : Int\) - \(k : Int\)\)\.toNat/, impureSubRem);
+  assert.match(impureSubRem, /decreasing Int\.toNat \(\(1 : Int\) - \(k : Int\)\)/, impureSubRem);
+
+  const aliasSubRem = compile(`//@ type nat
+type Count = number;
+type CountAlias = Count;
+
+//@ verify
+export function aliasSubRemPure(): number {
+  //@ ensures \\result === 2
+  const n: Count = 0 - 1;
+  return n % 3;
+}
+//@ verify
+export function aliasSubRemImpure(): number {
+  const n: CountAlias = 0 - 1;
+  let k = 0;
+  while (k < 1) {
+    //@ invariant 0 <= k && k <= 1
+    //@ decreases 1 - k
+    k = k + 1;
+  }
+  return n % 3;
+}`, "lean");
+  assert.match(aliasSubRem, /abbrev Count := Nat/, aliasSubRem);
+  assert.match(aliasSubRem, /let n : Count := \(0 : Int\) - \(1 : Int\)/, aliasSubRem);
+  assert.match(aliasSubRem, /let n : CountAlias := \(0 : Int\) - \(1 : Int\)/, aliasSubRem);
 
   const natLet = compile(`//@ verify
 //@ ensures \\result === 0
@@ -197,6 +228,12 @@ export function recCount(arr: number[], i: number): boolean {
   //@ decreases arr.length - i
   if (i >= arr.length) return true;
   return recCount(arr, i + 1);
+}
+//@ verify
+export function recFloorLen(xs: number[]): number {
+  //@ decreases Math.floor(xs.length)
+  if (xs.length === 0) return 0;
+  return recFloorLen(xs.slice(1));
 }
 //@ verify
 export function loopIdx(arr: number[]): number {
@@ -231,8 +268,9 @@ export function popLast(arr: number[]): number | undefined {
   return last;
 }`;
   const lean = compile(src, "lean");
-  assert.match(lean, /termination_by \(\(arr\.size : Int\) - \(i : Int\)\)\.toNat/, lean);
-  assert.match(lean, /decreasing \(\(arr\.size : Int\) - \(i : Int\)\)\.toNat/, lean);
+  assert.match(lean, /termination_by Int\.toNat \(\(arr\.size : Int\) - \(i : Int\)\)/, lean);
+  assert.match(lean, /termination_by Int\.toNat xs\.size/, lean);
+  assert.match(lean, /decreasing Int\.toNat \(\(arr\.size : Int\) - \(i : Int\)\)/, lean);
   assert.match(lean, /arr\[\(\(i : Int\) - \(1 : Int\)\)\.toNat\]!/, lean);
   assert.match(lean, /arr\.set! \(\(arr\.size : Int\) - \(1 : Int\)\)\.toNat 0/, lean);
   assert.doesNotMatch(lean, /\.toNat\.toNat/, lean);

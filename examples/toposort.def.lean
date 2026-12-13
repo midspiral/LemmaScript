@@ -91,7 +91,7 @@ _value == 0 else false then
       invariant invariant_32: (∀ k : String, enqueued.contains k → nodeIdSet.contains k : Prop)
       invariant invariant_33: (nodeIdSet.size ≤ nodeIds.size : Prop)
       invariant invariant_34: (∀ k : String, adjacency.contains k → ∀ v : String, (adjacency.get! k).contains v → nodeIdSet.contains v : Prop)
-      decreasing ((nodeIds.size : Int) - (sorted.size : Int)).toNat
+      decreasing Int.toNat ((nodeIds.size : Int) - (sorted.size : Int))
     do
       let id := queue[qHead.toNat]!
       sorted := sorted ++ #[id]

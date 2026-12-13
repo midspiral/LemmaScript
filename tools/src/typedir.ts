@@ -37,14 +37,27 @@ export function isBigInt(ty: Ty): boolean {
   return (ty.kind === "int" || ty.kind === "nat") && !!ty.big;
 }
 
-/** True when `ty` is `nat` or structurally contains a `nat` slot (e.g. `nat[]`, `Option<nat>`). */
-export function containsNat(ty: Ty): boolean {
+/** True when `ty` is `nat` or structurally contains a `nat` slot (e.g. `nat[]`,
+ *  `Option<nat>`, or a named type alias expanding to `nat`). */
+export function containsNat(
+  ty: Ty,
+  resolveAlias?: (name: string) => Ty | undefined,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
   switch (ty.kind) {
     case "nat": return true;
-    case "array": case "set": return containsNat(ty.elem);
-    case "tuple": return ty.elems.some(containsNat);
-    case "map": return containsNat(ty.key) || containsNat(ty.value);
-    case "optional": case "nullish": return containsNat(ty.inner);
+    case "array": case "set": return containsNat(ty.elem, resolveAlias, seen);
+    case "tuple": return ty.elems.some(e => containsNat(e, resolveAlias, seen));
+    case "map": return containsNat(ty.key, resolveAlias, seen) || containsNat(ty.value, resolveAlias, seen);
+    case "optional": case "nullish": return containsNat(ty.inner, resolveAlias, seen);
+    case "user": {
+      if (!resolveAlias || seen.has(ty.name)) return false;
+      const target = resolveAlias(ty.name);
+      if (!target) return false;
+      const next = new Set(seen);
+      next.add(ty.name);
+      return containsNat(target, resolveAlias, next);
+    }
     default: return false;
   }
 }

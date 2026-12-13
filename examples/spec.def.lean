@@ -144,7 +144,7 @@ method countAbove (arr : Array Int) (threshold : Int) returns (res : Int)
     while i < arr.size
       invariant invariant_1: (i ≤ arr.size : Prop)
       invariant invariant_2: (count ≤ i : Prop)
-      decreasing ((arr.size : Int) - (i : Int)).toNat
+      decreasing Int.toNat ((arr.size : Int) - (i : Int))
     do
       if arr[i]! > threshold then
         count := count + 1
@@ -163,7 +163,7 @@ method search (arr : Array Int) (target : Int) returns (res : Int)
       invariant invariant_1: (i ≤ arr.size : Prop)
       invariant invariant_2: (result = -1 ∨ result ≥ 0 ∧ result < arr.size ∧ arr[result.toNat]! = target : Prop)
       invariant invariant_3: (∀ k : Nat, k < i → arr[k]! ≠ target : Prop)
-      decreasing ((arr.size : Int) - (i : Int)).toNat
+      decreasing Int.toNat ((arr.size : Int) - (i : Int))
       done_with (result ≠ -1 ∨ i ≥ arr.size : Prop)
     do
       if arr[i]! = target then
@@ -301,7 +301,7 @@ method whileInvariantInMap (m : Std.HashMap String Int) (k : String) (reps : Nat
       invariant invariant_1: (m.contains k : Prop)
       invariant invariant_2: (i ≤ reps : Prop)
       invariant invariant_3: (total = m.get! k * i : Prop)
-      decreasing ((reps : Int) - (i : Int)).toNat
+      decreasing Int.toNat ((reps : Int) - (i : Int))
     do
       total := total + m.get! k
       i := i + 1
