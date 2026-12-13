@@ -22,6 +22,7 @@ import {
   isVariadicOrRestTuple,
   preferLocalScriptSymbol,
   registerSynthArrayUnion,
+  isSynthArrayUnion,
   resolveSymbolName,
   resolveTypeRefSymbol,
   trySynthArrayUnionFromNodes,
@@ -33,7 +34,7 @@ import {
 } from "./extract-types.js";
 import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
-import { setUserNames, freshName } from "./names.js";
+import { setUserNames, freshName, isUserName, reserveName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
 
@@ -458,6 +459,9 @@ function claimSymbolName(emittedName: string, sym: MorphSymbol): void {
   if (!_trackCollisions) return;
   const target = unwrapAliasSymbol(sym) ?? sym;
   if (!isTrackableTypeSymbol(target)) return;
+  if (_synthArrayUnions?.some(d => d.name === emittedName && isSynthArrayUnion(d))) {
+    throw new Error(`Type name collision: ${formatSymbolOrigin(target)} resolves to synthesized type '${emittedName}'; import it under a different name`);
+  }
   const existing = _symbolOwners.get(emittedName);
   if (!existing) {
     _symbolOwners.set(emittedName, target);
@@ -515,6 +519,7 @@ function _synthFromTsTypeString(ts: string): string | null {
     parseSpecType(elem),
     other,
     parseSpecType(other),
+    isSynthNameReserved,
   );
 }
 
@@ -541,9 +546,14 @@ let _typeParamTyMap: Map<string, ErasedTypeParam> = new Map();
  *  extraction when explicitly overridden. */
 let _fnTypeOverrides: Map<string, string> = new Map();
 
+function isSynthNameReserved(name: string): boolean {
+  return isUserName(name) || _symbolOwners.has(name);
+}
+
 function currentTypeCtx(opts?: { eraseGenerics?: boolean }): ExtractTypeCtx {
   return {
     synthArrayUnions: _synthArrayUnions ?? undefined,
+    isSynthNameReserved,
     collapsedUnionMap: _collapsedUnionMap,
     importAliasMap: _importAliasMap,
     localSourceFile: _currentSourceFile ?? undefined,
@@ -2794,16 +2804,23 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
   }
 
+  const declaredTypeBodies: string[] = [];
   for (const range of sourceFile.getLeadingCommentRanges()) {
     const text = range.getText().trim();
-    if (text.startsWith("//@ declare-type ")) parseDeclareType(text.slice("//@ declare-type ".length));
+    if (text.startsWith("//@ declare-type ")) declaredTypeBodies.push(text.slice("//@ declare-type ".length));
   }
   for (const stmt of sourceFile.getStatements()) {
     for (const range of stmt.getLeadingCommentRanges()) {
       const text = range.getText().trim();
-      if (text.startsWith("//@ declare-type ")) parseDeclareType(text.slice("//@ declare-type ".length));
+      if (text.startsWith("//@ declare-type ")) declaredTypeBodies.push(text.slice("//@ declare-type ".length));
     }
   }
+  // Reserve all declared names before parsing fields, which can synthesize unions.
+  for (const body of declaredTypeBodies) {
+    const name = body.match(/^\w+/)?.[0];
+    if (name) reserveName(name);
+  }
+  for (const body of declaredTypeBodies) parseDeclareType(body);
   _currentSourceFile = sourceFile;
 
   // Pre-scan for collapsed single-variant unions so typeToString can recover alias names.

@@ -28,6 +28,8 @@ export interface ExtractTypeCtx {
   typeParamMap?: ReadonlyMap<string, ErasedTypeParam>;
   /** Accumulator for synthesized `T[] | U` array-union and `Opaque_*` TypeDeclInfo entries. */
   synthArrayUnions?: TypeDeclInfo[] | null;
+  /** Names already owned by source declarations, including ones not yet extracted. */
+  isSynthNameReserved?: (name: string) => boolean;
   /** Returns true when a ts-morph Type is a safe-integer numeric const enum. */
   isConstEnum?: (type: Type) => boolean;
 }
@@ -271,32 +273,50 @@ export function sanitizeSynthFragment(s: string): string {
   return s.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 }
 
-/** Canonical name for a synthesized `T[] | U` discriminated union. */
+/** Readable base name for a synthesized `T[] | U` discriminated union. */
 export function synthArrayUnionName(elemName: string, otherName: string): string {
   return `ArrayOf_${sanitizeSynthFragment(elemName)}_Or_${sanitizeSynthFragment(otherName)}`;
 }
 
-/** Register a synthesized `T[] | U` discriminated union if not already present. */
+const synthesizedArrayUnions = new WeakSet<TypeDeclInfo>();
+
+/** Distinguish compiler-owned unions from similarly named source declarations. */
+export function isSynthArrayUnion(decl: TypeDeclInfo): boolean {
+  return synthesizedArrayUnions.has(decl);
+}
+
+/** Reuse a synthesized union only when both payload types agree. */
 export function registerSynthArrayUnion(
   synthDecls: TypeDeclInfo[],
   elemName: string,
   elemTy: Ty,
   otherName: string,
   otherTy: Ty,
+  isReserved: (name: string) => boolean = () => false,
 ): string {
-  const synthName = synthArrayUnionName(elemName, otherName);
-  if (!synthDecls.some(d => d.name === synthName)) {
-    synthDecls.push({
-      name: synthName,
-      kind: "discriminated-union",
-      discriminant: "__isArray__",
-      variants: [
-        { name: "ArrayBranch", fields: [{ name: "arr", tsType: `${elemName}[]`, type: { kind: "array", elem: elemTy } }] },
-        { name: "NonArrayBranch", fields: [{ name: "val", tsType: otherName, type: otherTy }] },
-      ],
-    });
+  const arrayTy: Ty = { kind: "array", elem: elemTy };
+  const existing = synthDecls.find(d => isSynthArrayUnion(d)
+    && tyEqual(d.variants![0].fields[0].type!, arrayTy)
+    && tyEqual(d.variants![1].fields[0].type!, otherTy));
+  if (existing) return existing.name;
+
+  const base = synthArrayUnionName(elemName, otherName);
+  let name = base;
+  for (let suffix = 2; isReserved(name) || synthDecls.some(d => d.name === name); suffix++) {
+    name = `${base}_${suffix}`;
   }
-  return synthName;
+  const decl: TypeDeclInfo = {
+    name,
+    kind: "discriminated-union",
+    discriminant: "__isArray__",
+    variants: [
+      { name: "ArrayBranch", fields: [{ name: "arr", tsType: `${elemName}[]`, type: arrayTy }] },
+      { name: "NonArrayBranch", fields: [{ name: "val", tsType: otherName, type: otherTy }] },
+    ],
+  };
+  synthesizedArrayUnions.add(decl);
+  synthDecls.push(decl);
+  return name;
 }
 
 /** Register an opaque union type for an unmodelable multi-member union. */
@@ -474,7 +494,7 @@ export function trySynthArrayUnionFromNodes(arms: TypeNode[], ctx: ExtractTypeCt
   const otherTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawOtherTy, ctx.typeParamMap)
     : rawOtherTy;
-  return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy);
+  return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy, ctx.isSynthNameReserved);
 }
 
 /** Synthesize `ArrayOf_<Elem>_Or_<Other>` for a 2-member checker union `T[] | U`
@@ -506,7 +526,7 @@ function trySynthArrayUnionFromTypes(
   const otherTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawOtherTy, ctx.typeParamMap)
     : rawOtherTy;
-  return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy);
+  return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy, ctx.isSynthNameReserved);
 }
 
 /** Format a checker `Type` as a TS type string (used for `RawIR` `tsType` metadata,
