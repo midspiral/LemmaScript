@@ -22,7 +22,7 @@ method binarySearch (arr : Array Int) (target : Int) returns (res : Int)
   ensures ensures_4: (res = -1 → ∀ k : Int, 0 ≤ k → k < arr.size → arr[k.toNat]! ≠ target : Prop)
   do
     let mut lo : Int := 0
-    let mut hi : Int := arr.size - 1
+    let mut hi : Int := (arr.size : Int) - (1 : Int)
     let mut result : Int := -1
     while lo ≤ hi
       invariant invariant_1: (0 ≤ lo : Prop)
@@ -32,7 +32,7 @@ method binarySearch (arr : Array Int) (target : Int) returns (res : Int)
       invariant invariant_5: (∀ k : Int, 0 ≤ k → k < lo → arr[k.toNat]! ≠ target : Prop)
       invariant invariant_6: (∀ k : Int, hi < k → k < arr.size → arr[k.toNat]! ≠ target : Prop)
       invariant invariant_7: (result = -1 ∨ result ≥ 0 ∧ result < arr.size ∧ arr[result.toNat]! = target : Prop)
-      decreasing (hi - lo + 1).toNat
+      decreasing ((hi : Int) - (lo : Int) + 1).toNat
       done_with (result ≠ -1 ∨ ¬(lo ≤ hi) : Prop)
     do
       let mid := (lo + hi) / 2
@@ -42,5 +42,5 @@ method binarySearch (arr : Array Int) (target : Int) returns (res : Int)
       else if arr[mid.toNat]! < target then
         lo := mid + 1
       else
-        hi := mid - 1
+        hi := (mid : Int) - (1 : Int)
     return result

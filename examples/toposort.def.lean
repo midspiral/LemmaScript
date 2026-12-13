@@ -91,7 +91,7 @@ _value == 0 else false then
       invariant invariant_32: (∀ k : String, enqueued.contains k → nodeIdSet.contains k : Prop)
       invariant invariant_33: (nodeIdSet.size ≤ nodeIds.size : Prop)
       invariant invariant_34: (∀ k : String, adjacency.contains k → ∀ v : String, (adjacency.get! k).contains v → nodeIdSet.contains v : Prop)
-      decreasing nodeIds.size - sorted.size
+      decreasing ((nodeIds.size : Int) - (sorted.size : Int)).toNat
     do
       let id := queue[qHead.toNat]!
       sorted := sorted ++ #[id]
@@ -118,7 +118,7 @@ _value == 0 else false then
           assertGadget ((nodeIdSet.contains neighbor) = true)
           if inDegree.contains neighbor then
             let _deg_val := inDegree[neighbor]!
-            let newDeg := _deg_val - 1
+            let newDeg := (_deg_val : Int) - (1 : Int)
             inDegree := inDegree.insert neighbor newDeg
             if newDeg = 0 then
               assertGadget (¬(enqueued.contains neighbor))

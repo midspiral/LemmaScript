@@ -10,7 +10,7 @@ def sortedFrom (arr : Array Int) (i : Nat) : Bool :=
     true
   else
     arr[i]! ≤ arr[i + 1]! ∧ sortedFrom arr (i + 1)
-termination_by arr.size - i
+termination_by ((arr.size : Int) - (i : Int)).toNat
 
 def sorted (arr : Array Int) : Bool :=
   sortedFrom arr 0

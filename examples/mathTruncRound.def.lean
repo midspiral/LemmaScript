@@ -26,7 +26,7 @@ method truncNatQuotient (a : Nat) (b : Nat) returns (res : Int)
 
 method truncMixed (a : Int) (b : Nat) returns (res : Int)
   requires require_1: (b > 0 : Prop)
-  ensures ensures_1: (res = (-Int.tdiv ((-a)) b) : Prop)
+  ensures ensures_1: (res = (-(Int.tdiv ((-(a : Int))) b : Int)) : Prop)
   do
     return Pure.truncMixed a b
 

@@ -37,6 +37,18 @@ export function isBigInt(ty: Ty): boolean {
   return (ty.kind === "int" || ty.kind === "nat") && !!ty.big;
 }
 
+/** True when `ty` is `nat` or structurally contains a `nat` slot (e.g. `nat[]`, `Option<nat>`). */
+export function containsNat(ty: Ty): boolean {
+  switch (ty.kind) {
+    case "nat": return true;
+    case "array": case "set": return containsNat(ty.elem);
+    case "tuple": return ty.elems.some(containsNat);
+    case "map": return containsNat(ty.key) || containsNat(ty.value);
+    case "optional": case "nullish": return containsNat(ty.inner);
+    default: return false;
+  }
+}
+
 /** Which absent sentinel an `optional` type models (`"undefined"` by default). */
 export function optAbsent(ty: Extract<Ty, { kind: "optional" }>): "undefined" | "null" {
   return ty.absent ?? "undefined";

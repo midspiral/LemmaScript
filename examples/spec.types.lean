@@ -81,7 +81,7 @@ def evalSwitch (e : Expr) : Int :=
   | .add _e_a _e_b =>
     _e_a + _e_b
   | .neg _e_inner =>
-    0 - _e_inner
+    (0 : Int) - (_e_inner : Int)
 
 def isHighPriority (p : Priority) : Bool :=
   if p = Priority.high then
@@ -144,7 +144,7 @@ def anyNegative (arr : Array Int) : Bool :=
   arr.any (fun x => x < 0)
 
 def negate (x : Int) : Int :=
-  0 - x
+  (0 : Int) - (x : Int)
 
 def negateAll (arr : Array Int) : Array Int :=
   arr.map (fun x => Pure.negate x)

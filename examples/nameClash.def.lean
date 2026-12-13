@@ -49,7 +49,7 @@ method sumTo (x : Int) returns (res' : Int)
       invariant invariant_1: (0 ≤ i : Prop)
       invariant invariant_2: (i ≤ x : Prop)
       invariant invariant_3: (res ≥ 0 : Prop)
-      decreasing (x - i).toNat
+      decreasing ((x : Int) - (i : Int)).toNat
     do
       res := res + i
       i := i + 1

@@ -8,7 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
-import { optAbsent } from "./typedir.js";
+import { containsNat, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -666,7 +666,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(Int.ofNat (${emitExpr(e.expr)}))`;
+    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;
@@ -821,14 +821,13 @@ function emitStmt(s: Stmt, indent: number): string {
   switch (s.kind) {
     case "let": {
       // `mut` lets always carry their type (assignments must re-elaborate at it).
-      // Immutable lets are ascribed only when the initializer is a `match` (the
-      // `??` / Option-unwrap lowerings): Velvet's WP elaboration runs *backwards*,
-      // so without the ascription the binding's type is a metavariable that a
-      // later use pins first — e.g. `lines.size ≤ maxLines` pins `maxLines : ℕ`
-      // and the ℤ-valued unwrap arms then fail to elaborate. Other initializer
-      // shapes determine their own type, and leaving them bare keeps previously
-      // generated (and proven) artifacts byte-stable.
-      const ascribe = s.mutable || s.value.kind === "match";
+      // Immutable lets are ascribed when the initializer is a `match` (the `??` /
+      // Option-unwrap lowerings: Velvet's WP elaboration runs backwards, so an
+      // un-ascribed metavariable can be pinned to ℕ before the ℤ arms elaborate),
+      // or when the declared type contains `nat` (so `//@ type n nat` is enforced
+      // rather than silently inferred as Int, #429). Other shapes stay bare to
+      // keep previously generated artifacts byte-stable.
+      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }

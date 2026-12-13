@@ -15,6 +15,6 @@ def lowestNatural (a : Nat) (b : Nat) (c : Nat) : Nat :=
   Min.min (Min.min a b) c
 
 def lowestMixed (a : Nat) (b : Int) : Int :=
-  Min.min (Int.ofNat (Max.max a a)) b
+  Min.min (Max.max a a : Int) b
 
 end Pure

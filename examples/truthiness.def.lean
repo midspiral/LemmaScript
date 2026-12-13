@@ -75,7 +75,7 @@ method carryScan (digits : Array Int) returns (res : Int)
   ensures ensures_1: (res ≥ -1 : Prop)
   ensures ensures_2: (res < digits.size : Prop)
   do
-    let mut i : Int := digits.size - 1
+    let mut i : Int := (digits.size : Int) - (1 : Int)
     let mut carry : Int := 1
     while i ≥ 0 && carry ≠ 0
       invariant invariant_1: (i ≥ -1 : Prop)
@@ -84,7 +84,7 @@ method carryScan (digits : Array Int) returns (res : Int)
     do
       if digits[i.toNat]! = 0 then
         carry := 0
-      i := i - 1
+      i := (i : Int) - (1 : Int)
     return i
 
 method optNumCond (o : Option Int) returns (res : Int)

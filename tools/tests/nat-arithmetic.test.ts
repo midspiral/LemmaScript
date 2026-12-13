@@ -97,5 +97,145 @@ export function negRemFalse(x: number): number {
 export function negFloorDiv(a: number, b: number): number {
   return Math.floor(a / (0 - b));
 }`, "lean");
-  assert.match(leanFloor, /Int\.fdiv a \(0 - b\)/, leanFloor);
+  assert.match(leanFloor, /Int\.fdiv a \(\(0 : Int\) - \(b : Int\)\)/, leanFloor);
+});
+
+test("Lean preserves signed subtraction and unary negation via Int operand casts (#429)", () => {
+  const src = `//@ verify
+//@ ensures \\result === false
+export function isEmptyViaSub(arr: number[]): boolean {
+  return arr.length - 1 < 0;
+}
+//@ verify
+//@ ensures \\result === false
+export function strLenSub(s: string): boolean {
+  return s.length - 3 < 0;
+}
+//@ verify
+//@ ensures \\result === false
+export function arrLit(): boolean {
+  const xs = [1];
+  return xs[0] - 3 < 0;
+}
+//@ verify
+export function asrt(s: string): boolean {
+  const n = s.length;
+  //@ assert n - 3 >= 0
+  return true;
+}
+//@ verify
+export function negLen(arr: number[]): boolean {
+  return -arr.length < 0;
+}
+//@ verify
+export function chainedSub(a: number, b: number, c: number): number {
+  //@ type a nat
+  //@ type b nat
+  //@ type c nat
+  return a - b - c;
+}`;
+  const lean = compile(src, "lean");
+  assert.match(lean, /\(arr\.size : Int\) - \(1 : Int\) < 0/, lean);
+  assert.match(lean, /\(s\.length : Int\) - \(3 : Int\) < 0/, lean);
+  assert.match(lean, /\(xs\[0\]! : Int\) - \(3 : Int\) < 0/, lean);
+  assert.match(lean, /assertGadget \(\(n : Int\) - \(3 : Int\) ≥ 0\)/, lean);
+  assert.match(lean, /\(-\(arr\.size : Int\)\) < 0/, lean);
+  // Chained subtraction avoids redundant double-casting on the inner `-`.
+  assert.match(lean, /\(a : Int\) - \(b : Int\) - \(c : Int\)/, lean);
+  assert.doesNotMatch(lean, /: Int\) : Int\)/, lean);
+});
+
+test("Lean enforces explicit nat annotations on immutable and mutable locals (#429)", () => {
+  const pureSubRem = compile(`//@ verify
+export function subRem(): number {
+  //@ ensures \\result === 2
+  //@ type n nat
+  const n = 0 - 1;
+  return n % 3;
+}`, "lean");
+  assert.match(pureSubRem, /let n : Nat := \(0 : Int\) - \(1 : Int\)/, pureSubRem);
+
+  const impureSubRem = compile(`//@ verify
+export function subRemImpure(): number {
+  //@ type n nat
+  const n = 0 - 1;
+  let k = 0;
+  while (k < 1) {
+    //@ invariant 0 <= k && k <= 1
+    //@ decreases 1 - k
+    k = k + 1;
+  }
+  return n % 3;
+}`, "lean");
+  assert.match(impureSubRem, /let n : Nat := \(0 : Int\) - \(1 : Int\)/, impureSubRem);
+  assert.match(impureSubRem, /decreasing \(\(1 : Int\) - \(k : Int\)\)\.toNat/, impureSubRem);
+
+  const natLet = compile(`//@ verify
+//@ ensures \\result === 0
+export function natLet(): number {
+  //@ type i nat
+  let i = 0;
+  i = i - 1;
+  return i;
+}
+//@ verify
+//@ ensures \\result === 0
+export function natDec(): number {
+  //@ type i nat
+  let i = 0;
+  i--;
+  return i;
+}`, "lean");
+  assert.match(natLet, /let mut i : Nat := 0\n\s+i := \(i : Int\) - \(1 : Int\)/, natLet);
+  assert.equal((natLet.match(/i := \(i : Int\) - \(1 : Int\)/g) ?? []).length, 2, natLet);
+});
+
+test("Lean wraps Int decreases/termination_by and index subtractions in .toNat, preserving .pop() (#429)", () => {
+  const src = `//@ verify
+export function recCount(arr: number[], i: number): boolean {
+  //@ type i nat
+  //@ decreases arr.length - i
+  if (i >= arr.length) return true;
+  return recCount(arr, i + 1);
+}
+//@ verify
+export function loopIdx(arr: number[]): number {
+  //@ type i nat
+  let i = 1;
+  let acc = 0;
+  while (i < arr.length) {
+    //@ invariant 1 <= i
+    //@ decreases arr.length - i
+    acc = acc + arr[i - 1];
+    i = i + 1;
+  }
+  return acc;
+}
+//@ verify
+export function withLast(arr: number[]): number[] {
+  return arr.with(arr.length - 1, 0);
+}
+//@ verify
+export function explicitToNat(hi: number, lo: number): number {
+  let x = lo;
+  while (x <= hi) {
+    //@ decreases (hi - x + 1).toNat
+    x = x + 1;
+  }
+  return x;
+}
+//@ verify
+export function popLast(arr: number[]): number | undefined {
+  const xs = arr;
+  const last = xs.pop();
+  return last;
+}`;
+  const lean = compile(src, "lean");
+  assert.match(lean, /termination_by \(\(arr\.size : Int\) - \(i : Int\)\)\.toNat/, lean);
+  assert.match(lean, /decreasing \(\(arr\.size : Int\) - \(i : Int\)\)\.toNat/, lean);
+  assert.match(lean, /arr\[\(\(i : Int\) - \(1 : Int\)\)\.toNat\]!/, lean);
+  assert.match(lean, /arr\.set! \(\(arr\.size : Int\) - \(1 : Int\)\)\.toNat 0/, lean);
+  assert.doesNotMatch(lean, /\.toNat\.toNat/, lean);
+  // Compiler-generated .pop() keeps Nat `xs.size - 1` directly.
+  assert.match(lean, /xs\[xs\.size - 1\]!/, lean);
 });

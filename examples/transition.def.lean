@@ -17,8 +17,8 @@ method runSession (events : Array Event) returns (res : State)
     let mut i : Nat := 0
     while i < events.size
       invariant invariant_1: (i ≤ events.size : Prop)
-      invariant invariant_2: (i > 0 → events[i - 1]! = Event.timeout → state = State.idle : Prop)
-      decreasing events.size - i
+      invariant invariant_2: (i > 0 → events[((i : Int) - (1 : Int)).toNat]! = Event.timeout → state = State.idle : Prop)
+      decreasing ((events.size : Int) - (i : Int)).toNat
     do
       state ← transition state events[i]!
       i := i + 1
