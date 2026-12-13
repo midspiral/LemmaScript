@@ -66,7 +66,9 @@ function withHavocKey<T>(key: string | null, fn: () => T): T {
 const _externs = new Map<string, import("./rawir.js").RawExtern>();
 /** One extern per selected overload and instantiated backend signature. */
 const _overloadNames = new Map<string, string>();
+const _overloadDiagnostics = new Map<SourceFile, import("ts-morph").Diagnostic[]>();
 type ImportedCallSignature = { signature: Signature; declaration: FunctionDeclaration; call: CallExpression };
+type DetectedExtern = { extern: import("./rawir.js").RawExtern; source: Node };
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -110,8 +112,9 @@ function registerExternIfCrossFile(
 ): string | undefined {
   const sigTypes: { type: Type; node: Node }[] = [];
   const typeNodes: TypeNode[] = [];
-  const ext = detectCrossFileExtern(call, callee, sourceFile, sigTypes, typeNodes);
-  if (!ext) return;
+  const detected = detectCrossFileExtern(call, callee, sourceFile, sigTypes, typeNodes);
+  if (!detected) return;
+  const { extern: ext, source: sourceDecl } = detected;
   const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
   if (_externs.has(ext.qualified)) return renamed;
   _externs.set(ext.qualified, ext);
@@ -121,14 +124,6 @@ function registerExternIfCrossFile(
   _externTypeNodes.push(...typeNodes);
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
-  let symbol = callee.getSymbol();
-  if (!symbol) return renamed;
-  const aliased = symbol.getAliasedSymbol();
-  if (aliased) symbol = aliased;
-  const sourceDecl = symbol.getDeclarations().find(
-    d => d.getSourceFile().getFilePath() !== sourceFile.getFilePath(),
-  );
-  if (!sourceDecl) return renamed;
   const sourceSF = sourceDecl.getSourceFile();
   const body = (sourceDecl as any).getBody?.();
   if (!body) return renamed;
@@ -147,7 +142,7 @@ function detectCrossFileExtern(
   sourceFile: SourceFile,
   sigTypesOut: { type: Type; node: Node }[],
   typeNodesOut: TypeNode[],
-): import("./rawir.js").RawExtern | null {
+): DetectedExtern | null {
   let symbol = callee.getSymbol();
   if (!symbol) return null;
   // For bare imports `import { foo } from "..."`, the call-site symbol is the
@@ -187,14 +182,28 @@ function detectCrossFileExtern(
   }
   // An explicit caller-side extern remains authoritative.
   const explicit = _externs.get(qualified);
-  if (explicit) return explicit;
+  if (explicit) return { extern: explicit, source: externalDecl };
   let flat = qualified.replace(/\./g, "_");
   let signatureSource = externalDecl;
   let callSignature: ImportedCallSignature | undefined;
   if (overloaded) {
+    // Replacing a receiver by an extern name must preserve its evaluation.
+    const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
+      || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
+        && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
+        && isStaticCallee(n.getExpression()));
+    if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
+      throw new Error(`Imported overload '${qualified}' requires a static, non-optional callee`);
+    }
     // TypeScript returns a recovery signature even when overload resolution
     // fails. Do not turn that signature into a trusted extern.
-    const invalid = call.getSourceFile().getPreEmitDiagnostics().find(d => {
+    const callSource = call.getSourceFile();
+    let diagnostics = _overloadDiagnostics.get(callSource);
+    if (!diagnostics) {
+      diagnostics = callSource.getPreEmitDiagnostics();
+      _overloadDiagnostics.set(callSource, diagnostics);
+    }
+    const invalid = diagnostics.find(d => {
       const start = d.getStart();
       return d.getCategory() === ts.DiagnosticCategory.Error && start !== undefined
         && start >= call.getStart() && start < call.getEnd();
@@ -218,6 +227,10 @@ function detectCrossFileExtern(
       || [...implParams, ...declParams].some(p => !Node.isIdentifier(p.getNameNode()) || p.isRestParameter())
       || call.getArguments().some(Node.isSpreadElement)) {
       throw new Error(`Imported overload '${qualified}' requires matching positional parameters and explicit arguments`);
+    }
+    // Explicit `undefined` invokes a default too; equal arity is insufficient.
+    if (implParams.some(p => p.hasInitializer())) {
+      throw new Error(`Imported overload '${qualified}' with default parameters requires argument normalization`);
     }
     signatureSource = implementation;
     callSignature = { signature: sig, declaration, call };
@@ -243,7 +256,7 @@ function detectCrossFileExtern(
       let name = _overloadNames.get(key);
       if (!name) {
         name = freshName(base);
-        for (let i = 2; _externs.has(name); i++) name = freshName(`${base}_${i}`);
+        for (let i = 2; [..._externs.values()].some(e => e.flat === name); i++) name = freshName(`${base}_${i}`);
         _overloadNames.set(key, name);
       }
       qualified = flat = name;
@@ -261,7 +274,7 @@ function detectCrossFileExtern(
       const rtn = signatureDecl.getReturnTypeNode();
       if (rtn) typeNodesOut.push(rtn);
     }
-    return {
+    return { source: signatureSource, extern: {
       qualified,
       flat,
       typeParams: fnSig.typeParams,
@@ -271,7 +284,7 @@ function detectCrossFileExtern(
       requires: fnSig.requires,
       ensures: fnSig.ensures,
       impure,
-    };
+    } };
   }
 
   // Generic type parameters (e.g. `step<S, A>`). ts-morph reports param/return
@@ -319,7 +332,7 @@ function detectCrossFileExtern(
   const annots = collectFunctionAnnotations(externalDecl);
   const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
-  return { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure };
+  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure } };
 }
 
 /** Build a concat-tree from a mixed list of literal and SpreadElement nodes.
@@ -1168,6 +1181,8 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): 
     if (fnBody && Node.isBlock(fnBody)) body = fnBody.getStatements() as Node[];
   }
   const nodes = body && body.length > 0 ? [node, body[0]] : [node];
+  // A function's purity applies to its overload group as well as its body.
+  if (Node.isFunctionDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
     for (const range of n.getLeadingCommentRanges()) {
       if (range.getText().trim() === `//@ ${keyword}`) return true;
@@ -2422,20 +2437,32 @@ function extractFunctionSignature(
   // can't model as one Dafny type (e.g. `string & {}` tricks), keep T as a Dafny
   // type param instead; such a T must be phantom (any field read won't typecheck).
   const baseCtx = currentTypeCtx();
-  const typeParamMap = new Map<string, ErasedTypeParam>();
+  const typeParamMap = new Map<string, ErasedTypeParam>(
+    selected?.call.getSourceFile() === _currentSourceFile ? _typeParamTyMap : [],
+  );
   const typeParams: string[] = [];
   if (selected) {
     // A generic caller can leave type variables in an instantiated signature.
     // Bind those variables on the extern instead of emitting free type names.
     const seen = new Set<Type>();
-    const collect = (type: Type): void => {
-      if (seen.has(type)) return;
+    const collect = (type: Type, bound: ReadonlySet<Type> = new Set()): void => {
+      if (bound.has(type) || seen.has(type)) return;
       seen.add(type);
       if (type.isTypeParameter()) {
         const name = type.getText();
-        if (!typeParams.includes(name)) typeParams.push(name);
+        if (!typeParamMap.has(name) && !typeParams.includes(name)) typeParams.push(name);
       } else {
-        for (const t of [...type.getTypeArguments(), ...type.getUnionTypes(), ...type.getIntersectionTypes()]) collect(t);
+        const parts = [...type.getAliasTypeArguments(), ...type.getTypeArguments(), ...type.getUnionTypes(), ...type.getIntersectionTypes()];
+        for (const t of parts) collect(t, bound);
+        if (type.isObject() && parts.length === 0) {
+          for (const s of type.getCallSignatures()) {
+            const local = new Set([...bound, ...s.getTypeParameters()]);
+            for (const p of s.getParameters()) collect(p.getTypeAtLocation(selected.call), local);
+            collect(s.getReturnType(), local);
+          }
+          for (const p of type.getProperties()) collect(p.getTypeAtLocation(selected.call), bound);
+          for (const t of [type.getStringIndexType(), type.getNumberIndexType()]) if (t) collect(t, bound);
+        }
       }
     };
     for (const p of selected.signature.getParameters()) collect(p.getTypeAtLocation(selected.call));
@@ -2705,6 +2732,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // here), deduped by qualified name.
   _externs.clear();
   _overloadNames.clear();
+  _overloadDiagnostics.clear();
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
@@ -3576,6 +3604,12 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // because getTypeAtLocation can drop the alias symbol.
     if (visitedTypes.has(t.compilerType)) return;
     visitedTypes.add(t.compilerType);
+    // Modelable generic bounds become concrete signature types after erasure.
+    if (t.isTypeParameter()) {
+      const bound = t.getConstraint();
+      if (bound && !bound.isUnion() && !bound.isIntersection()) resolveType(bound, locationNode);
+      return;
+    }
     // Walk type arguments of `Record<K, V>` and non-default-lib generic aliases
     // (skip default-lib utility aliases like `Omit<FilePathOptions, ...>`).
     if (alias) {

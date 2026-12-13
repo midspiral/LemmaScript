@@ -14,9 +14,10 @@ import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
-function resolve(source: string, dependencies: Record<string, string> = {}) {
+function resolve(source: string, dependencies: Record<string, string> = {}, strict = false) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
     moduleResolution: ModuleResolutionKind.NodeJs,
+    strict,
   } });
   for (const [name, contents] of Object.entries(dependencies)) project.createSourceFile(`/${name}`, contents);
   return resolveModule(extractModule(project.createSourceFile("/main.ts", source)));
@@ -130,8 +131,8 @@ function verifyDafnyText(dafny: string) {
   }
 }
 
-function verifyImported(source: string, dependency: string) {
-  const { typesFile, defFile } = transformModuleDafny(narrowModule(resolve(source, { "dep.ts": dependency })));
+function verifyImported(source: string, dependency: string, extras: Record<string, string> = {}) {
+  const { typesFile, defFile } = transformModuleDafny(narrowModule(resolve(source, { "dep.ts": dependency, ...extras })));
   return verifyDafnyText(emitDafnyFile({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }));
 }
 
@@ -142,6 +143,138 @@ export function transform(value: number | string): number[] | string {
   return typeof value === "number" ? [] : value;
 }
 `;
+
+test("defaulted overload implementations cannot copy pre-default contracts", () => {
+  assert.throws(() => resolve(String.raw`
+import { pick } from "./dep";
+//@ ensures \result
+export function bad(): boolean { return pick(1, undefined) === undefined; }
+`, { "dep.ts": String.raw`
+export function pick(n: number, other: number | undefined): number | undefined;
+export function pick(s: string, other: string): string;
+export function pick(value: number | string, fallback: number | string = 10): number | string | undefined {
+  //@ ensures \result === fallback
+  return fallback;
+}
+` }, true), /default parameters/);
+});
+
+test("purity annotations on overload declarations apply to the function", () => {
+  const source = String.raw`
+import { sample } from "./dep";
+//@ ensures \result
+export function caller(): boolean { return sample(0) === sample(0); }
+`;
+  const dep = `
+let counter = 0;
+//@ impure
+export function sample(n: number): number;
+export function sample(s: string): number;
+export function sample(value: number | string): number { return counter++; }
+`;
+  const impure = verifyImported(source, dep);
+  assert.notEqual(impure.status, 0, impure.output);
+  assert.match(impure.output, /postcondition could not be proved/, impure.output);
+  assert.throws(() => resolve(source, { "dep.ts": dep.replace('export function sample(value:', '//@ pure\nexport function sample(value:') }), /both .*pure and .*impure/);
+});
+
+test("overload implementation contracts retain transitive extern dependencies", () => {
+  const result = verifyImported(String.raw`
+import { measure } from "./dep";
+//@ ensures \result === 3
+export function caller(): number { return measure(0); }
+`, String.raw`
+import { three } from "./helper";
+export function measure(n: number): number;
+export function measure(s: string): number;
+export function measure(value: number | string): number {
+  //@ ensures \result === three()
+  return three();
+}
+`, { "helper.ts": String.raw`
+//@ ensures \result === 3
+export function three(): number { return 3; }
+` });
+  assert.equal(result.status, 0, result.output);
+});
+
+test("overload instantiations preserve function-valued caller type parameters", () => {
+  const result = verifyImported(String.raw`
+import { measure } from "./dep";
+//@ ensures \result === 3
+export function caller<U>(f: (x: U) => U): number { return measure(f); }
+`, String.raw`
+export function measure<T>(f: (x: T) => T): number;
+export function measure(flag: boolean): number;
+export function measure<T>(original: ((x: T) => T) | boolean): number {
+  //@ ensures \result === 3
+  return 3;
+}
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("overload instantiations use the caller's erased constraint", () => {
+  const result = verifyImported(String.raw`
+import { identity, Item } from "./dep";
+//@ ensures \result === item.id
+export function caller<U extends Item>(item: U): number { return identity(item).id; }
+`, String.raw`
+export interface Item { id: number }
+export function identity<T>(value: T): T;
+export function identity(value: boolean): boolean;
+export function identity<T>(original: T): T {
+  //@ ensures \result === original
+  return original;
+}
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("overload renaming cannot discard computed or optional receivers", () => {
+  for (const call of ['getNs().transform("")', 'ns?.transform("")', 'ns!.transform("")', 'helpers.holder.ns.transform("")']) {
+    assert.throws(() => resolve(`
+import * as helpers from "./dep";
+declare function getNs(): typeof helpers;
+//@ verify
+export function caller(ns: typeof helpers | undefined): boolean { return !!${call}; }
+`, { "dep.ts": overloadedTransform + '\nexport const holder = { get ns() { return { transform }; } };' }, true), /static, non-optional/);
+  }
+});
+
+test("overload names avoid existing dotted extern flat names", () => {
+  const result = verifyImported(String.raw`
+import * as api from "./dep";
+import { over as api_plain } from "./dep";
+//@ ensures \result === 3
+export function caller(): number { return api.plain_overload1() + api_plain(0); }
+`, String.raw`
+//@ ensures \result === 1
+export function plain_overload1(): number { return 1; }
+export function over(n: number): number;
+export function over(s: string): number;
+export function over(value: number | string): number {
+  //@ ensures \result === 2
+  return 2;
+}
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("overload type-parameter discovery follows aliases and anonymous properties", () => {
+  for (const type of ['Box<U>', '{ value: U }', '{ value: U; id<V>(x: V): V }', '{ [key: string]: U }']) {
+    const mod = resolve(`
+import { size, Box } from "./dep";
+export function caller<U>(box: ${type}): number { return size(box); }
+`, { "dep.ts": `
+export type Box<T> = { value: T };
+export function size<T>(box: T): number;
+export function size(box: boolean): number;
+export function size<T>(box: T): number { return 0; }
+` });
+    assert.deepEqual(mod.externs[0].typeParams, ['U']);
+  }
+});
 
 for (const numericFirst of [false, true]) {
   test(`overload truthiness cannot verify the #419 counterexample (${numericFirst ? "number" : "string"} call first)`, () => {

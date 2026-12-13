@@ -6,6 +6,11 @@ function {:axiom} echo_overload1(value: int): int
 function {:axiom} echo_overload2(value: string): string
   ensures (echo_overload2(value) == value)
 
+function {:axiom} identity_overload1(value: Item): Item
+  ensures (identity_overload1(value) == value)
+
+datatype Item = Item(id: int)
+
 function useOverloads(n: int): int
 {
   (echo_overload1(n) + |echo_overload2("abc")|)
@@ -13,5 +18,15 @@ function useOverloads(n: int): int
 
 lemma useOverloads_ensures(n: int)
   ensures (useOverloads(n) == (n + 3))
+{
+}
+
+function preserveId(item: Item): int
+{
+  identity_overload1(item).id
+}
+
+lemma preserveId_ensures(item: Item)
+  ensures (preserveId(item) == item.id)
 {
 }

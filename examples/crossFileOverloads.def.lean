@@ -10,3 +10,8 @@ method useOverloads (n : Int) returns (res : Int)
   ensures ensures_1: (res = n + 3 : Prop)
   do
     return Pure.useOverloads n
+
+method preserveId (item : Item) returns (res : Int)
+  ensures ensures_1: (res = item.id : Prop)
+  do
+    return Pure.preserveId item
