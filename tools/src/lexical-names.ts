@@ -34,7 +34,7 @@ function receiverMentions(callback: Node, name: string): boolean {
     .some(n => Node.isIdentifier(n) && n.getText() === name);
 }
 
-function valueSymbol(node: Identifier): Symbol | undefined {
+export function valueSymbol(node: Identifier): Symbol | undefined {
   const parent = node.getParent();
   return Node.isShorthandPropertyAssignment(parent) ? parent.getValueSymbol() : node.getSymbol();
 }

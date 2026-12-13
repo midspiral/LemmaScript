@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Project, ModuleResolutionKind } from "ts-morph";
+import { DEFAULT_OPTIONS, type LscOptions } from "../src/config.ts";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -14,12 +15,12 @@ import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
-function resolve(source: string, dependencies: Record<string, string> = {}) {
+function resolve(source: string, dependencies: Record<string, string> = {}, options?: LscOptions) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
     moduleResolution: ModuleResolutionKind.NodeJs,
   } });
   for (const [name, contents] of Object.entries(dependencies)) project.createSourceFile(`/${name}`, contents);
-  return resolveModule(extractModule(project.createSourceFile("/main.ts", source)));
+  return resolveModule(extractModule(project.createSourceFile("/main.ts", source), options));
 }
 
 for (const kind of ["requires", "ensures"] as const) {
@@ -383,5 +384,125 @@ export function ok(n: number): boolean { ${body} }
     const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
     const res = verifyDafnyText(dafny);
     assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+
+  // 6. Shorthand property capture inside a helper body fails closed.
+  const shorthandProvider = `
+const LIMIT = 1;
+type Box = { LIMIT: number };
+function value(): Box { return { LIMIT }; }
+//@ ensures \\result === value().LIMIT
+export function read(): number { return 1; }
+`;
+  assert.throws(() => resolve(`
+import { read } from "./provider";
+const LIMIT = 2;
+//@ ensures \\result === 2
+export function bad(): number { return read(); }
+`, { "provider.ts": shorthandProvider }), /not a closed pure leaf helper/);
+
+  // 7. Call-containing helpers (including mutating method calls) fail closed.
+  const mutatingHelperProvider = `
+function sizeAfterSet(m: Map<number, number>): number { return m.set(1, 2).size; }
+//@ ensures \\result === sizeAfterSet(m)
+export function read(m: Map<number, number>): number { return 1; }
+`;
+  assert.throws(() => resolve(`
+import { read } from "./provider";
+export function bad(m: Map<number, number>): number { return read(m); }
+`, { "provider.ts": mutatingHelperProvider }), /not a closed pure leaf helper/);
+
+  // 8. Built-in spec predicate perm(a, b) remains allowed in cross-file contracts.
+  {
+    const permMod = narrowModule(resolve(`
+import { reorder } from "./provider";
+//@ ensures perm(\\result, xs)
+export function wrap(xs: number[]): number[] { return reorder(xs); }
+`, {
+      "provider.ts": `
+//@ ensures perm(\\result, xs)
+export function reorder(xs: number[]): number[] { return xs; }
+`,
+    }));
+    const dafnyOut = transformModuleDafny(permMod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 9. extern-default: impure rejects unmarked helpers and honors explicit //@ pure leaf helpers.
+  const impureOpts: LscOptions = { ...DEFAULT_OPTIONS, "extern-default": "impure" };
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+//@ requires n >= 0
+export function c(n: number): number { return bump(n); }
+`, { "provider.ts": provider }, impureOpts), /not a closed pure leaf helper/);
+  assert.throws(() => resolve(`
+import { bump, isPos } from "./provider";
+//@ requires n >= 0
+export function c(n: number): boolean {
+  const a = isPos(n);
+  const b = bump(n);
+  return a && b > 0;
+}
+`, { "provider.ts": provider }, impureOpts), /not a closed pure leaf helper/);
+  {
+    const pureLeafProvider = `
+//@ pure
+export function isPos(n: number): boolean { return n > 0; }
+export function bump(n: number): number {
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+    const mod = narrowModule(resolve(`
+import { bump } from "./provider";
+//@ requires n >= 0
+//@ ensures \\result > 0
+export function c(n: number): number { return bump(n); }
+`, { "provider.ts": pureLeafProvider }, impureOpts));
+    assert.ok(mod.externs.some(e => e.flat === "bump" && e.impure), "bump should remain impure under extern-default: impure");
+    assert.ok(mod.functions.some(f => f.name === "isPos" && f.specHelper), "explicit //@ pure leaf helper should lift");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 10. Registration is order-independent when a helper has its own contract (fails closed in both orders).
+  const helperWithContract = `
+const LIMIT = 1;
+export function isPos(n: number): boolean {
+  //@ ensures \\result === (n > LIMIT)
+  return n > 0;
+}
+export function bump(n: number): number {
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+  for (const [label, body] of [
+    ["helper before bump", `const a = isPos(n); return a ? bump(n) : bump(n);`],
+    ["bump before helper", `const r = bump(n); return isPos(r) ? r : r;`],
+  ]) {
+    assert.throws(() => resolve(`
+import { bump, isPos } from "./provider";
+//@ requires n >= 0
+export function c(n: number): number { ${body} }
+`, { "provider.ts": helperWithContract }), /not a closed pure leaf helper/, label);
+  }
+
+  // 11. Renamed imports of a lifted helper fail closed in both call orders (no opaque duplicate).
+  for (const [label, body] of [
+    ["renamed helper before bump", `const a = checkPos(n); return a ? bump(n) : bump(n);`],
+    ["bump before renamed helper", `const r = bump(n); return checkPos(r) ? r : r;`],
+  ]) {
+    assert.throws(() => resolve(`
+import { bump, isPos as checkPos } from "./provider";
+//@ requires n >= 0
+export function c(n: number): number { ${body} }
+`, { "provider.ts": provider }), /renamed alias/, label);
   }
 });
