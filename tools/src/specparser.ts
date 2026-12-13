@@ -6,6 +6,8 @@
 import type { RawExpr, RawObjectEntry } from "./rawir.js";
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { parseSpecType } from "./spec-type.js";
+import type { Ty } from "./typedir.js";
+import { collectUserTypes } from "./types.js";
 import { decodeSpecStringEscape, isLineTerminatorCode } from "./spec-type-parser.js";
 
 export type Expr = RawExpr;
@@ -143,6 +145,7 @@ class Parser {
   constructor(
     private tokens: Token[],
     private onFreeVariable?: (name: string, index: number, shorthand?: boolean) => void,
+    private onTypeRef?: (ty: Ty) => void,
   ) {}
 
   peek() { return this.tokens[this.pos]; }
@@ -292,6 +295,7 @@ class Parser {
     let varType: string = "int";
     if (this.match("punc", ":")) {
       varType = this.expect("ident").value as string;
+      this.onTypeRef?.(parseSpecType(varType));
     }
     this.expect("punc", ",");
     return { var: v, varType };
@@ -329,7 +333,9 @@ class Parser {
         }
         this.expect("punc", "(");
         this.expect("punc", ")");
-        return { kind: "emptyCollection", collectionType: name as "Set" | "Map", tsType, type: parseSpecType(tsType), fromSpec: true };
+        const parsedType = parseSpecType(tsType);
+        this.onTypeRef?.(parsedType);
+        return { kind: "emptyCollection", collectionType: name as "Set" | "Map", tsType, type: parsedType, fromSpec: true };
       }
       if (t.value === "forall" || t.value === "exists") {
         const q = t.value as "forall" | "exists";
@@ -409,6 +415,24 @@ class Parser {
 
 export function parseExpr(input: string): Expr {
   return new Parser(tokenize(input)).parse();
+}
+
+/** Collect unique free variable names and user-defined type references in a
+ *  spec expression. Returns `null` on malformed input so downstream spec
+ *  resolution reports the syntax error. */
+export function analyzeSpecReferences(input: string): { freeVars: string[]; userTypes: string[] } | null {
+  const freeVars = new Set<string>();
+  const userTypes = new Set<string>();
+  try {
+    new Parser(
+      tokenize(input),
+      name => { freeVars.add(name); },
+      ty => { collectUserTypes(ty, userTypes); },
+    ).parse();
+  } catch {
+    return null;
+  }
+  return { freeVars: [...freeVars], userTypes: [...userTypes] };
 }
 
 /** Rewrite only free variable tokens, preserving annotation spelling and

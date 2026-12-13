@@ -10,7 +10,9 @@ import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclarat
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
+import { analyzeSpecReferences } from "./specparser.js";
 import {
+  canonicalCompilerSymbol,
   eraseTypeText,
   extractTy,
   extractTyFromNode,
@@ -35,6 +37,7 @@ import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
+import { isSpecBuiltinGlobal } from "./builtins.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
 
 // ── Expression extraction ────────────────────────────────────
@@ -64,6 +67,9 @@ function withHavocKey<T>(key: string | null, fn: () => T): T {
  *  after project defaults and source overrides.
  *  Cleared at the start of every `extractModule`. */
 const _externs = new Map<string, import("./rawir.js").RawExtern>();
+/** Cross-file externs discovered during extraction, paired with their defining
+ *  declaration and canonical TS symbol for post-discovery contract binding validation. */
+const _externDecls = new Map<string, { ext: import("./rawir.js").RawExtern; decl: Node; sym: ts.Symbol }>();
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -96,10 +102,89 @@ let _switchBreakCounter = 0;
 let _lexicalNames: LexicalNames | null = null;
 const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.getText();
 
+/** Resolve a top-level value binding (declaration or non-type import) in `sf`. */
+function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | undefined {
+  const sym = sf.getProject().getTypeChecker().resolveName(name, sf, ts.SymbolFlags.Value, false);
+  if (!sym || isDefaultLibSymbol(sym)) return undefined;
+  const inFile = sym.getDeclarations().some(d => {
+    if (d.getSourceFile() !== sf) return false;
+    const imp = d.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+    return !(imp && (imp.isTypeOnly() || (Node.isImportSpecifier(d) && d.isTypeOnly())));
+  });
+  return inFile ? sym : undefined;
+}
+
+/** Validate that every free value identifier and type referenced in a lifted
+ *  cross-file extern contract denotes the same declaration in the caller.
+ *  Runs after ordinary extern discovery so call order cannot affect results. */
+function validateCrossFileSpecBindings(callerSF: SourceFile): void {
+  for (const { ext, decl: sourceDecl, sym: extSym } of _externDecls.values()) {
+    const specs = [...ext.requires, ...ext.ensures];
+    if (specs.length === 0) continue;
+    const sourceSF = sourceDecl.getSourceFile();
+    const paramNames = new Set(ext.params.map(p => p.name));
+    const freeNames = new Set<string>();
+
+    for (const spec of specs) {
+      const refs = analyzeSpecReferences(spec);
+      if (!refs) continue; // malformed spec; resolve.ts reports the syntax error
+      if (refs.userTypes.length > 0) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract '${spec}' references user-defined type '${refs.userTypes[0]}', whose binding cannot be verified across module boundaries`,
+        );
+      }
+      for (const v of refs.freeVars) if (!paramNames.has(v)) freeNames.add(v);
+    }
+
+    for (const name of freeNames) {
+      if (name === "undefined") continue;
+      const defSym = resolveValueBindingInFile(sourceSF, name);
+      const defCanon = canonicalCompilerSymbol(defSym);
+      const callerSym = resolveValueBindingInFile(callerSF, name);
+      const callerCanon = canonicalCompilerSymbol(callerSym);
+
+      if (!defSym) {
+        if (isSpecBuiltinGlobal(name) && !callerSym && !_externs.has(name)) continue;
+        const reason = callerSym || _externs.has(name)
+          ? `identifier '${name}' would be captured by caller binding in '${callerSF.getBaseName()}'`
+          : `identifier '${name}' cannot be resolved in '${sourceSF.getBaseName()}'`;
+        throw new Error(`Cross-file extern '${ext.qualified}': lifted contract ${reason}`);
+      }
+
+      if (defCanon === extSym) {
+        if (ext.flat !== name) {
+          throw new Error(
+            `Cross-file extern '${ext.qualified}': lifted contract self-reference '${name}' does not match emitted name '${ext.flat}'`,
+          );
+        }
+        continue;
+      }
+
+      if (callerSym && callerCanon !== defCanon) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different binding in '${callerSF.getBaseName()}'`,
+        );
+      }
+
+      if (!_externs.has(name)) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${name}' (from '${sourceSF.getBaseName()}'), which is not emitted as an extern in '${callerSF.getBaseName()}'`,
+        );
+      }
+      const emitted = _externDecls.get(name);
+      if (!emitted || emitted.sym !== defCanon) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern in '${callerSF.getBaseName()}'`,
+        );
+      }
+    }
+  }
+}
+
 /** Register the call's callee as a cross-file extern if applicable, then
  *  walk the source declaration's body for nested cross-file calls (so the
  *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
- *  via the `_externs` dedup. */
+ *  via the `_externs` dedup; rejects distinct cross-file declarations sharing a name. */
 function registerExternIfCrossFile(
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
@@ -107,7 +192,19 @@ function registerExternIfCrossFile(
   const sigTypes: { type: Type; node: Node }[] = [];
   const typeNodes: TypeNode[] = [];
   const ext = detectCrossFileExtern(callee, sourceFile, sigTypes, typeNodes);
-  if (!ext || _externs.has(ext.qualified)) return;
+  if (!ext) return;
+
+  let symbol = callee.getSymbol();
+  const aliased = symbol?.getAliasedSymbol();
+  if (aliased) symbol = aliased;
+  const calleeCanon = canonicalCompilerSymbol(symbol);
+  if (_externs.has(ext.qualified)) {
+    const existing = _externDecls.get(ext.qualified);
+    if (existing && calleeCanon && existing.sym !== calleeCanon) {
+      throw new Error(`Cross-file extern '${ext.qualified}' collides with a different extern declaration`);
+    }
+    return;
+  }
   _externs.set(ext.qualified, ext);
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
@@ -115,14 +212,12 @@ function registerExternIfCrossFile(
   _externTypeNodes.push(...typeNodes);
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
-  let symbol = callee.getSymbol();
   if (!symbol) return;
-  const aliased = symbol.getAliasedSymbol();
-  if (aliased) symbol = aliased;
   const sourceDecl = symbol.getDeclarations().find(
     d => d.getSourceFile().getFilePath() !== sourceFile.getFilePath(),
   );
   if (!sourceDecl) return;
+  if (calleeCanon) _externDecls.set(ext.qualified, { ext, decl: sourceDecl, sym: calleeCanon });
   const sourceSF = sourceDecl.getSourceFile();
   const body = (sourceDecl as any).getBody?.();
   if (!body) return;
@@ -2585,6 +2680,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     _symbolOwners = new Map();
     _localTypeSymbols = new Map();
     _importAliasMap = new Map();
+    _externDecls.clear();
     _currentSourceFile = null;
   }
 }
@@ -2610,6 +2706,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // `extractExpr` during call extraction (only symbols *actually used* end up
   // here), deduped by qualified name.
   _externs.clear();
+  _externDecls.clear();
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
@@ -3117,6 +3214,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     if (clsSym) claimSymbolName(name, clsSym);
     classes.push({ name, fields, methods });
   }
+
+  validateCrossFileSpecBindings(sourceFile);
 
   // Resolve type references in function signatures via ts-morph's type
   // checker — walk the TypeNode tree, resolve each TypeReferenceNode to its

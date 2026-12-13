@@ -13,7 +13,7 @@ import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
 import { freshName } from "./names.js";
-import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
+import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity, isPureNamespaceBuiltin, SPEC_ONLY_PREDICATES } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
 import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
 
@@ -874,10 +874,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
 function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
   if (fn.kind === "var" && binding(ctx.env, fn.name))
     return lookup(ctx.env, fn.name)?.kind === "fn" ? "pure" : "method";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Math") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Number" && fn.field === "isSafeInteger") return "pure";
+  if (fn.kind === "field" && fn.obj.kind === "var" && isPureNamespaceBuiltin(fn.obj.name, fn.field)) return "pure";
   if (fn.kind === "var" && (ctx.inSpec || ctx.inLambda) && ctx.pureFns.has(fn.name)) return "spec-pure";
   // Effectively pure bare-name externs are function calls. Impure externs are
   // lifted to statement-level method binds so repeated invocations remain
@@ -1729,7 +1726,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // reorderings of each other (equal as multisets). Lowers to the `Perm`
       // preamble (Dafny `multiset(a) == multiset(b)`; Lean `a.toList ~ b.toList`).
       // It has no runtime counterpart, so it is rejected outside `//@` specs.
-      if (e.fn.kind === "var" && e.fn.name === "perm" && e.args.length === 2) {
+      if (e.fn.kind === "var" && SPEC_ONLY_PREDICATES.has(e.fn.name) && e.fn.name === "perm" && e.args.length === 2) {
         if (!ctx.inSpec) throw new Error("perm(a, b) may only be used in //@ specifications");
         const a = resolveExpr(e.args[0], ctx);
         const b = resolveExpr(e.args[1], ctx);

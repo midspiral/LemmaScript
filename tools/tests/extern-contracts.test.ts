@@ -278,3 +278,203 @@ export function useCount2(n: Count2): number {
   const chainRes = verifyDafnyText(chainDafny);
   assert.equal(chainRes.status, 0, chainRes.output);
 });
+
+test("lifted cross-file contracts validate helper and type bindings after extern discovery (#307)", () => {
+  const provider = `
+export function isPos(n: number): boolean {
+  return n > 0;
+}
+export function bump(n: number): number {
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+
+  // 1. Two-module `tag` counterexample: providerA's `tag` vs providerC's `tag`
+  //    brought in via providerB's `touch()`, rejected in both call orders.
+  const twoModuleTagDeps = {
+    "providerA.ts": `
+export function tag(n: number): boolean { return n >= 0; }
+//@ ensures tag(\\result)
+export function read(): number { return 1; }
+`,
+    "providerC.ts": `
+//@ ensures \\result === (n < 0)
+export function tag(n: number): boolean { return n < 0; }
+`,
+    "providerB.ts": `
+import { tag } from "./providerC";
+export function touch(): number { return tag(0) ? 1 : 0; }
+`,
+  };
+  for (const [label, body] of [
+    ["read before touch", `const a = read(); const _ = touch(); return a;`],
+    ["touch before read", `const _ = touch(); return read();`],
+  ]) {
+    assert.throws(() => resolve(`
+import { read, tag } from "./providerA";
+import { touch } from "./providerB";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, twoModuleTagDeps), /Cross-file extern 'read'.*'tag'.*collides with a different extern/, label);
+  }
+
+  // 2. Quantifier user-defined binder types (provider Box vs caller Box) and
+  //    empty-collection user type args fail closed; primitive binders remain allowed.
+  const quantTypeProvider = `
+type Box = {
+  //@ type nat
+  value: number;
+};
+export function ok(n: number): boolean { return n >= 0; }
+//@ ensures forall(b: Box, ok(b.value))
+export function prove(): boolean { return true; }
+`;
+  assert.throws(() => resolve(`
+import { prove, ok } from "./provider";
+type Box = { value: number };
+export function touchOk(n: number): boolean { return ok(n); }
+//@ ensures \\result
+export function use(b: Box): boolean {
+  const _ = prove();
+  return b.value >= 0;
+}
+`, { "provider.ts": quantTypeProvider }), /Cross-file extern 'prove'.*user-defined type 'Box'/);
+
+  assert.throws(() => resolve(`
+import { empty } from "./provider";
+export function use(): boolean { return empty(); }
+`, {
+    "provider.ts": `
+type Box = { value: number };
+//@ ensures new Set<Box>().size === 0
+export function empty(): boolean { return true; }
+`,
+  }), /Cross-file extern 'empty'.*user-defined type 'Box'/);
+
+  {
+    const mod = narrowModule(resolve(`
+import { allPos, ok } from "./provider";
+export function use(n: number): boolean {
+  const _ = allPos();
+  return ok(n);
+}
+`, {
+      "provider.ts": `
+export function ok(n: number): boolean { return n >= 0; }
+//@ ensures forall(n: nat, ok(n))
+export function allPos(): boolean { return true; }
+`,
+    }));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 3. Unavailable helper in a lifted contract reports a clear diagnostic naming contract and helper.
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+//@ requires n >= 0
+export function use(n: number): number { return bump(n); }
+`, { "provider.ts": provider }), /Cross-file extern 'bump'.*'isPos'.*not emitted as an extern/);
+
+  // 4. Caller-local capture, unrelated third-module import, constant capture, and renamed helper fail closed.
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+function isPos(n: number): boolean { return n < 0; }
+//@ requires n >= 0
+export function bad(n: number): number { return bump(n); }
+`, { "provider.ts": provider }), /Cross-file extern 'bump'.*'isPos'.*collides with a different binding/);
+
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+import { isPos } from "./other";
+//@ requires n >= 0
+export function bad(n: number): boolean { return isPos(bump(n)); }
+`, {
+    "provider.ts": provider,
+    "other.ts": `export function isPos(n: number): boolean { return n < 0; }`,
+  }), /Cross-file extern 'bump'.*'isPos'.*collides with a different binding/);
+
+  const constProvider = `
+const LIMIT = 1;
+//@ ensures \\result === LIMIT
+export function getLimit(): number { return LIMIT; }
+`;
+  assert.throws(() => resolve(`
+import { getLimit } from "./provider";
+const LIMIT = 2;
+//@ ensures \\result === 2
+export function bad(): number { return getLimit(); }
+`, { "provider.ts": constProvider }), /Cross-file extern 'getLimit'.*'LIMIT'.*collides with a different binding/);
+
+  assert.throws(() => resolve(`
+import { bump, isPos as checkPos } from "./provider";
+//@ requires n >= 0
+export function bad(n: number): boolean { return checkPos(bump(n)); }
+`, { "provider.ts": provider }), /Cross-file extern 'bump'.*'isPos'.*not emitted as an extern/);
+
+  // 5. Built-in spec predicate perm(a, b) remains allowed in lifted contracts.
+  {
+    const permMod = narrowModule(resolve(`
+import { reorder } from "./provider";
+//@ ensures perm(\\result, xs)
+export function wrap(xs: number[]): number[] { return reorder(xs); }
+`, {
+      "provider.ts": `
+//@ ensures perm(\\result, xs)
+export function reorder(xs: number[]): number[] { return xs; }
+`,
+    }));
+    const dafnyOut = transformModuleDafny(permMod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 6. Same-declaration opaque predicates (Henri's wellFormed pattern) verify in both call orders.
+  const opaquePredicateProvider = `
+function elemOk(n: number): boolean { return n >= 0; }
+export function wellFormed(xs: number[]): boolean {
+  //@ decreases xs.length
+  if (xs.length === 0) return true;
+  return elemOk(xs[0]) && wellFormed(xs.slice(1));
+}
+export function initialSeq(): number[] {
+  //@ ensures wellFormed(\\result)
+  //@ ensures \\result.length === 0
+  return [];
+}
+export function appendSeq(xs: number[], x: number): number[] {
+  //@ requires wellFormed(xs)
+  //@ requires x >= 0
+  //@ ensures wellFormed(\\result)
+  return [...xs, x];
+}
+`;
+  for (const [label, source] of [
+    ["predicate called before builders", `
+import { wellFormed, initialSeq, appendSeq } from "./provider";
+export function check(xs: number[]): boolean { return wellFormed(xs); }
+//@ requires x >= 0
+//@ ensures wellFormed(\\result)
+export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
+`],
+    ["builders called before predicate", `
+import { wellFormed, initialSeq, appendSeq } from "./provider";
+//@ requires x >= 0
+//@ ensures wellFormed(\\result)
+export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
+export function check(xs: number[]): boolean { return wellFormed(xs); }
+`],
+  ]) {
+    const mod = narrowModule(resolve(source, { "provider.ts": opaquePredicateProvider }));
+    assert.ok(mod.externs.some(e => e.flat === "wellFormed"), `${label}: wellFormed must stay an opaque extern`);
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+});
