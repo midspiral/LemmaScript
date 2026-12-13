@@ -1,4 +1,4 @@
-/** Runtime helpers for the cross-file `//@ type nat` example (#469). */
+/** Runtime helpers for the cross-file nat type example (#469). */
 
 //@ type nat
 export type Count = number;

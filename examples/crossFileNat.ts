@@ -1,7 +1,7 @@
 /**
- * Cross-file `//@ type nat` parameter/return overrides and annotated aliases (#469).
+ * Cross-file nat type overrides and annotated aliases (#469).
  *
- * Both direct `//@ type n nat` annotations and `//@ type nat` type aliases stay
+ * Both direct parameter/return nat overrides and nat-annotated type aliases stay
  * `nat` (Dafny) / `Nat` (Lean) on the imported extern signatures rather than
  * widening to `int` / `Int`.
  */
