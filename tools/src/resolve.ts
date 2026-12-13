@@ -293,8 +293,21 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
     if (value.kind === "var" && (value.name === "undefined" || value.name === "null")) {
       return { ...value, ty: targetTy };
     }
-    if (value.ty.kind === "void") return { kind: "var", name: "undefined", ty: targetTy };
-    if (value.ty.kind === "null") return { kind: "var", name: "null", ty: targetTy };
+    if (value.kind === "conditional") {
+      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
+      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
+      return { ...value, then: then_, else: else_, ty: targetTy };
+    }
+    if (value.ty.kind === "void" || value.ty.kind === "null") {
+      // Preserve evaluation of non-literal void/null expressions (e.g. calls
+      // with preconditions or checked reads) before producing the sentinel.
+      return {
+        kind: "nullishSentinel",
+        expr: value,
+        sentinel: value.ty.kind === "null" ? "null" : "undefined",
+        ty: targetTy,
+      };
+    }
     if (value.ty.kind === "nullish") return value;
     if (value.ty.kind === "optional") {
       // Partially narrowed fromNullish already lives in Nullish<T> storage.
@@ -307,11 +320,6 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         ty: targetTy,
         callKind: "pure",
       };
-    }
-    if (value.kind === "conditional") {
-      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
-      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
-      return { ...value, then: then_, else: else_, ty: targetTy };
     }
     return wrapNullishValue(value, targetTy);
   }
@@ -1189,32 +1197,53 @@ function hasJsValueEquality(ty: Ty, typeDecls: TypeDeclInfo[], seen = new Set<st
   }
 }
 
-/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
- *  would silently conflate distinct JS values under a single backend representation
- *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
- *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
-function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
-  const a = primitiveValueType(expandAlias(rawA, typeDecls), typeDecls);
-  const b = primitiveValueType(expandAlias(rawB, typeDecls), typeDecls);
-  const absentKind = (t: Ty): "null" | "undefined" | "both" | null =>
+type ConflationClasses = {
+  absent: "null" | "undefined" | "both" | null;
+  numeric: "number" | "bigint" | null;
+};
+
+/** Classify an element type along the two representation axes that can silently
+ *  conflate distinct JS values under a single backend representation:
+ *   - sentinel representation (`null` | `undefined` | `both`)
+ *   - numeric representation (`number` | `bigint`, including wrapped payloads) */
+function classifyConflation(raw: Ty, typeDecls: TypeDeclInfo[]): ConflationClasses {
+  const t = primitiveValueType(expandAlias(raw, typeDecls), typeDecls);
+  const absent: ConflationClasses["absent"] =
     t.kind === "nullish" || (t.kind === "optional" && t.fromNullish) ? "both"
     : t.kind === "optional" ? optAbsent(t)
     : t.kind === "null" ? "null"
     : t.kind === "void" ? "undefined"
     : null;
-  const absA = absentKind(a);
-  const absB = absentKind(b);
-  if (absA && absB && absA !== absB) {
+  const u = (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
+  const numeric: ConflationClasses["numeric"] =
+    isBigInt(u) ? "bigint"
+    : (u.kind === "int" || u.kind === "nat" || u.kind === "real") ? "number"
+    : null;
+  return { absent, numeric };
+}
+
+function conflationFromClasses(
+  rawA: Ty, a: ConflationClasses,
+  rawB: Ty, b: ConflationClasses,
+): string | null {
+  if (a.absent && b.absent && a.absent !== b.absent) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates null and undefined`;
   }
-  const unwrap = (t: Ty): Ty => (t.kind === "optional" || t.kind === "nullish") ? t.inner : t;
-  const ua = unwrap(a);
-  const ub = unwrap(b);
-  const isNum = (t: Ty) => (t.kind === "int" || t.kind === "nat" || t.kind === "real") && !isBigInt(t);
-  if ((isNum(ua) && isBigInt(ub)) || (isBigInt(ua) && isNum(ub))) {
+  if (a.numeric && b.numeric && a.numeric !== b.numeric) {
     return `mixing ${tyToCanonical(rawA)} and ${tyToCanonical(rawB)} conflates number and bigint`;
   }
   return null;
+}
+
+/** Return a reason string if concatenating arrays with element types `rawA` and `rawB`
+ *  would silently conflate distinct JS values under a single backend representation
+ *  (e.g. `null` vs `undefined` in `Option<T>`, or `number` vs `bigint` in `int`).
+ *  Leaves non-conflating spreads (like `TaskId` vs `int` or `seq<int>` vs `seq<nat>`) alone. */
+function arrayConcatConflation(rawA: Ty, rawB: Ty, typeDecls: TypeDeclInfo[]): string | null {
+  return conflationFromClasses(
+    rawA, classifyConflation(rawA, typeDecls),
+    rawB, classifyConflation(rawB, typeDecls),
+  );
 }
 
 /** Normalize a value-equality element type for compatibility comparison:
@@ -1281,17 +1310,67 @@ function assertSetSpreadPreservesJsEquality(arr: TExpr, inferredElem: Ty | undef
   }
 }
 
+/** Verify that a `Set` element type uses JS value equality (SameValueZero
+ *  agrees with structural backend equality). Rejects objects, arrays, tuples,
+ *  records, unions, functions, `unknown`, and unconstrained generics. */
+function assertSetElemHasJsValueEquality(elemTy: Ty, typeDecls: TypeDeclInfo[]): void {
+  const norm = normalizeValueEqTy(elemTy, typeDecls);
+  if (!hasJsValueEquality(norm, typeDecls)) {
+    throw new Error(
+      `new Set(...) requires value-equality elements (got ${tyToCanonical(elemTy)}; JavaScript Set compares non-primitives by reference or distinguishes mixed types)`,
+    );
+  }
+}
+
+/** Verify that constructing `new Set<targetElem>(source)` from an array or
+ *  existing `Set` preserves JS value equality and does not silently widen a
+ *  narrower storage representation (e.g. `Option<T>` into `Nullish<T>`). */
+function assertSetSourceCompatible(
+  sourceElem: Ty,
+  targetElem: Ty | undefined,
+  typeDecls: TypeDeclInfo[],
+  sourceKind: "array" | "Set",
+  allowEmpty = false,
+): void {
+  const expandedTarget = targetElem ? expandAlias(targetElem, typeDecls) : undefined;
+  if (expandedTarget) {
+    assertSetElemHasJsValueEquality(expandedTarget, typeDecls);
+  }
+  if (allowEmpty) return;
+  const expandedSource = expandAlias(sourceElem, typeDecls);
+  assertSetElemHasJsValueEquality(expandedSource, typeDecls);
+  if (expandedTarget) {
+    const conflation = arrayConcatConflation(expandedSource, expandedTarget, typeDecls);
+    if (conflation) {
+      throw new Error(`Cannot widen ${sourceKind} into new Set(...): ${conflation}`);
+    }
+    if (expandedTarget.kind === "nullish" && expandedSource.kind !== "nullish") {
+      throw new Error(
+        `Cannot widen ${sourceKind} of ${tyToCanonical(sourceElem)} into Set<${tyToCanonical(targetElem!)}> without converting elements to Nullish`,
+      );
+    }
+  }
+}
+
 /** Resolve an array/call spread segment (`...expr`). Spreading `new Set(...)`
  *  deduplicates in JS insertion order via `seqDistinct` rather than round-tripping
  *  through an unordered `set`/`Std.HashSet`. Restricted to element types whose
  *  modeled equality agrees with JS SameValueZero. */
 function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
-  const inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  let inner = rawArg.kind === "nonNull" ? rawArg.expr : rawArg;
+  const setCloneTargets: Ty[] = [];
+  while (inner.kind === "setClone") {
+    if (inner.elemType) setCloneTargets.push(inner.elemType);
+    inner = inner.expr.kind === "nonNull" ? inner.expr.expr : inner.expr;
+  }
   const distinct = (arr: TExpr, ty: Ty, inferredElem?: Ty): TExpr => {
     if (ty.kind !== "array") {
       throw new Error(`Spreading new Set(...) into an array requires value-equality elements (got ${tyToCanonical(ty)})`);
     }
     assertSetSpreadPreservesJsEquality(arr, inferredElem ?? ty.elem, ctx.typeDecls);
+    for (const target of setCloneTargets) {
+      assertSetSourceCompatible(inferredElem ?? ty.elem, target, ctx.typeDecls, "Set");
+    }
     return { kind: "seqDistinct", expr: arr, ty };
   };
   if (inner.kind === "setFromArray") {
@@ -1540,6 +1619,17 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
   const member = decl.constEnumMembers.find(m => m.name === name);
   if (!member) throw new Error(`Unknown const enum member ${obj.name}.${name}`);
   return resolveExpr({ kind: "num", value: member.value }, ctx);
+}
+
+/** Resolve collection literal elements against an optional expected element type,
+ *  threading `returnTy` for record/union resolution and coercing each element
+ *  (string-union enums, real literals, Option/Nullish wrappers, etc.). */
+function resolveCoercedElems(rawElems: RawExpr[], elemTy: Ty | null, ctx: Ctx): TExpr[] {
+  const elemCtx = elemTy ? { ...ctx, returnTy: elemTy } : ctx;
+  return rawElems.map(el => {
+    const r = resolveExpr(el, elemCtx);
+    return elemTy ? coerceToTargetTy(r, elemTy, ctx.typeDecls) : r;
+  });
 }
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
@@ -2296,13 +2386,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // otherwise leave ctx untouched.
       const rtUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
       const expectedElem = rtUnwrapped.kind === "array" ? rtUnwrapped.elem : null;
-      const elemCtx = expectedElem ? { ...ctx, returnTy: expectedElem } : ctx;
-      const elems = e.elems.map(el => {
-        const r = resolveExpr(el, elemCtx);
-        // Coerce a bare string-literal element to a string-union enum (e.g.
-        // `["off", …]: ModelThinkingLevel[]`), like return/arg positions.
-        return expectedElem ? coerceToTargetTy(r, expectedElem, ctx.typeDecls) : r;
-      });
+      const elems = resolveCoercedElems(e.elems, expectedElem, ctx);
       const elemTy: Ty = elems.length > 0 ? elems[0].ty : { kind: "unknown" };
       // No expected collection type: infer array vs tuple from the elements —
       // heterogeneous element types can't be a homogeneous seq, so they form a
@@ -2392,12 +2476,26 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "setFromArray": {
+      const targetElem = e.elemType ? expandAlias(e.elemType, ctx.typeDecls) : undefined;
       const arr = resolveExpr(e.expr, ctx);
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
+      assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
+      const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+    }
+
+    case "setClone": {
+      const inner = resolveExpr(e.expr, ctx);
+      const innerTy = expandAlias(inner.ty, ctx.typeDecls);
+      if (innerTy.kind !== "set") {
+        throw new Error(`new Set(...) clone expects a Set argument (got ${innerTy.kind})`);
+      }
+      assertSetSourceCompatible(innerTy.elem, e.elemType, ctx.typeDecls, "Set");
+      return inner;
     }
 
     case "spread":
@@ -2405,7 +2503,47 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
-      const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
+      const setTy = expandAlias(ty, ctx.typeDecls);
+      const hasInitElems = !!(e.initElems && e.initElems.length > 0);
+      const elemTy = setTy.kind === "set" ? setTy.elem : null;
+      if (hasInitElems && elemTy) {
+        assertSetElemHasJsValueEquality(elemTy, ctx.typeDecls);
+      }
+      const coerceTy = elemTy && elemTy.kind !== "unknown" ? elemTy : null;
+      const elems = e.initElems ? resolveCoercedElems(e.initElems, coerceTy, ctx) : [];
+      if (hasInitElems) {
+        const targetClass = coerceTy ? classifyConflation(coerceTy, ctx.typeDecls) : null;
+        let firstAbsent: { raw: Ty; kind: NonNullable<ConflationClasses["absent"]> } | null = null;
+        let firstNumeric: { raw: Ty; kind: NonNullable<ConflationClasses["numeric"]> } | null = null;
+        for (const el of elems) {
+          assertSetElemHasJsValueEquality(el.ty, ctx.typeDecls);
+          const cls = classifyConflation(el.ty, ctx.typeDecls);
+          if (coerceTy && targetClass) {
+            const conflation = conflationFromClasses(el.ty, cls, coerceTy, targetClass);
+            if (conflation) {
+              throw new Error(`Cannot construct new Set(...): ${conflation}`);
+            }
+          }
+          if (cls.absent) {
+            if (!firstAbsent) {
+              firstAbsent = { raw: el.ty, kind: cls.absent };
+            } else if (firstAbsent.kind !== cls.absent) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstAbsent.raw)} and ${tyToCanonical(el.ty)} conflates null and undefined`,
+              );
+            }
+          }
+          if (cls.numeric) {
+            if (!firstNumeric) {
+              firstNumeric = { raw: el.ty, kind: cls.numeric };
+            } else if (firstNumeric.kind !== cls.numeric) {
+              throw new Error(
+                `Cannot construct new Set(...): mixing ${tyToCanonical(firstNumeric.raw)} and ${tyToCanonical(el.ty)} conflates number and bigint`,
+              );
+            }
+          }
+        }
+      }
       return { kind: "arrayLiteral", elems, ty };
     }
 
@@ -2449,7 +2587,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "var": return names.has(e.name);
     case "num": case "bigint": case "str": case "bool": case "havoc": return false;
     case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": case "spread": case "setFromArray": return rawExprMentionsAny(e.expr, names);
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": return rawExprMentionsAny(e.expr, names);
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
@@ -3077,7 +3215,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": case "nonNull": case "spread": case "setFromArray": collectCallsExpr(e.expr, fns, out); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":

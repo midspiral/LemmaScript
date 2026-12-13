@@ -168,6 +168,7 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
+    case "nullishSentinel": return { ...e, expr: r(e.expr) };
     case "tagMatch": return { ...e, scrutinee: r(e.scrutinee),
       cases: e.cases.map(c => ({ ...c, body: r(c.body) })),
       fallthrough: e.fallthrough ? r(e.fallthrough) : null };
@@ -519,6 +520,15 @@ function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
   if (raw.ty.kind === "nullish" || (raw.ty.kind === "optional" && raw.ty.fromNullish)) return expr;
   if (expr.kind === "if" && raw.kind === "conditional" && raw.ty.kind !== "optional") {
     return { ...expr, then: wrapNullishBranch(expr.then, raw.then), else: wrapNullishBranch(expr.else, raw.else) };
+  }
+  if (raw.ty.kind === "void" || raw.ty.kind === "null") {
+    const ctor = raw.ty.kind === "null" ? "nullishNull" : "nullishUndefined";
+    return {
+      kind: "let",
+      name: freshName(`_nullish${_liftCounter++}`),
+      value: expr,
+      body: { kind: "constructor", name: ctor, type: "Nullish", args: [] },
+    };
   }
   if (raw.ty.kind === "optional") {
     const bound = matchBinder("value");
@@ -1935,6 +1945,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "seqDistinct":
       return { kind: "seqDistinct", expr: lowerExpr(e.expr, binds) };
 
+    case "nullishSentinel": {
+      const ctor = e.sentinel === "null" ? "nullishNull" : "nullishUndefined";
+      const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+      const bindsBefore = binds?.length ?? 0;
+      const lowered = lowerExpr(e.expr, binds);
+      if (binds && binds.length > bindsBefore && lowered.kind === "var") {
+        return ctorExpr;
+      }
+      return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
+    }
+
     case "someMatch": {
       let someBody: Expr;
       let scrutinee: Expr | string;
@@ -2703,7 +2724,7 @@ function hasPreconditionExpr(e: TExpr): boolean {
       return true;
     case "checkedUnwrap":
       return true;
-    case "seqDistinct":
+    case "seqDistinct": case "nullishSentinel":
       return hasPreconditionExpr(e.expr);
     case "binop":
       return e.op === "/" || e.op === "%" || hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);

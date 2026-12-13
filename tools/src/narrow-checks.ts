@@ -274,7 +274,7 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
     case "checkedUnwrap":
       walkScrutinee(e.expr, scope, ctx);
       return;
-    case "seqDistinct":
+    case "seqDistinct": case "nullishSentinel":
       walkExpr(e.expr, scope, ctx);
       return;
     case "field": {
@@ -459,6 +459,7 @@ export function show(e: TExpr): string {
     case "someMatch": return `someMatch ${show(e.scrutinee)} { Some(${e.binder}) => ${show(e.someBody)}, None => ${show(e.noneBody)} }`;
     case "checkedUnwrap": return `(${show(e.expr)}).value`;
     case "seqDistinct": return `SeqDistinct(${show(e.expr)})`;
+    case "nullishSentinel": return `Nullish.${e.sentinel === "null" ? "Null" : "Undefined"}(${show(e.expr)})`;
     default: return `<${e.kind}>`;
   }
 }

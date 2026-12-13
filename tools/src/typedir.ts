@@ -131,6 +131,9 @@ export type TExpr =
       spreadOfVariant?: string }
   | { kind: "arrayLiteral"; elems: TExpr[]; ty: Ty }
   | { kind: "seqDistinct"; expr: TExpr; ty: Ty; freshClone?: true }
+  /** Evaluate a non-literal `null`/`void` expression (preserving preconditions
+   *  and side effects) and yield the corresponding `Nullish<T>` sentinel. */
+  | { kind: "nullishSentinel"; expr: TExpr; sentinel: "null" | "undefined"; ty: Ty }
   | { kind: "lambda"; params: { name: string; ty: Ty; rest?: true; defaultValue?: TExpr }[]; body: TStmt[]; ty: Ty }
   | { kind: "conditional"; cond: TExpr; then: TExpr; else: TExpr; ty: Ty }
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }

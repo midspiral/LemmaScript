@@ -231,6 +231,8 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
     case "seqDistinct":
       return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
+    case "nullishSentinel":
+      return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
     case "field": {
       // Rewrite receiver first (so an optional/nullish receiver `box` becomes `checkedUnwrap(box)`).
       const obj = rewriteExpr(e.obj, scope, mod);

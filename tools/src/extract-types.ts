@@ -5,7 +5,7 @@
 // serialization or re-parsing with a scratch ts-morph SourceFile.
 
 import { Node, SyntaxKind, ts, type Signature, type SourceFile, type Symbol as MorphSymbol, type Type, type TypeNode, type TypeReferenceNode } from "ts-morph";
-import { type Ty, tyEqual } from "./typedir.js";
+import { optAbsent, type Ty, tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 
 export interface ErasedTypeParam {
@@ -841,6 +841,69 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
   }
   return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
+}
+
+const PLAIN_USER_TYPE_RE = /^[A-Za-z_$][\w$.]*$/;
+
+/** Extract the instantiated element `Ty` of a `new Set<...>(...)` constructor.
+ *  When the checker's instantiated type is a union containing `null` or
+ *  `undefined`, expand through type aliases (including generic aliases like
+ *  `type Maybe<T> = T | undefined` and indirect sentinel aliases like
+ *  `type N = null; type U = undefined; type M = string | N | U`) so the
+ *  resolver sees the true `Option<T>` / `Nullish<T>` storage type. Computed
+ *  syntactic type forms like `keyof Row` or `Exclude<...>` also fall back to
+ *  the resolved checker type. */
+export function extractSetElemTy(
+  checkerType: Type,
+  typeNode?: TypeNode,
+  ctx: ExtractTypeCtx = EMPTY_CTX,
+): Ty {
+  const syntactic = typeNode ? extractTyFromNode(typeNode, checkerType, ctx) : undefined;
+  const isPlainInner = (t: Ty) => t.kind !== "user" || PLAIN_USER_TYPE_RE.test(t.name);
+  if (checkerType.isUnion()) {
+    const unionTypes = checkerType.getUnionTypes();
+    const hasNull = unionTypes.some(t => t.isNull());
+    const hasUndef = unionTypes.some(t => t.isUndefined());
+    if (hasNull || hasUndef) {
+      if (
+        syntactic &&
+        ((hasNull && hasUndef && syntactic.kind === "nullish") ||
+          (hasNull !== hasUndef && syntactic.kind === "optional" && optAbsent(syntactic) === (hasNull ? "null" : "undefined"))) &&
+        isPlainInner(syntactic.inner)
+      ) {
+        return syntactic;
+      }
+      const nonNullish = unionTypes.filter(t => !t.isNull() && !t.isUndefined());
+      if (nonNullish.length === 0) {
+        return hasNull && hasUndef ? { kind: "nullish", inner: { kind: "void" } }
+          : hasNull ? { kind: "null" } : { kind: "void" };
+      }
+      const inner = checkerType.getNonNullableType();
+      const innerTy = lowerCheckerType(inner, ctx, new Set());
+      const lowered = wrapNullability(innerTy, hasNull, hasUndef);
+      return ctx.typeParamMap && ctx.typeParamMap.size > 0
+        ? eraseGenericTy(lowered, ctx.typeParamMap)
+        : lowered;
+    }
+  }
+  if (syntactic) {
+    if (syntactic.kind === "user") {
+      if (checkerType.isNull()) return { kind: "null" };
+      if (checkerType.isUndefined()) return { kind: "void" };
+      if (checkerType.isUnknown() || checkerType.isAny()) return { kind: "unknown" };
+      if (!PLAIN_USER_TYPE_RE.test(syntactic.name)) {
+        return extractTy(checkerType, undefined, ctx);
+      }
+    }
+    if ((syntactic.kind === "optional" || syntactic.kind === "nullish") && !isPlainInner(syntactic.inner)) {
+      const innerTy = extractTy(checkerType, undefined, ctx);
+      return syntactic.kind === "nullish"
+        ? { kind: "nullish", inner: innerTy }
+        : { ...syntactic, inner: innerTy };
+    }
+    return syntactic;
+  }
+  return extractTy(checkerType, undefined, ctx);
 }
 
 /** Extract a canonical `Ty` directly from a ts-morph `Type`, optionally using a
