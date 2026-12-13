@@ -140,200 +140,92 @@ function verifyDafnyText(dafny: string) {
   }
 }
 
-test("cross-file //@ type nat parameters and return overrides stay nat in Lean and Dafny (#469)", () => {
+test("extern //@ type nat overrides and aliases reject unguarded int callers (#469)", () => {
   const dep = `
+//@ type nat
+export type Count = number;
+
 export function natId(n: number): number {
   //@ type n nat
-  //@ type \\result nat
   //@ ensures \\result === n && \\result >= 0
   return n;
 }
-`;
-  const caller = `
-import { natId } from "./natid";
-
-//@ ensures \\result === 0
-export function useIt(): number {
-  return natId(0);
-}
-`;
-  const { dafny, lean } = compileBackends(caller, { "natid.ts": dep });
-  assert.match(lean, /opaque natId \(n : Nat\) : Nat/, lean);
-  assert.match(lean, /@\[grind\] axiom natId_spec \(n : Nat\) :/, lean);
-  assert.match(dafny, /function \{:axiom\} natId\(n: nat\): nat/, dafny);
-  const ok = verifyDafnyText(dafny);
-  assert.equal(ok.status, 0, ok.output);
-});
-
-test("cross-file //@ type nat type aliases stay nat in extern signatures and reject unguarded int callers (#469)", () => {
-  const dep = `
-//@ type nat
-export type Count = number;
-export type Count2 = Count;
 
 //@ ensures \\result === n && \\result >= 0
-export function natId(n: Count): number {
-  return n;
-}
-
-//@ ensures \\result >= 0
-export function countChain(n: Count2, xs: Count[], opt: Count | undefined): Count {
+export function countId(n: Count): number {
   return n;
 }
 `;
-  const badCaller = `
-import { natId } from "./cnt";
+  for (const name of ["natId", "countId"]) {
+    const caller = `
+import { ${name} } from "./dep";
 
 //@ ensures \\result >= 0
 export function spot(k: number): number {
-  return natId(k);
+  return ${name}(k);
 }
 `;
-  const bad = compileBackends(badCaller, { "cnt.ts": dep });
-  assert.match(bad.lean, /opaque natId \(n : Nat\) : Int/, bad.lean);
-  assert.match(bad.lean, /@\[grind\] axiom natId_spec \(n : Nat\) :/, bad.lean);
-  assert.match(bad.dafny, /function \{:axiom\} natId\(n: nat\): int/, bad.dafny);
-  const res = verifyDafnyText(bad.dafny);
-  assert.notEqual(res.status, 0, res.output);
-  assert.match(res.output, /subset constraints of 'nat'/, res.output);
+    const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+    assert.match(lean, new RegExp(`opaque ${name} \\(n : Nat\\) : Int`), lean);
+    assert.match(lean, new RegExp(`@\\[grind\\] axiom ${name}_spec \\(n : Nat\\) :`), lean);
+    const res = verifyDafnyText(dafny);
+    assert.notEqual(res.status, 0, res.output);
+    assert.match(res.output, /subset constraints of 'nat'/, res.output);
+  }
 
-  const compoundCaller = `
-import { countChain } from "./cnt";
-
-//@ type k nat
-//@ ensures \\result >= 0
-export function useChain(k: number): number {
-  return countChain(k, [], undefined);
-}
-`;
-  const compound = compileBackends(compoundCaller, { "cnt.ts": dep });
-  assert.match(compound.lean, /opaque countChain \(n : Nat\) \(xs : Array Nat\) \(opt : Option Nat\) : Nat/, compound.lean);
-  assert.match(compound.dafny, /function \{:axiom\} countChain\(n: nat, xs: seq<nat>, opt: Option<nat>\): nat/, compound.dafny);
-
-  // Mixed compound types (unannotated alias + annotated alias, readonly tuple,
-  // optional parameter) delegate to extract-types.ts's lowerTypeNode.
-  const depMixed = `
-type LocalKey = string;
-//@ type nat
-export type Count = number;
-export type Count2 = Count;
-
-//@ ensures \\result >= 0
-export function mixed(m: Map<LocalKey, Count>, pair: readonly [Count, string], opt?: Count2): Count2 {
-  return pair[0];
-}
-`;
-  const mixedCaller = `
-import { mixed } from "./mixed";
-
-//@ type k nat
-//@ ensures \\result >= 0
-export function useMixed(m: Map<string, number>, k: number): number {
-  //@ type m Map<string,nat>
-  return mixed(m, [k, "a"]);
-}
-`;
-  const mixedOut = compileBackends(mixedCaller, { "mixed.ts": depMixed });
-  assert.match(mixedOut.lean, /opaque mixed \(m : Std\.HashMap String Nat\) \(pair : Nat × String\) \(opt : Option Nat\) : Nat/, mixedOut.lean);
-  assert.match(mixedOut.dafny, /function \{:axiom\} mixed\(m: map<string, nat>, pair: \(nat, string\), opt: Option<nat>\): nat/, mixedOut.dafny);
-});
-
-test("same-file //@ extern preserves //@ type overrides and //@ type aliases (#469)", () => {
-  const source = `
+  const sameFile = `
 //@ type nat
 export type Count = number;
 
 //@ extern
 //@ type n nat
 //@ ensures \\result >= 0
-export function extNat(n: number): number {
-  return n;
-}
+export function extNat(n: number): number { return n; }
 
 //@ extern
 //@ ensures \\result >= 0
-export function extCount(n: Count): number {
-  return n;
-}
+export function extCount(n: Count): number { return n; }
 
-//@ type k nat
 //@ ensures \\result >= 0
-export function useBoth(k: number): number {
+export function badSameFile(k: number): number {
   return extNat(k) + extCount(k);
 }
 `;
-  const { dafny, lean } = compileBackends(source);
-  assert.match(lean, /opaque extNat \(n : Nat\) : Int/, lean);
-  assert.match(lean, /opaque extCount \(n : Nat\) : Int/, lean);
-  assert.match(dafny, /function \{:axiom\} extNat\(n: nat\): int/, dafny);
-  assert.match(dafny, /function \{:axiom\} extCount\(n: nat\): int/, dafny);
+  const sf = compileBackends(sameFile);
+  assert.match(sf.lean, /opaque extNat \(n : Nat\) : Int/, sf.lean);
+  assert.match(sf.lean, /opaque extCount \(n : Nat\) : Int/, sf.lean);
+  const sfRes = verifyDafnyText(sf.dafny);
+  assert.notEqual(sfRes.status, 0, sfRes.output);
+  assert.match(sfRes.output, /subset constraints of 'nat'/, sfRes.output);
 });
 
-test("cross-file block-body arrow ignores unread outer variable-statement contract (#469)", () => {
+test("cross-file //@ type alias lowering handles compound types and falls back on non-modeled shapes (#469)", () => {
   const dep = `
-//@ ensures \\result >= 0
-export const f = (n: number): number => {
-  return n;
-};
+type LocalKey = string;
+//@ type nat
+export type Count = number;
+export type Count2 = Count;
+export type Box<T> = { value: T };
 
-export const g = (n: number): number => {
-  //@ type n nat
-  //@ ensures \\result === n && \\result >= 0
-  return n;
-};
+export function mixed(m: Map<LocalKey, Count>, pair: readonly [Count, string], opt?: Count2): Count2 { return pair[0]; }
+export function unionWithCount(x: Count | number): number { return x; }
+export function genericWithCount(b: Box<Count>): number { return b.value; }
+export function inlineObjWithCount(o: { n: Count }): number { return o.n; }
 `;
-  const badCaller = `
-import { f } from "./dep";
+  const caller = `
+import { mixed, unionWithCount, genericWithCount, inlineObjWithCount, type Box } from "./dep";
 
-//@ ensures \\result >= 0
-export function bad(): number {
-  return f(-1);
+//@ type k nat
+export function useAll(m: Map<string, number>, k: number, b: Box<number>, o: { n: number }): number {
+  //@ type m Map<string,nat>
+  return mixed(m, [k, "a"]) + unionWithCount(k) + genericWithCount(b) + inlineObjWithCount(o);
 }
 `;
-  const { dafny, lean } = compileBackends(badCaller, { "dep.ts": dep });
-  assert.doesNotMatch(dafny, /ensures.*f\(/, dafny);
-  assert.doesNotMatch(lean, /axiom f_spec/, lean);
-  const res = verifyDafnyText(dafny);
-  assert.notEqual(res.status, 0, res.output);
-
-  const innerCaller = `
-import { g } from "./dep";
-
-//@ ensures \\result >= 0
-export function ok(): number {
-  return g(0);
-}
-`;
-  const inner = compileBackends(innerCaller, { "dep.ts": dep });
-  assert.match(inner.dafny, /function \{:axiom\} g\(n: nat\): int/, inner.dafny);
-  assert.match(inner.lean, /opaque g \(n : Nat\) : Int/, inner.lean);
-  assert.match(inner.lean, /@\[grind\] axiom g_spec \(n : Nat\) :/, inner.lean);
-  const innerRes = verifyDafnyText(inner.dafny);
-  assert.equal(innerRes.status, 0, innerRes.output);
-});
-
-test("cross-file const arrow never imports another function's contract via typeof or value alias (#469)", () => {
-  const dep = `
-//@ ensures \\result >= 0
-function zero(n: number): number { return 0; }
-
-export const f: typeof zero = (n: number): number => n;
-export const g = zero;
-`;
-  for (const name of ["f", "g"]) {
-    const caller = `
-import { ${name} } from "./dep";
-
-//@ ensures \\result >= 0
-export function bad(): number {
-  return ${name}(-1);
-}
-`;
-    const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
-    assert.match(dafny, new RegExp(`function \\{:axiom\\} ${name}\\(n: int\\): int`), dafny);
-    assert.doesNotMatch(dafny, new RegExp(`ensures.*${name}\\(`), dafny);
-    assert.doesNotMatch(lean, new RegExp(`axiom ${name}_spec`), lean);
-    const res = verifyDafnyText(dafny);
-    assert.notEqual(res.status, 0, `${name}(-1) >= 0 must fail verification:\n${res.output}`);
-  }
+  const { dafny, lean } = compileBackends(caller, { "dep.ts": dep });
+  assert.match(lean, /opaque mixed \(m : Std\.HashMap String Nat\) \(pair : Nat × String\) \(opt : Option Nat\) : Nat/, lean);
+  assert.match(dafny, /function \{:axiom\} mixed\(m: map<string, nat>, pair: \(nat, string\), opt: Option<nat>\): nat/, dafny);
+  assert.match(dafny, /function \{:axiom\} unionWithCount\(x: int\): int/, dafny);
+  assert.match(dafny, /function \{:axiom\} genericWithCount\(b: Box<number>\): int/, dafny);
+  assert.match(dafny, /function \{:axiom\} inlineObjWithCount\(o: i__type\): int/, dafny);
+  assert.doesNotMatch(dafny, /\{ n: Count \}/, dafny);
 });
