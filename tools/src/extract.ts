@@ -11,6 +11,7 @@ import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import {
+  canonicalCompilerSymbol,
   eraseTypeText,
   extractSetElemTy,
   extractTy,
@@ -71,6 +72,9 @@ const _overloadNames = new Map<string, string>();
 const _overloadDiagnostics = new Map<SourceFile, import("ts-morph").Diagnostic[]>();
 type ImportedCallSignature = { signature: Signature; declaration: FunctionDeclaration; call: CallExpression };
 type DetectedExtern = { extern: import("./rawir.js").RawExtern; source: Node };
+/** Cross-file externs paired with their defining declaration and canonical TS
+ *  symbol, used after extern discovery to compute `matchingBareExterns`. */
+const _externMeta = new Map<string, { ext: import("./rawir.js").RawExtern; decl: Node; sym: ts.Symbol }>();
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -103,10 +107,38 @@ let _switchBreakCounter = 0;
 let _lexicalNames: LexicalNames | null = null;
 const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.getText();
 
+/** Resolve a top-level value binding (declaration or non-type import) in `sf`. */
+function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | undefined {
+  const sym = sf.getProject().getTypeChecker().resolveName(name, sf, ts.SymbolFlags.Value, false);
+  if (!sym || isDefaultLibSymbol(sym)) return undefined;
+  const inFile = sym.getDeclarations().some(d => {
+    if (d.getSourceFile() !== sf) return false;
+    const imp = d.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+    return !(imp && (imp.isTypeOnly() || (Node.isImportSpecifier(d) && d.isTypeOnly())));
+  });
+  return inFile ? sym : undefined;
+}
+
+/** For each cross-file extern with lifted contracts, record which emitted bare
+ *  extern names resolve to the exact same TS declaration in its defining file. */
+function annotateMatchingBareExterns(): void {
+  const bareExternNames = [..._externs.keys()].filter(k => !k.includes("."));
+  for (const { ext, decl } of _externMeta.values()) {
+    if (ext.requires.length === 0 && ext.ensures.length === 0) continue;
+    const sourceSF = decl.getSourceFile();
+    ext.matchingBareExterns = bareExternNames.filter(name => {
+      const emittedSym = _externMeta.get(name)?.sym;
+      if (!emittedSym) return false;
+      const inProvider = resolveValueBindingInFile(sourceSF, name);
+      return canonicalCompilerSymbol(inProvider) === emittedSym;
+    });
+  }
+}
+
 /** Register the call's callee as a cross-file extern if applicable, then
  *  walk the source declaration's body for nested cross-file calls (so the
  *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
- *  via the `_externs` dedup. */
+ *  via the `_externs` dedup; rejects distinct cross-file declarations sharing a name. */
 function registerExternIfCrossFile(
   call: CallExpression,
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
@@ -118,12 +150,20 @@ function registerExternIfCrossFile(
   if (!detected) return;
   const { extern: ext, source: sourceDecl } = detected;
   const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
-  if (_externs.has(ext.qualified)) return renamed;
+  const sourceCanon = canonicalCompilerSymbol(sourceDecl.getSymbol());
+  if (_externs.has(ext.qualified)) {
+    const existing = _externMeta.get(ext.qualified);
+    if (existing && sourceCanon && existing.sym !== sourceCanon) {
+      throw new Error(`Cross-file extern '${ext.qualified}' collides with a different extern declaration`);
+    }
+    return renamed;
+  }
   _externs.set(ext.qualified, ext);
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
   _externSigTypes.push(...sigTypes);
   _externTypeNodes.push(...typeNodes);
+  if (sourceCanon) _externMeta.set(ext.qualified, { ext, decl: sourceDecl, sym: sourceCanon });
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
   const sourceSF = sourceDecl.getSourceFile();
@@ -2731,6 +2771,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     _symbolOwners = new Map();
     _localTypeSymbols = new Map();
     _importAliasMap = new Map();
+    _externMeta.clear();
     _currentSourceFile = null;
   }
 }
@@ -2758,6 +2799,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externs.clear();
   _overloadNames.clear();
   _overloadDiagnostics.clear();
+  _externMeta.clear();
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
@@ -3272,6 +3314,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     if (clsSym) claimSymbolName(name, clsSym);
     classes.push({ name, fields, methods });
   }
+
+  annotateMatchingBareExterns();
 
   // Resolve type references in function signatures via ts-morph's type
   // checker — walk the TypeNode tree, resolve each TypeReferenceNode to its

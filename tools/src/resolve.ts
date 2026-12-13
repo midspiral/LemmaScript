@@ -168,6 +168,9 @@ interface Ctx {
   fnParams: Map<string, Ty[]>;  // function name → parameter types
   fnReturns: Map<string, Ty>;  // function name → return type
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
+  /** When resolving a cross-file extern's lifted contract: emitted bare extern
+   *  names verified to match the declaration visible in the provider file. */
+  matchingBareExterns?: ReadonlySet<string>;
   inSpec: boolean;
   inLambda: boolean;
   narrowedPaths: NarrowedPath[];  // pure access path narrowing for conditional then-branches
@@ -893,6 +896,9 @@ function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
   if (fn.kind === "var") {
     const ext = ctx.externs.get(fn.name);
     if (ext) {
+      if (ctx.matchingBareExterns && !ctx.matchingBareExterns.has(fn.name)) {
+        throw new Error(`extern '${fn.name}' does not match the binding visible in the contract's defining file`);
+      }
       if (!ext.impure) return "pure";
       if (ctx.inSpec) throw new Error(`impure extern ${fn.name} cannot be called from a specification`);
       if (ctx.inLambda) throw new Error(`impure extern ${fn.name} cannot be called from a lambda`);
@@ -3465,7 +3471,7 @@ export function resolveModule(raw: RawModule): TModule {
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, matchingBareExterns: ext.matchingBareExterns ? new Set(ext.matchingBareExterns) : undefined, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
     const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
     const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
       try {

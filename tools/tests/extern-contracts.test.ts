@@ -587,3 +587,76 @@ export function useCount2(n: Count2): number {
   const chainRes = verifyDafnyText(chainDafny);
   assert.equal(chainRes.status, 0, chainRes.output);
 });
+
+test("lifted extern contracts reject bare helper calls bound to a different extern (#307)", () => {
+  const deps = {
+    "providerA.ts": `
+export function tag(n: number): boolean { return n >= 0; }
+//@ ensures tag(\\result)
+export function read(): number { return 1; }
+`,
+    "providerC.ts": `
+//@ ensures \\result === (n < 0)
+export function tag(n: number): boolean { return n < 0; }
+`,
+    "providerB.ts": `
+import { tag } from "./providerC";
+export function touch(): number { return tag(0) ? 1 : 0; }
+`,
+  };
+
+  // 1. Two-module `read`/`touch` false-proof reproducer in both call orders:
+  //    providerA's `tag` appears only in read's annotation while `touch()` emits
+  //    providerC's `tag` (`n < 0`).
+  for (const [label, body] of [
+    ["read before touch", `const a = read(); const _ = touch(); return a;`],
+    ["touch before read", `const _ = touch(); return read();`],
+  ]) {
+    assert.throws(() => resolve(`
+import { read } from "./providerA";
+import { touch } from "./providerB";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, deps), /extern read: \/\/@ ensures tag\(\\result\): extern 'tag' does not match/, label);
+  }
+
+  // 2. Caller directly importing a different module's `tag`, in both call orders.
+  for (const [label, body] of [
+    ["read before foreign tag", `const a = read(); const _ = tag(a); return a;`],
+    ["foreign tag before read", `const _ = tag(0); return read();`],
+  ]) {
+    assert.throws(() => resolve(`
+import { read } from "./providerA";
+import { tag } from "./providerC";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, deps), /extern read: \/\/@ ensures tag\(\\result\): extern 'tag' does not match/, label);
+  }
+
+  // 3. Same-file `//@ extern` shadowing a provider's helper name is also rejected.
+  assert.throws(() => resolve(`
+import { read } from "./providerA";
+//@ extern
+//@ ensures \\result === (n < 0)
+declare function tag(n: number): boolean;
+//@ ensures \\result < 0
+export function bad(): number { return read(); }
+`, deps), /extern read: \/\/@ ensures tag\(\\result\): extern 'tag' does not match/);
+
+  // 4. Same-declaration opaque externs (Henri's wellFormed pattern) verify in both call orders.
+  for (const [label, body] of [
+    ["read before matching tag", `const a = read(); return tag(a);`],
+    ["matching tag before read", `const _ = tag(0); return tag(read());`],
+  ]) {
+    const mod = narrowModule(resolve(`
+import { read, tag } from "./providerA";
+//@ ensures \\result
+export function ok(): boolean { ${body} }
+`, deps));
+    assert.ok(mod.externs.some(e => e.flat === "tag"), `${label}: opaque tag extern expected`);
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+});
