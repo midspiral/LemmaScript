@@ -2,7 +2,7 @@
 
 **Status:** design proposal; not yet implemented
 **Date:** December 2026
-**Issues:** [#463](https://github.com/midspiral/LemmaScript/issues/463) (out-of-bounds array reads), [#426](https://github.com/midspiral/LemmaScript/issues/426) (negative `Int` index clamping on reads)
+**Issues:** [#463](https://github.com/midspiral/LemmaScript/issues/463) (out-of-bounds array reads), [#426](https://github.com/midspiral/LemmaScript/issues/426) (negative `Int` index clamping on reads), [#465](https://github.com/midspiral/LemmaScript/issues/465) (`while`-condition calls), [#491](https://github.com/midspiral/LemmaScript/issues/491) (executable `Pure.` mirror preconditions)
 **PR:** [#496](https://github.com/midspiral/LemmaScript/pull/496)
 
 ## Decision summary
@@ -14,17 +14,19 @@ preconditions (as pure-to-pure calls do today).
 
 The design generalizes beyond array bounds to all proof obligations in Lean
 (array reads, pure-to-pure callee preconditions including self-recursion,
-nonempty `Math.min`/`Math.max` spreads, and future partial operations) using
-two complementary mechanisms — neither of which relies on tactic-bypassable
-Velvet gadgets:
+executable HOF bare callbacks and lambdas, arbitrary calls in `while`
+conditions, nonempty `Math.min`/`Math.max` spreads, and future partial
+operations) using two complementary mechanisms — neither of which relies on
+tactic-bypassable Velvet gadgets or separate per-site `Pure.` allowlists:
 
 1. **Imperative Velvet methods** lower partial operations into `Option`-monadic
    primitives (such as `LemmaScript.arrayGet` and `LemmaScript.arrayGetInt`)
    that return `none` on violation. Because Velvet's total-correctness triple
    `Triple prog pre post False` fails in Lean's kernel whenever `prog` can
    evaluate to `none`, no tactic can unfold away the obligation. Even `while`
-   conditions with checked operations evaluate through `Option` rather than
-   relying on loop-invariant gadgets (§7).
+   conditions with checked operations or method calls evaluate through `Option`
+   rather than relying on loop-invariant gadgets or rejecting non-pure calls
+   (§4.1, §7).
 2. **Semantic precondition guards at method entry:** Every generated `method`
    with `requires` clauses begins by executing `LemmaScript.requireProp` for
    each precondition (§2.2). Every transition from imperative execution into a
@@ -78,7 +80,7 @@ standalone `Pure.` safety without `prove_correct` is ever required.
 
 ## 1. The problem and lessons from earlier attempts
 
-On `main`, two closely related gaps exist in the Lean backend:
+On `main`, four closely related gaps exist in the Lean backend:
 
 1. **Defaulted array indexing ([SPEC_LEAN.md §6.1](SPEC_LEAN.md#61-int-vs-nat)):**
    `arr[i]` lowers to `arr[i]!` (`Nat`) or `arr[i.toNat]!` (`Int`). Out of
@@ -99,16 +101,41 @@ On `main`, two closely related gaps exist in the Lean backend:
      return arr[i];
    }
    ```
-2. **Unchecked pure-to-pure preconditions ([ir.ts](tools/src/ir.ts#L136)):**
+2. **Unchecked pure-to-pure preconditions ([ir.ts](tools/src/ir.ts#L136), [#491](https://github.com/midspiral/LemmaScript/issues/491)):**
    `FnDef.requires` is used by Dafny and ignored by Lean. When an imperative
    method calls a pure function `g`, Velvet checks `g`'s `requires`; when a
    pure function `f` calls `g` (or calls itself recursively), `method f`
    delegates to `return Pure.f ...`, and `g`'s `requires` is never checked.
+3. **Unchecked `Pure.` redirection in HOF bare callbacks and executable lambdas ([#491](https://github.com/midspiral/LemmaScript/issues/491)):**
+   In `tools/src/transform.ts`, any bare function in `_pureDefNames` passed to
+   an array HOF (`xs.map(head)`, `xs.some(head)`) is unconditionally redirected
+   to `Pure.head` (ignoring both `head`'s `requires` and local shadowing); and
+   in `tools/src/resolve.ts` (`classifyCall`), `ctx.inLambda` sets
+   `callKind: "spec-pure"` identically to `ctx.inSpec`, so calls inside
+   executable lambdas (`xs.some(x => head(x))`) also emit `Pure.head x` and
+   bypass `head`'s `requires`.
+4. **Unlifted `while`-condition calls ([#465](https://github.com/midspiral/LemmaScript/issues/465)):**
+   `transformStmt` lowers `while (cond)` without monadic binds, so a same-file
+   call `while (small(k))` emits `while small k` (`Option Bool`, failing `lake
+   build`) — and worse, comparing two unlifted calls (`while (checkedSmall(k)
+   === checkedSmall(k + 1))`) can typecheck via `DecidableEq (Option Bool)`
+   while completely bypassing `checkedSmall`'s `requires`.
 
-An initial prototype on PR #496 lowered every pure function that read an array
-(and every transitive caller) into a monadic Velvet `do`-block using
-`LemmaScript.arrayGet(Int)`. Review and case-study testing uncovered six
-concrete issues that this design resolves:
+Earlier point-fix attempts (PR #478 for `#465` and PR #493 for `#491`) exposed
+why these gaps must share one obligation architecture rather than separate
+per-site patches: without `ensures wellformed:` on pure methods, guarding `#465`
+and `#491` required separate transitive `propagatePureCallers` fixpoints
+(`_whileCondPureNames`, `_execPureDefNames`), de-delegating pure method wrappers
+whenever they called another pure function with `requires`, and rejecting
+non-pure or precondition-bearing calls in `while` conditions. With `ensures
+wellformed:` + `LemmaScript.requireProp`, every pure `method f` already
+discharges all internal and callee obligations under `f`'s *own* `requires`, so
+every executable site reduces to one local predicate (`isUnconditionalPure`,
+§4.1) and one `Option`-lifting mechanism (§7).
+
+An initial prototype on PR #496 (which lowered every array-reading pure
+function and its transitive callers into a monadic Velvet `do`-block) also
+uncovered six concrete issues that this design resolves:
 
 1. **Recursive calls escaped checking.** Self-calls fell back to unchecked
    `Pure.f(...)`:
@@ -268,32 +295,78 @@ pre-existing issue tracked in §9.
 
 ## 4. Explicit lowering contexts and obligation preservation
 
-### 4.1 Explicit lowering contexts
+### 4.1 Explicit lowering contexts and unified `Pure.` call policy
 
-Replace the implicit `binds: Stmt[] | null` parameter in `tools/src/transform.ts`
-with an explicit context:
+Replace the implicit `binds: Stmt[] | null` parameter (and ad-hoc flags such as
+`_inSpec` or `_inWhileCond`) in `tools/src/transform.ts` with an explicit
+context:
 
 ```ts
 type LowerCtx =
   | { mode: "spec" }
   | { mode: "pure" }
-  | { mode: "exec"; binds: Stmt[] };
+  | { mode: "exec"; binds: Stmt[]; inlineUnconditionalPure?: boolean };
 ```
 
 | Mode | Used for | Array reads (`arr[i]`) | Calls & HOFs | How obligations are enforced |
 |---|---|---|---|---|
 | `spec` | `requires`, `ensures`, `invariant`, `decreases`, `done_with`, `assert` | Defaulted `arr[i]!` / `arr[i.toNat]!` | Pure `Pure.` calls, non-monadic HOFs | Spec-level |
 | `pure` | `Pure.f` bodies in `foo.types.lean` | Defaulted `arr[i]!` / `arr[i.toNat]!` **tagged with `bounds`** (§5.1) | Pure `Pure.` calls, non-monadic HOFs; **never** emits `mapM` / `let-bind` / `arrayGet` | Kernel-checked via `ensures wellformed:` on `method f` (§5.3) |
-| `exec` | Statements and `while` conditions in imperative Velvet `method` bodies | Lifted to `let _t ← LemmaScript.arrayGet(Int) ...` | Method calls lifted via `←`; HOFs with monadic callbacks lift to `mapM`/`filterM`/`allM`/`anyM` | Kernel-checked via `Option` (`none` on violation) in `Triple ... False` (§7) |
+| `exec` | Statements, lambdas, and `while` conditions in imperative Velvet `method` bodies | Lifted to `let _t ← LemmaScript.arrayGet(Int) ...` | Method calls lifted via `←`; `Pure.` used **only** when `isUnconditionalPure` holds in HOF/lambda/`while`-cond positions; monadic callbacks lift to `mapM`/`filterM`/`allM`/`anyM` | Kernel-checked via `Option` (`none` on violation) in `Triple ... False` (§7) |
 
 Notice there is **no** separate `exec-nonmonadic` mode that relies on loop
-invariant gadgets: `while` conditions containing checked operations are lowered
-into `exec`-mode `Option` computations (§7.3).
+invariant gadgets: `while` conditions containing checked operations or method
+calls are lowered into `exec`-mode `Option` computations (§7.5).
+
+#### Single predicate for `Pure.` mirrors in `exec` mode (`isUnconditionalPure`)
+
+Define one local predicate in `tools/src/transform.ts`:
+
+```ts
+function isUnconditionalPure(name: string): boolean {
+  return !_varTypes.has(name) && _unconditionalPureDefNames.has(name);
+}
+```
+
+where `_unconditionalPureDefNames` is the subset of emitted `Pure.` functions
+whose **own** `requires` list is empty (`fn.requires.length === 0`), and
+`!_varTypes.has(name)` ensures a local variable or parameter shadowing a
+top-level function name is never redirected to `Pure.<name>`.
+
+**Why no transitive `requires` fixpoint is needed:** Every pure function `f`
+carries `ensures wellformed: wfExpr(body_f)` on `method f` (§5.3), which
+already includes every internal array read, `min`/`max` spread, contracted
+extern `requires`, and callee/recursive `requires`. When `f.requires` is empty,
+`prove_correct f` establishes `wfExpr(body_f)` unconditionally for *all* inputs
+(or fails in Lean's kernel if any internal obligation is unguarded). Thus
+`f.requires.length === 0` is both necessary and sufficient for `Pure.f` to have
+no entry precondition — eliminating separate transitive `propagatePureCallers`
+fixpoints (`_whileCondPureNames`, `_execPureDefNames`, `maxOfArray`/`minOfArray`
+stripping) and eliminating pure-wrapper de-delegation.
+
+This single predicate governs all four `exec`-mode call sites uniformly:
+
+| Executable site | When `isUnconditionalPure(f)` | Otherwise (pure `f` with `requires`, non-pure `method`, or contracted extern with `requires`) |
+|---|---|---|
+| **Statement position** (`let y = f(x)`) | `let _t ← f x` (calls `method f` as today, preserving `f.spec` use) | `let _t ← f x` (or call-site `requireProp` for contracted extern) |
+| **HOF bare callback** (`xs.map(f)`, `xs.some(f)`, …) | `Pure.f` (stays non-monadic `map`/`filter`/`all`/`any`/`find?`/`foldl`) | Keep Velvet method `f` (or wrap contracted extern with `requireProp`); promote `map`/`filter`/`every`/`some` to `mapM`/`filterM`/`allM`/`anyM` via `binds`, or **fail closed** for unsupported HOFs (`find`, `reduce`, …) |
+| **Executable lambda** (`xs.some(x => f(x))`, `const g = x => f(x)`) | `Pure.f x` (`inlineUnconditionalPure: true`; lambda stays pure if it has no other obligations) | Lower inside lambda's own `{ mode: "exec", binds: lamBinds }` as `let _t ← f x` (or `requireProp` / `arrayGet`); non-empty `lamBinds` sets `isMonadicBody = true`, auto-promoting supported HOFs and **failing closed** for unsupported HOFs or standalone monadic closures |
+| **`while` condition** (`while (cond)`) | `Pure.f args` (`inlineUnconditionalPure: true`; keeps obligation-free pure conditions like `while (small(k))` non-monadic with zero `_cond0` overhead and full `continue` support) | Lift `let _t ← f args` (or `requireProp` / `arrayGet` / monadic HOF) into `condBinds` (preserving `&&`/`||` short-circuiting); non-empty `condBinds` triggers `_cond0` `Option`-cursor lowering (§7.5) |
+
+To keep `resolve.ts` backend-neutral without breaking Dafny's expression-only
+lambdas, Lean's `lowerExpr` derives the `Pure.` prefix from `LowerCtx` and
+`isUnconditionalPure` rather than blindly honoring `callKind === "spec-pure"`
+emitted by `resolve.ts`'s `ctx.inLambda` check (`resolve.ts:876`).
 
 Key invariants by construction:
 - **`pure` mode can never emit monadic `mapM` or `let ←`** (fixes `mapLambda`).
-- **`exec` mode can never silently emit an unchecked `Expr.index`** on an array.
-- **No separate pre-scans (`hasArrayIndexIn*`, `collectLeanIndexBounds`)** exist.
+- **`exec` mode can never silently emit an unchecked `Expr.index`** on an array,
+  an unlifted `Option`-typed `method` call inside a `while` condition (ruling
+  out `Option T = Option T` comparisons), or a `Pure.` call to a function with
+  `requires`.
+- **No separate pre-scans or fixpoints** (`hasArrayIndexIn*`,
+  `collectLeanIndexBounds`, `_whileCondPureNames`, `_execPureDefNames`,
+  `maxOfArray`/`minOfArray` mirror stripping) exist.
 
 ### 4.2 Obligation preservation invariant (no silent erasure by optimizations)
 
@@ -385,15 +458,19 @@ obligations, and callee preconditions. `env` maps each in-module pure function
 | `stringIndex` | `wf(str) ∧ wf(idx)` (string bounds out of scope; see §9) |
 
 **HOF rules for `methodCall`:**
-- For `map`, `filter`, `every` (`all`), `some` (`any`), `find` (`find?`) with
-  an inline single-return `lambda([x], [return body])`:
-  `wf(obj) ∧ (∀ _i : Nat, _i < obj.size → let x := obj[_i]!; wf(body))`.
+- For `map`, `filter`, `every` (`all`), `some` (`any`), `find` (`find?`) with:
+  - an inline single-return `lambda([x], [return body])`:
+    `wf(obj) ∧ (∀ _i : Nat, _i < obj.size → let x := obj[_i]!; wf(body))`.
+  - a bare named function `var(fn)` present in `env` (stripping `Pure.`,
+    covering both in-module pure functions and contracted externs):
+    `wf(obj) ∧ (∀ _i : Nat, _i < obj.size → req_fn[obj[_i]! / param_0])`
+    (simplifying to `wf(obj)` when `fn` has no `requires`).
   Index quantification avoids requiring `BEq` on `obj`'s element type, works
   for opaque/record elements, and generalizes directly to `(x, i)` indexed
   callbacks.
 - For pure non-HOF methods (`contains`, `extract`, `push`, `get?`, `insert`,
   `erase`, `toArray`, etc.): `wf(obj) ∧ wf(args)`.
-- For `foldl` / `reduce`, statement-block lambdas, or non-literal function
+- For `foldl` / `reduce`, statement-block lambdas, or opaque/parameter function
   values passed to HOFs: **fail closed** with an explicit compiler diagnostic
   if the callback may carry obligations.
 
@@ -577,6 +654,74 @@ does **not** fold `xs[0]` to `true`. `Pure.f` retains `xs[0]!`, and
 - `xs[i - 1]` with `//@ type i nat` uses signed `Int` bounds
   `0 ≤ (↑i : Int) - 1 ∧ (↑i : Int) - 1 < xs.size`, rejecting `i = 0`.
 
+### 6.8 `while`-condition calls (#465)
+
+- **Unconditional pure call:** `while (small(k))` (where `small` is pure with
+  no `requires`) lowers in `{ mode: "exec", binds: condBinds,
+  inlineUnconditionalPure: true }` to `Pure.small k` with `condBinds = []`,
+  emitting `while Pure.small k` directly (zero `_cond0` overhead, works with
+  `continue`). Compound conditions like `while (e < s.length && isA(s.slice(e,
+  e + 1)))` likewise stay non-monadic.
+- **Precondition-bearing or non-pure call (and `Option = Option` trap):**
+  ```ts
+  //@ pure
+  function small(k: number): boolean { return k < 3; }
+  //@ pure
+  function checkedSmall(k: number): boolean {
+    //@ requires k >= 0
+    return k < 3;
+  }
+  export function loop(k: number): number {
+    while (small(k) && checkedSmall(k) === checkedSmall(k + 1)) {
+      //@ invariant k <= 3
+      //@ decreases 3 - k
+      k = k + 1;
+    }
+    return k;
+  }
+  ```
+  `small(k)` is unconditional pure (`Pure.small k`), while `checkedSmall` has
+  `requires` and lifts inside the short-circuit branch into `condBinds`,
+  triggering `_cond0` cursor lowering:
+  ```lean
+  let mut _branch0 : Bool := Pure.small k
+  if _branch0 then
+    let _t0 ← checkedSmall k
+    let _t1 ← checkedSmall (k + 1)
+    _branch0 := _t0 = _t1
+  let mut _cond0 : Bool := _branch0
+  while _cond0
+    invariant _cond_inv_0: (_cond0 ↔ (Pure.small k ∧ (Pure.checkedSmall k = Pure.checkedSmall (k + 1))) : Prop)
+    ...
+  do
+    ...
+  ```
+  `checkedSmall`'s `LemmaScript.requireProp (k ≥ 0)` is kernel-checked on loop
+  entry and every iteration (only when `Pure.small k` holds), and unlifted
+  `Option Bool = Option Bool` comparisons are impossible by construction.
+  Non-pure methods like `while (hasNext(k))` lower through the same `_cond0`
+  cursor (without a `<pure cond>` helper invariant).
+
+### 6.9 HOF bare callbacks and executable lambdas (#491)
+
+- `xss.some(head)` (where `head` has `requires xs.length > 0`) keeps the Velvet
+  method `head` (not `Pure.head`), marks `needsMonadic = true`, and lifts to
+  `let _t0 ← xss.anyM head` — checked via `LemmaScript.arrayAnyM` and `head`'s
+  `LemmaScript.requireProp`.
+- `xss.some(xs => head(xs) > 0)` lowers the lambda body in `{ mode: "exec",
+  binds: lamBinds, inlineUnconditionalPure: true }`: because `head` has
+  `requires`, `head(xs)` lifts to `let _t1 ← head xs`, marking
+  `isMonadicBody = true` and automatically promoting `some` to
+  `let _t0 ← xss.anyM (fun xs => do let _t1 ← head xs; return _t1 > 0)`.
+- If `head` is instead a shadowed parameter `function f(head: (x: number) =>
+  boolean, xs: number[])`, `isUnconditionalPure("head")` is `false` (because
+  `_varTypes.has("head")`) and `head` is left untouched as a local function
+  value.
+- Inside a **pure** caller `function allPos(xss: number[][]): boolean { return
+  xss.every(head); }`, `Pure.allPos` emits `xss.all Pure.head`, and `wfExpr`
+  emits `ensures wellformed: (∀ _i : Nat, _i < xss.size → (xss[_i]!).size > 0 :
+  Prop)`.
+
 ---
 
 ## 7. Imperative method lowering (`exec` mode)
@@ -611,39 +756,82 @@ Concretely:
    (`let mut _branch := a'; if _branch then ...`), so guards like
    `if (i < arr.length && arr[i] > 0)` only execute checked operations when the
    guard holds.
-5. **`while` conditions with checked operations:**
+5. **`while` conditions (`#465` and checked operations):**
    Because loop-invariant gadgets in Velvet are erasable (`Velvet/Core/Loop/Gadgets.lean`),
-   a `while (cond)` whose condition contains a checked operation must **not**
-   rely on a loop-invariant gadget alone for soundness. Instead, lower `cond` in
-   `exec` mode into a mutable `Bool` cursor evaluated through `Option`:
-   - Before the loop: evaluate `cond` monadically (preserving short-circuiting
-     and `?.`/`??` matching) into `let mut _cond0 : Bool := ...`.
-   - Loop header: `while _cond0` (adding `_cond0 = <pure cond>` as a helper
-     invariant so user invariants can still relate `_cond0` to loop state).
-   - At the end of the loop body: re-evaluate `cond` monadically into `_cond0`.
-   - **Fail closed:** if the loop body contains `continue` (which jumps past
-     end-of-body re-evaluation), reject with a clear compiler diagnostic until
-     checked-condition `continue` lowering is implemented.
-   Now an out-of-bounds read in `while (k < 1 && (j ?? xs[0]) > 0)` evaluates
-   to `none` in the method body itself — impossible to bypass with tactics.
-6. **HOFs and higher-order callbacks in `exec` mode:**
-   - Currently, `xss.map(head)` lowers to `xss.map Pure.head` and
-     `xss.map(xs => head(xs))` lowers to `xss.map (fun xs => Pure.head xs)`,
-     both of which bypass `method head`'s entry guard.
-   - Whenever a callback invokes or passes a function (or contracted extern)
-     with nontrivial `requires`, or performs checked array reads, `exec` mode
-     must **never** redirect it to `Pure.<fn>`:
-     - For `map`, `filter`, `every`, `some`, promote to the monadic variant
-       (`xss.mapM head`, `xss.mapM (fun xs => do let _t ← head xs; return _t)`,
-       or call-site `requireProp` for contracted externs), using the `@[spec]`
-       rules in `LemmaScript/ArrayM.lean`.
-     - For unsupported HOFs (`find`, `reduce`) or bare higher-order values
-       carrying nontrivial preconditions, **fail closed** with a compiler
-       diagnostic.
-7. **Unifying `minOfArray`/`maxOfArray`:** `MaxOfSeq`/`MinOfSeq` continue to
-   use `LemmaScript.maxOfArray`/`minOfArray` in `exec` mode, and `wfExpr`
-   handles them in `pure` mode (`arg.size > 0`), eliminating the need for a
-   separate pure-mirror stripping fixpoint.
+   every `while (cond)` lowers `cond` in `{ mode: "exec", binds: condBinds,
+   inlineUnconditionalPure: true }`:
+   - If `condBinds` is empty (pure arithmetic, comparisons, and calls where
+     `isUnconditionalPure` holds, such as `while (small(k))` or `while (e <
+     s.length && isA(s.slice(e, e + 1)))`): emit `while <cond>` directly with
+     zero overhead and full `continue` compatibility.
+   - If `condBinds` is non-empty (checked array reads, calls to pure functions
+     with `requires`, non-pure Velvet `method` calls, contracted externs with
+     `requires`, or monadic HOFs — with `&&`/`||` short-circuiting preserved by
+     item 4): lower `cond` into a mutable `Bool` cursor evaluated through
+     `Option`:
+     - Before the loop: execute `condBinds` and initialize
+       `let mut _cond0 : Bool := <condVal>`.
+     - Loop header: `while _cond0`. When every subexpression in `cond` has a
+       spec-level pure form (array reads, pure functions with `requires`,
+       contracted pure externs), emit a helper invariant
+       `invariant _cond_inv_0: (_cond0 ↔ <spec-lowered cond> : Prop)` so user
+       invariants and loop-exit proofs can relate `_cond0` to loop state. When
+       `cond` calls a non-pure Velvet `method` or monadic HOF (which has no
+       `Pure.` mirror), omit the `<spec-lowered cond>` helper invariant — the
+       loop still checks all preconditions and bounds soundly through `Option`
+       (callers needing loop-condition facts across iterations can mark the
+       predicate `//@ pure` or hoist `let go = hasNext(k)` with an explicit
+       `//@ invariant`).
+     - At the end of the loop body: re-execute `condBinds` (with fresh
+       temporary names) and assign `_cond0 := <condVal>`.
+     - **Fail closed:** if a `_cond0`-lowered loop body contains `continue`
+       (which jumps past end-of-body re-evaluation), reject with a clear
+       compiler diagnostic until checked-condition `continue` lowering is
+       implemented.
+   Now both `while (k < 1 && (j ?? xs[0]) > 0)` and `while (small(k) &&
+   checkedSmall(k) === checkedSmall(k + 1))` evaluate through `Option` in the
+   method body itself — impossible to bypass with tactics or `DecidableEq
+   (Option _)`.
+6. **HOFs and higher-order callbacks in `exec` mode (`#491`):**
+   - Currently, `xss.map(head)` redirects any `_pureDefNames` identifier to
+     `Pure.head` (ignoring `requires` and local shadowing), and `xss.map(xs =>
+     head(xs))` inherits `callKind: "spec-pure"` from `resolve.ts`'s
+     `ctx.inLambda` check — both bypassing `method head`'s entry guard.
+   - Under `LowerCtx` + `isUnconditionalPure` (§4.1):
+     - **Bare HOF callbacks** (`xs.map(f)`, `xs.filter(f)`, `xs.every(f)`,
+       `xs.some(f)`): redirect `f` to `Pure.f` **only** when
+       `isUnconditionalPure(f)` holds (unshadowed same-file pure function with
+       no `requires`). If `f` is an unshadowed same-file function with
+       `requires` or a non-pure Velvet `method`, keep `f` as the Velvet method
+       and mark `needsMonadic = true` (extending `needsMonadic` beyond
+       `a.kind === "lambda" && isMonadicBody(a.body)` to also recognize bare
+       method references!), lifting via `binds` to `mapM`/`filterM`/`allM`/`anyM`
+       using the `@[spec]` rules in `LemmaScript/ArrayM.lean`. If `f` is an
+       unshadowed contracted extern with `requires`, wrap it as a monadic lambda
+       `(fun _x => do LemmaScript.requireProp (<req>[_x/p]); return f _x)` and
+       lift via `mapM`/`filterM`/`allM`/`anyM`.
+     - **Executable lambdas** (`xs.some(x => f(x))`, `const g = x => f(x)`):
+       lower the lambda body in `{ mode: "exec", binds: lamBinds,
+       inlineUnconditionalPure: true }` rather than honoring `ctx.inLambda` →
+       `spec-pure`. Calls to `isUnconditionalPure` functions stay `Pure.f x`;
+       calls to precondition-bearing pure functions, non-pure methods,
+       contracted externs with `requires`, and checked array reads lift into
+       `lamBinds`, setting `isMonadicBody = true` and promoting enclosing
+       `map`/`filter`/`every`/`some` automatically.
+     - **Fail closed** with an explicit compiler diagnostic for:
+       - monadic callbacks (bare or lambda) passed to unsupported HOFs (`find`,
+         `reduce`, etc.),
+       - monadic indexed `filter` callbacks (`callback-lowering.ts` post-maps
+         indices over the `filter` result and must either lift `filterM` first
+         or fail closed), and
+       - standalone monadic lambdas/closures or bare precondition-bearing
+         function values outside supported HOFs.
+7. **Eliminating all ad-hoc pure-mirror fixpoints:** `MaxOfSeq`/`MinOfSeq`
+   continue to use `LemmaScript.maxOfArray`/`minOfArray` in `exec` mode and
+   `wfExpr` handles them in `pure` mode (`arg.size > 0`), while `ensures
+   wellformed:` + `isUnconditionalPure` eliminates the `maxOfArray`/`minOfArray`
+   mirror-stripping fixpoint as well as any `_whileCondPureNames` /
+   `_execPureDefNames` fixpoints or pure-wrapper de-delegation.
 
 ---
 
@@ -743,10 +931,14 @@ compiler changes, implement this design in two PRs:
 - **PR 1 — Obligation lowering and runtime primitives:**
   - Add `LemmaScript.arrayGet`, `LemmaScript.arrayGetInt`, and
     `LemmaScript.requireProp` (with `@[spec]` triples).
-  - Introduce explicit `LowerCtx`, strict non-subtracting `Nat` index typing,
-    the obligation preservation fix in `canFoldAlwaysTruthyExpr`, unified
-    `wfExpr` + `ensures wellformed:` on pure methods, `requireProp` entry
-    guards on methods with `requires`, and `Option`-checked `while` conditions.
+  - Introduce explicit `LowerCtx` and the single `isUnconditionalPure` policy
+    (replacing `_inSpec`, `_whileCondPureNames`, `_execPureDefNames`, and the
+    `maxOfArray`/`minOfArray` mirror-stripping fixpoint), strict non-subtracting
+    `Nat` index typing, the obligation preservation fix in
+    `canFoldAlwaysTruthyExpr`, unified `wfExpr` + `ensures wellformed:` on pure
+    methods, `requireProp` entry guards on methods with `requires`, `Option`-checked
+    `while` conditions (#465), and precondition-preserving HOF bare callbacks &
+    executable lambdas (#491).
   - Update the four Lean case studies on staging branches (`node-casbin`, `pi`,
     `clear-split`, `colorwheel`) and affected `examples/`.
 - **PR 2 — Proof coverage enforcement:**
@@ -791,35 +983,45 @@ Implementation PRs must include both TypeScript emitter tests and **actual
    from `caller(xs)` (`requires xs.length === 0`) fails in Lean's kernel even
    when `caller`'s proof unfolds `head`, because `LemmaScript.requireProp`
    evaluates to `none`.
-3. **Contracted externs & higher-order callbacks in `exec` mode:** calling a
+3. **Contracted externs & higher-order callbacks (#491):** calling a
    contracted `opaque` extern from an imperative method emits call-site
-   `LemmaScript.requireProp` guards; `xss.map(head)` and `xss.map(xs => head(xs))`
-   with precondition-bearing `head` lower to `mapM` (never `xss.map Pure.head`)
-   and reject unsupported HOFs cleanly.
-4. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
+   `LemmaScript.requireProp` guards; `xss.map(head)`, `xss.some(head)`, and
+   `xss.some(xs => head(xs) > 0)` with precondition-bearing `head` lower to
+   `mapM`/`anyM` (never `Pure.head`), shadowed local/parameter names are never
+   redirected to `Pure.`, pure callers `xss.every(head)` get `ensures
+   wellformed: (∀ ...)`, pure-to-pure `f` calling `g` with `requires` gets
+   `ensures wellformed:` on `method f`, and unsupported HOFs (`find`/`reduce`)
+   or standalone monadic closures fail closed.
+4. **#465 `while`-condition calls:** `while (small(k))` and `while (e < s.length
+   && isA(s.slice(e, e + 1)))` with unconditional pure callees emit `Pure.`
+   directly (and work with `continue`); `while (checkedSmall(k))`, `while
+   (hasNext(k))`, and the mixed `while (small(k) && checkedSmall(k) ===
+   checkedSmall(k + 1))` comparison trap lower through `_cond0` in `Option`,
+   preserving short-circuiting and checking `requireProp` in Lean's kernel.
+5. **#426 read repro (`negRead`):** `arr[i]` with `i === -1` fails in both pure
    and imperative functions.
-5. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
+6. **Recursive call bypass:** `read(xs)` with `xs.length === 1` and
    `read(xs.slice(1))` fails; valid recursive `sumTo(arr, n)` verifies.
-6. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
+7. **Pure lambda:** `idxs.map(i => ys[i])` compiles both `.types.lean`
    (`Array Int`) and `.def.lean` (`ensures wellformed: (∀ ...)`), verifies when
    guarded, and fails when unguarded.
-7. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
+8. **Constant-folded truthiness:** `xs[0] ? 1 : 2` (with `xs: number[][]`)
    retains the read and emits `ensures wellformed: (0 < xs.size : Prop)`.
-8. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
+9. **Optional chaining & nullish coalescing:** `xs?.[0] ?? 42` checks
    `0 < a.size` on `.value`; `while (k < 1 && (j ?? xs[0]) > 0)` lowers the
    condition through `Option` so an out-of-bounds read fails in Lean's kernel
    even if loop-invariant gadgets are unfolded.
-9. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
-   is allowed and verifies when `i >= 1` is required, in both pure and
-   imperative functions.
-10. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
+10. **`Nat` subtraction:** `xs[i - 1]` with `//@ type i nat` fails when `i = 0`
+    is allowed and verifies when `i >= 1` is required, in both pure and
+    imperative functions.
+11. **Short-circuiting in imperative methods:** `if (i < xs.length && xs[i] > 0)`
     verifies without requiring `i < xs.length` unconditionally.
-11. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
-    with checked callbacks in `exec`, `continue` inside a checked-condition
-    `while` loop, bare obligation-bearing lambda values) fail compilation with
-    clear errors.
-12. **Proof coverage (PR 2):** omitting `prove_correct` for a generated method
+12. **Fail-closed diagnostics:** unsupported executable contexts (`find`/`reduce`
+    with checked callbacks in `exec`, monadic indexed `filter` unless lifted,
+    `continue` inside a `_cond0`-lowered `while` loop, bare obligation-bearing
+    lambda values) fail compilation with clear errors.
+13. **Proof coverage (PR 2):** omitting `prove_correct` for a generated method
     or proving it with `sorry` fails `lsc check --backend=lean` via Lean's
     environment API.
-13. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
+14. **Full CI:** all `examples` and all four Lean case studies (`node-casbin`,
     `pi`, `clear-split`, `colorwheel`) green.
