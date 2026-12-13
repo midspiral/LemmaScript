@@ -10,8 +10,9 @@ import { Project, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
-import { transformModuleDafny } from "../src/transform.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
 function resolve(source: string, dependencies: Record<string, string> = {}) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
@@ -112,4 +113,147 @@ export function caller(): number { return read(1); }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function verifyDafnyText(dafny: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-extern-verify-"));
+  try {
+    const file = join(dir, "main.dfy");
+    writeFileSync(file, dafny);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", file], {
+      encoding: "utf8", timeout: 120_000,
+    });
+    assert.ifError(res.error);
+    return { status: res.status, output: res.stdout + res.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("defining and imported ordinary functions extract identical signatures (#469)", () => {
+  const dep = `
+//@ type nat
+export type Count = number;
+export type Count2 = Count;
+
+export function natId(n: number): number {
+  //@ type n nat
+  //@ type \\result nat
+  //@ ensures \\result === n && \\result >= 0
+  return n;
+}
+
+//@ ensures \\result === n && \\result >= 0
+export function countId(n: Count): Count {
+  return n;
+}
+
+//@ ensures \\result >= 0
+export function countChain(n: Count2, xs: Count[], opt?: Count): Count2 {
+  return n;
+}
+`;
+  const caller = `
+import { natId, countId, countChain } from "./dep";
+
+//@ type k nat
+export function useAll(k: number): number {
+  return natId(k) + countId(k) + countChain(k, []);
+}
+`;
+  const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+    moduleResolution: ModuleResolutionKind.NodeJs,
+  } });
+  const depSf = project.createSourceFile("/dep.ts", dep);
+  const callerSf = project.createSourceFile("/main.ts", caller);
+  const defMod = extractModule(depSf);
+  const callerMod = extractModule(callerSf);
+
+  const pickSig = (s: { typeParams: string[]; params: { name: string; type?: unknown }[]; returnTy?: unknown; requires: string[]; ensures: string[] }) => ({
+    typeParams: s.typeParams,
+    params: s.params.map(p => ({ name: p.name, type: p.type })),
+    returnTy: s.returnTy,
+    requires: s.requires,
+    ensures: s.ensures,
+  });
+
+  for (const name of ["natId", "countId", "countChain"]) {
+    const defFn = defMod.functions.find(f => f.name === name);
+    const impExt = callerMod.externs.find(e => e.flat === name);
+    assert.ok(defFn, `missing defining function ${name}`);
+    assert.ok(impExt, `missing imported extern ${name}`);
+    assert.deepEqual(pickSig(impExt), pickSig(defFn), `${name}: imported signature must match defining signature`);
+  }
+  assert.deepEqual(
+    callerMod.typeDecls.find(d => d.name === "Count")?.aliasOfTy,
+    defMod.typeDecls.find(d => d.name === "Count")?.aliasOfTy,
+  );
+  assert.deepEqual(
+    callerMod.typeDecls.find(d => d.name === "Count2")?.aliasOfTy,
+    defMod.typeDecls.find(d => d.name === "Count2")?.aliasOfTy,
+  );
+});
+
+test("extern //@ type nat overrides and aliases reject unguarded int callers (#469)", () => {
+  const dep = `
+//@ type nat
+export type Count = number;
+
+export function natId(n: number): number {
+  //@ type n nat
+  //@ ensures \\result === n && \\result >= 0
+  return n;
+}
+
+//@ ensures \\result === n && \\result >= 0
+export function countId(n: Count): number {
+  return n;
+}
+`;
+  for (const [name, expectedLeanParam] of [["natId", "Nat"], ["countId", "Count"]] as const) {
+    const caller = `
+import { ${name} } from "./dep";
+
+//@ ensures \\result >= 0
+export function spot(k: number): number {
+  return ${name}(k);
+}
+`;
+    const mod = narrowModule(resolve(caller, { "dep.ts": dep }));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    resetLeanModule();
+    const leanOut = transformModuleLean(mod);
+    const lean = [leanOut.typesFile ? emitLeanFile(leanOut.typesFile) : "", emitLeanFile(leanOut.defFile)].filter(Boolean).join("\n\n");
+    assert.match(lean, new RegExp(`opaque ${name} \\(n : ${expectedLeanParam}\\) : Int`), lean);
+    assert.match(lean, new RegExp(`@\\[grind\\] axiom ${name}_spec \\(n : ${expectedLeanParam}\\) :`), lean);
+    const res = verifyDafnyText(dafny);
+    assert.notEqual(res.status, 0, res.output);
+    assert.match(res.output, /subset constraints of 'nat'/, res.output);
+  }
+
+  const sameFile = `
+//@ type nat
+export type Count = number;
+
+//@ extern
+//@ type n nat
+//@ ensures \\result >= 0
+export function extNat(n: number): number { return n; }
+
+//@ extern
+//@ ensures \\result >= 0
+export function extCount(n: Count): number { return n; }
+
+//@ ensures \\result >= 0
+export function badSameFile(k: number): number {
+  return extNat(k) + extCount(k);
+}
+`;
+  const sfMod = narrowModule(resolve(sameFile));
+  const sfDafnyOut = transformModuleDafny(sfMod);
+  const sfDafny = emitDafnyFile({ ...sfDafnyOut.defFile, decls: [...(sfDafnyOut.typesFile?.decls ?? []), ...sfDafnyOut.defFile.decls] });
+  const sfRes = verifyDafnyText(sfDafny);
+  assert.notEqual(sfRes.status, 0, sfRes.output);
+  assert.match(sfRes.output, /subset constraints of 'nat'/, sfRes.output);
 });

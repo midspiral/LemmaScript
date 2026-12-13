@@ -72,6 +72,10 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
  *  same-file `//@ extern` contributes nothing to the output, so resolving its
  *  types would emit decls that no emitted declaration mentions. */
 const _externSigTypes: { type: Type; node: Node }[] = [];
+/** Syntactic type nodes from *kept* extern function signatures, walked with
+ *  `resolveTypeNodeRefs` after Phase 4 so primitive/annotated type aliases
+ *  (erased on checker `Type`s) are declared in `typeDecls`. */
+const _externTypeNodes: TypeNode[] = [];
 /** Imported closed constant arrays, keyed by local import binding name and emitted once. */
 const _importedArrays = new Map<string, RawConst>();
 let _currentSourceFile: SourceFile | null = null;
@@ -101,12 +105,14 @@ function registerExternIfCrossFile(
   sourceFile: SourceFile,
 ): void {
   const sigTypes: { type: Type; node: Node }[] = [];
-  const ext = detectCrossFileExtern(callee, sourceFile, sigTypes);
+  const typeNodes: TypeNode[] = [];
+  const ext = detectCrossFileExtern(callee, sourceFile, sigTypes, typeNodes);
   if (!ext || _externs.has(ext.qualified)) return;
   _externs.set(ext.qualified, ext);
   // Only now that the extern is kept do its signature types become resolver
-  // seeds — see `_externSigTypes`.
+  // seeds — see `_externSigTypes` and `_externTypeNodes`.
   _externSigTypes.push(...sigTypes);
+  _externTypeNodes.push(...typeNodes);
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
   let symbol = callee.getSymbol();
@@ -132,6 +138,7 @@ function detectCrossFileExtern(
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
   sigTypesOut: { type: Type; node: Node }[],
+  typeNodesOut: TypeNode[],
 ): import("./rawir.js").RawExtern | null {
   let symbol = callee.getSymbol();
   if (!symbol) return null;
@@ -146,7 +153,8 @@ function detectCrossFileExtern(
   // A declaration in the current file is authoritative — don't resolve to a
   // same-named definition in another file.
   if (decls.some(d => d.getSourceFile().getFilePath() === currentPath)) return null;
-  const externalDecl = decls.find(d => d.getSourceFile().getFilePath() !== currentPath);
+  const externalDecls = decls.filter(d => d.getSourceFile().getFilePath() !== currentPath);
+  const externalDecl = externalDecls[0];
   if (!externalDecl) return null;
   // Skip stdlib / typings — those have built-in dispatch elsewhere or are
   // genuinely out of LS's verification model.
@@ -158,6 +166,49 @@ function detectCrossFileExtern(
   }
   // Includes global declarations selected by TypeScript without an import edge.
   _validateDependency(externalDecl.getSourceFile());
+  let qualified: string;
+  if (Node.isPropertyAccessExpression(callee)) {
+    qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
+  } else {
+    qualified = callee.getText();
+  }
+  const flat = qualified.replace(/\./g, "_");
+  const impure = externIsImpure(externalDecl, qualified);
+
+  // Ordinary non-overloaded function declarations share the exact same
+  // signature extraction as defining functions (`extractFunctionSignature`),
+  // so `//@ type` overrides and annotated type aliases agree across files.
+  if (
+    externalDecls.length === 1
+    && Node.isFunctionDeclaration(externalDecl)
+    && !externalDecl.getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
+  ) {
+    const fnSig = extractFunctionSignature(externalDecl);
+    const retOverride = fnSig.typeOverrideMap.has("\\result");
+    for (const p of externalDecl.getParameters()) {
+      if (p.getName() === "this" || fnSig.typeOverrideMap.has(p.getName())) continue;
+      sigTypesOut.push({ type: p.getType(), node: p });
+      const tn = p.getTypeNode();
+      if (tn) typeNodesOut.push(tn);
+    }
+    if (!retOverride) {
+      sigTypesOut.push({ type: externalDecl.getReturnType(), node: externalDecl });
+      const rtn = externalDecl.getReturnTypeNode();
+      if (rtn) typeNodesOut.push(rtn);
+    }
+    return {
+      qualified,
+      flat,
+      typeParams: fnSig.typeParams,
+      params: fnSig.params,
+      returnType: fnSig.returnType,
+      returnTy: fnSig.returnTy,
+      requires: fnSig.requires,
+      ensures: fnSig.ensures,
+      impure,
+    };
+  }
+
   // Generic type parameters (e.g. `step<S, A>`). ts-morph reports param/return
   // types in the callee's own type-parameter namespace, so these names match
   // what `params`/`returnType` reference — declare them on the emitted axiom.
@@ -198,19 +249,11 @@ function detectCrossFileExtern(
   }
   const rtn = srcDecl.getReturnTypeNode?.();
   if (rtn) sigTypesOut.push({ type: rtn.getType(), node: rtn });
-  let qualified: string;
-  if (Node.isPropertyAccessExpression(callee)) {
-    qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
-  } else {
-    qualified = callee.getText();
-  }
-  const flat = qualified.replace(/\./g, "_");
   // Lift `//@ requires`/`//@ ensures` from the source declaration so callers
   // reason against the source's verified contract, not an unconstrained axiom.
   const annots = collectFunctionAnnotations(externalDecl);
   const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
-  const impure = externIsImpure(externalDecl, qualified);
   return { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure };
 }
 
@@ -404,10 +447,10 @@ function _synthFromTsTypeString(ts: string): string | null {
  * the `T[] | U` synth shape (U not array/undefined/null), registers a synth-
  * array-union TypeDeclInfo and returns its synthetic name.
  */
-function _tsTypeFromUnionNode(tn: Node): string {
+function _tsTypeFromUnionNode(tn: Node, ctx: ExtractTypeCtx = currentTypeCtx({ eraseGenerics: true })): string {
   if (!Node.isUnionTypeNode(tn)) return tn.getText();
   const members = tn.getTypeNodes();
-  const synthName = trySynthArrayUnionFromNodes(members, currentTypeCtx({ eraseGenerics: true }));
+  const synthName = trySynthArrayUnionFromNodes(members, ctx);
   if (synthName) return synthName;
   return members.map(m => m.getText()).join(" | ");
 }
@@ -1236,7 +1279,16 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
 
   // Numeric literal unions are numbers at runtime. Keeping the alias without
   // its numeric target would make conditions treat its values as objects.
-  if (isNumberType(type)) return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  if (isNumberType(type)) {
+    const rhs = decl.getTypeNode();
+    if (rhs && Node.isTypeReference(rhs) && rhs.getTypeArguments().length === 0) {
+      const rhsTy = extractTy(type, rhs, ctx);
+      if (rhsTy.kind === "user") {
+        return { name, typeParams: tpField, kind: "alias", aliasOf: rhsTy.name, aliasOfTy: rhsTy };
+      }
+    }
+    return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  }
 
   if (type.isUnion()) {
     const members = type.getUnionTypes();
@@ -2281,56 +2333,62 @@ function extractFunction(fn: FunctionDeclaration | MethodDeclaration, parentAnno
     _fnTypeOverrides = prevTypeOverrides;
   }
 }
-function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, parentAnnotations?: Annotation[]): RawFunction {
+/** Shared signature extraction for defining functions, same-file `//@ extern`
+ *  functions, and imported ordinary functions so verification and call-site
+ *  extern axioms compute identical parameter/return types and contracts. */
+function extractFunctionSignature(
+  fn: FunctionDeclaration | MethodDeclaration,
+  opts?: { parentAnnotations?: Annotation[]; expandTypeNames?: (name: string) => string[] },
+) {
   // A `<T extends B>` bound is handled one of two ways. When B is a modelable
   // type (a record/nominal), substitute T with B — a body that reads T's fields
   // (e.g. `x.id`) then typechecks against B. When B is a union/intersection we
   // can't model as one Dafny type (e.g. `string & {}` tricks), keep T as a Dafny
   // type param instead; such a T must be phantom (any field read won't typecheck).
-  _typeParamTyMap = new Map();
+  const baseCtx = currentTypeCtx();
+  const typeParamMap = new Map<string, ErasedTypeParam>();
   const typeParams: string[] = [];
   for (const tp of fn.getTypeParameters?.() ?? []) {
     const constraint = tp.getConstraint();
     const ct = constraint?.getType();
     if (constraint && ct && !ct.isUnion() && !ct.isIntersection()) {
       const text = constraint.getText();
-      _typeParamTyMap.set(tp.getName(), { text, ty: extractTy(ct, constraint, currentTypeCtx()) });
+      typeParamMap.set(tp.getName(), { text, ty: extractTy(ct, constraint, baseCtx) });
     } else {
       typeParams.push(tp.getName());
     }
   }
+  const ctx: ExtractTypeCtx = typeParamMap.size > 0 ? { ...baseCtx, typeParamMap } : baseCtx;
+  const erase = (s: string) => eraseTypeText(s, typeParamMap);
 
-  const body = fn.getBody();
-  if (!body) {
-    throw new Error(`${(fn as any).getName?.() ?? "arrow"}: function has no body`);
-  }
-
-  const annots: Annotation[] = !Node.isBlock(body)
-    ? (parentAnnotations ?? collectFunctionAnnotations(fn))
+  const body = fn.getBody?.();
+  const annots: Annotation[] = body && !Node.isBlock(body)
+    ? (opts?.parentAnnotations ?? collectFunctionAnnotations(fn))
     : collectFunctionAnnotations(fn);
+
+  const isLocal = fn.getSourceFile() === _currentSourceFile;
+  const exprOf = (a: Annotation) => isLocal ? readExpr(a) : a.expr;
+  const listExprs = (kind: AnnotKind) => annots.filter(a => a.kind === kind).map(exprOf);
+  const firstExpr = (kind: AnnotKind) => {
+    const a = annots.find(x => x.kind === kind);
+    return a ? exprOf(a) : null;
+  };
 
   const typeAnnotations: { name: string; type: string }[] = [];
   for (const a of annots) {
     if (a.kind === "type") {
       const parts = a.expr.split(/\s+/);
       if (parts.length !== 2) continue;
-      readExpr(a);
-      for (const name of _lexicalNames?.typeNames(parts[0]) ?? [parts[0]]) {
+      exprOf(a);
+      for (const name of opts?.expandTypeNames?.(parts[0]) ?? [parts[0]]) {
         typeAnnotations.push({ name, type: parts[1] });
       }
     }
   }
-
   const typeOverrideMap = new Map<string, string>();
   for (const a of typeAnnotations) {
     if (!a.type.startsWith("(")) typeOverrideMap.set(a.name, a.type);
   }
-  _fnTypeOverrides = typeOverrideMap;
-
-  // Expression-body arrow: wrap in implicit return
-  const extractedBody: RawStmt[] = !Node.isBlock(body)
-    ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
-    : extractStmts(body.getStatements());
 
   const retInfo = (() => {
     const retOverride = typeOverrideMap.get("\\result");
@@ -2342,7 +2400,6 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     // no `await` — that's the suspension point we can't model, and it only
     // type-checks inside `async`, so the gate is self-justifying. With `await`
     // present we leave `Promise<...>` (unmodellable) rather than atomize it.
-    const ctx = currentTypeCtx({ eraseGenerics: true });
     const isAsync = (fn as { isAsync?: () => boolean }).isAsync?.() ?? false;
     const noAwait = fn.getDescendantsOfKind(SyntaxKind.AwaitExpression).length === 0;
     if (isAsync && noAwait) {
@@ -2350,7 +2407,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
       if (args.length === 1) {
         if (args[0].isAny()) return { tsType: "unknown", ty: { kind: "unknown" } as Ty };
         return {
-          tsType: _eraseGenerics(typeToString(args[0])),
+          tsType: erase(typeToString(args[0])),
           ty: extractTy(args[0], undefined, ctx),
         };
       }
@@ -2369,21 +2426,118 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     const inferred = fn.getReturnType();
     const resolved = node && annotationTypeText(node, inferred);
     let tsType: string;
-    if (resolved) tsType = _eraseGenerics(resolved);
-    else if (node && Node.isUnionTypeNode(node)) tsType = _eraseGenerics(_tsTypeFromUnionNode(node));
-    else if (node) tsType = _eraseGenerics(node.getText());
+    if (resolved) tsType = erase(resolved);
+    else if (node && Node.isUnionTypeNode(node)) tsType = erase(_tsTypeFromUnionNode(node, ctx));
+    else if (node) tsType = erase(node.getText());
     else if (inferred.isAny()) tsType = "unknown";
-    else tsType = _eraseGenerics(typeToString(inferred));
+    else tsType = erase(typeToString(inferred));
     const ty: Ty = node
       ? extractTy(inferred, node, ctx)
       : (inferred.isAny() ? { kind: "unknown" } : extractTy(inferred, undefined, ctx));
     return { tsType, ty };
   })();
 
+  const params = fn.getParameters().filter(p => p.getName() !== "this").flatMap(p => {
+    // Flatten destructured object params into individual params
+    const nameNode = p.getNameNode();
+    if (Node.isObjectBindingPattern(nameNode)) {
+      const type = p.getType();
+      // `//@ declare-type` types are invisible to the TS checker, so
+      // `type.getProperty` finds nothing for them and the bindings would
+      // collapse to `unknown`. Fall back to the declared record's field types.
+      const declTypeName = p.getTypeNode()?.getText();
+      const declFields = declTypeName
+        ? _synthArrayUnions?.find(d => d.name === declTypeName && d.kind === "record")?.fields
+        : undefined;
+      return nameNode.getElements().map(el => {
+        const name = el.getName();
+        const propType = type.getProperty(name)?.getTypeAtLocation(p);
+        if (propType) return { name, tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) };
+        const declField = declFields?.find(f => f.name === name);
+        return {
+          name,
+          tsType: declField?.tsType ?? "unknown",
+          type: declField?.type ?? { kind: "unknown" as const },
+        };
+      });
+    }
+    // Skip TS type extraction when overridden by `//@ type <param> <Override>`,
+    // while preserving the original TypeScript type text in `tsType` for
+    // `lsc info --typed` consumers (e.g. Map vs Record runtime distinction).
+    const paramName = p.getName();
+    const paramOverride = typeOverrideMap.get(paramName);
+    if (paramOverride) {
+      const tn = p.getTypeNode();
+      let origTsType = tn
+        ? erase(tn.getText())
+        : erase(typeToString(p.getType()));
+      if (p.hasQuestionToken()) {
+        origTsType = `${origTsType} | undefined`;
+      }
+      return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
+    }
+    // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
+    // and aliases are preserved. Non-union nodes use the syntactic text;
+    // when no annotation is present, fall back to the computed type
+    // (e.g., `eof = false` infers `boolean` from the default value).
+    const tn = p.getTypeNode();
+    const pType = p.getType();
+    const resolved = tn && annotationTypeText(tn, pType);
+    let tsType: string;
+    if (resolved) {
+      tsType = erase(resolved);
+    } else if (tn && Node.isUnionTypeNode(tn)) {
+      tsType = erase(_tsTypeFromUnionNode(tn, ctx));
+    } else if (tn) {
+      tsType = erase(tn.getText());
+    } else {
+      tsType = erase(typeToString(pType));
+    }
+    let paramTy = extractTy(pType, tn, ctx);
+    if (p.hasQuestionToken()) {
+      tsType = `${tsType} | undefined`;
+      paramTy = wrapNullability(paramTy, false, true);
+    }
+    return [{ name: p.getName(), tsType, type: paramTy }];
+  });
+
+  return {
+    typeParams,
+    typeParamMap,
+    typeAnnotations,
+    typeOverrideMap,
+    params,
+    returnType: retInfo.tsType,
+    returnTy: retInfo.ty,
+    requires: listExprs("requires"),
+    ensures: listExprs("ensures"),
+    contract: listExprs("contract"),
+    decreases: firstExpr("decreases"),
+  };
+}
+
+function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, parentAnnotations?: Annotation[]): RawFunction {
+  const body = fn.getBody();
+  if (!body) {
+    throw new Error(`${(fn as any).getName?.() ?? "arrow"}: function has no body`);
+  }
+
+  const sig = extractFunctionSignature(fn, {
+    parentAnnotations,
+    expandTypeNames: _lexicalNames ? name => _lexicalNames!.typeNames(name) : undefined,
+  });
+  _typeParamTyMap = sig.typeParamMap;
+  _fnTypeOverrides = sig.typeOverrideMap;
+
+  // Expression-body arrow: wrap in implicit return
+  const extractedBody: RawStmt[] = !Node.isBlock(body)
+    ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
+    : extractStmts(body.getStatements());
+
   return {
     name: (fn as any).getName?.() ?? "<anonymous>",
     exported: false,  // set in extractModule against the source file's export surface
-    typeParams,
+    typeParams: sig.typeParams,
     // Original TS parameter grouping, before the flatten below loses it. `defaults` carries
     // each bound name's default initializer text (omitted when none) for TS-targeting consumers.
     tsParams: fn.getParameters().map(p => {
@@ -2401,79 +2555,16 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
         ? { kind: "simple" as const, binds: [p.getName()], defaults: { [p.getName()]: init.getText() } }
         : { kind: "simple" as const, binds: [p.getName()] };
     }),
-    params: fn.getParameters().flatMap(p => {
-      const ctx = currentTypeCtx({ eraseGenerics: true });
-      // Flatten destructured object params into individual params
-      const nameNode = p.getNameNode();
-      if (Node.isObjectBindingPattern(nameNode)) {
-        const type = p.getType();
-        // `//@ declare-type` types are invisible to the TS checker, so
-        // `type.getProperty` finds nothing for them and the bindings would
-        // collapse to `unknown`. Fall back to the declared record's field types.
-        const declTypeName = p.getTypeNode()?.getText();
-        const declFields = declTypeName
-          ? _synthArrayUnions?.find(d => d.name === declTypeName && d.kind === "record")?.fields
-          : undefined;
-        return nameNode.getElements().map(el => {
-          const name = el.getName();
-          const propType = type.getProperty(name)?.getTypeAtLocation(p);
-          if (propType) return { name, tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) };
-          const declField = declFields?.find(f => f.name === name);
-          return {
-            name,
-            tsType: declField?.tsType ?? "unknown",
-            type: declField?.type ?? { kind: "unknown" as const },
-          };
-        });
-      }
-      // Skip TS type extraction when overridden by `//@ type <param> <Override>`,
-      // while preserving the original TypeScript type text in `tsType` for
-      // `lsc info --typed` consumers (e.g. Map vs Record runtime distinction).
-      const paramName = p.getName();
-      const paramOverride = typeOverrideMap.get(paramName);
-      if (paramOverride) {
-        const tn = p.getTypeNode();
-        let origTsType = tn
-          ? _eraseGenerics(tn.getText())
-          : _eraseGenerics(typeToString(p.getType()));
-        if (p.hasQuestionToken()) {
-          origTsType = `${origTsType} | undefined`;
-        }
-        return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
-      }
-      // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
-      // and aliases are preserved. Non-union nodes use the syntactic text;
-      // when no annotation is present, fall back to the computed type
-      // (e.g., `eof = false` infers `boolean` from the default value).
-      const tn = p.getTypeNode();
-      const pType = p.getType();
-      const resolved = tn && annotationTypeText(tn, pType);
-      let tsType: string;
-      if (resolved) {
-        tsType = _eraseGenerics(resolved);
-      } else if (tn && Node.isUnionTypeNode(tn)) {
-        tsType = _eraseGenerics(_tsTypeFromUnionNode(tn));
-      } else if (tn) {
-        tsType = _eraseGenerics(tn.getText());
-      } else {
-        tsType = _eraseGenerics(typeToString(pType));
-      }
-      let paramTy = extractTy(pType, tn, ctx);
-      if (p.hasQuestionToken()) {
-        tsType = `${tsType} | undefined`;
-        paramTy = wrapNullability(paramTy, false, true);
-      }
-      return [{ name: p.getName(), tsType, type: paramTy }];
-    }),
-    returnType: retInfo.tsType,
-    returnTy: retInfo.ty,
-    requires: annotExprs(annots, "requires"),
-    ensures: annotExprs(annots, "ensures"),
-    contract: annotExprs(annots, "contract"),
-    decreases: firstAnnotExpr(annots, "decreases"),
+    params: sig.params,
+    returnType: sig.returnType,
+    returnTy: sig.returnTy,
+    requires: sig.requires,
+    ensures: sig.ensures,
+    contract: sig.contract,
+    decreases: sig.decreases,
     pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
     autohavoc: false,  // set in extractModule (file-level directive or per-function)
-    typeAnnotations,
+    typeAnnotations: sig.typeAnnotations,
     body: extractedBody,
     line: fn.getStartLineNumber(),
   };
@@ -2520,6 +2611,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // here), deduped by qualified name.
   _externs.clear();
   _externSigTypes.length = 0;
+  _externTypeNodes.length = 0;
   _importedArrays.clear();
   _readLines.clear();
   _skippedSpans.length = 0;
@@ -2889,6 +2981,23 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const qualified = externName(f) ?? f.name;
     const flat = qualified.replace(/\./g, "_");
     if (_externs.has(qualified)) continue;
+    if (Node.isFunctionDeclaration(f.node as Node)) {
+      const fnSig = extractFunctionSignature(f.node);
+      for (const p of f.node.getParameters()) {
+        if (p.getName() === "this" || fnSig.typeOverrideMap.has(p.getName())) continue;
+        const tn = p.getTypeNode();
+        if (tn) _externTypeNodes.push(tn);
+      }
+      const rtn = f.node.getReturnTypeNode();
+      if (rtn && !fnSig.typeOverrideMap.has("\\result")) _externTypeNodes.push(rtn);
+      _externs.set(qualified, {
+        qualified, flat, typeParams: fnSig.typeParams, params: fnSig.params,
+        returnType: fnSig.returnType, returnTy: fnSig.returnTy,
+        requires: fnSig.requires, ensures: fnSig.ensures,
+        impure: externIsImpure(f.node, qualified, f.parentStmt),
+      });
+      continue;
+    }
     const sig = f.node.getType().getCallSignatures()[0];
     if (!sig) continue;
     // Bare names, dropping `extends B` — same as the def path.
@@ -3017,7 +3126,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // approach had ambiguous resolution (name collisions in generated files
   // could shadow what the user actually imported).
   const knownTypeNames = new Set(typeDecls.map(d => d.name));
-  function resolveTypeNodeRefs(tn: Node | undefined) {
+  function resolveTypeNodeRefs(tn: Node | undefined, followAliases = false) {
     if (!tn) return;
     if (Node.isTypeReference(tn)) {
       const sym = resolveTypeRefSymbol(tn, currentTypeCtx());
@@ -3028,8 +3137,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         // Only inspect direct declarations here (not unwrapped ImportSpecifiers):
         // imported types are extracted in Phase 4 `resolveType` so their emission
         // order follows signature/record-field traversal and respects
-        // `//@ declare-type` shadowing.
-        for (const d of sym.getDeclarations()) {
+        // `//@ declare-type` shadowing. For post-Phase-4 extern type nodes
+        // (`followAliases`), unwrap aliases to pick up erased primitive aliases.
+        for (const d of (followAliases ? (target ?? sym) : sym).getDeclarations()) {
           // Skip ambient/built-in declarations: `.d.ts` files (lib.dom.d.ts,
           // node_modules typings) describe runtime/host types, not user code
           // — backends map these directly (`Map<K,V>` → `map<K,V>`) without
@@ -3066,9 +3176,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
           // Recurse into the newly-added declaration's TypeNodes — preferring
           // the actual AST over re-parsing tsType strings.
           if (added) {
-            if (Node.isTypeAliasDeclaration(d)) resolveTypeNodeRefs(d.getTypeNode());
+            if (Node.isTypeAliasDeclaration(d)) resolveTypeNodeRefs(d.getTypeNode(), followAliases);
             else if (Node.isInterfaceDeclaration(d)) {
-              for (const m of d.getProperties()) resolveTypeNodeRefs(m.getTypeNode());
+              for (const m of d.getProperties()) resolveTypeNodeRefs(m.getTypeNode(), followAliases);
             }
           }
         }
@@ -3078,24 +3188,24 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       // whose inner type is intentionally excluded from the verified surface.
       const defaultLibCollections = new Set(["Array", "ReadonlyArray", "Set", "ReadonlySet", "Map", "ReadonlyMap", "Record"]);
       if (!isDefaultLib || (target && defaultLibCollections.has(target.getName()))) {
-        for (const a of tn.getTypeArguments()) resolveTypeNodeRefs(a);
+        for (const a of tn.getTypeArguments()) resolveTypeNodeRefs(a, followAliases);
       }
       return;
     }
     if (Node.isUnionTypeNode(tn) || Node.isIntersectionTypeNode(tn)) {
-      for (const arm of tn.getTypeNodes()) resolveTypeNodeRefs(arm);
+      for (const arm of tn.getTypeNodes()) resolveTypeNodeRefs(arm, followAliases);
       return;
     }
-    if (Node.isArrayTypeNode(tn)) { resolveTypeNodeRefs(tn.getElementTypeNode()); return; }
-    if (Node.isTupleTypeNode(tn)) { for (const el of tn.getElements()) resolveTypeNodeRefs(el); return; }
-    if (Node.isParenthesizedTypeNode(tn)) { resolveTypeNodeRefs(tn.getTypeNode()); return; }
+    if (Node.isArrayTypeNode(tn)) { resolveTypeNodeRefs(tn.getElementTypeNode(), followAliases); return; }
+    if (Node.isTupleTypeNode(tn)) { for (const el of tn.getElements()) resolveTypeNodeRefs(el, followAliases); return; }
+    if (Node.isParenthesizedTypeNode(tn)) { resolveTypeNodeRefs(tn.getTypeNode(), followAliases); return; }
     if (Node.isFunctionTypeNode(tn)) {
-      for (const p of tn.getParameters()) resolveTypeNodeRefs(p.getTypeNode());
-      resolveTypeNodeRefs(tn.getReturnTypeNode());
+      for (const p of tn.getParameters()) resolveTypeNodeRefs(p.getTypeNode(), followAliases);
+      resolveTypeNodeRefs(tn.getReturnTypeNode(), followAliases);
       return;
     }
     if (Node.isTypeLiteral(tn)) {
-      for (const m of tn.getProperties()) resolveTypeNodeRefs(m.getTypeNode());
+      for (const m of tn.getProperties()) resolveTypeNodeRefs(m.getTypeNode(), followAliases);
       return;
     }
   }
@@ -3443,8 +3553,10 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   for (const prop of classFields) {
     if (!fieldTypeOverride(prop)) resolveType(prop.getType(), prop);
   }
-  // Extern signature types: see _externSigTypes.
+  // Extern signature types: see _externSigTypes and _externTypeNodes.
   for (const r of _externSigTypes) resolveType(r.type, r.node);
+  for (const d of typeDecls) knownTypeNames.add(d.name);
+  for (const tn of _externTypeNodes) resolveTypeNodeRefs(tn, true);
   // Resolve anonymous object return types into synthetic named types
   for (const f of selected) {
     const fn = f.fn;
