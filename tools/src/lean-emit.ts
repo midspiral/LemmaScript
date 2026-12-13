@@ -683,7 +683,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `((${emitExpr(e.expr)}).get (by grind))`;
 
     case "checkedToNat":
-      return `(LemmaScript.checkedToNat (${emitExpr(e.expr)}))`;
+      return `(_root_.LemmaScript.checkedToNat (${emitExpr(e.expr)}))`;
 
     case "toReal":
       // A real value reached the Lean backend via coercion (e.g. number `/`).

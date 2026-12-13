@@ -11,8 +11,8 @@ def checkedToNat (x : Int)
     (_h : 0 ≤ x := by
       first
       | omega
-      | (dsimp only [Nat.cast, NatCast.natCast] at *
-         simp only [Int.ofNat_eq_natCast] at *
+      | (try dsimp only [Nat.cast, NatCast.natCast] at *
+         try simp only [Int.ofNat_eq_natCast] at *
          omega)) : Nat :=
   x.toNat
 

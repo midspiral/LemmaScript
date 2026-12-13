@@ -349,15 +349,66 @@ export function methodLiftCaller(n: number): number {
   return acc;
 }`;
   const lean = compile(src, "lean");
-  // Pure recursive nat countdown uses dependent `if` + `LemmaScript.checkedToNat`.
-  assert.match(lean, /if _h\d+ : n = 0 then\n\s+0\n\s+else\n\s+countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
+  // Pure recursive nat countdown uses dependent `if` + `_root_.LemmaScript.checkedToNat`.
+  assert.match(lean, /if _h\d+ : n = 0 then\n\s+0\n\s+else\n\s+countdown \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
   // Named `nat` alias parameter also gets checked narrowing.
-  assert.match(lean, /aliasCountdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
+  assert.match(lean, /aliasCountdown \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
   // Short-circuit `&&` with checkedToNat on RHS emits a dependent `if` so `n > 0` is in scope.
-  assert.match(lean, /if _h\d+ : n > 0 then \(decide \(countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0\)\) else false/, lean);
+  assert.match(lean, /if _h\d+ : n > 0 then \(decide \(countdown \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0\)\) else false/, lean);
   // Spec `==>` with checkedToNat in conclusion binds the premise dependently.
-  assert.match(lean, /∀ \(_h\d+ : n > 0\), Pure\.countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0/, lean);
+  assert.match(lean, /∀ \(_h\d+ : n > 0\), Pure\.countdown \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0/, lean);
   // Velvet method bodies emit `assertGadget (0 ≤ ...)` + `Int.toNat` at both direct assign and lifted calls.
   assert.equal((lean.match(/assertGadget \(0 ≤ \(n : Int\) - \(1 : Int\)\)/g) ?? []).length, 2, lean);
   assert.equal((lean.match(/countdown \(Int\.toNat \(\(n : Int\) - \(1 : Int\)\)\)/g) ?? []).length, 2, lean);
+});
+
+test("Lean pins _root_.LemmaScript.checkedToNat, preserves assignment builtin lowering, and falls back on uncertain-type decreases (#429)", () => {
+  const shadowSrc = `interface Fake { checkedToNat: (x: number) => number; }
+//@ pure
+export function keep(n: number): number {
+  //@ type n nat
+  return n;
+}
+//@ pure
+export function shadowed(LemmaScript: { checkedToNat: number }, n: number): number {
+  //@ type n nat
+  return n === 0 ? LemmaScript.checkedToNat : keep(n - 1);
+}`;
+  const shadowLean = compile(shadowSrc, "lean");
+  assert.match(shadowLean, /keep \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\)/, shadowLean);
+
+  const assignBuiltinSrc = `export function MaxOfSeq(xs: number[]): number {
+  let y = 7;
+  return y;
+}
+export function assignMaxSpread(xs: number[]): number {
+  //@ requires xs.length > 0
+  let v = 0;
+  v = Math.max(...xs);
+  return v;
+}`;
+  const assignLean = compile(assignBuiltinSrc, "lean");
+  assert.match(assignLean, /v ← LemmaScript\.maxOfArray xs/, assignLean);
+  assert.doesNotMatch(assignLean, /v ← MaxOfSeq xs/, assignLean);
+
+  const orMeasureSrc = `export function loopOrMeasure(x: number): number {
+  //@ type i nat
+  let i = 0;
+  while (i < (x || 0)) {
+    //@ decreases (x || 0) - i
+    i = i + 1;
+  }
+  return i;
+}
+export function loopOrBare(x: number): number {
+  let y = x;
+  while (y > 0) {
+    //@ decreases y || 0
+    y = y - 1;
+  }
+  return y;
+}`;
+  const orLean = compile(orMeasureSrc, "lean");
+  assert.match(orLean, /decreasing Int\.toNat \(\(\(if x ≠ 0 then x else 0\) : Int\) - \(i : Int\)\)|decreasing Int\.toNat \(\(if x ≠ 0 then x else 0 : Int\) - \(i : Int\)\)/, orLean);
+  assert.match(orLean, /decreasing Int\.toNat \(if y ≠ 0 then y else 0\)/, orLean);
 });
