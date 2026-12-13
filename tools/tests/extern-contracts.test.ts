@@ -477,4 +477,43 @@ export function check(xs: number[]): boolean { return wellFormed(xs); }
     const res = verifyDafnyText(dafny);
     assert.equal(res.status, 0, `${label}:\n${res.output}`);
   }
+
+  // 7. Namespace-qualified helper calls (`predicates.tag(...)`) verify when both files
+  //    resolve to the same declaration and fail closed when bound to a different module.
+  const nsDeps = {
+    "predicates.ts": `export function tag(n: number): boolean { return n >= 0; }`,
+    "otherPredicates.ts": `//@ ensures \\result === (n < 0)\nexport function tag(n: number): boolean { return n < 0; }`,
+    "provider.ts": `
+import * as predicates from "./predicates";
+//@ ensures predicates.tag(\\result)
+export function read(): number { return 1; }
+`,
+  };
+  for (const [label, body] of [
+    ["read before predicates.tag", `const v = read(); return predicates.tag(v) ? v : v;`],
+    ["predicates.tag before read", `const _ = predicates.tag(0); return read();`],
+  ]) {
+    const mod = narrowModule(resolve(`
+import * as predicates from "./predicates";
+import { read } from "./provider";
+//@ ensures predicates.tag(\\result)
+export function use(): number { ${body} }
+`, nsDeps));
+    assert.ok(mod.externs.some(e => e.qualified === "predicates.tag"), `${label}: predicates.tag extern expected`);
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+  for (const [label, body] of [
+    ["mismatched: read before predicates.tag", `const v = read(); return predicates.tag(v) ? v : v;`],
+    ["mismatched: predicates.tag before read", `const _ = predicates.tag(0); return read();`],
+  ]) {
+    assert.throws(() => resolve(`
+import * as predicates from "./otherPredicates";
+import { read } from "./provider";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, nsDeps), /Cross-file extern 'read'.*'predicates\.tag'.*collides with a different/, label);
+  }
 });

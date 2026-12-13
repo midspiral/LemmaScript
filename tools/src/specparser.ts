@@ -417,22 +417,83 @@ export function parseExpr(input: string): Expr {
   return new Parser(tokenize(input)).parse();
 }
 
-/** Collect unique free variable names and user-defined type references in a
- *  spec expression. Returns `null` on malformed input so downstream spec
- *  resolution reports the syntax error. */
-export function analyzeSpecReferences(input: string): { freeVars: string[]; userTypes: string[] } | null {
+function collectFreeRefs(
+  e: Expr,
+  bound: ReadonlySet<string>,
+  freeVars: Set<string>,
+  qualifiedCalls: Set<string>,
+): void {
+  switch (e.kind) {
+    case "var":
+      if (!bound.has(e.name)) freeVars.add(e.name);
+      return;
+    case "call":
+      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
+        if (!bound.has(e.fn.obj.name)) qualifiedCalls.add(`${e.fn.obj.name}.${e.fn.field}`);
+      } else {
+        collectFreeRefs(e.fn, bound, freeVars, qualifiedCalls);
+      }
+      for (const a of e.args) collectFreeRefs(a, bound, freeVars, qualifiedCalls);
+      return;
+    case "field":
+      collectFreeRefs(e.obj, bound, freeVars, qualifiedCalls);
+      return;
+    case "index":
+      collectFreeRefs(e.obj, bound, freeVars, qualifiedCalls);
+      collectFreeRefs(e.idx, bound, freeVars, qualifiedCalls);
+      return;
+    case "binop":
+      collectFreeRefs(e.left, bound, freeVars, qualifiedCalls);
+      collectFreeRefs(e.right, bound, freeVars, qualifiedCalls);
+      return;
+    case "unop":
+      collectFreeRefs(e.expr, bound, freeVars, qualifiedCalls);
+      return;
+    case "conditional":
+      collectFreeRefs(e.cond, bound, freeVars, qualifiedCalls);
+      collectFreeRefs(e.then, bound, freeVars, qualifiedCalls);
+      collectFreeRefs(e.else, bound, freeVars, qualifiedCalls);
+      return;
+    case "arrayLiteral":
+      for (const el of e.elems) collectFreeRefs(el, bound, freeVars, qualifiedCalls);
+      return;
+    case "record":
+      if (e.spread) collectFreeRefs(e.spread, bound, freeVars, qualifiedCalls);
+      for (const f of e.fields) collectFreeRefs(f.value, bound, freeVars, qualifiedCalls);
+      return;
+    case "recordMerge":
+      collectFreeRefs(e.base, bound, freeVars, qualifiedCalls);
+      collectFreeRefs(e.override, bound, freeVars, qualifiedCalls);
+      return;
+    case "forall":
+    case "exists":
+      collectFreeRefs(e.body, new Set([...bound, e.var]), freeVars, qualifiedCalls);
+      return;
+    default:
+      return;
+  }
+}
+
+/** Collect unique free variable names, namespace-qualified calls (`ns.fn(...)`),
+ *  and user-defined type references in a spec expression. Returns `null` on
+ *  malformed input so downstream spec resolution reports the syntax error. */
+export function analyzeSpecReferences(
+  input: string,
+): { freeVars: string[]; qualifiedCalls: string[]; userTypes: string[] } | null {
   const freeVars = new Set<string>();
+  const qualifiedCalls = new Set<string>();
   const userTypes = new Set<string>();
   try {
-    new Parser(
+    const ast = new Parser(
       tokenize(input),
-      name => { freeVars.add(name); },
+      undefined,
       ty => { collectUserTypes(ty, userTypes); },
     ).parse();
+    collectFreeRefs(ast, new Set(), freeVars, qualifiedCalls);
   } catch {
     return null;
   }
-  return { freeVars: [...freeVars], userTypes: [...userTypes] };
+  return { freeVars: [...freeVars], qualifiedCalls: [...qualifiedCalls], userTypes: [...userTypes] };
 }
 
 /** Rewrite only free variable tokens, preserving annotation spelling and

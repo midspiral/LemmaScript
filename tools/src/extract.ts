@@ -114,9 +114,16 @@ function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | 
   return inFile ? sym : undefined;
 }
 
-/** Validate that every free value identifier and type referenced in a lifted
- *  cross-file extern contract denotes the same declaration in the caller.
- *  Runs after ordinary extern discovery so call order cannot affect results. */
+/** Resolve member `member` on value symbol `nsSym` (e.g. a namespace import). */
+function resolveMemberSymbol(sf: SourceFile, nsSym: MorphSymbol, member: string): MorphSymbol | undefined {
+  const decl = nsSym.getDeclarations()[0];
+  if (!decl) return undefined;
+  return sf.getProject().getTypeChecker().getTypeOfSymbolAtLocation(nsSym, decl).getProperty(member);
+}
+
+/** Validate that every free value identifier, namespace-qualified call, and type
+ *  referenced in a lifted cross-file extern contract denotes the same declaration
+ *  in the caller. Runs after ordinary extern discovery so call order cannot affect results. */
 function validateCrossFileSpecBindings(callerSF: SourceFile): void {
   for (const { ext, decl: sourceDecl, sym: extSym } of _externDecls.values()) {
     const specs = [...ext.requires, ...ext.ensures];
@@ -124,6 +131,7 @@ function validateCrossFileSpecBindings(callerSF: SourceFile): void {
     const sourceSF = sourceDecl.getSourceFile();
     const paramNames = new Set(ext.params.map(p => p.name));
     const freeNames = new Set<string>();
+    const qualifiedCalls = new Set<string>();
 
     for (const spec of specs) {
       const refs = analyzeSpecReferences(spec);
@@ -134,6 +142,10 @@ function validateCrossFileSpecBindings(callerSF: SourceFile): void {
         );
       }
       for (const v of refs.freeVars) if (!paramNames.has(v)) freeNames.add(v);
+      for (const q of refs.qualifiedCalls) {
+        const ns = q.slice(0, q.indexOf("."));
+        if (!paramNames.has(ns)) qualifiedCalls.add(q);
+      }
     }
 
     for (const name of freeNames) {
@@ -175,6 +187,59 @@ function validateCrossFileSpecBindings(callerSF: SourceFile): void {
       if (!emitted || emitted.sym !== defCanon) {
         throw new Error(
           `Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern in '${callerSF.getBaseName()}'`,
+        );
+      }
+    }
+
+    for (const qualified of qualifiedCalls) {
+      const dot = qualified.indexOf(".");
+      const ns = qualified.slice(0, dot);
+      const member = qualified.slice(dot + 1);
+      const defNsSym = resolveValueBindingInFile(sourceSF, ns);
+      const callerNsSym = resolveValueBindingInFile(callerSF, ns);
+
+      if (!defNsSym) {
+        if (isSpecBuiltinGlobal(ns) && !callerNsSym && !_externs.has(ns) && !_externs.has(qualified)) continue;
+        const reason = callerNsSym || _externs.has(ns) || _externs.has(qualified)
+          ? `identifier '${qualified}' would be captured by caller binding in '${callerSF.getBaseName()}'`
+          : `identifier '${qualified}' cannot be resolved in '${sourceSF.getBaseName()}'`;
+        throw new Error(`Cross-file extern '${ext.qualified}': lifted contract ${reason}`);
+      }
+
+      const defCanon = canonicalCompilerSymbol(resolveMemberSymbol(sourceSF, defNsSym, member));
+      if (!defCanon) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${qualified}', which cannot be resolved in '${sourceSF.getBaseName()}'`,
+        );
+      }
+
+      if (defCanon === extSym) {
+        if (ext.qualified !== qualified) {
+          throw new Error(
+            `Cross-file extern '${ext.qualified}': lifted contract self-reference '${qualified}' does not match emitted name '${ext.qualified}'`,
+          );
+        }
+        continue;
+      }
+
+      if (callerNsSym) {
+        const callerCanon = canonicalCompilerSymbol(resolveMemberSymbol(callerSF, callerNsSym, member));
+        if (callerCanon !== defCanon) {
+          throw new Error(
+            `Cross-file extern '${ext.qualified}': lifted contract references '${qualified}', which collides with a different binding in '${callerSF.getBaseName()}'`,
+          );
+        }
+      }
+
+      if (!_externs.has(qualified)) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${qualified}' (from '${sourceSF.getBaseName()}'), which is not emitted as an extern in '${callerSF.getBaseName()}'`,
+        );
+      }
+      const emitted = _externDecls.get(qualified);
+      if (!emitted || emitted.sym !== defCanon) {
+        throw new Error(
+          `Cross-file extern '${ext.qualified}': lifted contract references '${qualified}', which collides with a different extern in '${callerSF.getBaseName()}'`,
         );
       }
     }
