@@ -19,15 +19,24 @@ opaque bump (n : Int) : Int
 opaque twice (x : Int) : Int
 @[grind] axiom twice_spec (x : Int) : (twice x = Pure.double x)
 
+opaque wellFormed (xs : Array Int) : Bool
+
+opaque initialSeq : Array Int
+@[grind] axiom initialSeq_spec : (wellFormed (initialSeq)) ∧ ((initialSeq).size = 0)
+
+opaque appendSeq (xs : Array Int) (x : Int) : Array Int
+@[grind] axiom appendSeq_spec (xs : Array Int) (x : Int) : (wellFormed xs) → (x ≥ 0) → (wellFormed (appendSeq xs x)) ∧ ((appendSeq xs x).size = xs.size + 1)
+
 namespace Pure
 
 def bumpTwice (n : Int) : Int :=
   bump (bump n)
 
-def bumpTwicePos (n : Int) : Bool :=
-  Pure.isPos (bump (bump n))
-
 def checkTwice  : Int :=
   twice 2
+
+def stepSeq (x : Int) : Array Int :=
+  let empty := initialSeq
+  appendSeq empty x
 
 end Pure

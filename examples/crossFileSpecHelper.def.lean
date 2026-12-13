@@ -12,13 +12,14 @@ method bumpTwice (n : Int) returns (res : Int)
   do
     return Pure.bumpTwice n
 
-method bumpTwicePos (n : Int) returns (res : Bool)
-  requires require_1: (n ≥ 0 : Prop)
-  ensures ensures_1: (res : Prop)
-  do
-    return Pure.bumpTwicePos n
-
 method checkTwice  returns (res : Int)
   ensures ensures_1: (res = 4 : Prop)
   do
     return Pure.checkTwice
+
+method stepSeq (x : Int) returns (res : Array Int)
+  requires require_1: (x ≥ 0 : Prop)
+  ensures ensures_1: (wellFormed res : Prop)
+  ensures ensures_2: (res.size = 1 : Prop)
+  do
+    return Pure.stepSeq x

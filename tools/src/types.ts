@@ -48,6 +48,19 @@ export interface TypeDeclInfo {
   constEnumMembers?: { name: string; value: number }[];
 }
 
+/** Collect all user-defined type names referenced anywhere inside `ty`. */
+export function collectUserTypes(ty: Ty, out: Set<string>): void {
+  switch (ty.kind) {
+    case "user": out.add(ty.name); return;
+    case "array": case "set": collectUserTypes(ty.elem, out); return;
+    case "tuple": for (const e of ty.elems) collectUserTypes(e, out); return;
+    case "map": collectUserTypes(ty.key, out); collectUserTypes(ty.value, out); return;
+    case "optional": case "nullish": collectUserTypes(ty.inner, out); return;
+    case "fn": for (const p of ty.params) collectUserTypes(p, out); collectUserTypes(ty.result, out); return;
+    default: return;
+  }
+}
+
 /** Render a Ty in LemmaScript canonical syntax — backend-neutral, side-effect-free.
  *  Used by `lsc info` for the signature field of `foo.ts.json`. */
 export function tyToCanonical(ty: Ty): string {

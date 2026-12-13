@@ -7,10 +7,10 @@
 
 import path from "path";
 import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
-import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
+import { collectUserTypes, type FieldInfo, type TypeDeclInfo, type VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
-import { freeSpecVariables } from "./specparser.js";
+import { analyzeSpecReferences } from "./specparser.js";
 import {
   canonicalCompilerSymbol,
   eraseTypeText,
@@ -72,6 +72,9 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
 const _externDecls = new Map<string, ts.Symbol>();
 /** Closed, total, call-free pure leaf helpers lifted from cross-file extern specs. */
 const _liftedHelpers = new Map<string, { fn: RawFunction; sym: ts.Symbol }>();
+/** Same-declaration functions imported by the caller and referenced by a lifted
+ *  contract; emitted as opaque externs at module end if not already called in code. */
+const _deferredOpaquePredicates = new Map<string, { decl: FunctionDeclaration; sym: ts.Symbol }>();
 let _recordReadLines = true;
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
@@ -134,6 +137,11 @@ function isClosedLeafHelper(helperDecl: FunctionDeclaration, name: string, helpe
   }
   const sig = extractFunctionSignature(helperDecl);
   if (sig.requires.length > 0 || sig.ensures.length > 0) return false;
+  const overrideUserTypes = new Set<string>();
+  for (const ann of sig.typeAnnotations) {
+    if (!ann.type.startsWith("(")) collectUserTypes(parseSpecType(ann.type), overrideUserTypes);
+  }
+  if (overrideUserTypes.size > 0) return false;
 
   for (const id of body.getDescendantsOfKind(SyntaxKind.Identifier)) {
     if (id.getAncestors().some(Node.isTypeNode)) continue;
@@ -179,9 +187,14 @@ function resolveCrossFileSpecBindings(
 
   const freeNames = new Set<string>();
   for (const spec of specs) {
-    const vars = freeSpecVariables(spec);
-    if (!vars) continue; // malformed spec; resolve.ts reports the syntax error
-    for (const v of vars) if (!paramNames.has(v)) freeNames.add(v);
+    const refs = analyzeSpecReferences(spec);
+    if (!refs) continue; // malformed spec; resolve.ts reports the syntax error
+    if (refs.userTypes.length > 0) {
+      throw new Error(
+        `Cross-file extern '${ext.qualified}': lifted contract references user-defined type '${refs.userTypes[0]}', which cannot be bound safely across module boundaries`,
+      );
+    }
+    for (const v of refs.freeVars) if (!paramNames.has(v)) freeNames.add(v);
   }
 
   const prevRecordReadLines = _recordReadLines;
@@ -226,8 +239,12 @@ function resolveCrossFileSpecBindings(
       continue;
     }
     const existingExternSym = _externDecls.get(name);
-    if (_externs.has(name) && existingExternSym !== defCanon) {
-      throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern`);
+    if (_externs.has(name)) {
+      if (existingExternSym !== defCanon) {
+        throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern`);
+      }
+      // Preserve an existing opaque extern when it already denotes the same declaration.
+      continue;
     }
     for (const [extName, extDeclSym] of _externDecls) {
       if (extName !== name && extDeclSym === defCanon) {
@@ -239,6 +256,22 @@ function resolveCrossFileSpecBindings(
 
     const targetSym = unwrapAliasSymbol(defSym) ?? defSym;
     const decls = targetSym.getDeclarations();
+    if (callerSym && callerCanon === defCanon) {
+      if (
+        decls.length === 1
+        && Node.isFunctionDeclaration(decls[0])
+        && !decls[0].getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
+        && defCanon
+      ) {
+        if (externIsImpure(decls[0], name)) {
+          throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references impure function '${name}'`);
+        }
+        _deferredOpaquePredicates.set(name, { decl: decls[0], sym: defCanon });
+        continue;
+      }
+      throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which is not a closed pure leaf helper`);
+    }
+
     if (decls.length !== 1 || !Node.isFunctionDeclaration(decls[0]) || !defCanon || !isClosedLeafHelper(decls[0], name, defCanon)) {
       throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which is not a closed pure leaf helper`);
     }
@@ -252,12 +285,6 @@ function resolveCrossFileSpecBindings(
     rawHelper.specHelper = true;
     _liftedHelpers.set(name, { fn: rawHelper, sym: defCanon });
 
-    // Supersede an opaque extern only when it represents the exact same declaration.
-    if (_externs.has(name) && existingExternSym === defCanon) {
-      _externs.delete(name);
-      _externDecls.delete(name);
-    }
-
     const helperOverrides = new Map(rawHelper.typeAnnotations.filter(a => !a.type.startsWith("(")).map(a => [a.name, a.type]));
     for (const p of helperDecl.getParameters()) {
       if (p.getName() === "this" || helperOverrides.has(p.getName())) continue;
@@ -269,6 +296,12 @@ function resolveCrossFileSpecBindings(
       _externSigTypes.push({ type: helperDecl.getReturnType(), node: helperDecl });
       const rtn = helperDecl.getReturnTypeNode();
       if (rtn) _externTypeNodes.push(rtn);
+    }
+    const helperBody = helperDecl.getBody();
+    if (helperBody) {
+      for (const tn of helperBody.getDescendantsOfKind(SyntaxKind.TypeReference)) {
+        _externTypeNodes.push(tn);
+      }
     }
   }
   } finally {
@@ -764,7 +797,7 @@ function extractExpr(node: Expression): RawExpr {
     const symbol = node.getSymbol();
     const target = unwrapAliasSymbol(symbol) ?? symbol;
     const decl = target?.getDeclarations().find(Node.isVariableDeclaration);
-    if (decl && _currentSourceFile && decl.getSourceFile() !== _currentSourceFile &&
+    if (decl && decl.getSourceFile() !== node.getSourceFile() &&
         !decl.getSourceFile().isDeclarationFile()) {
       const type = decl.getType();
       if (type.isArray() || type.isReadonlyArray() || type.isTuple()) {
@@ -2797,6 +2830,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     _importAliasMap = new Map();
     _externDecls.clear();
     _liftedHelpers.clear();
+    _deferredOpaquePredicates.clear();
     _recordReadLines = true;
     _currentSourceFile = null;
   }
@@ -2825,6 +2859,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externs.clear();
   _externDecls.clear();
   _liftedHelpers.clear();
+  _deferredOpaquePredicates.clear();
   _recordReadLines = true;
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
@@ -3332,6 +3367,46 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const clsSym = unwrapAliasSymbol(cls.getSymbol());
     if (clsSym) claimSymbolName(name, clsSym);
     classes.push({ name, fields, methods });
+  }
+
+  // Emit opaque externs for same-declaration predicates imported by this module
+  // that appeared only in lifted contracts (never called directly in code).
+  for (const [name, { decl, sym }] of _deferredOpaquePredicates) {
+    if (_externs.has(name) || _liftedHelpers.has(name)) continue;
+    _validateDependency(decl.getSourceFile());
+    const prevRecord: boolean = _recordReadLines;
+    _recordReadLines = false;
+    let fnSig;
+    try {
+      fnSig = extractFunctionSignature(decl);
+    } finally {
+      _recordReadLines = prevRecord;
+    }
+    const ext: import("./rawir.js").RawExtern = {
+      qualified: name,
+      flat: name,
+      typeParams: fnSig.typeParams,
+      params: fnSig.params,
+      returnType: fnSig.returnType,
+      returnTy: fnSig.returnTy,
+      requires: fnSig.requires,
+      ensures: fnSig.ensures,
+      impure: externIsImpure(decl, name),
+    };
+    _externs.set(name, ext);
+    _externDecls.set(name, sym);
+    for (const p of decl.getParameters()) {
+      if (p.getName() === "this" || fnSig.typeOverrideMap.has(p.getName())) continue;
+      _externSigTypes.push({ type: p.getType(), node: p });
+      const tn = p.getTypeNode();
+      if (tn) _externTypeNodes.push(tn);
+    }
+    if (!fnSig.typeOverrideMap.has("\\result")) {
+      _externSigTypes.push({ type: decl.getReturnType(), node: decl });
+      const rtn = decl.getReturnTypeNode();
+      if (rtn) _externTypeNodes.push(rtn);
+    }
+    resolveCrossFileSpecBindings(ext, decl, sourceFile);
   }
 
   // Resolve type references in function signatures via ts-morph's type

@@ -367,10 +367,77 @@ export function bad(): number { return getLimit(); }
     );
   }
 
-  // 5. Same-declaration deduplication works regardless of call order (opaque extern superseded by transparent helper).
+  // 5. Unimported closed leaf helpers lift transparently; explicitly imported
+  //    predicates (leaf or non-leaf, e.g. Henri's wellFormed) stay opaque in any order.
+  {
+    const mod = narrowModule(resolve(`
+import { bump } from "./provider";
+//@ requires n >= 0
+//@ ensures \\result > 0
+export function ok(n: number): number { return bump(bump(n)); }
+`, { "provider.ts": provider }));
+    assert.ok(!mod.externs.some(e => e.flat === "isPos"), "unimported helper isPos must not also be an opaque extern");
+    assert.ok(mod.functions.some(f => f.name === "isPos" && f.specHelper), "unimported helper isPos must lift transparently");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  const opaquePredicateProvider = `
+function elemOk(n: number): boolean { return n >= 0; }
+export function wellFormed(xs: number[]): boolean {
+  //@ decreases xs.length
+  if (xs.length === 0) return true;
+  return elemOk(xs[0]) && wellFormed(xs.slice(1));
+}
+export function initialSeq(): number[] {
+  //@ ensures wellFormed(\\result)
+  //@ ensures \\result.length === 0
+  return [];
+}
+export function appendSeq(xs: number[], x: number): number[] {
+  //@ requires wellFormed(xs)
+  //@ requires x >= 0
+  //@ ensures wellFormed(\\result)
+  return [...xs, x];
+}
+`;
+  for (const [label, source] of [
+    ["non-leaf predicate called before builders", `
+import { wellFormed, initialSeq, appendSeq } from "./provider";
+export function check(xs: number[]): boolean { return wellFormed(xs); }
+//@ requires x >= 0
+//@ ensures wellFormed(\\result)
+export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
+`],
+    ["builders called before non-leaf predicate", `
+import { wellFormed, initialSeq, appendSeq } from "./provider";
+//@ requires x >= 0
+//@ ensures wellFormed(\\result)
+export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
+export function check(xs: number[]): boolean { return wellFormed(xs); }
+`],
+    ["non-leaf predicate imported and used only in specs", `
+import { wellFormed, initialSeq, appendSeq } from "./provider";
+//@ requires x >= 0
+//@ ensures wellFormed(\\result)
+export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
+`],
+  ]) {
+    const mod = narrowModule(resolve(source, { "provider.ts": opaquePredicateProvider }));
+    assert.ok(mod.externs.some(e => e.flat === "wellFormed"), `${label}: wellFormed must remain an opaque extern`);
+    assert.ok(!mod.functions.some(f => f.name === "wellFormed"), `${label}: imported predicate must not be copied as a helper`);
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+
+  // Even a leaf predicate stays opaque when explicitly imported by the caller, in both call orders.
   for (const [label, body] of [
-    ["helper called before bump", `const a = isPos(n); return a ? isPos(bump(bump(n))) : isPos(bump(bump(n)));`],
-    ["bump called before helper", `const r = bump(bump(n)); return isPos(r);`],
+    ["leaf predicate called before bump", `const a = isPos(n); return a ? isPos(bump(n)) : isPos(bump(n));`],
+    ["bump called before leaf predicate", `const r = bump(n); return isPos(r);`],
   ]) {
     const mod = narrowModule(resolve(`
 import { bump, isPos } from "./provider";
@@ -378,8 +445,8 @@ import { bump, isPos } from "./provider";
 //@ ensures \\result
 export function ok(n: number): boolean { ${body} }
 `, { "provider.ts": provider }));
-    assert.ok(!mod.externs.some(e => e.flat === "isPos"), `${label}: opaque extern isPos must be superseded`);
-    assert.ok(mod.functions.some(f => f.name === "isPos" && f.specHelper), `${label}: transparent helper isPos expected`);
+    assert.ok(mod.externs.some(e => e.flat === "isPos"), `${label}: explicitly imported isPos must remain opaque`);
+    assert.ok(!mod.functions.some(f => f.name === "isPos"), `${label}: explicitly imported isPos must not be copied`);
     const dafnyOut = transformModuleDafny(mod);
     const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
     const res = verifyDafnyText(dafny);
@@ -445,7 +512,7 @@ export function c(n: number): boolean {
   const b = bump(n);
   return a && b > 0;
 }
-`, { "provider.ts": provider }, impureOpts), /not a closed pure leaf helper/);
+`, { "provider.ts": provider }, impureOpts), /impure extern isPos cannot be called from a specification/);
   {
     const pureLeafProvider = `
 //@ pure
@@ -504,5 +571,85 @@ import { bump, isPos as checkPos } from "./provider";
 //@ requires n >= 0
 export function c(n: number): number { ${body} }
 `, { "provider.ts": provider }), /renamed alias/, label);
+  }
+
+  // 12. Quantifier user-defined binder types (and collection type args) in lifted contracts fail closed.
+  const quantTypeProvider = `
+type Box = {
+  //@ type nat
+  value: number;
+};
+function ok(n: number): boolean { return n >= 0; }
+//@ ensures forall(b: Box, ok(b.value))
+export function prove(): boolean { return true; }
+`;
+  assert.throws(() => resolve(`
+import { prove } from "./provider";
+type Box = { value: number };
+//@ ensures \\result
+export function use(b: Box): boolean {
+  const _ = prove();
+  return b.value >= 0;
+}
+`, { "provider.ts": quantTypeProvider }), /user-defined type 'Box'/);
+
+  assert.throws(() => resolve(`
+import { empty } from "./provider";
+export function use(): boolean { return empty(); }
+`, {
+    "provider.ts": `
+type Box = { value: number };
+//@ ensures new Set<Box>().size === 0
+export function empty(): boolean { return true; }
+`,
+  }), /user-defined type 'Box'/);
+
+  // Primitive quantifier binder types remain allowed in lifted contracts.
+  {
+    const mod = narrowModule(resolve(`
+import { allPos } from "./provider";
+//@ ensures \\result > 0
+export function use(n: number): number {
+  const _ = allPos();
+  return n >= 0 ? n + 1 : 1;
+}
+`, {
+      "provider.ts": `
+function ok(n: number): boolean { return n >= 0; }
+//@ ensures forall(n: nat, ok(n))
+export function allPos(): boolean { return true; }
+`,
+    }));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 13. Helper-local arrays are not mistaken for imported constant arrays.
+  {
+    const mod = narrowModule(resolve(`
+import { bump } from "./provider";
+//@ requires n >= 0
+//@ ensures \\result > 0
+export function ok(n: number): number { return bump(bump(n)); }
+`, {
+      "provider.ts": `
+function firstPos(n: number): boolean {
+  const xs = [n];
+  return xs[0] > 0;
+}
+export function bump(n: number): number {
+  //@ requires n >= 0
+  //@ ensures firstPos(\\result)
+  return n + 1;
+}
+`,
+    }));
+    assert.ok(mod.functions.some(f => f.name === "firstPos" && f.specHelper), "helper with local array must lift cleanly");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
   }
 });

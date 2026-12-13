@@ -7,6 +7,18 @@ function {:axiom} bump(n: int): int
 function {:axiom} twice(x: int): int
   ensures (twice(x) == double(x))
 
+function {:axiom} initialSeq(): seq<int>
+  ensures wellFormed(initialSeq())
+  ensures (|initialSeq()| == 0)
+
+function {:axiom} appendSeq(xs: seq<int>, x: int): seq<int>
+  requires wellFormed(xs)
+  requires (x >= 0)
+  ensures wellFormed(appendSeq(xs, x))
+  ensures (|appendSeq(xs, x)| == (|xs| + 1))
+
+function {:axiom} wellFormed(xs: seq<int>): bool
+
 function isPos(n: int): bool
 {
   (n > 0)
@@ -29,18 +41,6 @@ lemma bumpTwice_ensures(n: int)
 {
 }
 
-function bumpTwicePos(n: int): bool
-  requires (n >= 0)
-{
-  isPos(bump(bump(n)))
-}
-
-lemma bumpTwicePos_ensures(n: int)
-  requires (n >= 0)
-  ensures bumpTwicePos(n)
-{
-}
-
 function checkTwice(): int
 {
   twice(2)
@@ -48,5 +48,19 @@ function checkTwice(): int
 
 lemma checkTwice_ensures()
   ensures (checkTwice() == 4)
+{
+}
+
+function stepSeq(x: int): seq<int>
+  requires (x >= 0)
+{
+  var empty := initialSeq();
+  appendSeq(empty, x)
+}
+
+lemma stepSeq_ensures(x: int)
+  requires (x >= 0)
+  ensures wellFormed(stepSeq(x))
+  ensures (|stepSeq(x)| == 1)
 {
 }
