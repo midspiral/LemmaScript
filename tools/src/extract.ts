@@ -3385,6 +3385,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         for (const f of v.fields)
           for (const m of f.tsType.matchAll(/\b([A-Z]\w*)\b/g)) markType(m[1]);
       if (d.aliasOf) {
+        if (d.aliasOfTy?.kind === "user") markType(d.aliasOfTy.name);
         for (const m of d.aliasOf.matchAll(/\b([A-Z]\w*)\b/g)) {
           if (deferredTypeErrorsByName.has(m[1])) markType(m[1]);
         }
@@ -3555,6 +3556,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   }
   // Extern signature types: see _externSigTypes and _externTypeNodes.
   for (const r of _externSigTypes) resolveType(r.type, r.node);
+  knownTypeNames.clear();
   for (const d of typeDecls) knownTypeNames.add(d.name);
   for (const tn of _externTypeNodes) resolveTypeNodeRefs(tn, true);
   // Resolve anonymous object return types into synthetic named types

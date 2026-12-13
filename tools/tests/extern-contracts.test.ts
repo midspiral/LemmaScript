@@ -245,15 +245,36 @@ export function extNat(n: number): number { return n; }
 //@ ensures \\result >= 0
 export function extCount(n: Count): number { return n; }
 
+//@ verify
 //@ ensures \\result >= 0
 export function badSameFile(k: number): number {
   return extNat(k) + extCount(k);
 }
 `;
   const sfMod = narrowModule(resolve(sameFile));
+  assert.ok(sfMod.typeDecls.some(d => d.name === "Count"), "Count alias must survive selective //@ verify");
   const sfDafnyOut = transformModuleDafny(sfMod);
   const sfDafny = emitDafnyFile({ ...sfDafnyOut.defFile, decls: [...(sfDafnyOut.typesFile?.decls ?? []), ...sfDafnyOut.defFile.decls] });
   const sfRes = verifyDafnyText(sfDafny);
   assert.notEqual(sfRes.status, 0, sfRes.output);
   assert.match(sfRes.output, /subset constraints of 'nat'/, sfRes.output);
+
+  const chainedVerify = `
+//@ type nat
+export type Count = number;
+export type Count2 = Count;
+
+//@ verify
+//@ ensures \\result >= 0
+export function useCount2(n: Count2): number {
+  return n;
+}
+`;
+  const chainMod = narrowModule(resolve(chainedVerify));
+  assert.ok(chainMod.typeDecls.some(d => d.name === "Count2"), "Count2 alias must survive selective //@ verify");
+  assert.ok(chainMod.typeDecls.some(d => d.name === "Count"), "Count alias referenced only via Count2 must survive selective //@ verify");
+  const chainDafnyOut = transformModuleDafny(chainMod);
+  const chainDafny = emitDafnyFile({ ...chainDafnyOut.defFile, decls: [...(chainDafnyOut.typesFile?.decls ?? []), ...chainDafnyOut.defFile.decls] });
+  const chainRes = verifyDafnyText(chainDafny);
+  assert.equal(chainRes.status, 0, chainRes.output);
 });
