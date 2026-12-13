@@ -1336,6 +1336,25 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
         return { name, typeParams: tpField, kind: "discriminated-union", discriminant, variants };
       }
     }
+    // Nullable / nullish type aliases (`type MaybeStr = string | null | undefined`,
+    // `type MaybeNum = number | null`, `type Empty = null | undefined`): preserve
+    // their `optional`/`nullish` target so `expandAlias` sees the full storage type.
+    if (members.some(m => m.isNull() || m.isUndefined())) {
+      const typeNode = decl.getTypeNode();
+      const aliasOfTy = typeNode ? extractTyFromNode(typeNode, type, ctx) : extractTy(type, undefined, ctx);
+      if (
+        (aliasOfTy.kind === "optional" || aliasOfTy.kind === "nullish") &&
+        !(aliasOfTy.inner.kind === "user" && aliasOfTy.inner.name.includes("|"))
+      ) {
+        return {
+          name,
+          typeParams: tpField,
+          kind: "alias",
+          aliasOf: typeNode ? typeNode.getText() : typeToString(type),
+          aliasOfTy,
+        };
+      }
+    }
   }
 
   // Single-variant discriminated union: type X = | { kind: 'Foo', ... }
@@ -3297,6 +3316,17 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         if (s.kind === "ghostAssign") { collectSpecNames(s.target); collectSpecNames(s.value); }
       }
     }
+    function collectTyNames(ty: Ty | undefined) {
+      if (!ty) return;
+      switch (ty.kind) {
+        case "user": referencedNames.add(ty.name); return;
+        case "optional": case "nullish": collectTyNames(ty.inner); return;
+        case "array": case "set": collectTyNames(ty.elem); return;
+        case "map": collectTyNames(ty.key); collectTyNames(ty.value); return;
+        case "tuple": ty.elems.forEach(collectTyNames); return;
+        case "fn": ty.params.forEach(collectTyNames); collectTyNames(ty.result); return;
+      }
+    }
     function collectNamesExpr(e: RawExpr) {
       if (e.kind === "var") referencedNames.add(e.name);
       if (e.kind === "binop") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
@@ -3307,10 +3337,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "record") { if (e.spread) collectNamesExpr(e.spread); e.fields.forEach(f => collectNamesExpr(f.value)); }
       if (e.kind === "recordMerge") { collectNamesExpr(e.base); collectNamesExpr(e.override); }
       if (e.kind === "arrayLiteral") { e.elems.forEach(collectNamesExpr); }
-      if (e.kind === "emptyCollection") { e.initElems?.forEach(collectNamesExpr); }
+      if (e.kind === "emptyCollection") { collectSpecNames(e.tsType); collectTyNames(e.type); e.initElems?.forEach(collectNamesExpr); }
       if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
       if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
-      if (e.kind === "nonNull" || e.kind === "spread" || e.kind === "setFromArray") { collectNamesExpr(e.expr); }
+      if (e.kind === "nonNull" || e.kind === "spread") { collectNamesExpr(e.expr); }
+      if (e.kind === "setFromArray") { collectTyNames(e.elemType); collectNamesExpr(e.expr); }
       if (e.kind === "optChain") { collectNamesExpr(e.obj); for (const c of e.chain) { if (c.kind === "call") c.args.forEach(collectNamesExpr); if (c.kind === "index") collectNamesExpr(c.idx); } }
       if (e.kind === "lambda") {
         e.params.forEach(p => { if (p.defaultValue) collectNamesExpr(p.defaultValue); });

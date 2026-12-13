@@ -520,6 +520,15 @@ function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
   if (expr.kind === "if" && raw.kind === "conditional" && raw.ty.kind !== "optional") {
     return { ...expr, then: wrapNullishBranch(expr.then, raw.then), else: wrapNullishBranch(expr.else, raw.else) };
   }
+  if (raw.ty.kind === "void" || raw.ty.kind === "null") {
+    const ctor = raw.ty.kind === "null" ? "nullishNull" : "nullishUndefined";
+    return {
+      kind: "let",
+      name: freshName(`_nullish${_liftCounter++}`),
+      value: expr,
+      body: { kind: "constructor", name: ctor, type: "Nullish", args: [] },
+    };
+  }
   if (raw.ty.kind === "optional") {
     const bound = matchBinder("value");
     const noneCtor = optAbsent(raw.ty) === "null" ? "nullishNull" : "nullishUndefined";
@@ -1546,6 +1555,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Synthetic Nullish<T> constructors and widening/narrowing helpers (#304).
       if (e.fn.name === "NullishValue" && e.args.length === 1) {
         return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)] };
+      }
+      if ((e.fn.name === "__voidToNullish" || e.fn.name === "__nullToNullish") && e.args.length === 1) {
+        const ctor = e.fn.name === "__nullToNullish" ? "nullishNull" : "nullishUndefined";
+        const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+        const bindsBefore = binds?.length ?? 0;
+        const lowered = lowerExpr(e.args[0], binds);
+        if (binds && binds.length > bindsBefore && lowered.kind === "var") {
+          return ctorExpr;
+        }
+        return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
       }
       if ((e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
         const bound = matchBinder("value");

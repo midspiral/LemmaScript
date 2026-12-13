@@ -176,6 +176,8 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
       if (e.fn.kind === "var" && e.args.length === 1 && (
         e.fn.name === "Some" ||
         e.fn.name === "NullishValue" ||
+        e.fn.name === "__nullToNullish" ||
+        e.fn.name === "__voidToNullish" ||
         e.fn.name === "__optNullToNullish" ||
         e.fn.name === "__optUndefToNullish" ||
         e.fn.name === "__nullishToOption" ||

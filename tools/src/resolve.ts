@@ -293,8 +293,23 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
     if (value.kind === "var" && (value.name === "undefined" || value.name === "null")) {
       return { ...value, ty: targetTy };
     }
-    if (value.ty.kind === "void") return { kind: "var", name: "undefined", ty: targetTy };
-    if (value.ty.kind === "null") return { kind: "var", name: "null", ty: targetTy };
+    if (value.kind === "conditional") {
+      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
+      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
+      return { ...value, then: then_, else: else_, ty: targetTy };
+    }
+    if (value.ty.kind === "void" || value.ty.kind === "null") {
+      // Preserve evaluation of non-literal void/null expressions (e.g. calls
+      // with preconditions or checked reads) before producing the sentinel.
+      const helper = value.ty.kind === "null" ? "__nullToNullish" : "__voidToNullish";
+      return {
+        kind: "call",
+        fn: { kind: "var", name: helper, ty: targetTy },
+        args: [value],
+        ty: targetTy,
+        callKind: "pure",
+      };
+    }
     if (value.ty.kind === "nullish") return value;
     if (value.ty.kind === "optional") {
       // Partially narrowed fromNullish already lives in Nullish<T> storage.
@@ -307,11 +322,6 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         ty: targetTy,
         callKind: "pure",
       };
-    }
-    if (value.kind === "conditional") {
-      const then_ = coerceToTargetTy(value.then, targetTy, typeDecls);
-      const else_ = coerceToTargetTy(value.else, targetTy, typeDecls);
-      return { ...value, then: then_, else: else_, ty: targetTy };
     }
     return wrapNullishValue(value, targetTy);
   }
@@ -1542,6 +1552,17 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
   return resolveExpr({ kind: "num", value: member.value }, ctx);
 }
 
+/** Resolve collection literal elements against an optional expected element type,
+ *  threading `returnTy` for record/union resolution and coercing each element
+ *  (string-union enums, real literals, Option/Nullish wrappers, etc.). */
+function resolveCoercedElems(rawElems: RawExpr[], elemTy: Ty | null, ctx: Ctx): TExpr[] {
+  const elemCtx = elemTy ? { ...ctx, returnTy: elemTy } : ctx;
+  return rawElems.map(el => {
+    const r = resolveExpr(el, elemCtx);
+    return elemTy ? coerceToTargetTy(r, elemTy, ctx.typeDecls) : r;
+  });
+}
+
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
@@ -2296,13 +2317,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // otherwise leave ctx untouched.
       const rtUnwrapped = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
       const expectedElem = rtUnwrapped.kind === "array" ? rtUnwrapped.elem : null;
-      const elemCtx = expectedElem ? { ...ctx, returnTy: expectedElem } : ctx;
-      const elems = e.elems.map(el => {
-        const r = resolveExpr(el, elemCtx);
-        // Coerce a bare string-literal element to a string-union enum (e.g.
-        // `["off", …]: ModelThinkingLevel[]`), like return/arg positions.
-        return expectedElem ? coerceToTargetTy(r, expectedElem, ctx.typeDecls) : r;
-      });
+      const elems = resolveCoercedElems(e.elems, expectedElem, ctx);
       const elemTy: Ty = elems.length > 0 ? elems[0].ty : { kind: "unknown" };
       // No expected collection type: infer array vs tuple from the elements —
       // heterogeneous element types can't be a homogeneous seq, so they form a
@@ -2392,12 +2407,29 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "setFromArray": {
+      const targetElem = e.elemType ? expandAlias(e.elemType, ctx.typeDecls) : undefined;
       const arr = resolveExpr(e.expr, ctx);
       const arrTy = expandAlias(arr.ty, ctx.typeDecls);
       if (arrTy.kind !== "array")
         throw new Error(`new Set(...) expects an array argument (got ${arrTy.kind})`);
+      if (targetElem && targetElem.kind !== "unknown") {
+        const arrElem = expandAlias(arrTy.elem, ctx.typeDecls);
+        const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
+        if (!isEmptyLit) {
+          const conflation = arrayConcatConflation(arrElem, targetElem, ctx.typeDecls);
+          if (conflation) {
+            throw new Error(`Cannot widen array into new Set(...): ${conflation}`);
+          }
+          if (targetElem.kind === "nullish" && arrElem.kind !== "nullish" && arrElem.kind !== "unknown") {
+            throw new Error(
+              `Cannot widen ${tyToCanonical(arrTy.elem)}[] into Set<${tyToCanonical(e.elemType!)}> without converting elements to Nullish`,
+            );
+          }
+        }
+      }
+      const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: arrTy.elem }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
     }
 
     case "spread":
@@ -2405,7 +2437,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "emptyCollection": {
       const ty = e.type ?? parseSpecType(e.tsType);
-      const elems = e.initElems ? e.initElems.map(el => resolveExpr(el, ctx)) : [];
+      const setTy = expandAlias(ty, ctx.typeDecls);
+      const elemTy = setTy.kind === "set" && setTy.elem.kind !== "unknown" ? setTy.elem : null;
+      const elems = e.initElems ? resolveCoercedElems(e.initElems, elemTy, ctx) : [];
       return { kind: "arrayLiteral", elems, ty };
     }
 
