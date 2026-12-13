@@ -333,12 +333,24 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
   }
   // String methods
   if (tyKind === "string") {
-    _needsJSString = true;
     if (method === "indexOf") {
-      if (args.length !== 1) throw new Error("Lean string.indexOf does not support a position argument");
-      return `JSString.indexOf ${obj} ${args[0]}`;
+      if (args.length !== 1 && args.length !== 2) {
+        throw new Error(`Lean string.indexOf expects 1 or 2 arguments, got ${args.length}`);
+      }
+      _needsJSString = true;
+      return args.length === 1
+        ? `JSString.indexOf ${obj} ${args[0]}`
+        : `JSString.indexOfFrom ${obj} ${args[0]} ${args[1]}`;
+    }
+    if (method === "charCodeAt") {
+      if (args.length !== 1) {
+        throw new Error(`Lean string.charCodeAt expects 1 argument, got ${args.length}`);
+      }
+      _needsJSString = true;
+      return `JSString.charCodeAt ${obj} ${args[0]}`;
     }
     if (method === "slice") {
+      _needsJSString = true;
       return args.length === 1
         ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
         : `JSString.slice ${obj} ${args[0]} ${args[1]}`;

@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Project, ScriptTarget } from "ts-morph";
 import { includesAt, startsAt, endsAt, positionedPredicates,
@@ -50,12 +54,131 @@ for (const profile of ["legacy-scalar", "javascript-utf16"] as const) {
   });
 }
 
-test("Lean refuses the unsupported indexOf position instead of discarding it", () => {
-  const { typesFile, defFile } = transformModuleLean(sourceModule(
-    'export function search(s: string, p: number): number { return s.indexOf("a", p); }'));
+test("Lean emits indexOf with position and charCodeAt through JSString (#480)", () => {
+  const mod = sourceModule(`
+    export function nextAt(s: string, c: string, from: number): number {
+      return s.indexOf(c, from);
+    }
+    export function nextNeg(s: string): number {
+      return s.indexOf("a", -1);
+    }
+    export function codeAt(s: string, i: number): number {
+      return s.charCodeAt(i);
+    }
+    export function codeAtNeg(s: string): number {
+      return s.charCodeAt(-1);
+    }
+    export function optScan(s: string | undefined, c: string, from: number): number | undefined {
+      return s?.indexOf(c, from);
+    }
+    export function optCode(s: string | undefined, i: number): number | undefined {
+      return s?.charCodeAt(i);
+    }
+  `);
+  // Builtin registry resolves return types as int (not unknown) through optional chains too.
+  const optScanRet = mod.functions.find(f => f.name === "optScan")!.body[0];
+  assert.equal(optScanRet.kind, "return");
+  if (optScanRet.kind === "return") assert.deepEqual(optScanRet.value.ty, { kind: "optional", inner: { kind: "int" } });
+  const optCodeRet = mod.functions.find(f => f.name === "optCode")!.body[0];
+  assert.equal(optCodeRet.kind, "return");
+  if (optCodeRet.kind === "return") assert.deepEqual(optCodeRet.value.ty, { kind: "optional", inner: { kind: "int" } });
+
+  const { typesFile, defFile } = transformModuleLean(mod);
   resetLeanModule();
-  assert.throws(() => emitLeanFile({ ...defFile,
-    decls: [...(typesFile?.decls ?? []), ...defFile.decls] }), /indexOf.*position|indexOf.*argument/i);
+  const typesOut = typesFile ? emitLeanFile(typesFile) : "";
+  const defOut = emitLeanFile(defFile);
+  assert.match(typesOut, /import LemmaScript\.JSString/, typesOut);
+  assert.match(typesOut, /JSString\.indexOfFrom s c «from»/, typesOut);
+  assert.match(typesOut, /JSString\.indexOfFrom s "a" \(-1\)/, typesOut);
+  assert.match(typesOut, /JSString\.charCodeAt s i/, typesOut);
+  assert.match(typesOut, /JSString\.charCodeAt s \(-1\)/, typesOut);
+  assert.doesNotMatch(typesOut, /Unknown/, typesOut);
+  assert.match(defOut, /Pure\.nextAt s c «from»/, defOut);
+  assert.match(defOut, /Pure\.codeAt s i/, defOut);
+});
+
+test("Lean still refuses unsupported string search methods", () => {
+  for (const snippet of [
+    'export function f(s: string, p: number): boolean { return s.includes("a", p); }',
+    'export function f(s: string, p: number): boolean { return s.startsWith("a", p); }',
+    'export function f(s: string, p: number): number { return s.lastIndexOf("a", p); }',
+  ]) {
+    const { typesFile, defFile } = transformModuleLean(sourceModule(snippet));
+    resetLeanModule();
+    assert.throws(() => emitLeanFile({ ...defFile,
+      decls: [...(typesFile?.decls ?? []), ...defFile.decls] }), /Unsupported Lean method call/);
+  }
+});
+
+const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+test("Lean JSString.indexOfFrom and charCodeAt match JS and typecheck emitted mirrors (#480)",
+  { skip: leanProbe.status !== 0 }, () => {
+  const mod = sourceModule(`
+    export function nextAt(s: string, c: string, from: number): number {
+      return s.indexOf(c, from);
+    }
+    export function codeAt(s: string, i: number): number {
+      return s.charCodeAt(i);
+    }
+    export function optScan(s: string | undefined, c: string, from: number): number | undefined {
+      return s?.indexOf(c, from);
+    }
+    export function optCode(s: string | undefined, i: number): number | undefined {
+      return s?.charCodeAt(i);
+    }
+  `);
+  const { typesFile, defFile } = transformModuleLean(mod);
+  resetLeanModule();
+  const pureOut = emitLeanFile({ comment: "", imports: [], options: [],
+    decls: [...(typesFile?.decls ?? []), ...defFile.decls].filter(d => d.kind === "namespace") });
+
+  const indexOfCases: string[] = [];
+  for (const text of ["", "abc", "aba", "aabb"]) {
+    for (const needle of ["", "a", "b", "ab", "abc", "abcd"]) {
+      for (const position of [-10, -1, 0, 1, 2, 3, 4, 10]) {
+        const expected = text.indexOf(needle, position);
+        const posLit = position < 0 ? `(${position})` : `${position}`;
+        const expLit = expected < 0 ? `(${expected})` : `${expected}`;
+        indexOfCases.push(
+          `example : Pure.nextAt ${JSON.stringify(text)} ${JSON.stringify(needle)} ${posLit} = ${expLit} := by decide`,
+        );
+      }
+    }
+  }
+
+  const charCodeCases: string[] = [];
+  for (const text of ["abc", "AZ09", "é", "\n\\\""]) {
+    for (let i = 0; i < text.length; i++) {
+      charCodeCases.push(
+        `example : Pure.codeAt ${JSON.stringify(text)} ${i} = ${text.charCodeAt(i)} := by decide`,
+      );
+    }
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "lsc-string-search-lean-"));
+  try {
+    mkdirSync(join(dir, "LemmaScript"));
+    writeFileSync(join(dir, "LemmaScript", "JSString.lean"),
+      readFileSync(new URL("../../LemmaScript/JSString.lean", import.meta.url)));
+    const env = { ...process.env, LEAN_PATH: dir };
+    const helper = spawnSync("lean", ["--root", dir, "-o", join(dir, "LemmaScript", "JSString.olean"),
+      join(dir, "LemmaScript", "JSString.lean")], { env, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(helper.error);
+    assert.equal(helper.status, 0, helper.stdout + helper.stderr);
+    const path = join(dir, "Search.lean");
+    writeFileSync(path, pureOut + "\n" + indexOfCases.join("\n") + "\n" + charCodeCases.join("\n") + `
+example : Pure.nextAt "😀a😀" "😀" 1 = 2 := by decide
+example : Pure.codeAt "😀x" 0 = 128512 := by decide
+example : Pure.codeAt "😀x" 1 = 120 := by decide
+example : Pure.optScan none "a" 0 = none := by decide
+example : Pure.optScan (some "aba") "a" 1 = some 2 := by decide
+example : Pure.optCode none 0 = none := by decide
+example : Pure.optCode (some "abc") 1 = some 98 := by decide
+`);
+    const result = spawnSync("lean", ["--root", dir, path], { env, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("default-position searches do not add positional helpers", () => {

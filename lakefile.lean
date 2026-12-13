@@ -42,6 +42,7 @@ lean_lib Examples where
     `«setSpread.types», `«setSpread.def», `«setSpread.proof»,
     `«templateConcat.types», `«templateConcat.def», `«templateConcat.proof»,
     `«stringIndex.types», `«stringIndex.spec», `«stringIndex.def», `«stringIndex.proof»,
+    `«stringScan.types», `«stringScan.def», `«stringScan.proof»,
     `«nestedPush.types», `«nestedPush.def», `«nestedPush.proof»,
     `«discriminantTrailing.types», `«discriminantTrailing.def», `«discriminantTrailing.proof»,
     `«spreadMerge.types», `«spreadMerge.def»,
