@@ -3562,18 +3562,24 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     value: transformExpr(c.value),
   }));
 
-  // Pure function mirrors
+  // Pure function mirrors (lifted cross-file spec helpers live in an early
+  // `namespace Pure` block before externs on Lean so `axiom <ext>_spec` can
+  // reference them while ordinary pure functions still follow externs).
+  const helperPureDefs: FnDef[] = [];
   const pureDefs: FnDef[] = [];
   const defByMethods: FnDefByMethod[] = [];
   for (const fn of mod.functions) {
-    if (!fn.isPure) continue;
+    if (!fn.isPure) {
+      if (fn.specHelper) throw new Error(`Lifted cross-file spec helper '${fn.name}' is not pure`);
+      continue;
+    }
     _typeParams = typeParamSet(fn.typeParams);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // For pure-function lemmas, replace \result with the function call.
       const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
       const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
-      pureDefs.push({
+      (fn.specHelper ? helperPureDefs : pureDefs).push({
         kind: "def",
         name: fn.name,
         typeParams: fn.typeParams,
@@ -3584,6 +3590,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
         body,
       });
+    } else if (fn.specHelper) {
+      throw new Error(`Lifted cross-file spec helper '${fn.name}' cannot be lowered as a pure expression`);
     } else if (fn.forcePure) {
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
@@ -3613,7 +3621,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     let changed = true;
     while (changed) {
       changed = false;
-      for (const def of pureDefs) {
+      for (const def of [...helperPureDefs, ...pureDefs]) {
         if (!checked.has(def.name) && anyExpr(def.body, e => {
           const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
           return checked.has(name.replace(/^Pure\./, ""));
@@ -3621,6 +3629,11 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
           checked.add(def.name);
           changed = true;
         }
+      }
+    }
+    for (const def of helperPureDefs) {
+      if (checked.has(def.name)) {
+        throw new Error(`Lifted cross-file spec helper '${def.name}' uses checked partial spread operations`);
       }
     }
     for (let i = pureDefs.length - 1; i >= 0; i--) {
@@ -3661,8 +3674,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // Pure functions get a thin wrapper. Lean keeps pure definitions in the
   // `Pure` namespace; Dafny flattens that namespace, so its call is unqualified.
   // def-by-method functions also skip their method wrappers
-  const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
-  const methods: FnMethod[] = mod.functions.map(fn => {
+  const pureDefNames = new Set([...helperPureDefs.map(d => d.name), ...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
+  const methods: FnMethod[] = mod.functions.filter(fn => !fn.specHelper).map(fn => {
     _typeParams = typeParamSet(fn.typeParams);
     const ensures: Expr[] = [];
     const prevInSpec = _inSpec;
@@ -3816,6 +3829,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     .map(n => ({ kind: "opaque-type" as const, name: n }));
   const typesImports: string[] = ["LemmaScript"];
   let typesFile: Module | null = null;
+  const helperPureNamespace: Decl[] = helperPureDefs.length > 0
+    ? [{ kind: "namespace", name: "Pure", decls: helperPureDefs }]
+    : [];
   const pureNamespace: Decl[] = pureDefs.length > 0
     ? [{ kind: "namespace", name: "Pure", decls: pureDefs }]
     : [];
@@ -3823,15 +3839,15 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // by pure functions must precede `namespace Pure` in `.types.lean` (`.def.lean`
   // imports `.types.lean` and reuses them).
   const constantsInTypes = _opts.backend === "lean" && pureDefs.length > 0;
-  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
+  if (typeDecls.length > 0 || helperPureDefs.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
     // Declaration order differs by backend. Dafny allows forward references, so
     // externs go first to be in scope everywhere. Lean requires definition-before-use:
-    // an extern's signature may reference a declared type (e.g. `estimateTokens(m: AgentMessage)`),
-    // so types must precede externs, which in turn precede the pure mirrors that may call them.
+    // lifted closed leaf helpers precede externs (for `axiom <ext>_spec`),
+    // externs precede ordinary pure mirrors that may call them.
     // Kind-helpers sit right after the datatypes they discriminate.
     const decls = _opts.backend === "lean"
-      ? [...opaqueImports, ...typeDecls, ...kindHelpers, ...externDecls, ...(constantsInTypes ? constDecls : []), ...pureNamespace]
-      : [...externDecls, ...opaqueImports, ...typeDecls, ...kindHelpers, ...pureNamespace];
+      ? [...opaqueImports, ...typeDecls, ...kindHelpers, ...helperPureNamespace, ...externDecls, ...(constantsInTypes ? constDecls : []), ...pureNamespace]
+      : [...externDecls, ...opaqueImports, ...typeDecls, ...kindHelpers, ...helperPureNamespace, ...pureNamespace];
     typesFile = {
       comment: "  Generated by lsc — Lean types and pure function mirrors.",
       imports: typesImports,

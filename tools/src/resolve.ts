@@ -165,6 +165,7 @@ interface Ctx {
   allowResult: boolean;
   returnTy: Ty;
   pureFns: Set<string>;  // names of pure functions in this module
+  specHelpers?: ReadonlySet<string>;  // lifted cross-file pure leaf helpers (no Lean method wrapper)
   fnParams: Map<string, Ty[]>;  // function name → parameter types
   fnReturns: Map<string, Ty>;  // function name → return type
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
@@ -878,7 +879,7 @@ function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Number" && fn.field === "isSafeInteger") return "pure";
-  if (fn.kind === "var" && (ctx.inSpec || ctx.inLambda) && ctx.pureFns.has(fn.name)) return "spec-pure";
+  if (fn.kind === "var" && ((ctx.inSpec || ctx.inLambda) && ctx.pureFns.has(fn.name) || ctx.specHelpers?.has(fn.name))) return "spec-pure";
   // Effectively pure bare-name externs are function calls. Impure externs are
   // lifted to statement-level method binds so repeated invocations remain
   // independent. A method call cannot occur in a spec or lambda expression.
@@ -3206,7 +3207,7 @@ function resolveFunction(
   fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(),
   externs: Map<string, ExternSignature> = new Map(),
   moduleConstants: Map<string, Ty> = new Map(),
-  opts?: { thisBinding?: { name: string; ty: Ty }; forcePure?: boolean }
+  opts?: { thisBinding?: { name: string; ty: Ty }; forcePure?: boolean; specHelpers?: ReadonlySet<string> }
 ): TFunction {
 
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
@@ -3220,7 +3221,7 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, specHelpers: opts?.specHelpers, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3246,12 +3247,13 @@ function resolveFunction(
     decreases: fn.decreases ? resolveSpec(fn.decreases, requiresCtx) : null,
     isPure: opts?.forcePure !== undefined ? opts.forcePure : pureFns.has(fn.name),
     forcePure: fn.pure,
+    ...(fn.specHelper ? { specHelper: true } : {}),
     autohavoc: fn.autohavoc,
     body: resolveBlock(fn.body, bodyCtx),
   };
 }
 
-function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map()): import("./typedir.js").TClass {
+function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map(), specHelpers?: ReadonlySet<string>): import("./typedir.js").TClass {
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
@@ -3262,6 +3264,7 @@ function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInf
     resolveFunction(fn, allTypeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, {
       thisBinding: { name: "this", ty: thisType },
       forcePure: false,  // class methods are never pure (they access this)
+      specHelpers,
     })
   );
 
@@ -3294,6 +3297,12 @@ export function resolveModule(raw: RawModule): TModule {
   _warnedRefEq.clear();
   precomputeFieldTypes(raw.typeDecls);
   const pureFns = computePureFns(raw.functions, raw.externs ?? []);
+  const specHelpers = new Set(raw.functions.filter(f => f.specHelper).map(f => f.name));
+  for (const name of specHelpers) {
+    if (!pureFns.has(name)) {
+      throw new Error(`Lifted cross-file spec helper '${name}' is not pure`);
+    }
+  }
   // Pre-compute function parameter and return types
   const fnParams = new Map<string, Ty[]>();
   const fnReturns = new Map<string, Ty>();
@@ -3366,7 +3375,7 @@ export function resolveModule(raw: RawModule): TModule {
     typeDecls: raw.typeDecls,
     externs: tExterns,
     constants,
-    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
-    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
+    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, { specHelpers })),
+    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, specHelpers)),
   };
 }

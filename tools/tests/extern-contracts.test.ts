@@ -278,3 +278,110 @@ export function useCount2(n: Count2): number {
   const chainRes = verifyDafnyText(chainDafny);
   assert.equal(chainRes.status, 0, chainRes.output);
 });
+
+test("cross-file lifted contracts preserve lexical binding and fail closed on capture or non-leaf helpers (#307)", () => {
+  const provider = `
+export function isPos(n: number): boolean {
+  return n > 0;
+}
+export function bump(n: number): number {
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+  // 1. Caller-local capture of helper name.
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+function isPos(n: number): boolean { return n < 0; }
+//@ requires n >= 0
+//@ ensures \\result < 0
+export function bad(n: number): number { return bump(n); }
+`, { "provider.ts": provider }), /collides with a different binding/);
+
+  // 2. Capture by an unrelated import from a third module.
+  assert.throws(() => resolve(`
+import { bump } from "./provider";
+import { isPos } from "./other";
+//@ requires n >= 0
+//@ ensures isPos(\\result)
+export function bad(n: number): number { return bump(n); }
+`, {
+    "provider.ts": provider,
+    "other.ts": `export function isPos(n: number): boolean { return n < 0; }`,
+  }), /collides with a different binding/);
+
+  // 3. Constant capture (provider LIMIT = 1, caller LIMIT = 2; also without caller LIMIT).
+  const constProvider = `
+const LIMIT = 1;
+//@ ensures \\result === LIMIT
+export function getLimit(): number { return LIMIT; }
+`;
+  assert.throws(() => resolve(`
+import { getLimit } from "./provider";
+const LIMIT = 2;
+//@ ensures \\result === 2
+export function bad(): number { return getLimit(); }
+`, { "provider.ts": constProvider }), /collides with a different binding/);
+
+  assert.throws(() => resolve(`
+import { getLimit } from "./provider";
+export function bad(): number { return getLimit(); }
+`, { "provider.ts": constProvider }), /not a closed pure leaf helper/);
+
+  // 4. Non-leaf, preconditioned, recursive, and syntactically impure (even with //@ pure) helpers fail closed.
+  const badHelpers: [string, string, RegExp][] = [
+    [
+      "preconditioned helper",
+      `export function h(n: number): boolean {\n  //@ requires n >= 0\n  return n > 0;\n}
+       export function f(n: number): number {\n  //@ ensures h(\\result)\n  return n + 1;\n}`,
+      /not a closed pure leaf helper/,
+    ],
+    [
+      "recursive helper",
+      `export function h(n: number): boolean { return n <= 0 ? false : h(n - 1); }
+       export function f(n: number): number {\n  //@ ensures h(\\result)\n  return n + 1;\n}`,
+      /not a closed pure leaf helper/,
+    ],
+    [
+      "non-closed helper referencing another function",
+      `function inner(n: number): boolean { return n > 0; }
+       export function h(n: number): boolean { return inner(n); }
+       export function f(n: number): number {\n  //@ ensures h(\\result)\n  return n + 1;\n}`,
+      /not a closed pure leaf helper/,
+    ],
+    [
+      "//@ pure loop helper (syntactically impure)",
+      `//@ pure
+       export function h(n: number): boolean { let i = 0; while (i < n) { i = i + 1; } return i > 0; }
+       export function f(n: number): number {\n  //@ ensures h(\\result)\n  return n + 1;\n}`,
+      /is not pure/,
+    ],
+  ];
+  for (const [label, depSrc, pattern] of badHelpers) {
+    assert.throws(
+      () => resolve(`import { f } from "./dep"; export function c(n: number): number { return f(n); }`, { "dep.ts": depSrc }),
+      pattern,
+      label,
+    );
+  }
+
+  // 5. Same-declaration deduplication works regardless of call order (opaque extern superseded by transparent helper).
+  for (const [label, body] of [
+    ["helper called before bump", `const a = isPos(n); return a ? isPos(bump(bump(n))) : isPos(bump(bump(n)));`],
+    ["bump called before helper", `const r = bump(bump(n)); return isPos(r);`],
+  ]) {
+    const mod = narrowModule(resolve(`
+import { bump, isPos } from "./provider";
+//@ requires n >= 0
+//@ ensures \\result
+export function ok(n: number): boolean { ${body} }
+`, { "provider.ts": provider }));
+    assert.ok(!mod.externs.some(e => e.flat === "isPos"), `${label}: opaque extern isPos must be superseded`);
+    assert.ok(mod.functions.some(f => f.name === "isPos" && f.specHelper), `${label}: transparent helper isPos expected`);
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, `${label}:\n${res.output}`);
+  }
+});

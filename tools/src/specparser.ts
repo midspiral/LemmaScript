@@ -411,6 +411,19 @@ export function parseExpr(input: string): Expr {
   return new Parser(tokenize(input)).parse();
 }
 
+/** Collect unique free variable names referenced by a spec expression, skipping
+ *  fields, record keys, literals, types, and quantifier binders. Returns `null`
+ *  on malformed input so downstream spec resolution reports the syntax error. */
+export function freeSpecVariables(input: string): string[] | null {
+  const names = new Set<string>();
+  try {
+    new Parser(tokenize(input), name => { names.add(name); }).parse();
+  } catch {
+    return null;
+  }
+  return [...names];
+}
+
 /** Rewrite only free variable tokens, preserving annotation spelling and
  *  leaving fields, record keys, literals, types, and quantifier binders alone. */
 export function renameSpecVariables(input: string, rename: (name: string) => string): string {

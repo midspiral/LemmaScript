@@ -259,6 +259,7 @@ export interface RawFunction {
   contract: string[];     // //@ contract — natural-language description of intent (NOT a spec; provers ignore it)
   decreases: string | null;
   pure: boolean;           // //@ pure — force pure even if syntactically impure
+  specHelper?: boolean;    // closed pure leaf helper lifted from a cross-file extern's spec
   autohavoc: boolean;      // //@ autohavoc — abstract unmodellable exprs to havoc (file-level or per-fn)
   typeAnnotations: { name: string; type: string }[];
   body: RawStmt[];
