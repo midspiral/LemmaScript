@@ -691,6 +691,7 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
       // Numeric enums must behave as numbers (not truthy user objects).
       if (decl.constEnumMembers) return { kind: "int" };
       const target = decl.aliasOfTy;
+      // Preserve chained primitive aliases (Z -> Base -> int).
       if (target.kind === "user" && primitiveValueType(target, typeDecls, seen).kind !== "user") {
         return ty;
       }
