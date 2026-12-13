@@ -130,6 +130,7 @@ export const BUILTINS = {
   "string.includes": { ret: BOOL, pure: true },
   "string.startsWith": { ret: BOOL, pure: true },
   "string.endsWith": { ret: BOOL, pure: true },
+  "string.indexOf": { ret: INT, pure: true },
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,

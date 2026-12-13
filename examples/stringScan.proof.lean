@@ -1,0 +1,24 @@
+import «stringScan.def»
+
+set_option velvet.semantics.termination "total"
+
+prove_correct nextAt by
+  velvet_vcgen [nextAt] with (expose_names; try finish [Pure.nextAt])
+  · unfold Pure.nextAt
+    by_cases h : JSString.indexOfFrom s c «from» = -1
+    · exact Or.inl h
+    · have ⟨hlo, hhi⟩ := JSString.indexOfFrom_bounds s c «from» h
+      have hslice := JSString.indexOfFrom_slice s c «from» h
+      exact Or.inr ⟨by omega, hhi, hslice⟩
+
+prove_correct countOccurrences by
+  velvet_vcgen [countOccurrences] with (expose_names; try finish)
+  all_goals
+    have hne : c.toList ≠ [] := by
+      intro hemp
+      have : c.length = 0 := by rw [← String.length_toList, hemp]; rfl
+      omega
+    have hfound_ne : JSString.indexOfFrom s c pos ≠ -1 := by omega
+    have ⟨hge, hlt⟩ := JSString.indexOfFrom_lt_length s c pos hfound_ne hne
+    have hsp := JSString.searchPosition_eq_of_bounds s pos (by omega) (by omega)
+    grind
