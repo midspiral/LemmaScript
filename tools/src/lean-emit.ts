@@ -955,16 +955,73 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ─────────────────────────────────────
 
-/** Collect every function/variable name an IR tree references (stripping any
- *  `Pure.` qualifier), via a generic walk over `app`/`var` nodes. */
-function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
+/** Collect free function/variable names referenced by an IR expression/stmt
+ *  tree (stripping any `Pure.` qualifier), skipping bound variables. */
+function collectFreeRefNames(node: unknown, bound: ReadonlySet<string>, into = new Set<string>()): Set<string> {
   if (node === null || typeof node !== "object") return into;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return into; }
-  const n = node as { kind?: string; fn?: unknown; name?: unknown };
-  if (n.kind === "app" && typeof n.fn === "string") into.add(n.fn.replace(/^Pure\./, ""));
-  if (n.kind === "var" && typeof n.name === "string") into.add(n.name.replace(/^Pure\./, ""));
-  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into);
+  if (Array.isArray(node)) { for (const x of node) collectFreeRefNames(x, bound, into); return into; }
+  const n = node as Record<string, unknown>;
+  switch (n.kind) {
+    case "app": {
+      if (!n.ctorOf && typeof n.fn === "string") {
+        const name = n.fn.replace(/^Pure\./, "");
+        if (!bound.has(name)) into.add(name);
+      }
+      collectFreeRefNames(n.args, bound, into);
+      return into;
+    }
+    case "var": {
+      if (typeof n.name === "string") {
+        const name = n.name.replace(/^Pure\./, "");
+        if (!bound.has(name)) into.add(name);
+      }
+      return into;
+    }
+    case "forall":
+    case "exists": {
+      const inner = typeof n.var === "string" ? new Set([...bound, n.var]) : bound;
+      collectFreeRefNames(n.body, inner, into);
+      return into;
+    }
+    case "let": {
+      collectFreeRefNames(n.value, bound, into);
+      const inner = typeof n.name === "string" ? new Set([...bound, n.name]) : bound;
+      collectFreeRefNames(n.body, inner, into);
+      return into;
+    }
+    case "lambda": {
+      const params = Array.isArray(n.params) ? (n.params as { name: string }[]).map(p => p.name) : [];
+      collectFreeRefNames(n.body, new Set([...bound, ...params]), into);
+      return into;
+    }
+    case "match": {
+      collectFreeRefNames(n.scrutinee, bound, into);
+      if (Array.isArray(n.arms)) {
+        for (const arm of n.arms as { pattern: MatchPattern; body: unknown }[]) {
+          const binders = patternBinders(arm.pattern);
+          collectFreeRefNames(arm.body, binders.length > 0 ? new Set([...bound, ...binders]) : bound, into);
+        }
+      }
+      return into;
+    }
+  }
+  for (const k of Object.keys(n)) collectFreeRefNames(n[k], bound, into);
   return into;
+}
+
+function declFreeRefNames(d: Decl): Set<string> {
+  if (d.kind === "extern") {
+    const bound = new Set(d.params.map(p => p.name));
+    const refs = new Set<string>();
+    collectFreeRefNames(d.requires, bound, refs);
+    collectFreeRefNames(d.ensures, bound, refs);
+    return refs;
+  }
+  if (d.kind === "def") {
+    const bound = new Set(d.params.map(p => p.name));
+    return collectFreeRefNames(d.body, bound);
+  }
+  return collectFreeRefNames(d, new Set());
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
@@ -1078,7 +1135,7 @@ function emitDecl(d: Decl): string {
     case "namespace": {
       const nsName = escapeName(d.name);
       const lines = [`namespace ${nsName}`];
-      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
+      for (const inner of orderDeclsByDeps(d.decls, declFreeRefNames)) lines.push("", emitDecl(inner));
       lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
@@ -1179,7 +1236,7 @@ export function emitLeanFile(file: Module): string {
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
   const nonTypes = file.decls.filter(d => !isTypeDecl(d));
   const externs = nonTypes.filter(d => d.kind === "extern");
-  const orderedExterns = externs.length > 1 ? orderDeclsByDeps(externs, d => collectRefNames(d)) : externs;
+  const orderedExterns = externs.length > 1 ? orderDeclsByDeps(externs, declFreeRefNames) : externs;
   let extIdx = 0;
   const decls = [
     ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),

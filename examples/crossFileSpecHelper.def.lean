@@ -12,6 +12,12 @@ method bumpTwice (n : Int) returns (res : Int)
   do
     return Pure.bumpTwice n
 
+method bumpTwicePos (n : Int) returns (res : Bool)
+  requires require_1: (n ≥ 0 : Prop)
+  ensures ensures_1: (res : Prop)
+  do
+    return Pure.bumpTwicePos n
+
 method checkTwice  returns (res : Int)
   ensures ensures_1: (res = 4 : Prop)
   do

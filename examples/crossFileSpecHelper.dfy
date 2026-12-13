@@ -41,6 +41,18 @@ lemma bumpTwice_ensures(n: int)
 {
 }
 
+function bumpTwicePos(n: int): bool
+  requires (n >= 0)
+{
+  isPos(bump(bump(n)))
+}
+
+lemma bumpTwicePos_ensures(n: int)
+  requires (n >= 0)
+  ensures bumpTwicePos(n)
+{
+}
+
 function checkTwice(): int
 {
   twice(2)

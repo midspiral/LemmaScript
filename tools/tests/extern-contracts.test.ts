@@ -434,10 +434,11 @@ export function step(x: number): number[] { return appendSeq(initialSeq(), x); }
     assert.equal(res.status, 0, `${label}:\n${res.output}`);
   }
 
-  // Even a leaf predicate stays opaque when explicitly imported by the caller, in both call orders.
+  // Closed pure leaf helpers lift transparently even when explicitly imported,
+  // superseding same-declaration opaque externs in both call orders (#307).
   for (const [label, body] of [
-    ["leaf predicate called before bump", `const a = isPos(n); return a ? isPos(bump(n)) : isPos(bump(n));`],
-    ["bump called before leaf predicate", `const r = bump(n); return isPos(r);`],
+    ["leaf helper called before bump", `const a = isPos(n); return a ? isPos(bump(bump(n))) : isPos(bump(bump(n)));`],
+    ["bump called before leaf helper", `const r = bump(bump(n)); return isPos(r);`],
   ]) {
     const mod = narrowModule(resolve(`
 import { bump, isPos } from "./provider";
@@ -445,8 +446,8 @@ import { bump, isPos } from "./provider";
 //@ ensures \\result
 export function ok(n: number): boolean { ${body} }
 `, { "provider.ts": provider }));
-    assert.ok(mod.externs.some(e => e.flat === "isPos"), `${label}: explicitly imported isPos must remain opaque`);
-    assert.ok(!mod.functions.some(f => f.name === "isPos"), `${label}: explicitly imported isPos must not be copied`);
+    assert.ok(!mod.externs.some(e => e.flat === "isPos"), `${label}: opaque extern isPos must be superseded`);
+    assert.ok(mod.functions.some(f => f.name === "isPos" && f.specHelper), `${label}: transparent helper isPos expected`);
     const dafnyOut = transformModuleDafny(mod);
     const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
     const res = verifyDafnyText(dafny);
@@ -651,5 +652,56 @@ export function bump(n: number): number {
     const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
     const res = verifyDafnyText(dafny);
     assert.equal(res.status, 0, res.output);
+  }
+
+  // 14. Deferred opaque predicates enforce declaration identity against cross-file
+  //     externs pulled in from another module in both call orders.
+  const collisionDeps = {
+    "providerA.ts": `
+function nonNeg(n: number): boolean { return n >= 0; }
+export function tag(n: number): boolean { return nonNeg(n); }
+//@ ensures tag(\\result)
+export function read(): number { return 1; }
+`,
+    "providerC.ts": `
+//@ ensures \\result === (n < 0)
+export function tag(n: number): boolean { return n < 0; }
+`,
+    "providerB.ts": `
+import { tag } from "./providerC";
+export function touch(): number { return tag(0) ? 1 : 0; }
+`,
+  };
+  for (const [label, body] of [
+    ["read before touch", `const a = read(); const _ = touch(); return a;`],
+    ["touch before read", `const _ = touch(); return read();`],
+  ]) {
+    assert.throws(() => resolve(`
+import { read, tag } from "./providerA";
+import { touch } from "./providerB";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, collisionDeps), /collides with a different/, label);
+  }
+
+  // 15. Lean extern ordering ignores bound parameter names that match sibling externs.
+  {
+    const mod = narrowModule(resolve(`
+//@ extern
+//@ ensures \\result === count
+declare function identity(count: number): number;
+
+//@ extern
+//@ ensures \\result === identity(n)
+declare function count(n: number): number;
+
+export function use(n: number): number { return count(n); }
+`));
+    resetLeanModule();
+    const leanOut = transformModuleLean(mod);
+    const typesLean = leanOut.typesFile ? emitLeanFile(leanOut.typesFile) : "";
+    const idIdx = typesLean.indexOf("opaque identity");
+    const countIdx = typesLean.indexOf("opaque count");
+    assert.ok(idIdx >= 0 && countIdx >= 0 && idIdx < countIdx, `identity must precede count:\n${typesLean}`);
   }
 });

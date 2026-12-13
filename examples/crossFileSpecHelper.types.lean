@@ -32,6 +32,9 @@ namespace Pure
 def bumpTwice (n : Int) : Int :=
   bump (bump n)
 
+def bumpTwicePos (n : Int) : Bool :=
+  Pure.isPos (bump (bump n))
+
 def checkTwice  : Int :=
   twice 2
 

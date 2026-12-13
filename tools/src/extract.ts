@@ -239,11 +239,14 @@ function resolveCrossFileSpecBindings(
       continue;
     }
     const existingExternSym = _externDecls.get(name);
-    if (_externs.has(name)) {
-      if (existingExternSym !== defCanon) {
-        throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern`);
+    if (_externs.has(name) && existingExternSym !== defCanon) {
+      throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different extern`);
+    }
+    const existingDeferred = _deferredOpaquePredicates.get(name);
+    if (existingDeferred) {
+      if (existingDeferred.sym !== defCanon) {
+        throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which collides with a different deferred predicate`);
       }
-      // Preserve an existing opaque extern when it already denotes the same declaration.
       continue;
     }
     for (const [extName, extDeclSym] of _externDecls) {
@@ -256,27 +259,26 @@ function resolveCrossFileSpecBindings(
 
     const targetSym = unwrapAliasSymbol(defSym) ?? defSym;
     const decls = targetSym.getDeclarations();
-    if (callerSym && callerCanon === defCanon) {
+    const helperDecl = decls.length === 1 && Node.isFunctionDeclaration(decls[0]) ? decls[0] : null;
+    if (!helperDecl || !defCanon || !isClosedLeafHelper(helperDecl, name, defCanon)) {
+      // Preserve a same-declaration opaque predicate when the caller already imports it.
+      if (_externs.has(name)) continue;
       if (
-        decls.length === 1
-        && Node.isFunctionDeclaration(decls[0])
-        && !decls[0].getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
+        callerSym
+        && callerCanon === defCanon
+        && helperDecl
+        && !helperDecl.getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
         && defCanon
       ) {
-        if (externIsImpure(decls[0], name)) {
+        if (externIsImpure(helperDecl, name)) {
           throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references impure function '${name}'`);
         }
-        _deferredOpaquePredicates.set(name, { decl: decls[0], sym: defCanon });
+        _deferredOpaquePredicates.set(name, { decl: helperDecl, sym: defCanon });
         continue;
       }
       throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which is not a closed pure leaf helper`);
     }
 
-    if (decls.length !== 1 || !Node.isFunctionDeclaration(decls[0]) || !defCanon || !isClosedLeafHelper(decls[0], name, defCanon)) {
-      throw new Error(`Cross-file extern '${ext.qualified}': lifted contract references '${name}', which is not a closed pure leaf helper`);
-    }
-
-    const helperDecl = decls[0];
     _validateDependency(helperDecl.getSourceFile());
     const rawHelper = extractFunction(helperDecl);
     rawHelper.name = name;
@@ -284,6 +286,12 @@ function resolveCrossFileSpecBindings(
     rawHelper.pure = false; // //@ pure alone is insufficient; must be syntactically pure
     rawHelper.specHelper = true;
     _liftedHelpers.set(name, { fn: rawHelper, sym: defCanon });
+
+    // Supersede an opaque extern only when it represents the exact same declaration.
+    if (_externs.has(name) && existingExternSym === defCanon) {
+      _externs.delete(name);
+      _externDecls.delete(name);
+    }
 
     const helperOverrides = new Map(rawHelper.typeAnnotations.filter(a => !a.type.startsWith("(")).map(a => [a.name, a.type]));
     for (const p of helperDecl.getParameters()) {
@@ -339,7 +347,17 @@ function registerExternIfCrossFile(
       }
     }
   }
-  if (_externs.has(ext.qualified)) return;
+  const existingDeferred = _deferredOpaquePredicates.get(ext.qualified);
+  if (existingDeferred && existingDeferred.sym !== calleeCanon) {
+    throw new Error(`Cross-file extern '${ext.qualified}' collides with a different deferred spec predicate '${ext.qualified}'`);
+  }
+  if (_externs.has(ext.qualified)) {
+    const existingExternSym = _externDecls.get(ext.qualified);
+    if (existingExternSym && existingExternSym !== calleeCanon) {
+      throw new Error(`Cross-file extern '${ext.qualified}' collides with a different extern '${ext.qualified}'`);
+    }
+    return;
+  }
 
   _externs.set(ext.qualified, ext);
   if (calleeCanon) _externDecls.set(ext.qualified, calleeCanon);
@@ -3372,7 +3390,19 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Emit opaque externs for same-declaration predicates imported by this module
   // that appeared only in lifted contracts (never called directly in code).
   for (const [name, { decl, sym }] of _deferredOpaquePredicates) {
-    if (_externs.has(name) || _liftedHelpers.has(name)) continue;
+    const existingHelper = _liftedHelpers.get(name);
+    if (existingHelper) {
+      if (existingHelper.sym !== sym) {
+        throw new Error(`Deferred spec predicate '${name}' collides with a different lifted spec helper '${name}'`);
+      }
+      continue;
+    }
+    if (_externs.has(name)) {
+      if (_externDecls.get(name) !== sym) {
+        throw new Error(`Deferred spec predicate '${name}' collides with a different extern '${name}'`);
+      }
+      continue;
+    }
     _validateDependency(decl.getSourceFile());
     const prevRecord: boolean = _recordReadLines;
     _recordReadLines = false;
