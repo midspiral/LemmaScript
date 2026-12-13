@@ -37,6 +37,7 @@ import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass
 import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures, valueSymbol } from "./lexical-names.js";
+import { isSpecBuiltinGlobal } from "./builtins.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
 
 // ── Expression extraction ────────────────────────────────────
@@ -104,11 +105,6 @@ let _switchBreakCounter = 0;
 let _lexicalNames: LexicalNames | null = null;
 const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.getText();
 
-const SPEC_BUILTINS = new Set([
-  "undefined", "perm", "Math", "Array", "Number", "String", "Object", "Set", "Map",
-  "BigInt", "Boolean", "isNaN", "isFinite", "NaN", "Infinity",
-]);
-
 /** Resolve a top-level value binding (declaration or non-type import) in `sf`. */
 function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | undefined {
   const sym = sf.getProject().getTypeChecker().resolveName(name, sf, ts.SymbolFlags.Value, false);
@@ -161,7 +157,7 @@ function isClosedLeafHelper(helperDecl: FunctionDeclaration, name: string, helpe
     if (idDecls.length > 0 && idDecls.every(d => d === helperDecl || d.getAncestors().includes(helperDecl))) {
       continue;
     }
-    if (isDefaultLibSymbol(sym) && SPEC_BUILTINS.has(id.getText())) continue;
+    if (isDefaultLibSymbol(sym) && isSpecBuiltinGlobal(id.getText())) continue;
     return false;
   }
   return true;
@@ -199,7 +195,7 @@ function resolveCrossFileSpecBindings(
     const callerCanon = canonicalCompilerSymbol(callerSym);
 
     if (!defSym) {
-      if (SPEC_BUILTINS.has(name) && !callerSym && !_externs.has(name) && !_liftedHelpers.has(name)) {
+      if (isSpecBuiltinGlobal(name) && !callerSym && !_externs.has(name) && !_liftedHelpers.has(name)) {
         continue;
       }
       const msg = callerSym || _externs.has(name) || _liftedHelpers.has(name)

@@ -191,3 +191,27 @@ export function callbackArgumentTypes(spec: BuiltinSpec, receiver: Ty, initial?:
 export function callbackBaseArity(shape: NonNullable<BuiltinSpec["hof"]>["shape"]): number {
   return shape === "element" ? 1 : 2;
 }
+
+/** Spec-only builtin predicates recognized by `resolve` inside `//@` specs. */
+export const SPEC_ONLY_PREDICATES = new Set(["perm"]);
+
+const SPEC_BUILTIN_GLOBALS = new Set([
+  ...SPEC_ONLY_PREDICATES,
+  "undefined", "Math", "Array", "Number", "String", "BigInt",
+  "Object", "Set", "Map", "Boolean", "isNaN", "isFinite", "NaN", "Infinity",
+]);
+
+/** True when `name` is a built-in global/namespace/spec predicate safe as an
+ *  unshadowed free identifier in lifted cross-file specifications. */
+export function isSpecBuiltinGlobal(name: string): boolean {
+  return SPEC_BUILTIN_GLOBALS.has(name);
+}
+
+/** True when `ns.member` is a pure namespace builtin (`Math.*`,
+ *  `Array.isArray`, `String.fromCharCode`, `Number.isSafeInteger`). */
+export function isPureNamespaceBuiltin(ns: string, member: string): boolean {
+  return ns === "Math"
+    || (ns === "Array" && member === "isArray")
+    || (ns === "String" && member === "fromCharCode")
+    || (ns === "Number" && member === "isSafeInteger");
+}
