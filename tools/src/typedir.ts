@@ -82,7 +82,9 @@ export function tyEqual(a: Ty, b: Ty): boolean {
     }
     case "string": {
       const bs = b as typeof a;
-      return JSON.stringify(a.values ?? null) === JSON.stringify(bs.values ?? null);
+      if (!a.values || !bs.values) return a.values === bs.values;
+      const av = new Set(a.values), bv = new Set(bs.values);
+      return av.size === bv.size && a.values.every(v => bv.has(v));
     }
     case "int": case "nat": return !!a.big === !!(b as typeof a).big;
     case "bool": case "real": case "void": case "null": case "unknown": return true;   // no payload
@@ -113,6 +115,8 @@ export type TExpr =
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
+      /** Owning datatype of a compiler-inserted constructor application. */
+      ctorOf?: string;
       /** Resolved parameter types for a named callee. Kept so nominal
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];

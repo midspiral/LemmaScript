@@ -34,6 +34,7 @@ lean_lib Examples where
     `«majority.types», `«majority.spec», `«majority.def», `«majority.proof»,
     `«perm.types», `«perm.def», `«perm.proof»,
     `«unionInArray.types», `«unionInArray.def»,
+    `«unionKeyCollision.types», `«unionKeyCollision.def», `«unionKeyCollision.proof»,
     `«truthiness.types», `«truthiness.def», `«truthiness.proof»,
     `«conditionalCalls.def», `«conditionalCalls.proof»,
     `«optionalLookup.types», `«optionalLookup.def», `«optionalLookup.proof»,
