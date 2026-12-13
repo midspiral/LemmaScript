@@ -669,7 +669,7 @@ function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null)
   ) {
     if (binds) {
       binds.push({ kind: "assert", expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: lowered } });
-      return { kind: "app", fn: "Int.toNat", args: [lowered] };
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
     }
     return { kind: "checkedToNat", expr: lowered };
   }
@@ -2699,7 +2699,7 @@ function isGuaranteedLeanNat(e: TExpr): boolean {
     case "field":
       if (e.field === "length" && (e.obj.ty.kind === "array" || e.obj.ty.kind === "string")) return true;
       if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set")) return true;
-      if (e.field === "toNat") return true;
+      if (e.field === "toNat" && isIntegral(unwrapAlias(e.obj.ty, resolveAliasInModule))) return true;
       return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
     case "index":
       return isArray(e.obj.ty) && unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
@@ -2752,7 +2752,7 @@ function transformDecreasesExpr(e: TExpr): Expr {
     if (natExpr) return natExpr;
     const lowered = transformSpecExpr(e);
     if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
-      return { kind: "app", fn: "Int.toNat", args: [lowered] };
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
     }
     return lowered;
   }

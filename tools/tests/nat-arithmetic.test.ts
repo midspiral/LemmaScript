@@ -174,7 +174,7 @@ export function subRemImpure(): number {
   return n % 3;
 }`, "lean");
   assert.match(impureSubRem, /let n : Nat := \(0 : Int\) - \(1 : Int\)/, impureSubRem);
-  assert.match(impureSubRem, /decreasing Int\.toNat \(\(1 : Int\) - \(k : Int\)\)/, impureSubRem);
+  assert.match(impureSubRem, /decreasing _root_\.Int\.toNat \(\(1 : Int\) - \(k : Int\)\)/, impureSubRem);
 
   const aliasSubRem = compile(`//@ type nat
 type Count = number;
@@ -295,12 +295,12 @@ export function popLast(arr: number[]): number | undefined {
   const lean = compile(src, "lean");
   // `nat - nat` measures keep native Nat subtraction (extensionally equal to Int.toNat).
   assert.match(lean, /termination_by arr\.size - i/, lean);
-  assert.match(lean, /termination_by Int\.toNat xs\.size/, lean);
+  assert.match(lean, /termination_by _root_\.Int\.toNat xs\.size/, lean);
   assert.match(lean, /decreasing arr\.size - i/, lean);
   assert.match(lean, /decreasing hi - i/, lean);
   // Left-nested `nat` subtraction simplifies cleanly; right-nested stays signed under Int.toNat.
   assert.match(lean, /decreasing n - 1 - i/, lean);
-  assert.match(lean, /decreasing Int\.toNat \(\(a : Int\) - \(\(b : Int\) - \(j : Int\)\)\)/, lean);
+  assert.match(lean, /decreasing _root_\.Int\.toNat \(\(a : Int\) - \(\(b : Int\) - \(j : Int\)\)\)/, lean);
   assert.match(lean, /arr\[\(\(i : Int\) - \(1 : Int\)\)\.toNat\]!/, lean);
   assert.match(lean, /arr\.set! \(\(arr\.size : Int\) - \(1 : Int\)\)\.toNat 0/, lean);
   assert.doesNotMatch(lean, /\.toNat\.toNat/, lean);
@@ -359,7 +359,7 @@ export function methodLiftCaller(n: number): number {
   assert.match(lean, /∀ \(_h\d+ : n > 0\), Pure\.countdown \(_root_\.LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0/, lean);
   // Velvet method bodies emit `assertGadget (0 ≤ ...)` + `Int.toNat` at both direct assign and lifted calls.
   assert.equal((lean.match(/assertGadget \(0 ≤ \(n : Int\) - \(1 : Int\)\)/g) ?? []).length, 2, lean);
-  assert.equal((lean.match(/countdown \(Int\.toNat \(\(n : Int\) - \(1 : Int\)\)\)/g) ?? []).length, 2, lean);
+  assert.equal((lean.match(/countdown \(_root_\.Int\.toNat \(\(n : Int\) - \(1 : Int\)\)\)/g) ?? []).length, 2, lean);
 });
 
 test("Lean pins _root_.LemmaScript.checkedToNat, preserves assignment builtin lowering, and falls back on uncertain-type decreases (#429)", () => {
@@ -409,6 +409,33 @@ export function loopOrBare(x: number): number {
   return y;
 }`;
   const orLean = compile(orMeasureSrc, "lean");
-  assert.match(orLean, /decreasing Int\.toNat \(\(\(if x ≠ 0 then x else 0\) : Int\) - \(i : Int\)\)|decreasing Int\.toNat \(\(if x ≠ 0 then x else 0 : Int\) - \(i : Int\)\)/, orLean);
-  assert.match(orLean, /decreasing Int\.toNat \(if y ≠ 0 then y else 0\)/, orLean);
+  assert.match(orLean, /decreasing _root_\.Int\.toNat \(\(\(if x ≠ 0 then x else 0\) : Int\) - \(i : Int\)\)|decreasing _root_\.Int\.toNat \(\(if x ≠ 0 then x else 0 : Int\) - \(i : Int\)\)/, orLean);
+  assert.match(orLean, /decreasing _root_\.Int\.toNat \(if y ≠ 0 then y else 0\)/, orLean);
+
+  const shadowIntSrc = `interface FakeInt { toNat: number; }
+export function isZero(n: number): boolean {
+  //@ type n nat
+  return n === 0;
+}
+export function shadowedInt(Int: FakeInt, x: number): boolean {
+  //@ requires x > 0
+  let r = false;
+  r = isZero(x - 1);
+  return r || Int.toNat === 0;
+}`;
+  const shadowIntLean = compile(shadowIntSrc, "lean");
+  assert.match(shadowIntLean, /isZero \(_root_\.Int\.toNat \(\(x : Int\) - \(1 : Int\)\)\)/, shadowIntLean);
+
+  const budgetSrc = `interface Budget { toNat: number; }
+export function spendBudget(budget: Budget): number {
+  //@ type i nat
+  let i = 0;
+  while (i < budget.toNat) {
+    //@ decreases budget.toNat - i
+    i = i + 1;
+  }
+  return i;
+}`;
+  const budgetLean = compile(budgetSrc, "lean");
+  assert.match(budgetLean, /decreasing _root_\.Int\.toNat \(\(budget\.toNat : Int\) - \(i : Int\)\)/, budgetLean);
 });

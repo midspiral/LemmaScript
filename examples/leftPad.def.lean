@@ -20,7 +20,7 @@ method leftPad (str : String) (len : Int) (ch : String) returns (res : String)
       invariant invariant_2: (i ≥ 0 : Prop)
       invariant invariant_3: (len > 0 → i ≤ len : Prop)
       invariant invariant_4: (len ≤ 0 → result = str : Prop)
-      decreasing Int.toNat ((len : Int) - (i : Int))
+      decreasing _root_.Int.toNat ((len : Int) - (i : Int))
     do
       result := ch ++ result
       i := i + 1
