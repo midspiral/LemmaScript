@@ -55,6 +55,7 @@ test("issue #498: Set literal mixing null and undefined rejects false ensures an
       "type U = undefined;",
       "type IndirectNullish = string | N | U;",
       "type Maybe<T> = T | undefined;",
+      "type Row = { a: number; b: number };",
       "",
       "export function exactSize(x: string | undefined): number {",
       "  //@ verify",
@@ -97,6 +98,19 @@ test("issue #498: Set literal mixing null and undefined rejects false ensures an
       "  //@ requires s.has(undefined) && !s.has(null)",
       "  //@ ensures \\result === false",
       "  return new Set(s).has(null);",
+      "}",
+      "",
+      "export function keyofRowSet(): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 1",
+      "  return new Set<keyof Row>([\"a\", \"a\"]).size;",
+      "}",
+      "",
+      "export function keyofRowNullishSet(k: \"a\" | \"b\" | undefined): number {",
+      "  //@ verify",
+      "  //@ ensures k === undefined ==> \\result === 2",
+      "  //@ ensures k !== undefined ==> \\result === 3",
+      "  return new Set<keyof Row | null | undefined>([k, null, undefined]).size;",
       "}",
       "",
       "export function mixedOptAndBare(x: string | undefined, y: string | null): number {",
@@ -461,6 +475,43 @@ test("issue #498 review regressions: user __nullToNullish/__voidToNullish, objec
       assert.notEqual(res.status, 0, `${name} unexpectedly succeeded:\n${output}`);
       assert.match(output, pattern, `${name}: expected ${pattern}, got:\n${output}`);
     }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("issue #498: strictNullChecks: false rejects conflated inferred Set literal while allowing explicit Nullish Set", () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "lsc-fix-498-nonstrict-"));
+  try {
+    writeFileSync(path.join(workDir, "tsconfig.json"), JSON.stringify({
+      compilerOptions: {
+        strictNullChecks: false,
+        target: "ES2022",
+      },
+    }));
+
+    const bad = runLscDafny(workDir, "repro_nonstrict.ts", [
+      "//@ backend dafny",
+      "export function f(x: string | undefined): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === true",
+      "  return new Set([x, null, undefined]).size <= 2;",
+      "}",
+    ].join("\n"));
+    assert.notEqual(bad.res.status, 0, `strictNullChecks:false repro unexpectedly verified:\n${bad.output}`);
+    assert.match(bad.output, /Cannot construct new Set\(\.\.\.\):.*conflates null and undefined/,
+      `expected Set conflation rejection under strictNullChecks:false, got:\n${bad.output}`);
+
+    const good = runLscDafny(workDir, "explicit_nullish_nonstrict.ts", [
+      "//@ backend dafny",
+      "export function exactSize(x: string | undefined): number {",
+      "  //@ verify",
+      "  //@ ensures x === undefined ==> \\result === 2",
+      "  //@ ensures x !== undefined ==> \\result === 3",
+      "  return new Set<string | null | undefined>([x, null, undefined]).size;",
+      "}",
+    ].join("\n"));
+    assert.equal(good.res.status, 0, `explicit Nullish Set under strictNullChecks:false failed:\n${good.output}`);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

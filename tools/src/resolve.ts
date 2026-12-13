@@ -2491,10 +2491,17 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const coerceTy = elemTy && elemTy.kind !== "unknown" ? elemTy : null;
       const elems = e.initElems ? resolveCoercedElems(e.initElems, coerceTy, ctx) : [];
       if (hasInitElems) {
-        for (const el of elems) {
+        for (let i = 0; i < elems.length; i++) {
+          const el = elems[i];
           assertSetElemHasJsValueEquality(el.ty, ctx.typeDecls);
           if (coerceTy) {
             const conflation = arrayConcatConflation(el.ty, coerceTy, ctx.typeDecls);
+            if (conflation) {
+              throw new Error(`Cannot construct new Set(...): ${conflation}`);
+            }
+          }
+          for (let j = i + 1; j < elems.length; j++) {
+            const conflation = arrayConcatConflation(el.ty, elems[j].ty, ctx.typeDecls);
             if (conflation) {
               throw new Error(`Cannot construct new Set(...): ${conflation}`);
             }
