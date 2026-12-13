@@ -22,3 +22,7 @@ prove_correct countOccurrences by
     have ⟨hge, hlt⟩ := JSString.indexOfFrom_lt_length s c pos hfound_ne hne
     have hsp := JSString.searchPosition_eq_of_bounds s pos (by omega) (by omega)
     grind
+
+example : Pure.nextAt "aba" "a" 1 = 2 := by decide
+example : Pure.nextAt "abc" "" 99 = 3 := by decide
+example : Pure.nextAt "abc" "a" (-5) = 0 := by decide
