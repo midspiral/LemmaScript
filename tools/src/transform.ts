@@ -1577,7 +1577,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (_opts.backend === "lean" && callArgs.length === 0 && e.fn.ty.kind === "fn" && e.fn.ty.params.length === 0) {
         callArgs.push({ kind: "var", name: "()" });
       }
-      return { kind: "app", fn: prefix + e.fn.name, args: callArgs };
+      return { kind: "app", fn: prefix + e.fn.name, args: callArgs,
+        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
     }
 
     case "record": {

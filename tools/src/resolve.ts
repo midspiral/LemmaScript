@@ -338,11 +338,11 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
       const nonVariant = synth.variants.find(v => v.name === "NonArrayBranch");
       if (value.ty.kind === "array" && arrVariant) {
         return { kind: "call", fn: { kind: "var", name: "ArrayBranch", ty: targetTy },
-          args: [value], ty: targetTy, callKind: "pure" };
+          args: [value], ty: targetTy, callKind: "pure", ctorOf: synth.name };
       }
       if (value.ty.kind !== "array" && nonVariant) {
         return { kind: "call", fn: { kind: "var", name: "NonArrayBranch", ty: targetTy },
-          args: [value], ty: targetTy, callKind: "pure" };
+          args: [value], ty: targetTy, callKind: "pure", ctorOf: synth.name };
       }
     }
   }

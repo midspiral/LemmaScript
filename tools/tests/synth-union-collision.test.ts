@@ -21,8 +21,8 @@ function extract(source: string, dependency?: string) {
   return extractModule(sf);
 }
 
-function verify(source: string) {
-  const { typesFile, defFile } = transformModuleDafny(narrowModule(resolveModule(extract(source))));
+function verify(source: string, dependency?: string) {
+  const { typesFile, defFile } = transformModuleDafny(narrowModule(resolveModule(extract(source, dependency))));
   const output = emitDafnyFile({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] });
   const dir = mkdtempSync(join(tmpdir(), "lsc-synth-union-"));
   try {
@@ -110,4 +110,55 @@ export function read(x: ArrayOf_string_Or_number): number { return load().value 
 `, dependency);
   assert.equal(new Set(raw.typeDecls.map(d => d.name)).size, raw.typeDecls.length);
   resolveModule(raw);
+});
+
+
+test("split synthesized unions qualify constructors in returns and call arguments", () => {
+  const result = verify(`
+export function first(): ("a" | "b")[] | number { return 0; }
+export function second(): ("a" | "b_")[] | number { return ["b_"]; }
+export function size(x: ("a" | "b_")[] | number): number {
+  return Array.isArray(x) ? x.length : x;
+}
+export function caller(): number { return size(["b_"]) + size(0); }
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("reordered and duplicated literal unions share a payload across checker and syntax extraction", () => {
+  const result = verify(`
+interface Choice { first: ("a" | "b")[] | number; second: ("b_" | "a")[] | number }
+export function size(x: ("a" | "b_" | "a")[] | number): number {
+  return Array.isArray(x) ? x.length : x;
+}
+export function caller(c: Choice): number { return size(c.second); }
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("selective verification ignores a synthesized collision in an unused declaration", () => {
+  const result = verify(`
+import { load } from "./dep";
+interface Unused { xs: string[] | number }
+//@ verify
+export function read(): number { return load().value; }
+`, `
+export interface ArrayOf_string_Or_number { value: number }
+export function load(): ArrayOf_string_Or_number { return { value: 1 }; }
+`);
+  assert.equal(result.status, 0, result.output);
+});
+
+test("source functions named like synthesized constructors remain ordinary calls", () => {
+  const result = verify(String.raw`
+export function ArrayBranch(n: number): ("a" | "b")[] | number { return n + 1; }
+export function NonArrayBranch(n: number): ("a" | "b_")[] | number { return n + 2; }
+//@ ensures \result === 5
+export function caller(): number {
+  const first = ArrayBranch(1);
+  const second = NonArrayBranch(1);
+  return (Array.isArray(first) ? first.length : first) + (Array.isArray(second) ? second.length : second);
+}
+`);
+  assert.equal(result.status, 0, result.output);
 });

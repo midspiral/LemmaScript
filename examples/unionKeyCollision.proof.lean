@@ -7,3 +7,12 @@ prove_correct readFirst by
 
 prove_correct readSecond by
   velvet_vcgen [readSecond] with finish
+
+prove_correct secondKeys by
+  velvet_vcgen [secondKeys] with finish
+
+prove_correct countSecond by
+  velvet_vcgen [countSecond] with finish
+
+prove_correct useKeys by
+  velvet_vcgen [useKeys] with finish [Pure.useKeys, Pure.countSecond, Pure.secondKeys]

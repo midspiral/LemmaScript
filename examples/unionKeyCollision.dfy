@@ -6,6 +6,31 @@ datatype ArrayOf_a_b_Or_number = ArrayBranch(arr: seq<string>) | NonArrayBranch(
 
 datatype ArrayOf_a_b_Or_number_2 = ArrayBranch(arr: seq<string>) | NonArrayBranch(val: int)
 
+function secondKeys(): ArrayOf_a_b_Or_number_2
+{
+  ArrayOf_a_b_Or_number_2.ArrayBranch(["b_"])
+}
+
+function countSecond(keys: ArrayOf_a_b_Or_number_2): int
+{
+  match keys {
+    case ArrayBranch(i_keys_arr) =>
+      |i_keys_arr|
+    case _ =>
+      keys.val
+  }
+}
+
+function useKeys(): int
+{
+  ((countSecond(secondKeys()) + countSecond(ArrayOf_a_b_Or_number_2.ArrayBranch(["b_"]))) + countSecond(ArrayOf_a_b_Or_number_2.NonArrayBranch(0)))
+}
+
+lemma useKeys_ensures()
+  ensures (useKeys() == 2)
+{
+}
+
 method readFirst(keys: ArrayOf_a_b_Or_number, fields: KeyFields) returns (res: int)
   ensures (((res == fields.a) || (res == fields.b)) || (res == 0))
 {

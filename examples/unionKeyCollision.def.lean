@@ -21,3 +21,16 @@ method readSecond (keys : ArrayOf_a_b_Or_number_2) (fields : KeyFields) returns 
       if ((match keys with | .ArrayBranch _v => _v | _ => (default : Array String))).size > 0 then
         return if (match keys with | .ArrayBranch _v => _v | _ => (default : Array String))[0]! = "a" then fields.a else fields.b_
     return 0
+
+method secondKeys  returns (res : ArrayOf_a_b_Or_number_2)
+  do
+    return Pure.secondKeys
+
+method countSecond (keys : ArrayOf_a_b_Or_number_2) returns (res : Int)
+  do
+    return Pure.countSecond keys
+
+method useKeys  returns (res : Int)
+  ensures ensures_1: (res = 2 : Prop)
+  do
+    return Pure.useKeys

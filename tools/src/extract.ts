@@ -447,6 +447,7 @@ let _importAliasMap: Map<ts.Symbol, string> = new Map();
 let _symbolOwners: Map<string, MorphSymbol> = new Map();
 let _localTypeSymbols: Map<string, MorphSymbol> = new Map();
 let _trackCollisions = false;
+let _checkSynthCollisions = false;
 
 function formatSymbolOrigin(sym: MorphSymbol): string {
   const decl = sym.getDeclarations()[0];
@@ -459,8 +460,8 @@ function claimSymbolName(emittedName: string, sym: MorphSymbol): void {
   if (!_trackCollisions) return;
   const target = unwrapAliasSymbol(sym) ?? sym;
   if (!isTrackableTypeSymbol(target)) return;
-  if (_synthArrayUnions?.some(d => d.name === emittedName && isSynthArrayUnion(d))) {
-    throw new Error(`Type name collision: ${formatSymbolOrigin(target)} resolves to synthesized type '${emittedName}'; import it under a different name`);
+  if (_checkSynthCollisions && _synthArrayUnions?.some(d => d.name === emittedName && isSynthArrayUnion(d))) {
+    throw new Error(`Type name collision: ${formatSymbolOrigin(target)} resolves to synthesized type '${emittedName}'; import it explicitly or under a different name`);
   }
   const existing = _symbolOwners.get(emittedName);
   if (!existing) {
@@ -2710,6 +2711,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   } finally {
     _synthArrayUnions = null;
     _trackCollisions = false;
+    _checkSynthCollisions = false;
     _inFunctionExtraction = false;
     _fnTypeOverrides = new Map();
     _collapsedUnionMap = new Map();
@@ -3559,6 +3561,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     // module's verification surface, so report any deferred extraction error.
     for (const { error } of deferredTypeErrorsByName.values()) throw error;
   }
+
+  // Unreachable synthesized types must not collide with the selected surface.
+  // Check existing claims after pruning, and keep checking later discoveries.
+  _checkSynthCollisions = true;
+  for (const [name, sym] of _symbolOwners) claimSymbolName(name, sym);
 
   // Claim every kept local type declaration and kept constant's type symbols
   // in `_symbolOwners` so collisions with cross-file types resolved below are
