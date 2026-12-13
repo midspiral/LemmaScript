@@ -29,6 +29,7 @@ lean_lib Examples where
     `«safeInteger.types», `«safeInteger.def», `«safeInteger.proof»,
     `«clampAll.def», `«clampAll.proof»,
     `«crossFileNat.types», `«crossFileNat.def», `«crossFileNat.proof»,
+    `«crossFileOverloads.types», `«crossFileOverloads.def», `«crossFileOverloads.proof»,
     `«toposort.spec», `«toposort.def», `«toposort.proof»,
     `«majority.types», `«majority.spec», `«majority.def», `«majority.proof»,
     `«perm.types», `«perm.def», `«perm.proof»,

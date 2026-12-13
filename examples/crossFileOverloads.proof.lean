@@ -1,0 +1,7 @@
+import «crossFileOverloads.def»
+
+set_option velvet.semantics.termination "total"
+
+prove_correct useOverloads by
+  velvet_vcgen [useOverloads] with
+    (tactic => simp [Pure.useOverloads, echo_overload1_spec, echo_overload2_spec]; decide)

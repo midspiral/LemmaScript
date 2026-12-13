@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts } from "ts-morph";
+import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
@@ -64,6 +64,9 @@ function withHavocKey<T>(key: string | null, fn: () => T): T {
  *  after project defaults and source overrides.
  *  Cleared at the start of every `extractModule`. */
 const _externs = new Map<string, import("./rawir.js").RawExtern>();
+/** One extern per selected overload and instantiated backend signature. */
+const _overloadNames = new Map<string, string>();
+type ImportedCallSignature = { signature: Signature; declaration: FunctionDeclaration; call: CallExpression };
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -101,13 +104,16 @@ const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.get
  *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
  *  via the `_externs` dedup. */
 function registerExternIfCrossFile(
+  call: CallExpression,
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
-): void {
+): string | undefined {
   const sigTypes: { type: Type; node: Node }[] = [];
   const typeNodes: TypeNode[] = [];
-  const ext = detectCrossFileExtern(callee, sourceFile, sigTypes, typeNodes);
-  if (!ext || _externs.has(ext.qualified)) return;
+  const ext = detectCrossFileExtern(call, callee, sourceFile, sigTypes, typeNodes);
+  if (!ext) return;
+  const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
+  if (_externs.has(ext.qualified)) return renamed;
   _externs.set(ext.qualified, ext);
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
@@ -116,25 +122,27 @@ function registerExternIfCrossFile(
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
   let symbol = callee.getSymbol();
-  if (!symbol) return;
+  if (!symbol) return renamed;
   const aliased = symbol.getAliasedSymbol();
   if (aliased) symbol = aliased;
   const sourceDecl = symbol.getDeclarations().find(
     d => d.getSourceFile().getFilePath() !== sourceFile.getFilePath(),
   );
-  if (!sourceDecl) return;
+  if (!sourceDecl) return renamed;
   const sourceSF = sourceDecl.getSourceFile();
   const body = (sourceDecl as any).getBody?.();
-  if (!body) return;
+  if (!body) return renamed;
   for (const inner of body.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     const innerCallee = inner.getExpression();
     if (Node.isPropertyAccessExpression(innerCallee) || Node.isIdentifier(innerCallee)) {
-      registerExternIfCrossFile(innerCallee, sourceSF);
+      registerExternIfCrossFile(inner, innerCallee, sourceSF);
     }
   }
+  return renamed;
 }
 
 function detectCrossFileExtern(
+  call: CallExpression,
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
   sigTypesOut: { type: Type; node: Node }[],
@@ -159,7 +167,12 @@ function detectCrossFileExtern(
   // Skip stdlib / typings — those have built-in dispatch elsewhere or are
   // genuinely out of LS's verification model.
   if (externalDecl.getSourceFile().getFilePath().endsWith(".d.ts")) return null;
-  const sig = callee.getType().getCallSignatures()[0];
+  const signatures = callee.getType().getCallSignatures();
+  const overloaded = signatures.length > 1
+    || externalDecls.some(d => Node.isFunctionDeclaration(d) && d.isOverload());
+  const sig = overloaded
+    ? call.getProject().getTypeChecker().getResolvedSignature(call)
+    : signatures[0];
   if (!sig) return null;
   if (isAssertionSignature(sig)) {
     throw new Error(`Imported assertion function '${callee.getText()}' is not supported`);
@@ -172,28 +185,80 @@ function detectCrossFileExtern(
   } else {
     qualified = callee.getText();
   }
-  const flat = qualified.replace(/\./g, "_");
-  const impure = externIsImpure(externalDecl, qualified);
+  // An explicit caller-side extern remains authoritative.
+  const explicit = _externs.get(qualified);
+  if (explicit) return explicit;
+  let flat = qualified.replace(/\./g, "_");
+  let signatureSource = externalDecl;
+  let callSignature: ImportedCallSignature | undefined;
+  if (overloaded) {
+    // TypeScript returns a recovery signature even when overload resolution
+    // fails. Do not turn that signature into a trusted extern.
+    const invalid = call.getSourceFile().getPreEmitDiagnostics().find(d => {
+      const start = d.getStart();
+      return d.getCategory() === ts.DiagnosticCategory.Error && start !== undefined
+        && start >= call.getStart() && start < call.getEnd();
+    });
+    if (invalid) {
+      throw new Error(`Cannot resolve imported overload '${callee.getText()}': ${call.getProject().formatDiagnosticsWithColorAndContext([invalid])}`);
+    }
+    const declaration = sig.getDeclaration();
+    const implementation = Node.isFunctionDeclaration(declaration) ? declaration.getImplementation() : undefined;
+    // Only the bound implementation owns a verified contract. A callable
+    // property's signature can instead point to an unrelated function.
+    if (!Node.isFunctionDeclaration(declaration) || !implementation || !externalDecls.includes(implementation)) {
+      throw new Error(`Imported overload '${qualified}' requires a function implementation`);
+    }
+    const implParams = implementation.getParameters().filter(p => p.getName() !== "this");
+    const declParams = declaration.getParameters().filter(p => p.getName() !== "this");
+    // Copying a contract across a different calling convention can bind its
+    // variables to the wrong arguments. Missing/default/rest arguments need
+    // normalization before such an implementation contract can be lifted.
+    if (implParams.length !== declParams.length || call.getArguments().length !== declParams.length
+      || [...implParams, ...declParams].some(p => !Node.isIdentifier(p.getNameNode()) || p.isRestParameter())
+      || call.getArguments().some(Node.isSpreadElement)) {
+      throw new Error(`Imported overload '${qualified}' requires matching positional parameters and explicit arguments`);
+    }
+    signatureSource = implementation;
+    callSignature = { signature: sig, declaration, call };
+  }
+  const impure = externIsImpure(signatureSource, qualified);
 
-  // Ordinary non-overloaded function declarations share the exact same
-  // signature extraction as defining functions (`extractFunctionSignature`),
-  // so `//@ type` overrides and annotated type aliases agree across files.
+  // Reuse defining-function extraction for types and implementation contracts.
+  // An overload supplies the call's types; its implementation supplies binders
+  // and annotations, including `//@ type` overrides.
   if (
-    externalDecls.length === 1
-    && Node.isFunctionDeclaration(externalDecl)
-    && !externalDecl.getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
+    (externalDecls.length === 1 || callSignature)
+    && Node.isFunctionDeclaration(signatureSource)
+    && !signatureSource.getParameters().some(p => Node.isObjectBindingPattern(p.getNameNode()))
   ) {
-    const fnSig = extractFunctionSignature(externalDecl);
+    const fnSig = extractFunctionSignature(signatureSource, { callSignature });
+    if (callSignature) {
+      const index = signatures.findIndex(s => s.getDeclaration() === callSignature.declaration) + 1;
+      const base = `${flat}_overload${index}`;
+      const key = JSON.stringify([
+        qualified, callSignature.declaration.getSourceFile().getFilePath(), callSignature.declaration.getStart(),
+        fnSig.typeParams, fnSig.params.map(p => p.type), fnSig.returnTy,
+      ]);
+      let name = _overloadNames.get(key);
+      if (!name) {
+        name = freshName(base);
+        for (let i = 2; _externs.has(name); i++) name = freshName(`${base}_${i}`);
+        _overloadNames.set(key, name);
+      }
+      qualified = flat = name;
+    }
     const retOverride = fnSig.typeOverrideMap.has("\\result");
-    for (const p of externalDecl.getParameters()) {
-      if (p.getName() === "this" || fnSig.typeOverrideMap.has(p.getName())) continue;
-      sigTypesOut.push({ type: p.getType(), node: p });
+    const signatureDecl = callSignature?.declaration ?? signatureSource;
+    for (const [i, p] of signatureDecl.getParameters().filter(p => p.getName() !== "this").entries()) {
+      if (fnSig.typeOverrideMap.has(fnSig.params[i].name)) continue;
+      sigTypesOut.push({ type: callSignature ? sig.getParameters()[i].getTypeAtLocation(call) : p.getType(), node: p });
       const tn = p.getTypeNode();
       if (tn) typeNodesOut.push(tn);
     }
     if (!retOverride) {
-      sigTypesOut.push({ type: externalDecl.getReturnType(), node: externalDecl });
-      const rtn = externalDecl.getReturnTypeNode();
+      sigTypesOut.push({ type: callSignature ? sig.getReturnType() : signatureSource.getReturnType(), node: signatureDecl });
+      const rtn = signatureDecl.getReturnTypeNode();
       if (rtn) typeNodesOut.push(rtn);
     }
     return {
@@ -667,11 +732,12 @@ function extractExpr(node: Expression): RawExpr {
     // `Obj.method(...)` and bare `foo(...)` imports. Skipped for stdlib/.d.ts
     // declarations — those are either built-in methods (handled in dafny-emit)
     // or genuinely out of scope.
+    let externName: string | undefined;
     if (_currentSourceFile && _inFunctionExtraction &&
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
-      registerExternIfCrossFile(callee, _currentSourceFile);
+      externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
     }
-    const fn = extractExpr(callee);
+    const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
     if (node.hasQuestionDotToken()) {
       return { kind: "optChain", obj: fn, chain: [{ kind: "call", args }] };
@@ -2338,8 +2404,18 @@ function extractFunction(fn: FunctionDeclaration | MethodDeclaration, parentAnno
  *  extern axioms compute identical parameter/return types and contracts. */
 function extractFunctionSignature(
   fn: FunctionDeclaration | MethodDeclaration,
-  opts?: { parentAnnotations?: Annotation[]; expandTypeNames?: (name: string) => string[] },
+  opts?: {
+    parentAnnotations?: Annotation[];
+    expandTypeNames?: (name: string) => string[];
+    callSignature?: ImportedCallSignature;
+  },
 ) {
+  const selected = opts?.callSignature;
+  // Keep annotated aliases such as Count = nat even on generic overloads.
+  // Only syntax containing type variables must give way to instantiated types.
+  const signatureTypeNode = (node: TypeNode | undefined) =>
+    selected && node && [node, ...node.getDescendants()].some(n => Node.isTypeReference(n) && n.getType().isTypeParameter())
+      ? undefined : node;
   // A `<T extends B>` bound is handled one of two ways. When B is a modelable
   // type (a record/nominal), substitute T with B — a body that reads T's fields
   // (e.g. `x.id`) then typechecks against B. When B is a union/intersection we
@@ -2348,7 +2424,24 @@ function extractFunctionSignature(
   const baseCtx = currentTypeCtx();
   const typeParamMap = new Map<string, ErasedTypeParam>();
   const typeParams: string[] = [];
-  for (const tp of fn.getTypeParameters?.() ?? []) {
+  if (selected) {
+    // A generic caller can leave type variables in an instantiated signature.
+    // Bind those variables on the extern instead of emitting free type names.
+    const seen = new Set<Type>();
+    const collect = (type: Type): void => {
+      if (seen.has(type)) return;
+      seen.add(type);
+      if (type.isTypeParameter()) {
+        const name = type.getText();
+        if (!typeParams.includes(name)) typeParams.push(name);
+      } else {
+        for (const t of [...type.getTypeArguments(), ...type.getUnionTypes(), ...type.getIntersectionTypes()]) collect(t);
+      }
+    };
+    for (const p of selected.signature.getParameters()) collect(p.getTypeAtLocation(selected.call));
+    collect(selected.signature.getReturnType());
+  }
+  for (const tp of selected ? [] : fn.getTypeParameters?.() ?? []) {
     const constraint = tp.getConstraint();
     const ct = constraint?.getType();
     if (constraint && ct && !ct.isUnion() && !ct.isIntersection()) {
@@ -2403,7 +2496,7 @@ function extractFunctionSignature(
     const isAsync = (fn as { isAsync?: () => boolean }).isAsync?.() ?? false;
     const noAwait = fn.getDescendantsOfKind(SyntaxKind.AwaitExpression).length === 0;
     if (isAsync && noAwait) {
-      const args = fn.getReturnType().getTypeArguments();
+      const args = (selected?.signature.getReturnType() ?? fn.getReturnType()).getTypeArguments();
       if (args.length === 1) {
         if (args[0].isAny()) return { tsType: "unknown", ty: { kind: "unknown" } as Ty };
         return {
@@ -2413,7 +2506,8 @@ function extractFunctionSignature(
       }
       return { tsType: "void", ty: { kind: "void" } as Ty };  // Promise<void>
     }
-    const node = fn.getReturnTypeNode();
+    const signatureDecl = selected?.declaration ?? fn;
+    const node = signatureTypeNode(signatureDecl.getReturnTypeNode());
     // A boolean type predicate (`x is T`) returns `boolean` at runtime; the
     // narrowing it performs is a TS-only refinement. Assertion predicates
     // (`asserts x` / `asserts x is T`) return `void` or throw and are rejected.
@@ -2423,7 +2517,7 @@ function extractFunctionSignature(
       }
       return { tsType: "boolean", ty: { kind: "bool" } as Ty };
     }
-    const inferred = fn.getReturnType();
+    const inferred = selected?.signature.getReturnType() ?? fn.getReturnType();
     const resolved = node && annotationTypeText(node, inferred);
     let tsType: string;
     if (resolved) tsType = erase(resolved);
@@ -2437,7 +2531,10 @@ function extractFunctionSignature(
     return { tsType, ty };
   })();
 
-  const params = fn.getParameters().filter(p => p.getName() !== "this").flatMap(p => {
+  const params = fn.getParameters().filter(p => p.getName() !== "this").flatMap((p, i) => {
+    const signatureParam = selected?.declaration.getParameters().filter(p => p.getName() !== "this")[i] ?? p;
+    const pType = selected?.signature.getParameters()[i].getTypeAtLocation(selected.call) ?? p.getType();
+    const tn = signatureTypeNode(signatureParam.getTypeNode());
     // Flatten destructured object params into individual params
     const nameNode = p.getNameNode();
     if (Node.isObjectBindingPattern(nameNode)) {
@@ -2467,11 +2564,10 @@ function extractFunctionSignature(
     const paramName = p.getName();
     const paramOverride = typeOverrideMap.get(paramName);
     if (paramOverride) {
-      const tn = p.getTypeNode();
       let origTsType = tn
         ? erase(tn.getText())
-        : erase(typeToString(p.getType()));
-      if (p.hasQuestionToken()) {
+        : erase(typeToString(pType));
+      if (signatureParam.hasQuestionToken()) {
         origTsType = `${origTsType} | undefined`;
       }
       return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
@@ -2480,8 +2576,6 @@ function extractFunctionSignature(
     // and aliases are preserved. Non-union nodes use the syntactic text;
     // when no annotation is present, fall back to the computed type
     // (e.g., `eof = false` infers `boolean` from the default value).
-    const tn = p.getTypeNode();
-    const pType = p.getType();
     const resolved = tn && annotationTypeText(tn, pType);
     let tsType: string;
     if (resolved) {
@@ -2494,7 +2588,7 @@ function extractFunctionSignature(
       tsType = erase(typeToString(pType));
     }
     let paramTy = extractTy(pType, tn, ctx);
-    if (p.hasQuestionToken()) {
+    if (signatureParam.hasQuestionToken()) {
       tsType = `${tsType} | undefined`;
       paramTy = wrapNullability(paramTy, false, true);
     }
@@ -2610,6 +2704,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // `extractExpr` during call extraction (only symbols *actually used* end up
   // here), deduped by qualified name.
   _externs.clear();
+  _overloadNames.clear();
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
