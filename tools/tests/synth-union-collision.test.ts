@@ -162,3 +162,22 @@ export function caller(): number {
 `);
   assert.equal(result.status, 0, result.output);
 });
+
+test("assignment narrowing does not mistake a source function for an array-union constructor", () => {
+  const source = String.raw`
+export function ArrayBranch(n: number): number[] | number { return n; }
+//@ ensures \result
+export function caller(): boolean {
+  let x: number[] | number = 0;
+  x = ArrayBranch(0);
+  return !!x;
+}
+`;
+  const bad = verify(source);
+  assert.notEqual(bad.status, 0, bad.output);
+  // Unnarrowed union truthiness may be rejected by the backend. Explicit
+  // narrowing remains supported and verifies the correct postcondition.
+  const good = verify(source.replace("ensures \\result", "ensures !\\result")
+    .replace("return !!x;", "return Array.isArray(x) ? true : x !== 0;"));
+  assert.equal(good.status, 0, good.output);
+});

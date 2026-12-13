@@ -2664,7 +2664,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
         } else if (storage?.kind === "user") {
           const synth = findSynthArrayUnion(storage.name, ctx.typeDecls);
           if (synth && typed.kind === "assign") {
-            if (typed.value.kind === "call" && typed.value.fn.kind === "var" &&
+            if (typed.value.kind === "call" && typed.value.ctorOf === synth.name && typed.value.fn.kind === "var" &&
                 (typed.value.fn.name === "ArrayBranch" || typed.value.fn.name === "NonArrayBranch")) {
               const payload = synthVariantPayloadTy(storage, typed.value.fn.name, currentCtx);
               if (payload) {
