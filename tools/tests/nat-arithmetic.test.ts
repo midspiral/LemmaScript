@@ -307,3 +307,57 @@ export function popLast(arr: number[]): number | undefined {
   // Compiler-generated .pop() keeps Nat `xs.size - 1` directly.
   assert.match(lean, /xs\[xs\.size - 1\]!/, lean);
 });
+
+test("Lean emits checked Int-to-Nat narrowing when signed subtraction flows into a Nat parameter (#429)", () => {
+  const src = `//@ type nat
+type Count = number;
+
+//@ pure
+export function countdown(n: number): number {
+  //@ type n nat
+  //@ decreases n
+  return n === 0 ? 0 : countdown(n - 1) + 1;
+}
+
+//@ pure
+export function aliasCountdown(n: Count): number {
+  //@ decreases n
+  if (n === 0) return 0;
+  return aliasCountdown(n - 1) + 1;
+}
+
+//@ pure
+export function guardedAnd(n: number): boolean {
+  //@ type n nat
+  return n > 0 && countdown(n - 1) >= 0;
+}
+
+export function methodCaller(n: number): number {
+  //@ type n nat
+  //@ requires n > 0
+  //@ ensures n > 0 ==> countdown(n - 1) >= 0
+  let r = 0;
+  r = countdown(n - 1);
+  return r;
+}
+
+export function methodLiftCaller(n: number): number {
+  //@ type n nat
+  //@ requires n > 0
+  let acc = 0;
+  acc = acc + countdown(n - 1);
+  return acc;
+}`;
+  const lean = compile(src, "lean");
+  // Pure recursive nat countdown uses dependent `if` + `LemmaScript.checkedToNat`.
+  assert.match(lean, /if _h\d+ : n = 0 then\n\s+0\n\s+else\n\s+countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
+  // Named `nat` alias parameter also gets checked narrowing.
+  assert.match(lean, /aliasCountdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) \+ 1/, lean);
+  // Short-circuit `&&` with checkedToNat on RHS emits a dependent `if` so `n > 0` is in scope.
+  assert.match(lean, /if _h\d+ : n > 0 then \(decide \(countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0\)\) else false/, lean);
+  // Spec `==>` with checkedToNat in conclusion binds the premise dependently.
+  assert.match(lean, /∀ \(_h\d+ : n > 0\), Pure\.countdown \(LemmaScript\.checkedToNat \(\(n : Int\) - \(1 : Int\)\)\) ≥ 0/, lean);
+  // Velvet method bodies emit `assertGadget (0 ≤ ...)` + `Int.toNat` at both direct assign and lifted calls.
+  assert.equal((lean.match(/assertGadget \(0 ≤ \(n : Int\) - \(1 : Int\)\)/g) ?? []).length, 2, lean);
+  assert.equal((lean.match(/countdown \(Int\.toNat \(\(n : Int\) - \(1 : Int\)\)\)/g) ?? []).length, 2, lean);
+});

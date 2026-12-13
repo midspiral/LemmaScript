@@ -51,6 +51,7 @@ function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
     case "toInt": return { ...e, expr: r(e.expr) };
     case "toReal": return { ...e, expr: r(e.expr) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
+    case "checkedToNat": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
     case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
     case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
@@ -649,6 +650,32 @@ function lowerMinMaxSequence(e: TExpr, real: boolean, binds: Stmt[] | null): Exp
     ? { kind: "app", fn: "SeqIntToReal", args: [value] } : value;
 }
 
+/** Lower a call argument, narrowing signed `int` → `nat` with a nonnegativity
+ *  obligation on Lean when the callee parameter is declared `nat` (including
+ *  named `nat` aliases).
+ *  - Inside imperative Velvet method bodies (`binds` present), emit an
+ *    `assertGadget (0 ≤ arg)` WP obligation + `Int.toNat arg` so `requires`,
+ *    loop invariants, and `if` branches can all discharge it.
+ *  - Inside pure defs and specs (`binds === null`), emit `checkedToNat arg`
+ *    whose `0 ≤ arg` proof obligation is discharged from enclosing dependent
+ *    guards (`if _h : ...`, `∀ (_h : ...)`). */
+function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null): Expr {
+  const lowered = lowerExpr(arg, binds);
+  if (
+    _opts.backend === "lean" &&
+    paramTy &&
+    unwrapAlias(paramTy, resolveAliasInModule).kind === "nat" &&
+    unwrapAlias(arg.ty, resolveAliasInModule).kind === "int"
+  ) {
+    if (binds) {
+      binds.push({ kind: "assert", expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: lowered } });
+      return { kind: "app", fn: "Int.toNat", args: [lowered] };
+    }
+    return { kind: "checkedToNat", expr: lowered };
+  }
+  return lowered;
+}
+
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
@@ -664,6 +691,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
     return value;
   }
+
   // Monadic lifting: extract embedded method calls to let-binds.
   // `callKind: "method"` means a global var-fn call (classifyCall returns
   // "method" only for `fn.kind === "var"`). Receiver method calls have
@@ -671,7 +699,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
     const name = freshName(`_t${_liftCounter++}`);
-    const args = e.args.map(a => lowerExpr(a, binds));
+    const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
     return { kind: "var", name };
   }
@@ -1585,7 +1613,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      const callArgs = e.args.map(a => lowerExpr(a, binds));
+      const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
+      const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
       // a `fn` variable type and stay bare names.
@@ -2971,6 +3000,17 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       // Top-level method call → direct monadic bind, no lifting needed
+      if (s.value.kind === "call" && s.value.callKind === "method" && s.value.fn.kind === "var") {
+        const call = s.value;
+        const fnName = s.value.fn.name;
+        const preBinds: Stmt[] = [];
+        const args = call.args.map((a, i) => lowerCallArg(a, call.paramTys?.[i], preBinds));
+        return [
+          ...preBinds,
+          { kind: "bind", target: s.target, value: { kind: "app", fn: fnName, args } },
+          ...emitWriteBacksForTarget(s.target, _writeBackFrames),
+        ];
+      }
       if (s.value.kind === "call" && s.value.callKind === "method")
         return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
       const { binds, expr } = liftMethodCalls(s.value);

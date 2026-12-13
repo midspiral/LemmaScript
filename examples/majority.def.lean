@@ -6,7 +6,7 @@ import «majority.spec»
 
 set_option velvet.semantics.termination "total"
 
-method occOf (arr : Array Int) (x : Int) (n : Int) returns (res : Int)
+method occOf (arr : Array Int) (x : Int) (n : Nat) returns (res : Int)
   requires require_1: (0 ≤ n : Prop)
   requires require_2: (n ≤ arr.size : Prop)
   do

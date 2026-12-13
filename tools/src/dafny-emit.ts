@@ -773,6 +773,8 @@ function emitExpr(e: Expr): string {
     case "toReal":
       return `(${emitExpr(e.expr)} as real)`;
 
+    case "checkedToNat":
+      return emitExpr(e.expr);
     case "checkedUnwrap": {
       const inner = emitExpr(e.expr);
       const bare = e.expr.kind === "var" || e.expr.kind === "field" || e.expr.kind === "index" || e.expr.kind === "checkedUnwrap";
