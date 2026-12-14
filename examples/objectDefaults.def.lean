@@ -129,3 +129,42 @@ method mapDependentDefault (map : Std.HashMap String Int) (first : String) (seco
     let mut rest : Std.HashMap String Int := _destr14.erase _destr12
     assertGadget (¬(rest.contains first) ∧ ¬(rest.contains second))
     return b
+
+method mixedRecordDefaults (options : Options) returns (res : Int)
+  ensures ensures_1: (res = (match options.limit with | .some _options_limit_val => _options_limit_val | .none => 10) + (match options.next with | .some _options_next_val => _options_next_val | .none => 20) : Prop)
+  do
+    return Pure.mixedRecordDefaults options
+
+method numericMapDefaults (map : Std.HashMap Int Int) (key : Int) returns (res : Int)
+  ensures ensures_1: (res = ((if _h6 : (if map.contains 0 then false else true) = true then (10) else (((map.get? 0).get (by grind))))) + ((if _h7 : (if map.contains key then false else true) = true then (1) else (((map.get? key).get (by grind))))) : Prop)
+  do
+    let mut _destr19 : Std.HashMap Int Int := map
+    let _destr20 := _destr19.get? 0
+    let first : Int := (match _destr20 with | .some __destr20_val => __destr20_val | .none => 10)
+    let _destr21 := key
+    let _destr22 := _destr19.get? _destr21
+    let value : Int := (match _destr22 with | .some __destr22_val => __destr22_val | .none => 1)
+    let mut _destr23 : Std.HashMap Int Int := _destr19.erase 0
+    let mut rest : Std.HashMap Int Int := _destr23.erase _destr21
+    assertGadget (¬(rest.contains 0) ∧ ¬(rest.contains key))
+    return first + value
+
+method stringMapNumericDefault (map : Std.HashMap String Int) returns (res : Int)
+  ensures ensures_1: (res = ((if _h8 : (if map.contains "0" then false else true) = true then (10) else (((map.get? "0").get (by grind))))) : Prop)
+  do
+    return Pure.stringMapNumericDefault map
+
+method selectedValue (map : Std.HashMap String Int) (key : String) returns (res : Option Int)
+  ensures ensures_1: (res = map.get? key : Prop)
+  do
+    return Pure.selectedValue map key
+
+method specSelectedValue (map : Std.HashMap String Int) (key : String) returns (res : Std.HashMap String Int)
+  ensures ensures_1: (¬(res.contains key) : Prop)
+  do
+    let mut _destr27 : Std.HashMap String Int := map
+    let _destr28 := key
+    let value := _destr27.get? _destr28
+    let mut rest : Std.HashMap String Int := _destr27.erase _destr28
+    assertGadget (value = map.get? key)
+    return rest

@@ -50,3 +50,18 @@ prove_correct mapDependentDefault by
       cases hfirst : map[first]? <;>
         cases hsecond : map[second]? <;>
         simp_all [Std.HashMap.get?_eq_getElem?, Std.HashMap.contains_eq_isSome_getElem?])
+
+prove_correct mixedRecordDefaults by
+  velvet_vcgen [mixedRecordDefaults] with finish [Pure.mixedRecordDefaults]
+
+prove_correct numericMapDefaults by
+  velvet_vcgen [numericMapDefaults] with finish
+
+prove_correct stringMapNumericDefault by
+  velvet_vcgen [stringMapNumericDefault] with finish [Pure.stringMapNumericDefault]
+
+prove_correct selectedValue by
+  velvet_vcgen [selectedValue] with finish [Pure.selectedValue]
+
+prove_correct specSelectedValue by
+  velvet_vcgen [specSelectedValue] with finish

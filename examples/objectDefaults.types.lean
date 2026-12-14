@@ -32,4 +32,25 @@ def dependentDefault (options : Options) : Int :=
   let next := (match _destr3 with | .some __destr3_val => __destr3_val | .none => limit + 1)
   next
 
+def mixedRecordDefaults (options : Options) : Int :=
+  let _destr15 := options
+  let _destr16 := "limit"
+  let _destr17 := _destr15.limit
+  let value := (match _destr17 with | .some __destr17_val => __destr17_val | .none => 10)
+  let _destr18 := _destr15.next
+  let next := (match _destr18 with | .some __destr18_val => __destr18_val | .none => 20)
+  value + next
+
+def stringMapNumericDefault (map : Std.HashMap String Int) : Int :=
+  let _destr24 := map.get? "0"
+  let value := (match _destr24 with | .some __destr24_val => __destr24_val | .none => 10)
+  value
+
+def selectedValue (map : Std.HashMap String Int) (key : String) : Option Int :=
+  let _destr25 := map
+  let _destr26 := key
+  let value := _destr25.get? _destr26
+  let rest := _destr25.erase _destr26
+  value
+
 end Pure

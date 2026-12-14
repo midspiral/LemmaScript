@@ -1875,15 +1875,30 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             const initializer = d.getInitializer();
             if (initializer) {
               const stmtCtx = currentTypeCtx({ eraseGenerics: true });
+              const sourceType = initializer.getType();
+              const sourceTy = extractTy(sourceType, undefined, stmtCtx);
+              const isMap = sourceTy.kind === "map" || !!sourceType.getStringIndexType() || !!sourceType.getNumberIndexType();
               let initExpr: RawExpr = extractExpr(initializer);
               let initVar: RawExpr = initExpr;
-              if (initExpr.kind !== "var" || hasComputed) {
+              // Preserve the existing delete-only output when no selected value
+              // is observed and evaluation cannot run a default or a key call.
+              const stablePath = (e: RawExpr): boolean => e.kind === "var"
+                || (e.kind === "field" && stablePath(e.obj));
+              const annotations = hasRest ? initializer.getSourceFile().getFullText().match(/\/\/@[^\r\n]*/g) ?? [] : [];
+              const deleteOnly = isMap && hasRest && stablePath(initExpr) && elements.every(el => {
+                if (el.getDotDotDotToken()) return true;
+                const inner = el.getNameNode(), prop = el.getPropertyNameNode();
+                return !el.getInitializer() && Node.isIdentifier(inner)
+                  && prop && Node.isComputedPropertyName(prop) && Node.isIdentifier(prop.getExpression())
+                  && inner.findReferencesAsNodes().length === 0
+                  && !annotations.some(a => a.includes(inner.getText()));
+              });
+              if (!deleteOnly && (initExpr.kind !== "var" || hasComputed)) {
                 const tempName = freshName(`_destr${_destrCounter++}`);
-                const initT = initializer.getType();
-                const initTs = _eraseGenerics(typeToString(initT));
+                const initTs = _eraseGenerics(typeToString(sourceType));
                 result.push({
                   kind: "let", name: tempName, mutable: false,
-                  tsType: initTs, type: extractTy(initT, undefined, stmtCtx), init: initExpr, line,
+                  tsType: initTs, type: sourceTy, init: initExpr, line,
                 });
                 initVar = { kind: "var", name: tempName };
               }
@@ -1895,6 +1910,10 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 }
                 const localName = inner.getText();
                 const propNode = el.getPropertyNameNode();
+                if (deleteOnly && propNode && Node.isComputedPropertyName(propNode)) {
+                  selectedKeys.push(extractExpr(propNode.getExpression()));
+                  continue;
+                }
                 const elT = el.getType();
                 const elTs = _eraseGenerics(typeToString(elT));
                 let value: RawExpr;
@@ -1918,12 +1937,17 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                     result.push({ kind: "let", name: keyName, mutable: false,
                       tsType: null, init: extractExpr(propNode.getExpression()), line });
                     key = { kind: "var", name: keyName };
-                    value = { kind: "index", obj: initVar, idx: key };
+                    const keyExpr = propNode.getExpression();
+                    value = !isMap && Node.isStringLiteral(keyExpr)
+                      ? { kind: "field", obj: initVar, field: keyExpr.getLiteralValue() }
+                      : { kind: "index", obj: initVar, idx: key };
                   } else {
                     const fieldName = propNode && Node.isStringLiteral(propNode)
                       ? propNode.getLiteralValue() : propNode?.getText() ?? localName;
-                    key = { kind: "str", value: fieldName };
-                    value = hasComputed
+                    key = propNode && Node.isNumericLiteral(propNode) && !sourceType.getStringIndexType()
+                      ? { kind: "num", value: propNode.getLiteralValue() }
+                      : { kind: "str", value: fieldName };
+                    value = isMap
                       ? { kind: "index", obj: initVar, idx: key }
                       : { kind: "field", obj: initVar, field: fieldName };
                   }

@@ -92,3 +92,36 @@ export function mapDependentDefault(map: Record<string, number>, first: string, 
   //@ assert !(first in rest) && !(second in rest)
   return b;
 }
+
+// A computed record property does not change how neighboring fields are read.
+export function mixedRecordDefaults(options: Options): number {
+  //@ ensures \result === (options.limit === undefined ? 10 : options.limit) + (options.next === undefined ? 20 : options.next)
+  const { ["limit"]: value = 10, next = 20 } = options;
+  return value + next;
+}
+
+export function numericMapDefaults(map: Record<number, number>, key: number): number {
+  //@ ensures \result === (map[0] === undefined ? 10 : map[0]) + (map[key] === undefined ? 1 : map[key])
+  const { 0: first = 10, [key]: value = 1, ...rest } = map;
+  //@ assert !(0 in rest) && !(key in rest)
+  return first + value;
+}
+
+export function stringMapNumericDefault(map: Record<string, number>): number {
+  //@ ensures \result === (map["0"] === undefined ? 10 : map["0"])
+  const { 0: value = 10 } = map;
+  return value;
+}
+
+export function selectedValue(map: Record<string, number>, key: string): number | undefined {
+  //@ ensures \result === map[key]
+  const { [key]: value, ...rest } = map;
+  return value;
+}
+
+export function specSelectedValue(map: Record<string, number>, key: string): Record<string, number> {
+  //@ ensures !(key in \result)
+  const { [key]: value, ...rest } = map;
+  //@ assert value === map[key]
+  return rest;
+}

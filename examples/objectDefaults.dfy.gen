@@ -51,6 +51,48 @@ lemma dependentDefault_ensures(options: Options)
 {
 }
 
+function mixedRecordDefaults(options: Options): int
+{
+  var i_destr15 := options;
+  var i_destr16 := "limit";
+  var i_destr17 := i_destr15.limit;
+  var value := (match i_destr17 { case Some(i__destr17_val) => i__destr17_val case None => 10 });
+  var i_destr18 := i_destr15.next;
+  var next := (match i_destr18 { case Some(i__destr18_val) => i__destr18_val case None => 20 });
+  (value + next)
+}
+
+lemma mixedRecordDefaults_ensures(options: Options)
+  ensures (mixedRecordDefaults(options) == ((match options.limit { case Some(i_options_limit_val) => i_options_limit_val case None => 10 }) + (match options.next { case Some(i_options_next_val) => i_options_next_val case None => 20 })))
+{
+}
+
+function stringMapNumericDefault(map_: map<string, int>): int
+{
+  var i_destr24 := (if "0" in map_ then Some(map_["0"]) else None);
+  var value := (match i_destr24 { case Some(i__destr24_val) => i__destr24_val case None => 10 });
+  value
+}
+
+lemma stringMapNumericDefault_ensures(map_: map<string, int>)
+  ensures (stringMapNumericDefault(map_) == (if !(("0" in map_)) then 10 else ((if "0" in map_ then Some(map_["0"]) else None)).value))
+{
+}
+
+function selectedValue(map_: map<string, int>, key: string): Option<int>
+{
+  var i_destr25 := map_;
+  var i_destr26 := key;
+  var value := (if i_destr26 in i_destr25 then Some(i_destr25[i_destr26]) else None);
+  var rest := (map k | k in i_destr25 && k != i_destr26 :: i_destr25[k]);
+  value
+}
+
+lemma selectedValue_ensures(map_: map<string, int>, key: string)
+  ensures (selectedValue(map_, key) == (if key in map_ then Some(map_[key]) else None))
+{
+}
+
 method checkedDefault(enabled: bool) returns (res: int)
   requires enabled
   ensures (res == 10)
@@ -165,4 +207,30 @@ method mapDependentDefault(map_: map<string, int>, first: string, second: string
   var rest := (map k | k in i_destr14 && k != i_destr12 :: i_destr14[k]);
   assert (!((first in rest)) && !((second in rest)));
   return b;
+}
+
+method numericMapDefaults(map_: map<int, int>, key: int) returns (res: int)
+  ensures (res == ((if !((0 in map_)) then 10 else ((if 0 in map_ then Some(map_[0]) else None)).value) + (if !((key in map_)) then 1 else ((if key in map_ then Some(map_[key]) else None)).value)))
+{
+  var i_destr19 := map_;
+  var i_destr20 := (if 0 in i_destr19 then Some(i_destr19[0]) else None);
+  var first := (match i_destr20 { case Some(i__destr20_val) => i__destr20_val case None => 10 });
+  var i_destr21 := key;
+  var i_destr22 := (if i_destr21 in i_destr19 then Some(i_destr19[i_destr21]) else None);
+  var value := (match i_destr22 { case Some(i__destr22_val) => i__destr22_val case None => 1 });
+  var i_destr23 := (map k | k in i_destr19 && k != 0 :: i_destr19[k]);
+  var rest := (map k | k in i_destr23 && k != i_destr21 :: i_destr23[k]);
+  assert (!((0 in rest)) && !((key in rest)));
+  return (first + value);
+}
+
+method specSelectedValue(map_: map<string, int>, key: string) returns (res: map<string, int>)
+  ensures !((key in res))
+{
+  var i_destr27 := map_;
+  var i_destr28 := key;
+  var value := (if i_destr28 in i_destr27 then Some(i_destr27[i_destr28]) else None);
+  var rest := (map k | k in i_destr27 && k != i_destr28 :: i_destr27[k]);
+  assert (value == (if key in map_ then Some(map_[key]) else None));
+  return rest;
 }
