@@ -2470,15 +2470,14 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
       const ctor = patternCtor(ctorArms[k].pattern) ?? "";
       const binders = patternBinders(ctorArms[k].pattern);
       const variant = decl.variants?.find(v => v.name === ctor);
-      // Discriminator condition. A nullary discriminated-union constructor would
-      // need `DecidableEq` for `x = .Ctor` (which such unions don't derive), so
-      // use a match-bool instead. Multi-field ctors already lower to a match-bool;
-      // string-unions derive DecidableEq, so `=` is fine there.
-      const cond: Expr = decl.kind === "discriminated-union" && binders.length === 0
-        ? { kind: "match", scrutinee: scrutExpr, arms: [
-            { pattern: pCtor(ctor), body: { kind: "bool", value: true } },
-            { pattern: pWild(), body: { kind: "bool", value: false } }] }
-        : { kind: "binop", op: "=", left: scrutExpr, right: { kind: "constructor", name: ctor, type: decl.name, args: [] } };
+      // Discriminator condition; lean-emit lowers discriminated-union probes to
+      // a match-bool and keeps `=` for DecidableEq string-unions.
+      const cond: Expr = {
+        kind: "binop",
+        op: "=",
+        left: scrutExpr,
+        right: { kind: "constructor", name: ctor, type: decl.name, args: [] },
+      };
       // Bind only the constructor-field binders the body actually uses, pinning the
       // owning ctor so the destructor doesn't guess (variants share field names).
       const lets: Stmt[] = [];

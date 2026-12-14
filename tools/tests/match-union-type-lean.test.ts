@@ -210,3 +210,97 @@ test("Lean emitter preserves duplicate type declaration names instead of droppin
   assert.match(lean, /opaque Dup : Type/, lean);
   assert.match(lean, /abbrev Dup := Nat/, lean);
 });
+
+test("Lean matches fieldless discriminated-union tests, coerces asserts to Prop, and keeps string-union equality (#471)", () => {
+  const lean = compileLean(`
+type Shape = { kind: "circle"; radius: number } | { kind: "empty" };
+type Color = "red" | "blue";
+
+export function isNotEmpty(s: Shape): boolean {
+  //@ verify
+  return s.kind !== "empty";
+}
+
+export function isEmptyOrFlag(s: Shape, flag: boolean): boolean {
+  //@ verify
+  return s.kind === "empty" || flag;
+}
+
+export function assertVariants(s: Shape): number {
+  //@ verify
+  if (s.kind === "empty") {
+    //@ assert s.kind === "empty"
+    return 0;
+  }
+  //@ assert s.kind === "circle"
+  return s.radius;
+}
+
+export function isRed(c: Color): boolean {
+  //@ verify
+  return c === "red";
+}
+`, "fieldless_variant_unit.ts");
+
+  assert.match(lean, /def isNotEmpty \(s : Shape\) : Bool :=\n  \(match s with \| \.empty => false \| _ => true\)/, lean);
+  assert.match(lean, /def isEmptyOrFlag \(s : Shape\) \(flag : Bool\) : Bool :=\n  \(match s with \| \.empty => true \| _ => false\) \|\| flag/, lean);
+  assert.match(lean, /assertGadget \(\(\(match s with \| \.empty => true \| _ => false\)\) = true\)/, lean);
+  assert.match(lean, /assertGadget \(\(\(match s with \| \.circle \.\. => true \| _ => false\)\) = true\)/, lean);
+  assert.match(lean, /def isRed \(c : Color\) : Bool :=\n  c = Color\.red/, lean);
+});
+
+test("Lean matchDiscriminator handles opaque-tainted inductives, generic type names, and skips applied constructors (#471)", () => {
+  resetLeanModule();
+  const lean = emitLeanFile({
+    comment: "",
+    imports: [],
+    options: [],
+    decls: [
+      { kind: "opaque-type", name: "Blob" },
+      {
+        kind: "inductive",
+        name: "Box",
+        constructors: [
+          { name: "full", fields: [{ name: "blob", type: { kind: "user", name: "Blob" } }] },
+          { name: "empty", fields: [] },
+        ],
+        deriving: ["Repr", "Inhabited", "DecidableEq"],
+      },
+      {
+        kind: "def",
+        name: "isEmptyGeneric",
+        typeParams: [],
+        params: [{ name: "b", type: { kind: "user", name: "Box" } }],
+        returnType: { kind: "bool" },
+        requires: [],
+        ensures: [],
+        decreases: null,
+        body: {
+          kind: "binop",
+          op: "=",
+          left: { kind: "var", name: "b" },
+          right: { kind: "constructor", name: "empty", type: "Box<Blob>", args: [] },
+        },
+      },
+      {
+        kind: "def",
+        name: "eqApplied",
+        typeParams: [],
+        params: [{ name: "b", type: { kind: "user", name: "Box" } }, { name: "x", type: { kind: "user", name: "Blob" } }],
+        returnType: { kind: "bool" },
+        requires: [],
+        ensures: [],
+        decreases: null,
+        body: {
+          kind: "binop",
+          op: "=",
+          left: { kind: "var", name: "b" },
+          right: { kind: "constructor", name: "full", type: "Box", args: [{ kind: "var", name: "x" }] },
+        },
+      },
+    ],
+  });
+  assert.match(lean, /inductive Box where[\s\S]*deriving Inhabited\n/, lean);
+  assert.match(lean, /def isEmptyGeneric \(b : Box\) : Bool :=\n  \(match b with \| \.empty => true \| _ => false\)/, lean);
+  assert.match(lean, /def eqApplied \(b : Box\) \(x : Blob\) : Bool :=\n  b = Box\.full x/, lean);
+});

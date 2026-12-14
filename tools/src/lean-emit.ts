@@ -277,7 +277,10 @@ function renderLeanPattern(p: MatchPattern): string {
 function matchDiscriminator(e: Expr): CtorInfo | undefined {
   if (e.kind !== "binop" || (e.op !== "=" && e.op !== "≠") || e.right.kind !== "constructor") return;
   const rhs = e.right;
-  const decl = rhs.type ? _unionDecls.get(rhs.type) : undefined;
+  if (rhs.args && rhs.args.length > 0) return;
+  const rawType = rhs.type;
+  const baseType = rawType?.includes("<") ? rawType.slice(0, rawType.indexOf("<")) : rawType;
+  const decl = baseType ? _unionDecls.get(baseType) : undefined;
   if (!decl) return;
   const ctor = decl.constructors.find(c => c.name === rhs.name);
   if (ctor && (ctor.fields.length > 0 || !decl.deriving.includes("DecidableEq") || _taintedTypes.has(decl.name))) return ctor;
@@ -785,11 +788,13 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
 /** True if the IR expression emits to a Prop-valued Lean term. `transformExpr`
  *  routes TS comparisons/logicals through `OP_MAP` (`===`→`=`, `&&`→`∧`, `!`→`¬`)
- *  so these top-level ops land in Prop. `in` stays Bool (emits `.contains`), and
- *  bare method calls / vars / field accesses remain at their declared type. */
+ *  so these top-level ops land in Prop. `in` stays Bool (emits `.contains`),
+ *  discriminator checks lower to a Bool `match`, and bare method calls / vars /
+ *  field accesses remain at their declared type. */
 function isPropValued(e: Expr): boolean {
   switch (e.kind) {
     case "binop":
+      if (matchDiscriminator(e)) return false;
       return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨"].includes(e.op);
     case "unop":
       return e.op === "¬";
