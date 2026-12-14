@@ -3215,6 +3215,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
+    case "nullish": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
     case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": collectCallsExpr(e.expr, fns, out); return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;

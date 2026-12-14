@@ -1862,9 +1862,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             continue;
           }
         }
-        // Plain object destructuring: const { a, b, c } = obj → field access lets.
-        // Skipped if any element has a computed property (handled by the rest+
-        // computed branch below) or a rest element (also handled below).
+        // Object destructuring: bind properties in order, then remove the
+        // selected keys when constructing a map's rest binding.
         if (!isHavoc && Node.isObjectBindingPattern(nameNode)) {
           const elements = nameNode.getElements();
           const hasRest = elements.some(el => el.getDotDotDotToken());
@@ -1872,22 +1871,38 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             const pn = el.getPropertyNameNode();
             return pn && Node.isComputedPropertyName(pn);
           });
-          if (!hasRest && !hasComputed) {
+          if (!hasRest || hasComputed) {
             const initializer = d.getInitializer();
             if (initializer) {
               const stmtCtx = currentTypeCtx({ eraseGenerics: true });
+              const sourceType = initializer.getType();
+              const sourceTy = extractTy(sourceType, undefined, stmtCtx);
+              const isMap = sourceTy.kind === "map" || !!sourceType.getStringIndexType() || !!sourceType.getNumberIndexType();
               let initExpr: RawExpr = extractExpr(initializer);
               let initVar: RawExpr = initExpr;
-              if (initExpr.kind !== "var") {
+              // Preserve the existing delete-only output when no selected value
+              // is observed and evaluation cannot run a default or a key call.
+              const stablePath = (e: RawExpr): boolean => e.kind === "var"
+                || (e.kind === "field" && stablePath(e.obj));
+              const annotations = hasRest ? initializer.getSourceFile().getFullText().match(/\/\/@[^\r\n]*/g) ?? [] : [];
+              const deleteOnly = isMap && hasRest && stablePath(initExpr) && elements.every(el => {
+                if (el.getDotDotDotToken()) return true;
+                const inner = el.getNameNode(), prop = el.getPropertyNameNode();
+                return !el.getInitializer() && Node.isIdentifier(inner)
+                  && prop && Node.isComputedPropertyName(prop) && Node.isIdentifier(prop.getExpression())
+                  && inner.findReferencesAsNodes().length === 0
+                  && !annotations.some(a => a.includes(inner.getText()));
+              });
+              if (!deleteOnly && (initExpr.kind !== "var" || hasComputed)) {
                 const tempName = freshName(`_destr${_destrCounter++}`);
-                const initT = initializer.getType();
-                const initTs = _eraseGenerics(typeToString(initT));
+                const initTs = _eraseGenerics(typeToString(sourceType));
                 result.push({
                   kind: "let", name: tempName, mutable: false,
-                  tsType: initTs, type: extractTy(initT, undefined, stmtCtx), init: initExpr, line,
+                  tsType: initTs, type: sourceTy, init: initExpr, line,
                 });
                 initVar = { kind: "var", name: tempName };
               }
+              const selectedKeys: RawExpr[] = [];
               for (const el of elements) {
                 const inner = el.getNameNode();
                 if (!Node.isIdentifier(inner)) {
@@ -1895,53 +1910,76 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 }
                 const localName = inner.getText();
                 const propNode = el.getPropertyNameNode();
-                const fieldName = propNode ? propNode.getText() : localName;
+                if (deleteOnly && propNode && Node.isComputedPropertyName(propNode)) {
+                  selectedKeys.push(extractExpr(propNode.getExpression()));
+                  continue;
+                }
                 const elT = el.getType();
                 const elTs = _eraseGenerics(typeToString(elT));
+                let value: RawExpr;
+                if (el.getDotDotDotToken()) {
+                  value = initVar;
+                  for (const key of selectedKeys) {
+                    if (value.kind === "call") {
+                      const restName = freshName(`_destr${_destrCounter++}`);
+                      result.push({ kind: "let", name: restName, mutable: false,
+                        tsType: null, init: value, line });
+                      value = { kind: "var", name: restName };
+                    }
+                    value = { kind: "call",
+                      fn: { kind: "field", obj: value, field: "delete" }, args: [key] };
+                  }
+                } else {
+                  let key: RawExpr;
+                  if (propNode && Node.isComputedPropertyName(propNode)) {
+                    const keyExpr = propNode.getExpression();
+                    if (!isMap && Node.isStringLiteral(keyExpr)) {
+                      const fieldName = keyExpr.getLiteralValue();
+                      key = { kind: "str", value: fieldName };
+                      value = { kind: "field", obj: initVar, field: fieldName };
+                    } else {
+                      // Reuse the evaluated key for both the read and rest exclusion.
+                      const keyName = freshName(`_destr${_destrCounter++}`);
+                      result.push({ kind: "let", name: keyName, mutable: false,
+                        tsType: null, init: extractExpr(keyExpr), line });
+                      key = { kind: "var", name: keyName };
+                      value = { kind: "index", obj: initVar, idx: key };
+                    }
+                  } else {
+                    const fieldName = propNode && Node.isStringLiteral(propNode)
+                      ? propNode.getLiteralValue() : propNode?.getText() ?? localName;
+                    key = propNode && Node.isNumericLiteral(propNode) && !sourceType.getStringIndexType()
+                      ? { kind: "num", value: propNode.getLiteralValue() }
+                      : { kind: "str", value: fieldName };
+                    value = isMap
+                      ? { kind: "index", obj: initVar, idx: key }
+                      : { kind: "field", obj: initVar, field: fieldName };
+                  }
+                  selectedKeys.push(key);
+                }
+                const fallback = el.getInitializer();
+                if (fallback) {
+                  // Read once, then use the ordinary strict-undefined conditional:
+                  // unlike ??, a destructuring default must preserve null.
+                  const tempName = freshName(`_destr${_destrCounter++}`);
+                  result.push({ kind: "let", name: tempName, mutable: false,
+                    tsType: null, init: value, line });
+                  const captured: RawExpr = { kind: "var", name: tempName };
+                  value = { kind: "conditional",
+                    cond: { kind: "binop", op: "===", left: captured,
+                      right: { kind: "var", name: "undefined" } },
+                    then: extractExpr(fallback), else: captured };
+                }
                 result.push({
                   kind: "let",
                   name: sourceName(inner),
                   mutable: s.getDeclarationKind() === "let",
                   tsType: elTs,
                   type: extractTy(elT, undefined, stmtCtx),
-                  init: { kind: "field", obj: initVar, field: fieldName },
+                  init: value,
                   line,
                 });
               }
-              continue;
-            }
-          }
-        }
-        // Destructuring rest: const { [k]: _, ...rest } = map → let rest = map.delete(k)
-        if (!isHavoc && Node.isObjectBindingPattern(nameNode)) {
-          const elements = nameNode.getElements();
-          const restEl = elements.find(el => el.getDotDotDotToken());
-          const computedEls = elements.filter(el => {
-            const pn = el.getPropertyNameNode();
-            return pn && Node.isComputedPropertyName(pn);
-          });
-          if (restEl && computedEls.length > 0) {
-            const initializer = d.getInitializer();
-            if (initializer) {
-              let deleteInit: RawExpr = extractExpr(initializer);
-              for (const cel of computedEls) {
-                const pn = cel.getPropertyNameNode()!;
-                const keyExpr = extractExpr((pn as any).getExpression());
-                deleteInit = { kind: "call",
-                  fn: { kind: "field", obj: deleteInit, field: "delete" },
-                  args: [keyExpr] };
-              }
-              const declType = d.getType();
-              const stmtCtx = currentTypeCtx({ eraseGenerics: true });
-              result.push({
-                kind: "let",
-                name: sourceName(restEl.getNameNode()),
-                mutable: s.getDeclarationKind() === "let",
-                tsType: _eraseGenerics(typeToString(declType)),
-                type: extractTy(declType, undefined, stmtCtx),
-                init: deleteInit,
-                line,
-              });
               continue;
             }
           }
