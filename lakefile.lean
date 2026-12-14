@@ -33,6 +33,7 @@ lean_lib Examples where
     `«toposort.spec», `«toposort.def», `«toposort.proof»,
     `«majority.types», `«majority.spec», `«majority.def», `«majority.proof»,
     `«perm.types», `«perm.def», `«perm.proof»,
+    `«fieldlessVariant.types», `«fieldlessVariant.def», `«fieldlessVariant.proof»,
     `«unionInArray.types», `«unionInArray.def»,
     `«unionKeyCollision.types», `«unionKeyCollision.def», `«unionKeyCollision.proof»,
     `«truthiness.types», `«truthiness.def», `«truthiness.proof»,
