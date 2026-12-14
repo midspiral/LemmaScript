@@ -40,3 +40,13 @@ prove_correct coalesceDefault by
     (expose_names; tactic =>
       rcases options with ⟨limit, next⟩
       cases limit <;> simp_all)
+
+prove_correct mapDefault by
+  velvet_vcgen [mapDefault, checkedDefault] with finish
+
+prove_correct mapDependentDefault by
+  velvet_vcgen [mapDependentDefault] with
+    (expose_names; tactic =>
+      cases hfirst : map[first]? <;>
+        cases hsecond : map[second]? <;>
+        simp_all [Std.HashMap.get?_eq_getElem?, Std.HashMap.contains_eq_isSome_getElem?])

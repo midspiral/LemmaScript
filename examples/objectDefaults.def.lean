@@ -93,3 +93,39 @@ method coalesceDefault (options : Options) returns (res : Int)
       let _t3 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
       _branch3 := _t3
     return _branch3
+
+method mapDefault (map : Std.HashMap String Int) (key : String) returns (res : Int)
+  ensures ensures_1: ((if map.contains key then false else true) → res = 10 : Prop)
+  ensures ensures_2: (∀ (_h2 : (if map.contains key then true else false) = true), res = ((map.get? key).get (by grind)) : Prop)
+  do
+    let mut _destr6 : Std.HashMap String Int := map
+    let _destr7 := key
+    let _destr8 := _destr6.get? _destr7
+    let mut _branch4 : Int := (default : Int)
+    if h__destr8 : (_destr8).isSome = true then
+      let __destr8_val := (_destr8).get h__destr8
+      _branch4 := __destr8_val
+    else
+      let _t4 ← checkedDefault (if map.contains key then false else true)
+      _branch4 := _t4
+    let value := _branch4
+    let mut rest : Std.HashMap String Int := _destr6.erase _destr7
+    assertGadget (¬(rest.contains key))
+    return value
+
+method mapDependentDefault (map : Std.HashMap String Int) (first : String) (second : String) returns (res : Int)
+  ensures ensures_1: (∀ (_h3 : (if map.contains second then true else false) = true), res = ((map.get? second).get (by grind)) : Prop)
+  ensures ensures_2: (∀ (_h5 : (if map.contains second then false else true) = true), ∀ (_h4 : (if map.contains first then true else false) = true), res = ((map.get? first).get (by grind)) + 1 : Prop)
+  ensures ensures_3: ((if map.contains second then false else true) → (if map.contains first then false else true) → res = 11 : Prop)
+  do
+    let mut _destr9 : Std.HashMap String Int := map
+    let _destr10 := first
+    let _destr11 := _destr9.get? _destr10
+    let a : Int := (match _destr11 with | .some __destr11_val => __destr11_val | .none => 10)
+    let _destr12 := second
+    let _destr13 := _destr9.get? _destr12
+    let b : Int := (match _destr13 with | .some __destr13_val => __destr13_val | .none => a + 1)
+    let mut _destr14 : Std.HashMap String Int := _destr9.erase _destr10
+    let mut rest : Std.HashMap String Int := _destr14.erase _destr12
+    assertGadget (¬(rest.contains first) ∧ ¬(rest.contains second))
+    return b

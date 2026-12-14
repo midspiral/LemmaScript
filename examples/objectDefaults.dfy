@@ -127,3 +127,42 @@ method coalesceDefault(options: Options) returns (res: int)
   }
   return i_branch3;
 }
+
+method mapDefault(map_: map<string, int>, key: string) returns (res: int)
+  ensures (!((key in map_)) ==> (res == 10))
+  ensures ((key in map_) ==> (res == ((if key in map_ then Some(map_[key]) else None)).value))
+{
+  var i_destr6 := map_;
+  var i_destr7 := key;
+  var i_destr8 := (if i_destr7 in i_destr6 then Some(i_destr6[i_destr7]) else None);
+  var i_branch4: int := *;
+  match i_destr8 {
+    case Some(i__destr8_val) =>
+      i_branch4 := i__destr8_val;
+    case None =>
+      var i_t4 := checkedDefault(!((key in map_)));
+      i_branch4 := i_t4;
+  }
+  var value := i_branch4;
+  var rest := (map k | k in i_destr6 && k != i_destr7 :: i_destr6[k]);
+  assert !((key in rest));
+  return value;
+}
+
+method mapDependentDefault(map_: map<string, int>, first: string, second: string) returns (res: int)
+  ensures ((second in map_) ==> (res == ((if second in map_ then Some(map_[second]) else None)).value))
+  ensures (!((second in map_)) ==> (first in map_) ==> (res == (((if first in map_ then Some(map_[first]) else None)).value + 1)))
+  ensures (!((second in map_)) ==> !((first in map_)) ==> (res == 11))
+{
+  var i_destr9 := map_;
+  var i_destr10 := first;
+  var i_destr11 := (if i_destr10 in i_destr9 then Some(i_destr9[i_destr10]) else None);
+  var a := (match i_destr11 { case Some(i__destr11_val) => i__destr11_val case None => 10 });
+  var i_destr12 := second;
+  var i_destr13 := (if i_destr12 in i_destr9 then Some(i_destr9[i_destr12]) else None);
+  var b := (match i_destr13 { case Some(i__destr13_val) => i__destr13_val case None => (a + 1) });
+  var i_destr14 := (map k | k in i_destr9 && k != i_destr10 :: i_destr9[k]);
+  var rest := (map k | k in i_destr14 && k != i_destr12 :: i_destr14[k]);
+  assert (!((first in rest)) && !((second in rest)));
+  return b;
+}

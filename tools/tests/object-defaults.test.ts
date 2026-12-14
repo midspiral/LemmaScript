@@ -37,10 +37,15 @@ export function ordered(x: number | undefined): number { return read(x) ?? check
 export function nested(x: number | undefined, y: number | undefined): number {
   return x ?? (y ?? checked(0));
 }
+export function selected(map: Record<number, number>, key: number): number {
+  const { [checked(key)]: value = checked(0), ...rest } = map;
+  return value;
+}
 `));
     const { defFile } = transform(narrowModule(resolveModule(raw)));
     for (const [name, expected] of [
       ["ordered", [["read", 0], ["checked", 1]]], ["nested", [["checked", 2]]],
+      ["selected", [["checked", 0], ["checked", 1]]],
     ] as const) {
       const method = defFile.decls.find(d => d.kind === "method" && d.name === name);
       assert.ok(method?.kind === "method", name);
@@ -49,21 +54,8 @@ export function nested(x: number | undefined, y: number | undefined): number {
   });
 }
 
-test("computed/rest lowering cannot silently drop a default's side effect", () => {
-  assert.throws(() => extractModule(source(`
-export function drop(map: Record<string, number>, key: string): number {
-  let count = 0;
-  const { [key]: unused = (count = 1), ...rest } = map;
-  return count;
-}
-`)), /Defaults in computed\/rest object destructuring/);
-});
-
-test("#436: a dropped object default cannot prove that the result is undefined", () => {
-  const dir = mkdtempSync(join(tmpdir(), "lsc-object-default-"));
-  try {
-    const source = join(dir, "bad.ts");
-    writeFileSync(source, String.raw`
+for (const [name, code, error] of [
+  ["#436: a dropped object default cannot prove that the result is undefined", String.raw`
 interface Options { limit?: number }
 //@ requires options.limit === undefined
 //@ ensures \result === undefined
@@ -71,14 +63,33 @@ export function readLimit(options: Options): number | undefined {
   const { limit = 10 } = options;
   return limit;
 }
-`);
+`, /postcondition could not be proved/],
+  ["an unused computed binding still evaluates its default", String.raw`
+export function checked(enabled: boolean): number {
+  //@ requires enabled
+  if (!enabled) throw new Error("unselected default");
+  let result = 0;
+  result += 10;
+  return result;
+}
+export function drop(map: Record<string, number>, key: string): Record<string, number> {
+  //@ requires !(key in map)
+  const { [key]: unused = checked(false), ...rest } = map;
+  return rest;
+}
+`, /precondition.*could not be proved/],
+] as const) test(name, () => {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-object-default-"));
+  try {
+    const source = join(dir, "bad.ts");
+    writeFileSync(source, code);
     const result = spawnSync(process.execPath, [cli, "check", "--backend=dafny", source], {
       encoding: "utf8", timeout: 60_000,
       env: { ...process.env, LSC_RUN_LOG: "false" },
     });
     const output = result.stdout + result.stderr;
     assert.notEqual(result.status, 0, output);
-    assert.match(output, /postcondition could not be proved/, output);
+    assert.match(output, error, output);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

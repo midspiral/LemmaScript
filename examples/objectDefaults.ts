@@ -73,3 +73,22 @@ export function coalesceDefault(options: Options): number {
   //@ ensures options.limit !== undefined ==> \result === options.limit
   return options.limit ?? checkedDefault(options.limit === undefined);
 }
+
+// Computed bindings apply the same lazy default before constructing rest.
+export function mapDefault(map: Record<string, number>, key: string): number {
+  //@ ensures map[key] === undefined ==> \result === 10
+  //@ ensures map[key] !== undefined ==> \result === map[key]
+  const { [key]: value = checkedDefault(map[key] === undefined), ...rest } = map;
+  //@ assert !(key in rest)
+  return value;
+}
+
+// Both reads use the original map, even when the selected keys are equal.
+export function mapDependentDefault(map: Record<string, number>, first: string, second: string): number {
+  //@ ensures map[second] !== undefined ==> \result === map[second]
+  //@ ensures map[second] === undefined && map[first] !== undefined ==> \result === map[first] + 1
+  //@ ensures map[second] === undefined && map[first] === undefined ==> \result === 11
+  const { [first]: a = 10, [second]: b = a + 1, ...rest } = map;
+  //@ assert !(first in rest) && !(second in rest)
+  return b;
+}

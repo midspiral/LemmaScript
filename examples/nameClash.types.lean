@@ -20,7 +20,10 @@ deriving Repr, Inhabited, DecidableEq
 namespace Pure
 
 def delKey (d : Std.HashMap String Int) (k : String) : Std.HashMap String Int :=
-  let rest := d.erase k
+  let _destr0 := d
+  let _destr1 := k
+  let _drop := _destr0.get? _destr1
+  let rest := _destr0.erase _destr1
   rest
 
 def single (n : Int) : Array Int :=
