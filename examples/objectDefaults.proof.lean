@@ -25,3 +25,18 @@ prove_correct lazyDefault by
       rcases options with ⟨limit⟩
       cases limit <;>
         simp_all [Nullish.isNull, Nullish.isUndefined, Nullish.isValue, Nullish.get])
+
+prove_correct lazyOptionalDefault by
+  velvet_vcgen [lazyOptionalDefault, checkedDefault] with
+    (expose_names; tactic =>
+      rcases options with ⟨limit, next⟩
+      cases limit <;> simp_all)
+
+prove_correct checkedPresent by
+  velvet_vcgen [checkedPresent, checkedDefault] with finish
+
+prove_correct coalesceDefault by
+  velvet_vcgen [coalesceDefault, checkedDefault] with
+    (expose_names; tactic =>
+      rcases options with ⟨limit, next⟩
+      cases limit <;> simp_all)

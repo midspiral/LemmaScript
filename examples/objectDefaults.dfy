@@ -79,3 +79,51 @@ method lazyDefault(options: NullableOptions) returns (res: Option<int>)
   var limit := i_branch0;
   return limit;
 }
+
+method lazyOptionalDefault(options: Options) returns (res: int)
+  ensures ((match options.limit { case Some(_) => false case None => true }) ==> (res == 10))
+  ensures (match options.limit { case Some(i_options_limit_val) => (res == i_options_limit_val) case None => true })
+{
+  var i_destr5 := options.limit;
+  var i_branch1: int := *;
+  match i_destr5 {
+    case Some(i__destr5_val) =>
+      i_branch1 := i__destr5_val;
+    case None =>
+      var i_t1 := checkedDefault((match options.limit { case Some(_) => false case None => true }));
+      i_branch1 := i_t1;
+  }
+  var limit := i_branch1;
+  return limit;
+}
+
+method checkedPresent(value: Option<int>) returns (res: Option<int>)
+  requires ((match value { case Some(_) => false case None => true }) || (match value { case Some(i_value) => (i_value >= 0) case None => false }))
+  ensures ((match value { case Some(_) => false case None => true }) ==> (match res { case Some(_) => false case None => true }))
+  ensures (match value { case Some(i_value_val) => (match res { case Some(i_value) => (i_value == 10) case None => false }) case None => true })
+{
+  var i_branch2: Option<int> := *;
+  match value {
+    case Some(i_value_val) =>
+      var i_t2 := checkedDefault((i_value_val >= 0));
+      i_branch2 := Option.Some(i_t2);
+    case None =>
+      i_branch2 := Option.None;
+  }
+  return i_branch2;
+}
+
+method coalesceDefault(options: Options) returns (res: int)
+  ensures ((match options.limit { case Some(_) => false case None => true }) ==> (res == 10))
+  ensures (match options.limit { case Some(i_options_limit_val) => (res == i_options_limit_val) case None => true })
+{
+  var i_branch3: int := *;
+  match options.limit {
+    case Some(i_oc0_val) =>
+      i_branch3 := i_oc0_val;
+    case None =>
+      var i_t3 := checkedDefault((match options.limit { case Some(_) => false case None => true }));
+      i_branch3 := i_t3;
+  }
+  return i_branch3;
+}

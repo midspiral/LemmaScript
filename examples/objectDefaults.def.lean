@@ -51,3 +51,45 @@ method lazyDefault (options : NullableOptions) returns (res : Option Int)
       _branch0 := (match _destr4 with | .value _value => Option.some _value | .null => Option.none | .undefined => Option.none)
     let limit := _branch0
     return limit
+
+method lazyOptionalDefault (options : Options) returns (res : Int)
+  ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
+  ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
+  do
+    let _destr5 := options.limit
+    let mut _branch1 : Int := (default : Int)
+    if h__destr5 : (_destr5).isSome = true then
+      let __destr5_val := (_destr5).get h__destr5
+      _branch1 := __destr5_val
+    else
+      let _t1 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
+      _branch1 := _t1
+    let limit := _branch1
+    return limit
+
+method checkedPresent (value : Option Int) returns (res : Option Int)
+  requires require_1: ((match value with | .some _ => false | .none => true) ∨ (match value with | .some _value => _value ≥ 0 | .none => false) : Prop)
+  ensures ensures_1: ((match value with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
+  ensures ensures_2: ((match value with | .some _value_val => (match res with | .some _value => _value == 10 | .none => false) | .none => true) : Prop)
+  do
+    let mut _branch2 : Option Int := (default : Option Int)
+    if h_value : (value).isSome = true then
+      let _value_val := (value).get h_value
+      let _t2 ← checkedDefault (_value_val ≥ 0)
+      _branch2 := Option.some _t2
+    else
+      _branch2 := Option.none
+    return _branch2
+
+method coalesceDefault (options : Options) returns (res : Int)
+  ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
+  ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
+  do
+    let mut _branch3 : Int := (default : Int)
+    if h_options_limit : (options.limit).isSome = true then
+      let _oc0_val := (options.limit).get h_options_limit
+      _branch3 := _oc0_val
+    else
+      let _t3 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
+      _branch3 := _t3
+    return _branch3

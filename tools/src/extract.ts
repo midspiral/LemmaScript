@@ -1935,6 +1935,11 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             return pn && Node.isComputedPropertyName(pn);
           });
           if (restEl && computedEls.length > 0) {
+            // The map-delete lowering omits the selected bindings, so it cannot
+            // preserve evaluation of their defaults.
+            if (elements.some(el => el.getInitializer())) {
+              throw new Error("Defaults in computed/rest object destructuring are not yet supported");
+            }
             const initializer = d.getInitializer();
             if (initializer) {
               let deleteInit: RawExpr = extractExpr(initializer);

@@ -50,3 +50,26 @@ export function lazyDefault(options: NullableOptions): number | null {
   const { limit = checkedDefault(options.limit === undefined) } = options;
   return limit;
 }
+
+// Plain optional fields use Option matches rather than Nullish conditionals.
+export function lazyOptionalDefault(options: Options): number {
+  //@ ensures options.limit === undefined ==> \result === 10
+  //@ ensures options.limit !== undefined ==> \result === options.limit
+  const { limit = checkedDefault(options.limit === undefined) } = options;
+  return limit;
+}
+
+// A call in the present arm must retain access to the unwrapped value.
+export function checkedPresent(value: number | undefined): number | undefined {
+  //@ requires value === undefined || value >= 0
+  //@ ensures value === undefined ==> \result === undefined
+  //@ ensures value !== undefined ==> \result === 10
+  return value === undefined ? undefined : checkedDefault(value >= 0);
+}
+
+// Coalescing uses the same optional-match lowering, including call classification.
+export function coalesceDefault(options: Options): number {
+  //@ ensures options.limit === undefined ==> \result === 10
+  //@ ensures options.limit !== undefined ==> \result === options.limit
+  return options.limit ?? checkedDefault(options.limit === undefined);
+}

@@ -2001,32 +2001,35 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "someMatch": {
-      let someBody: Expr;
-      let scrutinee: Expr | string;
+      const scrutinee = lowerExpr(e.scrutinee, binds);
+      const someBinds: Stmt[] | null = binds ? [] : null;
+      const noneBinds: Stmt[] | null = binds ? [] : null;
       const path = asTAccessPath(e.scrutinee);
-      if (path) {
-        // Pure access path (var or any depth of obj.f.g.h) — substitute the
-        // path with the binder pre-lowering.
-        const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
-        someBody = lowerExpr(replaced, binds);
-        // Bare-var shortcut, but route \result through lowerExpr so the
-        // lemma-side replaceVar pass can substitute it with the function call.
-        scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
-          ? varE(path.rootVar)
-          : lowerExpr(e.scrutinee, binds);
-      } else {
-        // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
-        // so no substitution needed. Used by optChain rewrites.
-        someBody = lowerExpr(e.someBody, binds);
-        scrutinee = lowerExpr(e.scrutinee, binds);
-      }
-      let noneBody = lowerExpr(e.noneBody, binds);
+      // Path scrutinees need substitution; complex scrutinees already use
+      // the binder. Keep lifted calls in the arm that introduces that binder.
+      const replaced = path
+        ? replacePathInTExpr(e.someBody, path, e.binder, e.binderTy)
+        : e.someBody;
+      let someBody = lowerExpr(replaced, someBinds);
+      let noneBody = lowerExpr(e.noneBody, noneBinds);
       if (e.ty.kind === "optional") {
         someBody = wrapOptionalBranch(someBody, e.someBody);
         noneBody = wrapOptionalBranch(noneBody, e.noneBody);
       } else if (e.ty.kind === "nullish") {
         someBody = wrapNullishBranch(someBody, e.someBody);
         noneBody = wrapNullishBranch(noneBody, e.noneBody);
+      }
+      if (binds && (someBinds?.length || noneBinds?.length)) {
+        const name = freshName(`_branch${_branchCounter++}`);
+        binds.push({ kind: "let", name, type: e.ty, mutable: true,
+          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+        binds.push({ kind: "match", scrutinee, arms: [
+          { pattern: pCtor("some", e.binder),
+            body: [...(someBinds ?? []), { kind: "assign", target: name, value: someBody }] },
+          { pattern: pCtor("none"),
+            body: [...(noneBinds ?? []), { kind: "assign", target: name, value: noneBody }] },
+        ] });
+        return { kind: "var", name };
       }
       return {
         kind: "match", scrutinee,
