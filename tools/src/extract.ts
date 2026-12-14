@@ -74,7 +74,7 @@ type ImportedCallSignature = { signature: Signature; declaration: FunctionDeclar
 type DetectedExtern = { extern: import("./rawir.js").RawExtern; source: Node };
 /** Emitted externs paired with their defining declaration and canonical TS
  *  symbol, used after extern discovery to compute `matchingBareExterns`. */
-const _externMeta = new Map<string, { ext: import("./rawir.js").RawExtern; decl: Node; sym: ts.Symbol; crossFile: boolean }>();
+const _externMeta = new Map<string, { ext: import("./rawir.js").RawExtern; decl: Node; sym: ts.Symbol | undefined; crossFile: boolean }>();
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -107,10 +107,12 @@ let _switchBreakCounter = 0;
 let _lexicalNames: LexicalNames | null = null;
 const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.getText();
 
-/** Resolve the value symbol visible for `name` in `sf` (local declaration,
- *  non-type import, or project global; excludes default-lib and type-only imports). */
-function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | undefined {
-  const sym = sf.getProject().getTypeChecker().resolveName(name, sf, ts.SymbolFlags.Value, false);
+/** Resolve the value symbol visible for `name` in the lexical scope where
+ *  `decl`'s contract was written (enclosing scopes, non-type imports, or
+ *  project globals; excludes default-lib and type-only imports). */
+function resolveValueBindingInScope(decl: Node, name: string): MorphSymbol | undefined {
+  const scope = decl.getParent() ?? decl;
+  const sym = decl.getProject().getTypeChecker().resolveName(name, scope, ts.SymbolFlags.Value, false);
   if (!sym || isDefaultLibSymbol(sym)) return undefined;
   const decls = sym.getDeclarations();
   const isTypeOnlyImport = decls.length > 0 && decls.every(d => {
@@ -121,17 +123,17 @@ function resolveValueBindingInFile(sf: SourceFile, name: string): MorphSymbol | 
 }
 
 /** For each cross-file extern with lifted contracts, record which emitted bare
- *  extern names resolve to the exact same TS declaration in its defining file. */
+ *  extern names resolve to the exact same TS declaration in the contract's
+ *  lexical scope. */
 function annotateMatchingBareExterns(): void {
   const bareExternNames = [..._externs.keys()].filter(k => !k.includes("."));
   for (const { ext, decl, crossFile } of _externMeta.values()) {
     if (!crossFile || (ext.requires.length === 0 && ext.ensures.length === 0)) continue;
-    const sourceSF = decl.getSourceFile();
     ext.matchingBareExterns = bareExternNames.filter(name => {
       const emittedSym = _externMeta.get(name)?.sym;
       if (!emittedSym) return false;
-      const inProvider = resolveValueBindingInFile(sourceSF, name);
-      return canonicalCompilerSymbol(inProvider) === emittedSym;
+      const inScope = resolveValueBindingInScope(decl, name);
+      return canonicalCompilerSymbol(inScope) === emittedSym;
     });
   }
 }
@@ -139,7 +141,7 @@ function annotateMatchingBareExterns(): void {
 /** Register the call's callee as a cross-file extern if applicable, then
  *  walk the source declaration's body for nested cross-file calls (so the
  *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
- *  via the `_externs` dedup; rejects distinct cross-file declarations sharing a name. */
+ *  via the `_externs` dedup. */
 function registerExternIfCrossFile(
   call: CallExpression,
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
@@ -151,20 +153,18 @@ function registerExternIfCrossFile(
   if (!detected) return;
   const { extern: ext, source: sourceDecl } = detected;
   const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
-  const sourceCanon = canonicalCompilerSymbol(sourceDecl.getSymbol());
-  if (_externs.has(ext.qualified)) {
-    const existing = _externMeta.get(ext.qualified);
-    if (existing?.crossFile && sourceCanon && existing.sym !== sourceCanon) {
-      throw new Error(`Cross-file extern '${ext.qualified}' collides with a different extern declaration`);
-    }
-    return renamed;
-  }
+  if (_externs.has(ext.qualified)) return renamed;
   _externs.set(ext.qualified, ext);
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
   _externSigTypes.push(...sigTypes);
   _externTypeNodes.push(...typeNodes);
-  if (sourceCanon) _externMeta.set(ext.qualified, { ext, decl: sourceDecl, sym: sourceCanon, crossFile: true });
+  _externMeta.set(ext.qualified, {
+    ext,
+    decl: sourceDecl,
+    sym: canonicalCompilerSymbol(sourceDecl.getSymbol()),
+    crossFile: true,
+  });
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
   const sourceSF = sourceDecl.getSourceFile();

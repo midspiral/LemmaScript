@@ -298,7 +298,7 @@ export interface RawExtern {
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)
   /** For cross-file externs with lifted contracts: emitted bare extern names
-   *  whose declaration matches the binding visible in this extern's provider file. */
+   *  whose declaration matches the binding visible where the contract was written. */
   matchingBareExterns?: string[];
 }
 

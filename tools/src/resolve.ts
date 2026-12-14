@@ -169,7 +169,7 @@ interface Ctx {
   fnReturns: Map<string, Ty>;  // function name → return type
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
   /** When resolving a cross-file extern's lifted contract: emitted bare extern
-   *  names verified to match the declaration visible in the provider file. */
+   *  names verified to match the declaration visible where the contract was written. */
   matchingBareExterns?: ReadonlySet<string>;
   inSpec: boolean;
   inLambda: boolean;
@@ -897,7 +897,7 @@ function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
     const ext = ctx.externs.get(fn.name);
     if (ext) {
       if (ctx.matchingBareExterns && !ctx.matchingBareExterns.has(fn.name)) {
-        throw new Error(`extern '${fn.name}' does not match the binding visible in the contract's defining file`);
+        throw new Error(`extern '${fn.name}' does not match the binding visible in the contract's lexical scope`);
       }
       if (!ext.impure) return "pure";
       if (ctx.inSpec) throw new Error(`impure extern ${fn.name} cannot be called from a specification`);

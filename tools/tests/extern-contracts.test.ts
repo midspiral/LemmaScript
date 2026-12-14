@@ -698,4 +698,103 @@ export function read(): number { return 1; }
     const res = verifyDafnyText(dafny);
     assert.equal(res.status, 0, res.output);
   }
+
+  // 7. Lexical scope inside a namespace shadows a file-level helper of the same name.
+  //    Outer tag(n) means n < 0, Inner.tag(n) means n >= 0, and Inner.read() returns 1
+  //    and promises tag(\result). A caller using Inner.read() and outer tag must be rejected.
+  {
+    const nsDeps = {
+      "provider.ts": `
+//@ ensures \\result === (n < 0)
+export function tag(n: number): boolean { return n < 0; }
+export namespace Inner {
+  export function tag(n: number): boolean { return n >= 0; }
+  //@ ensures tag(\\result)
+  export function read(): number { return 1; }
+}
+`,
+    };
+    for (const [label, body] of [
+      ["Inner.read before outer tag", `const a = Inner.read(); const _ = tag(a); return a;`],
+      ["outer tag before Inner.read", `const _ = tag(0); return Inner.read();`],
+    ]) {
+      assert.throws(() => resolve(`
+import { Inner, tag } from "./provider";
+//@ ensures \\result < 0
+export function bad(): number { ${body} }
+`, nsDeps), /extern Inner\.read: \/\/@ ensures tag\(\\result\): extern 'tag' does not match/, label);
+    }
+  }
+
+  // 8. Distinct helpers discovered recursively inside extern bodies do not fail
+  //    when no lifted contract references the colliding name.
+  {
+    const mod = narrowModule(resolve(`
+import { a } from "./modA";
+import { b } from "./modB";
+//@ ensures \\result > 0
+export function ok(): number { return a() + b(); }
+`, {
+      "helperA.ts": `export function helper(): number { return 1; }`,
+      "helperB.ts": `export function helper(): number { return 2; }`,
+      "modA.ts": `
+import { helper } from "./helperA";
+//@ ensures \\result > 0
+export function a(): number { return helper(); }
+`,
+      "modB.ts": `
+import { helper } from "./helperB";
+//@ ensures \\result > 0
+export function b(): number { return helper(); }
+`,
+    }));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 9. Renamed imported overloads (#506) keep their selected source declaration
+  //    for contract binding checks and preserve overload renaming on repeated calls.
+  {
+    const ovDeps = {
+      "provider.ts": `
+export function tag(n: number): boolean { return n >= 0; }
+export function read(x: number): number;
+export function read(x: string): string;
+//@ ensures tag(\\result)
+export function read(x: number | string): number | string { return x; }
+`,
+      "foreign.ts": `
+//@ ensures \\result === (n < 0)
+export function tag(n: number): boolean { return n < 0; }
+`,
+    };
+    const mod = narrowModule(resolve(`
+import { read, tag } from "./provider";
+//@ ensures \\result
+export function ok(): boolean {
+  const a = read(1);
+  const b = read(2);
+  return tag(a) && tag(b);
+}
+`, ovDeps));
+    assert.ok(mod.externs.some(e => e.flat.startsWith("read_overload")), "renamed overload extern expected");
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({ ...dafnyOut.defFile, decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls] });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+
+    assert.throws(() => resolve(`
+import { read } from "./provider";
+import { tag } from "./foreign";
+//@ ensures \\result < 0
+export function bad(): number {
+  const a = read(1);
+  const b = read(2);
+  const _ = tag(a);
+  return b;
+}
+`, ovDeps), /extern read_overload\d+: \/\/@ ensures tag\(\\result\): extern 'tag' does not match/);
+  }
 });
