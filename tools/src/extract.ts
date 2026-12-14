@@ -1898,13 +1898,27 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 const fieldName = propNode ? propNode.getText() : localName;
                 const elT = el.getType();
                 const elTs = _eraseGenerics(typeToString(elT));
+                let value: RawExpr = { kind: "field", obj: initVar, field: fieldName };
+                const fallback = el.getInitializer();
+                if (fallback) {
+                  // Read once, then use the ordinary strict-undefined conditional:
+                  // unlike ??, a destructuring default must preserve null.
+                  const tempName = freshName(`_destr${_destrCounter++}`);
+                  result.push({ kind: "let", name: tempName, mutable: false,
+                    tsType: null, init: value, line });
+                  const captured: RawExpr = { kind: "var", name: tempName };
+                  value = { kind: "conditional",
+                    cond: { kind: "binop", op: "===", left: captured,
+                      right: { kind: "var", name: "undefined" } },
+                    then: extractExpr(fallback), else: captured };
+                }
                 result.push({
                   kind: "let",
                   name: sourceName(inner),
                   mutable: s.getDeclarationKind() === "let",
                   tsType: elTs,
                   type: extractTy(elT, undefined, stmtCtx),
-                  init: { kind: "field", obj: initVar, field: fieldName },
+                  init: value,
                   line,
                 });
               }
