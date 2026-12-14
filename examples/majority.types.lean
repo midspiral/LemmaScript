@@ -6,10 +6,10 @@ import LemmaScript
 namespace Pure
 
 def occOf (arr : Array Int) (x : Int) (n : Nat) : Int :=
-  if n = 0 then
+  if _h0 : n = 0 then
     0
   else
-    occOf arr x (n - 1) + (if arr[n - 1]! = x then 1 else 0)
+    occOf arr x (_root_.LemmaScript.checkedToNat ((n : Int) - (1 : Int))) + (if arr[((n : Int) - (1 : Int)).toNat]! = x then 1 else 0)
 termination_by n
 
 end Pure

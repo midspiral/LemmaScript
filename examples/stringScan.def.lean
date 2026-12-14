@@ -26,7 +26,7 @@ method countOccurrences (s : String) (c : String) returns (res : Int)
       invariant invariant_2: (pos ≤ n : Prop)
       invariant invariant_3: (0 ≤ count : Prop)
       invariant invariant_4: (count ≤ pos : Prop)
-      decreasing (n - pos).toNat
+      decreasing ((n : Int) - (pos : Int)).toNat
       done_with (0 ≤ count ∧ count ≤ n : Prop)
     do
       let found := JSString.indexOfFrom s c pos

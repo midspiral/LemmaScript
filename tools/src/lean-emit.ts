@@ -8,7 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
-import { optAbsent } from "./typedir.js";
+import { containsNat, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -165,6 +165,7 @@ const _unionCtors = new Map<string, CtorInfo[]>();
 // "Unknown" (the `any`/`unknown` carrier) is opaque by construction.
 const _opaqueNames = new Set<string>(["Unknown"]);
 const _typeRefs = new Map<string, Set<string>>();
+const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
@@ -191,6 +192,7 @@ function registerInductives(decls: Decl[]): void {
       for (const f of d.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "type-alias") {
+      _typeAliases.set(d.name, d.target);
       const refs = new Set<string>();
       collectUserRefs(d.target, refs);
       _typeRefs.set(d.name, refs);
@@ -288,6 +290,11 @@ function connectiveHasNonCoercibleOperand(e: Expr): boolean {
   return false;
 }
 
+// Expressions that carry an elaboration-time proof obligation (`by grind` / `by omega`)
+// and therefore need enclosing control flow (`if`, `&&`/`||`, `→`, early-exit `if`)
+// to bind their guard hypothesis dependently.
+const needsDepProof = (e: Expr): boolean => e.kind === "checkedUnwrap" || e.kind === "checkedToNat";
+
 // True iff some ∧/∨/¬ connective in `e` has a non-coercible operand, i.e. emitting
 // the body with Prop connectives would fail to elaborate. (A decidable atom coerces,
 // so a body with no such operand stays Prop — this keeps arithmetic predicates like
@@ -295,8 +302,8 @@ function connectiveHasNonCoercibleOperand(e: Expr): boolean {
 function needsBoolConnectives(e: Expr): boolean {
   return anyExpr(e, x =>
     connectiveHasNonCoercibleOperand(x) ||
-    ((x.kind === "binop" && (x.op === "∧" || x.op === "∨") && anyExpr(x.right, y => y.kind === "checkedUnwrap")) ||
-     (x.kind === "if" && (anyExpr(x.then, y => y.kind === "checkedUnwrap") || anyExpr(x.else, y => y.kind === "checkedUnwrap")))),
+    ((x.kind === "binop" && (x.op === "∧" || x.op === "∨") && anyExpr(x.right, needsDepProof)) ||
+     (x.kind === "if" && (anyExpr(x.then, needsDepProof) || anyExpr(x.else, needsDepProof)))),
   );
 }
 
@@ -496,11 +503,15 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(fun ${params} => do\n${emitStmts(e.body, 2)})`;
     }
 
-    case "unop":
+    case "unop": {
       if (e.op === "¬") return _boolCtx ? `!(${emitExpr(e.expr)})` : `¬(${emitExpr(e.expr)})`;
       if (e.op !== "-") throw new Error(`Unsupported Lean unary operator: ${e.op}`);
-      return (e.expr.kind === "num" || e.expr.kind === "bigint")
-        ? `-${e.expr.value}` : `(-${emitExpr(e.expr)})`;
+      if (e.expr.kind === "num" || e.expr.kind === "bigint") return `-${e.expr.value}`;
+      const inner = emitExpr(e.expr);
+      const needsParen = e.expr.kind !== "var" && e.expr.kind !== "toInt" &&
+        e.expr.kind !== "field" && e.expr.kind !== "index" && e.expr.kind !== "match";
+      return needsParen ? `(-(${inner}))` : `(-${inner})`;
+    }
 
     case "binop": {
       // Discriminator test against a constructor that carries fields:
@@ -535,7 +546,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // `checkedUnwrap` (`(x).get (by grind)`) in the right operand has no
       // hypothesis in context. Emit dependent `if _h : ...` when the RHS contains
       // a `checkedUnwrap` so Lean puts the presence guard in scope for `grind`.
-      if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, x => x.kind === "checkedUnwrap")) {
+      if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, needsDepProof)) {
         const l = emitExpr(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
@@ -569,8 +580,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // `∀ (_hN : p), ...` so Lean puts each premise in local proof context.
       const wrapIff = (x: Expr) => x.kind === "binop" && x.op === "↔" ? `(${emitExpr(x)})` : undefined;
       const tailHasCU = (idx: number): boolean =>
-        anyExpr(e.conclusion, x => x.kind === "checkedUnwrap") ||
-        e.premises.slice(idx + 1).some(p => anyExpr(p, x => x.kind === "checkedUnwrap"));
+        anyExpr(e.conclusion, needsDepProof) ||
+        e.premises.slice(idx + 1).some(p => anyExpr(p, needsDepProof));
       let acc = wrapIff(e.conclusion) ?? emitExpr(e.conclusion);
       for (let i = e.premises.length - 1; i >= 0; i--) {
         const p = e.premises[i];
@@ -666,10 +677,13 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(Int.ofNat (${emitExpr(e.expr)}))`;
+    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;
+
+    case "checkedToNat":
+      return `(_root_.LemmaScript.checkedToNat (${emitExpr(e.expr)}))`;
 
     case "toReal":
       // A real value reached the Lean backend via coercion (e.g. number `/`).
@@ -735,7 +749,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "if": {
-      const hasCU = anyExpr(e.then, x => x.kind === "checkedUnwrap") || anyExpr(e.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
@@ -804,7 +818,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     // so Lean keeps the negated guard in local proof context for `grind`.
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
-        anyExprInStmts(rest, x => x.kind === "checkedUnwrap")) {
+        anyExprInStmts(rest, needsDepProof)) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
@@ -821,14 +835,16 @@ function emitStmt(s: Stmt, indent: number): string {
   switch (s.kind) {
     case "let": {
       // `mut` lets always carry their type (assignments must re-elaborate at it).
-      // Immutable lets are ascribed only when the initializer is a `match` (the
-      // `??` / Option-unwrap lowerings): Velvet's WP elaboration runs *backwards*,
-      // so without the ascription the binding's type is a metavariable that a
-      // later use pins first — e.g. `lines.size ≤ maxLines` pins `maxLines : ℕ`
-      // and the ℤ-valued unwrap arms then fail to elaborate. Other initializer
-      // shapes determine their own type, and leaving them bare keeps previously
-      // generated (and proven) artifacts byte-stable.
-      const ascribe = s.mutable || s.value.kind === "match";
+      // Immutable lets are ascribed when the initializer is a `match` (the `??` /
+      // Option-unwrap lowerings: Velvet's WP elaboration runs backwards, so an
+      // un-ascribed metavariable can be pinned to ℕ before the ℤ arms elaborate),
+      // or when the declared type contains `nat` (directly or through a named
+      // `nat` alias, so `//@ type n nat` / `type Count = nat` is enforced rather
+      // than silently inferred as Int, #429). Other shapes stay bare to keep
+      // previously generated artifacts byte-stable.
+      const resolveAliasTy = (name: string): Ty | undefined =>
+        _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
+      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
@@ -859,8 +875,8 @@ function emitStmt(s: Stmt, indent: number): string {
     case "if": {
       const emitBlock = (stmts: Stmt[], ind: number): string =>
         stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
-      const hasCU = anyExprInStmts(s.then, x => x.kind === "checkedUnwrap") ||
-        anyExprInStmts(s.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExprInStmts(s.then, needsDepProof) ||
+        anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
         ? (() => {
           const c = emitExpr(s.cond);
@@ -1127,7 +1143,7 @@ function emitPureExpr(e: Expr, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (e.kind) {
     case "if": {
-      const hasCU = anyExpr(e.then, x => x.kind === "checkedUnwrap") || anyExpr(e.else, x => x.kind === "checkedUnwrap");
+      const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
         const c = emitExpr(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
@@ -1163,6 +1179,7 @@ export function resetLeanModule(): void {
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();
+  _typeAliases.clear();
   _taintedTypes.clear();
   _needsJSString = false;
   _needsNullish = false;

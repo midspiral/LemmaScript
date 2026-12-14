@@ -15,7 +15,7 @@ method evalPartial (e : Expr) returns (res : Int)
 method evalSwitch (e : Expr) returns (res : Int)
   ensures ensures_1: ((match e with | .lit _e_val => res = _e_val | _ => true) : Prop)
   ensures ensures_2: ((match e with | .add _e_a _e_b => res = _e_a + _e_b | _ => true) : Prop)
-  ensures ensures_3: ((match e with | .neg _e_inner => res = 0 - _e_inner | _ => true) : Prop)
+  ensures ensures_3: ((match e with | .neg _e_inner => res = (0 : Int) - (_e_inner : Int) | _ => true) : Prop)
   do
     return Pure.evalSwitch e
 
@@ -102,7 +102,7 @@ method anyNegative (arr : Array Int) returns (res : Bool)
     return Pure.anyNegative arr
 
 method negate (x : Int) returns (res : Int)
-  ensures ensures_1: (res = 0 - x : Prop)
+  ensures ensures_1: (res = (0 : Int) - (x : Int) : Prop)
   do
     return Pure.negate x
 

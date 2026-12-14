@@ -26,7 +26,7 @@ method majority (arr : Array Int) returns (res : Int)
       invariant invariant_3: (cnt ≥ 0 : Prop)
       invariant invariant_4: (cand ≥ 0 : Prop)
       invariant invariant_5: (2 * Pure.occOf arr cand i ≤ i + cnt : Prop)
-      invariant invariant_6: (∀ y : Int, y ≠ cand → 2 * Pure.occOf arr y i ≤ i - cnt : Prop)
+      invariant invariant_6: (∀ y : Int, y ≠ cand → 2 * Pure.occOf arr y i ≤ (i : Int) - (cnt : Int) : Prop)
       decreasing arr.size - i
     do
       if cnt = 0 then
@@ -35,7 +35,7 @@ method majority (arr : Array Int) returns (res : Int)
       else if arr[i]! = cand then
         cnt := cnt + 1
       else
-        cnt := cnt - 1
+        cnt := (cnt : Int) - (1 : Int)
       i := i + 1
     let mut occ : Int := 0
     let mut j : Nat := 0

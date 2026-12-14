@@ -118,7 +118,7 @@ _value == 0 else false then
           assertGadget ((nodeIdSet.contains neighbor) = true)
           if inDegree.contains neighbor then
             let _deg_val := inDegree[neighbor]!
-            let newDeg := _deg_val - 1
+            let newDeg := (_deg_val : Int) - (1 : Int)
             inDegree := inDegree.insert neighbor newDeg
             if newDeg = 0 then
               assertGadget (¬(enqueued.contains neighbor))

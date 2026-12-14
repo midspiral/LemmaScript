@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { isBigInt, optAbsent, tyEqual } from "./typedir.js";
+import { containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -51,6 +51,7 @@ function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
     case "toInt": return { ...e, expr: r(e.expr) };
     case "toReal": return { ...e, expr: r(e.expr) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
+    case "checkedToNat": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
     case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
     case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
@@ -328,6 +329,14 @@ function buildWildcardMatchPattern(variantName: string, fields: { name: string }
 const _forofCounters = new Map<string, number>();
 function isNat(ty: Ty): boolean { return ty.kind === "nat"; }
 function isIntegral(ty: Ty): boolean { return ty.kind === "int" || ty.kind === "nat"; }
+
+/** Coerce an operand to signed `Int` in Lean so subtraction/negation never
+ *  elaborates in truncating `Nat`. Idempotent via `(e : Int)` emission; skip
+ *  re-wrapping an existing `toInt` or signed subtraction. */
+function asLeanInt(e: Expr): Expr {
+  if (e.kind === "toInt" || (e.kind === "binop" && e.op === "-")) return e;
+  return { kind: "toInt", expr: e };
+}
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
 function isRecordType(ty: Ty): boolean {
@@ -651,6 +660,32 @@ function lowerMinMaxSequence(e: TExpr, real: boolean, binds: Stmt[] | null): Exp
     ? { kind: "app", fn: "SeqIntToReal", args: [value] } : value;
 }
 
+/** Lower a call argument, narrowing signed `int` → `nat` with a nonnegativity
+ *  obligation on Lean when the callee parameter is declared `nat` (including
+ *  named `nat` aliases).
+ *  - Inside imperative Velvet method bodies (`binds` present), emit an
+ *    `assertGadget (0 ≤ arg)` WP obligation + `Int.toNat arg` so `requires`,
+ *    loop invariants, and `if` branches can all discharge it.
+ *  - Inside pure defs and specs (`binds === null`), emit `checkedToNat arg`
+ *    whose `0 ≤ arg` proof obligation is discharged from enclosing dependent
+ *    guards (`if _h : ...`, `∀ (_h : ...)`). */
+function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null): Expr {
+  const lowered = lowerExpr(arg, binds);
+  if (
+    _opts.backend === "lean" &&
+    paramTy &&
+    unwrapAlias(paramTy, resolveAliasInModule).kind === "nat" &&
+    unwrapAlias(arg.ty, resolveAliasInModule).kind === "int"
+  ) {
+    if (binds) {
+      binds.push({ kind: "assert", expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: lowered } });
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+    }
+    return { kind: "checkedToNat", expr: lowered };
+  }
+  return lowered;
+}
+
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
@@ -666,6 +701,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
     return value;
   }
+
   // Monadic lifting: extract embedded method calls to let-binds.
   // `callKind: "method"` means a global var-fn call (classifyCall returns
   // "method" only for `fn.kind === "var"`). Receiver method calls have
@@ -673,7 +709,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
     const name = freshName(`_t${_liftCounter++}`);
-    const args = e.args.map(a => lowerExpr(a, binds));
+    const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
     return { kind: "var", name };
   }
@@ -787,7 +823,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
         return { kind: "bool", value: false };
       }
-      return { kind: "unop", op: e.op === "!" ? "¬" : e.op, expr: lowerExpr(e.expr, binds) };
+      const inner = lowerExpr(e.expr, binds);
+      if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {
+        return { kind: "unop", op: "-", expr: asLeanInt(inner) };
+      }
+      return { kind: "unop", op: e.op === "!" ? "¬" : e.op, expr: inner };
 
     case "binop": {
       // Implication: flatten (A && B) ==> C → implies [A, B] C
@@ -1242,6 +1282,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           };
           return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left: lift(e.left), right: lift(e.right) };
         }
+        // Preserve signed subtraction in Lean: without Int operand casts, Lean
+        // elaborates `Nat - Nat` (and un-ascribed locals/array literals that
+        // defaulted to Nat) as saturating `Nat.sub` (#429).
+        if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int") {
+          return {
+            kind: "binop",
+            op: "-",
+            left: asLeanInt(lowerExpr(e.left, binds)),
+            right: asLeanInt(lowerExpr(e.right, binds)),
+          };
+        }
       }
       return {
         kind: "binop",
@@ -1324,11 +1375,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const method = (e.narrowedMapKey || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
         return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
-      const isLeanNatExpr = (x: TExpr): boolean =>
-        isNat(x.ty) ||
-        (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
-         isLeanNatExpr(x.left) && isLeanNatExpr(x.right));
-      const wrappedIdx = isArray(e.obj.ty) && !isLeanNatExpr(e.idx) ? { kind: "toNat" as const, expr: idx } : idx;
+      const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
       return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
     }
 
@@ -1502,12 +1549,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           // Array index args must be nat in Lean: `with`'s index (0), includes/indexOf `from` (1)
           // — registry `intArgPositions`.
-          const isLeanNatArg = (x: TExpr): boolean =>
-            isNat(x.ty) ||
-            (_opts.backend === "lean" && x.kind === "binop" && x.op === "-" &&
-             isLeanNatArg(x.left) && isLeanNatArg(x.right));
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
-          if (isArrIdxArg && !isLeanNatArg(a)) return { kind: "toNat" as const, expr: lowered };
+          if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
         // arr.concat(...args): each array arg is spread, each value arg appended.
@@ -1580,7 +1623,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      const callArgs = e.args.map(a => lowerExpr(a, binds));
+      const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
+      const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
       // a `fn` variable type and stay bare names.
@@ -2656,6 +2700,86 @@ function transformSpecExpr(e: TExpr): Expr {
     _inSpec = prev;
   }
 }
+
+/** Resolve a named type alias in `typeDecls` to its underlying type. */
+function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
+  const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+  return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
+}
+
+/** True only when `e` is guaranteed to elaborate as a Lean `Nat` term
+ *  (non-negative literals, `nat` vars/fields/array elements, `.length`/`.size`/`.toNat`,
+ *  and `nat` `+`/`*`/conditionals built from them). Excludes expressions whose
+ *  resolver type may be `nat` while Lean elaborates them as `Int` (e.g. `x || 0`
+ *  when `x : Int`). */
+function isGuaranteedLeanNat(e: TExpr): boolean {
+  switch (e.kind) {
+    case "num":
+      return Number.isInteger(e.value) && e.value >= 0;
+    case "var":
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "field":
+      if (e.field === "length" && (e.obj.ty.kind === "array" || e.obj.ty.kind === "string")) return true;
+      if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set")) return true;
+      if (e.field === "toNat" && isIntegral(unwrapAlias(e.obj.ty, resolveAliasInModule))) return true;
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "index":
+      return isArray(e.obj.ty) && unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "binop":
+      return (e.op === "+" || e.op === "*") &&
+        unwrapAlias(e.ty, resolveAliasInModule).kind === "nat" &&
+        isGuaranteedLeanNat(e.left) && isGuaranteedLeanNat(e.right);
+    case "conditional":
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat" &&
+        isGuaranteedLeanNat(e.then) && isGuaranteedLeanNat(e.else);
+    default:
+      return false;
+  }
+}
+
+/** Try to lower a spec expression directly as a Lean `Nat` when its value is
+ *  extensionally identical to `Int.toNat (transformSpecExpr(e))`:
+ *  - any expression guaranteed to elaborate as Lean `Nat`,
+ *  - `a - b` where `a` lowers directly to `Nat` and `b` is guaranteed Lean `Nat`
+ *    (`Int.toNat (a - b) = Int.toNat a - b` in `Nat`),
+ *  - `c ? t : f` where both branches lower directly to `Nat`.
+ *  Returns `null` when a signed `Int` value can affect the result or when the
+ *  emitted Lean type is uncertain (e.g. `(x || 0) - i`, `(a - b) + 1`, `a - (b - c)`). */
+function tryLowerAsNat(e: TExpr): Expr | null {
+  if (isGuaranteedLeanNat(e)) {
+    return transformSpecExpr(e);
+  }
+  if (e.kind === "binop" && e.op === "-" && isGuaranteedLeanNat(e.right)) {
+    const left = tryLowerAsNat(e.left);
+    if (left) return { kind: "binop", op: "-", left, right: transformSpecExpr(e.right) };
+  }
+  if (e.kind === "conditional") {
+    const t = tryLowerAsNat(e.then);
+    const f = tryLowerAsNat(e.else);
+    if (t && f) return { kind: "if", cond: transformSpecExpr(asCondition(e.cond)), then: t, else: f };
+  }
+  return null;
+}
+
+/** Lower a loop `decreasing` or pure recursive `termination_by` measure.
+ *  Lean requires a well-founded `Nat` measure. When `tryLowerAsNat` succeeds,
+ *  emit the equivalent `Nat` term directly for readability and simpler VCs.
+ *  Otherwise, integral measures (including uncertain-type `nat` expressions like
+ *  `x || 0` and `Math.floor(xs.length)`) convert via prefix `Int.toNat (...)`,
+ *  which supplies an expected `Int` type so both `Int` and `Nat` terms coerce
+ *  cleanly instead of failing elaboration. */
+function transformDecreasesExpr(e: TExpr): Expr {
+  if (_opts.backend === "lean") {
+    const natExpr = tryLowerAsNat(e);
+    if (natExpr) return natExpr;
+    const lowered = transformSpecExpr(e);
+    if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+    }
+    return lowered;
+  }
+  return transformSpecExpr(e);
+}
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
@@ -2927,10 +3051,21 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ];
         }
       }
-      // Top-level method call → direct monadic bind, no lifting needed
-      if (s.value.kind === "call" && s.value.callKind === "method")
-        return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      // Reuse ordinary call/builtin lowering (`liftMethodCalls`), then fold a
+      // trailing top-level lifted call directly into `target ← call` so we
+      // preserve builtin dispatch (e.g. `Math.max(...xs)` → `LemmaScript.maxOfArray`)
+      // and checked `Nat` call-argument assertions without a redundant temporary.
       const { binds, expr } = liftMethodCalls(s.value);
+      const last = binds[binds.length - 1];
+      if (s.value.kind === "call" && last?.kind === "let-bind" &&
+          expr.kind === "var" && expr.name === last.name) {
+        if (last.name === `_t${_liftCounter - 1}`) _liftCounter--;
+        return [
+          ...binds.slice(0, -1),
+          { kind: "bind", target: s.target, value: last.value },
+          ...emitWriteBacksForTarget(s.target, _writeBackFrames),
+        ];
+      }
       return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
@@ -3041,7 +3176,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         kind: "while",
         cond: transformExpr(asCondition(s.cond)),
         invariants: s.invariants.map(transformSpecExpr),
-        decreasing: s.decreases ? transformSpecExpr(s.decreases) : null,
+        decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
         body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
       }];
@@ -3306,7 +3441,12 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         }
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        return { kind: "let", name: s.name, value: transformExpr(s.init), body: restExpr };
+        // Preserve explicit `nat` annotations (including named `nat` aliases) on
+        // immutable pure locals so Lean enforces the Nat type rather than silently
+        // inferring Int (#429).
+        const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3603,7 +3743,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       });
     } else if (fn.forcePure) {
@@ -3622,7 +3762,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         methodBody,
       });
     }
@@ -3775,7 +3915,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       };
     });

@@ -3452,7 +3452,10 @@ export function resolveModule(raw: RawModule): TModule {
     const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
-    if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
+    if (!ext.qualified.includes(".")) {
+      fnReturns.set(ext.qualified, returnTy);
+      if (!fnParams.has(ext.qualified)) fnParams.set(ext.qualified, params);
+    }
   }
   // Second pass: resolve the lifted `requires`/`ensures` strings in each
   // extern's own param scope. `\result` is in scope under `ensures`.

@@ -17,7 +17,6 @@
  * - ++i from -1 → i from 0 (same iteration count)
  */
 function leftPad(str: string, len: number, ch: string): string {
-  //@ type len nat
   //@ type i nat
   //@ requires ch.length === 1
   //@ ensures str.length >= len ==> \result === str
