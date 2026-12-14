@@ -207,7 +207,7 @@ function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
   if (bothNull || bothUndef) {
     const p1 = payloadOf(thenTy);
     const p2 = payloadOf(elseTy);
-    const inner = p1 ?? p2;
+    const inner = p1 && p2 ? conditionalResultTy(p1, p2) : p1 ?? p2;
     if (inner) {
       if (bothNull && bothUndef) return { kind: "nullish", inner };
       if (bothNull) return { kind: "optional", inner, absent: "null" };
@@ -2899,9 +2899,10 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
 function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
   switch (s.kind) {
     case "let": {
-      // No source annotation → infer type from initializer (resolved first).
+      // No source annotation → infer type from the initializer. A synthesized
+      // binding may still supply context for literals without fixing the result.
       if (s.tsType === null) {
-        const init = resolveExpr(s.init, ctx);
+        const init = resolveExpr(s.init, s.type ? { ...ctx, returnTy: expandAlias(s.type, ctx.typeDecls) } : ctx);
         const ty = init.ty;
         const mutable = s.mutable || isRefMutableInTS(ty);
         return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];

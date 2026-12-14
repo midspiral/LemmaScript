@@ -41,6 +41,7 @@ lean_lib Examples where
     `«optionalLookup.types», `«optionalLookup.def», `«optionalLookup.proof»,
     `«nullish.types», `«nullish.def», `«nullish.proof»,
     `«objectDefaults.types», `«objectDefaults.def», `«objectDefaults.proof»,
+    `«parameterDefaults.types», `«parameterDefaults.def», `«parameterDefaults.proof»,
     `«iff.types», `«iff.def», `«iff.proof»,
     `«setFromArray.types», `«setFromArray.def», `«setFromArray.proof»,
     `«setSpread.types», `«setSpread.def», `«setSpread.proof»,

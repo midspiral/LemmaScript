@@ -139,6 +139,14 @@ export class LexicalNames {
     return node.getText();
   }
 
+  /** Separate an incoming argument from its initialized parameter binding. */
+  parameterBinding(node: Identifier): string {
+    const name = this.fresh(node.getText());
+    const symbol = node.getSymbol();
+    if (symbol) this.renamed.set(symbol.compilerSymbol, name);
+    return name;
+  }
+
   /** A local type override follows every renamed binding of that source name. */
   typeNames(name: string): string[] {
     return [name, ...this.aliases.get(name) ?? []];

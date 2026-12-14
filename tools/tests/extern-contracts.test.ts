@@ -461,13 +461,20 @@ export function countId(n: Count): Count {
 export function countChain(n: Count2, xs: Count[], opt?: Count): Count2 {
   return n;
 }
+
+export function defaultNat(n: number = 10): number {
+  //@ type n nat
+  //@ type \\result nat
+  //@ ensures n === undefined ==> \\result === 10
+  return n;
+}
 `;
   const caller = `
-import { natId, countId, countChain } from "./dep";
+import { natId, countId, countChain, defaultNat } from "./dep";
 
 //@ type k nat
 export function useAll(k: number): number {
-  return natId(k) + countId(k) + countChain(k, []);
+  return natId(k) + countId(k) + countChain(k, []) + defaultNat();
 }
 `;
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
@@ -486,7 +493,7 @@ export function useAll(k: number): number {
     ensures: s.ensures,
   });
 
-  for (const name of ["natId", "countId", "countChain"]) {
+  for (const name of ["natId", "countId", "countChain", "defaultNat"]) {
     const defFn = defMod.functions.find(f => f.name === name);
     const impExt = callerMod.externs.find(e => e.flat === name);
     assert.ok(defFn, `missing defining function ${name}`);

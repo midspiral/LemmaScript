@@ -2656,10 +2656,15 @@ function extractFunctionSignature(
       let origTsType = tn
         ? erase(tn.getText())
         : erase(typeToString(pType));
-      if (signatureParam.hasQuestionToken()) {
+      if (signatureParam.hasQuestionToken() || signatureParam.hasInitializer()) {
         origTsType = `${origTsType} | undefined`;
       }
-      return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
+      const type = parseSpecType(paramOverride);
+      if (signatureParam.hasInitializer()) {
+        typeAnnotations.find(a => a.name === paramName)!.type = `${paramOverride} | undefined`;
+      }
+      return [{ name: paramName, tsType: origTsType,
+        type: signatureParam.hasInitializer() ? wrapNullability(type, false, true) : type }];
     }
     // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
     // and aliases are preserved. Non-union nodes use the syntactic text;
@@ -2677,7 +2682,7 @@ function extractFunctionSignature(
       tsType = erase(typeToString(pType));
     }
     let paramTy = extractTy(pType, tn, ctx);
-    if (signatureParam.hasQuestionToken()) {
+    if (signatureParam.hasQuestionToken() || signatureParam.hasInitializer()) {
       tsType = `${tsType} | undefined`;
       paramTy = wrapNullability(paramTy, false, true);
     }
@@ -2711,6 +2716,25 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
   });
   _typeParamTyMap = sig.typeParamMap;
   _fnTypeOverrides = sig.typeOverrideMap;
+
+  const prefix: RawStmt[] = [];
+  const sourceParams = fn.getParameters().filter(p => p.getName() !== "this" && Node.isIdentifier(p.getNameNode()));
+  if (sourceParams.some(p => p.hasInitializer())) {
+    // Contracts keep the incoming arguments; the body gets initialized locals.
+    // Allocate the whole parameter scope first. Initializers then run in order,
+    // and subsequent defaults and the body refer to initialized local bindings.
+    const names = sourceParams.map(p => _lexicalNames!.parameterBinding(p.getNameNode() as import("ts-morph").Identifier));
+    for (const [i, p] of sourceParams.entries()) {
+      const param = sig.params.find(param => param.name === p.getName())!;
+      const incoming: RawExpr = { kind: "var", name: param.name };
+      const fallback = p.getInitializer();
+      const init: RawExpr = fallback ? { kind: "conditional",
+        cond: { kind: "binop", op: "===", left: incoming, right: { kind: "var", name: "undefined" } },
+        then: extractExpr(fallback), else: incoming } : incoming;
+      prefix.push({ kind: "let", name: names[i], mutable: false, tsType: null,
+        type: param.type, init, line: p.getStartLineNumber() });
+    }
+  }
 
   // Expression-body arrow: wrap in implicit return
   const extractedBody: RawStmt[] = !Node.isBlock(body)
@@ -2748,7 +2772,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
     autohavoc: false,  // set in extractModule (file-level directive or per-function)
     typeAnnotations: sig.typeAnnotations,
-    body: extractedBody,
+    body: [...prefix, ...extractedBody],
     line: fn.getStartLineNumber(),
   };
 }
