@@ -138,14 +138,14 @@ method mixedRecordDefaults (options : Options) returns (res : Int)
 method numericMapDefaults (map : Std.HashMap Int Int) (key : Int) returns (res : Int)
   ensures ensures_1: (res = ((if _h6 : (if map.contains 0 then false else true) = true then (10) else (((map.get? 0).get (by grind))))) + ((if _h7 : (if map.contains key then false else true) = true then (1) else (((map.get? key).get (by grind))))) : Prop)
   do
-    let mut _destr19 : Std.HashMap Int Int := map
-    let _destr20 := _destr19.get? 0
-    let first : Int := (match _destr20 with | .some __destr20_val => __destr20_val | .none => 10)
-    let _destr21 := key
-    let _destr22 := _destr19.get? _destr21
-    let value : Int := (match _destr22 with | .some __destr22_val => __destr22_val | .none => 1)
-    let mut _destr23 : Std.HashMap Int Int := _destr19.erase 0
-    let mut rest : Std.HashMap Int Int := _destr23.erase _destr21
+    let mut _destr18 : Std.HashMap Int Int := map
+    let _destr19 := _destr18.get? 0
+    let first : Int := (match _destr19 with | .some __destr19_val => __destr19_val | .none => 10)
+    let _destr20 := key
+    let _destr21 := _destr18.get? _destr20
+    let value : Int := (match _destr21 with | .some __destr21_val => __destr21_val | .none => 1)
+    let mut _destr22 : Std.HashMap Int Int := _destr18.erase 0
+    let mut rest : Std.HashMap Int Int := _destr22.erase _destr20
     assertGadget (¬(rest.contains 0) ∧ ¬(rest.contains key))
     return first + value
 
@@ -162,9 +162,9 @@ method selectedValue (map : Std.HashMap String Int) (key : String) returns (res 
 method specSelectedValue (map : Std.HashMap String Int) (key : String) returns (res : Std.HashMap String Int)
   ensures ensures_1: (¬(res.contains key) : Prop)
   do
-    let mut _destr27 : Std.HashMap String Int := map
-    let _destr28 := key
-    let value := _destr27.get? _destr28
-    let mut rest : Std.HashMap String Int := _destr27.erase _destr28
+    let mut _destr26 : Std.HashMap String Int := map
+    let _destr27 := key
+    let value := _destr26.get? _destr27
+    let mut rest : Std.HashMap String Int := _destr26.erase _destr27
     assertGadget (value = map.get? key)
     return rest

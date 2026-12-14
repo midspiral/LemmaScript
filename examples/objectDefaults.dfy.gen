@@ -54,11 +54,10 @@ lemma dependentDefault_ensures(options: Options)
 function mixedRecordDefaults(options: Options): int
 {
   var i_destr15 := options;
-  var i_destr16 := "limit";
-  var i_destr17 := i_destr15.limit;
-  var value := (match i_destr17 { case Some(i__destr17_val) => i__destr17_val case None => 10 });
-  var i_destr18 := i_destr15.next;
-  var next := (match i_destr18 { case Some(i__destr18_val) => i__destr18_val case None => 20 });
+  var i_destr16 := i_destr15.limit;
+  var value := (match i_destr16 { case Some(i__destr16_val) => i__destr16_val case None => 10 });
+  var i_destr17 := i_destr15.next;
+  var next := (match i_destr17 { case Some(i__destr17_val) => i__destr17_val case None => 20 });
   (value + next)
 }
 
@@ -69,8 +68,8 @@ lemma mixedRecordDefaults_ensures(options: Options)
 
 function stringMapNumericDefault(map_: map<string, int>): int
 {
-  var i_destr24 := (if "0" in map_ then Some(map_["0"]) else None);
-  var value := (match i_destr24 { case Some(i__destr24_val) => i__destr24_val case None => 10 });
+  var i_destr23 := (if "0" in map_ then Some(map_["0"]) else None);
+  var value := (match i_destr23 { case Some(i__destr23_val) => i__destr23_val case None => 10 });
   value
 }
 
@@ -81,10 +80,10 @@ lemma stringMapNumericDefault_ensures(map_: map<string, int>)
 
 function selectedValue(map_: map<string, int>, key: string): Option<int>
 {
-  var i_destr25 := map_;
-  var i_destr26 := key;
-  var value := (if i_destr26 in i_destr25 then Some(i_destr25[i_destr26]) else None);
-  var rest := (map k | k in i_destr25 && k != i_destr26 :: i_destr25[k]);
+  var i_destr24 := map_;
+  var i_destr25 := key;
+  var value := (if i_destr25 in i_destr24 then Some(i_destr24[i_destr25]) else None);
+  var rest := (map k | k in i_destr24 && k != i_destr25 :: i_destr24[k]);
   value
 }
 
@@ -212,14 +211,14 @@ method mapDependentDefault(map_: map<string, int>, first: string, second: string
 method numericMapDefaults(map_: map<int, int>, key: int) returns (res: int)
   ensures (res == ((if !((0 in map_)) then 10 else ((if 0 in map_ then Some(map_[0]) else None)).value) + (if !((key in map_)) then 1 else ((if key in map_ then Some(map_[key]) else None)).value)))
 {
-  var i_destr19 := map_;
-  var i_destr20 := (if 0 in i_destr19 then Some(i_destr19[0]) else None);
-  var first := (match i_destr20 { case Some(i__destr20_val) => i__destr20_val case None => 10 });
-  var i_destr21 := key;
-  var i_destr22 := (if i_destr21 in i_destr19 then Some(i_destr19[i_destr21]) else None);
-  var value := (match i_destr22 { case Some(i__destr22_val) => i__destr22_val case None => 1 });
-  var i_destr23 := (map k | k in i_destr19 && k != 0 :: i_destr19[k]);
-  var rest := (map k | k in i_destr23 && k != i_destr21 :: i_destr23[k]);
+  var i_destr18 := map_;
+  var i_destr19 := (if 0 in i_destr18 then Some(i_destr18[0]) else None);
+  var first := (match i_destr19 { case Some(i__destr19_val) => i__destr19_val case None => 10 });
+  var i_destr20 := key;
+  var i_destr21 := (if i_destr20 in i_destr18 then Some(i_destr18[i_destr20]) else None);
+  var value := (match i_destr21 { case Some(i__destr21_val) => i__destr21_val case None => 1 });
+  var i_destr22 := (map k | k in i_destr18 && k != 0 :: i_destr18[k]);
+  var rest := (map k | k in i_destr22 && k != i_destr20 :: i_destr22[k]);
   assert (!((0 in rest)) && !((key in rest)));
   return (first + value);
 }
@@ -227,10 +226,10 @@ method numericMapDefaults(map_: map<int, int>, key: int) returns (res: int)
 method specSelectedValue(map_: map<string, int>, key: string) returns (res: map<string, int>)
   ensures !((key in res))
 {
-  var i_destr27 := map_;
-  var i_destr28 := key;
-  var value := (if i_destr28 in i_destr27 then Some(i_destr27[i_destr28]) else None);
-  var rest := (map k | k in i_destr27 && k != i_destr28 :: i_destr27[k]);
+  var i_destr26 := map_;
+  var i_destr27 := key;
+  var value := (if i_destr27 in i_destr26 then Some(i_destr26[i_destr27]) else None);
+  var rest := (map k | k in i_destr26 && k != i_destr27 :: i_destr26[k]);
   assert (value == (if key in map_ then Some(map_[key]) else None));
   return rest;
 }

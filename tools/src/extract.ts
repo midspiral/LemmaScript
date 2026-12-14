@@ -1932,15 +1932,19 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                 } else {
                   let key: RawExpr;
                   if (propNode && Node.isComputedPropertyName(propNode)) {
-                    // Reuse the evaluated key for both the read and rest exclusion.
-                    const keyName = freshName(`_destr${_destrCounter++}`);
-                    result.push({ kind: "let", name: keyName, mutable: false,
-                      tsType: null, init: extractExpr(propNode.getExpression()), line });
-                    key = { kind: "var", name: keyName };
                     const keyExpr = propNode.getExpression();
-                    value = !isMap && Node.isStringLiteral(keyExpr)
-                      ? { kind: "field", obj: initVar, field: keyExpr.getLiteralValue() }
-                      : { kind: "index", obj: initVar, idx: key };
+                    if (!isMap && Node.isStringLiteral(keyExpr)) {
+                      const fieldName = keyExpr.getLiteralValue();
+                      key = { kind: "str", value: fieldName };
+                      value = { kind: "field", obj: initVar, field: fieldName };
+                    } else {
+                      // Reuse the evaluated key for both the read and rest exclusion.
+                      const keyName = freshName(`_destr${_destrCounter++}`);
+                      result.push({ kind: "let", name: keyName, mutable: false,
+                        tsType: null, init: extractExpr(keyExpr), line });
+                      key = { kind: "var", name: keyName };
+                      value = { kind: "index", obj: initVar, idx: key };
+                    }
                   } else {
                     const fieldName = propNode && Node.isStringLiteral(propNode)
                       ? propNode.getLiteralValue() : propNode?.getText() ?? localName;
