@@ -238,7 +238,7 @@ import * as helpers from "./dep";
 declare function getNs(): typeof helpers;
 //@ verify
 export function caller(ns: typeof helpers | undefined): boolean { return !!${call}; }
-`, { "dep.ts": overloadedTransform + '\nexport const holder = { get ns() { return { transform }; } };' }, true), /static, non-optional/);
+`, { "dep.ts": overloadedTransform + '\nexport const holder = { get ns() { return { transform }; } };' }, true), call.startsWith("helpers.holder") ? /Accessor 'ns'/ : /static, non-optional/);
   }
 });
 

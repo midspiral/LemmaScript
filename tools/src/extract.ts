@@ -145,6 +145,7 @@ function detectCrossFileExtern(
   sigTypesOut: { type: Type; node: Node }[],
   typeNodesOut: TypeNode[],
 ): DetectedExtern | null {
+  assertStoredAccess(callee);
   let symbol = callee.getSymbol();
   if (!symbol) return null;
   // For bare imports `import { foo } from "..."`, the call-site symbol is the
@@ -688,6 +689,7 @@ function extractExpr(node: Expression): RawExpr {
   // an enum name remains a normal property access. Element accesses have no
   // symbol of their own; look up the literal key on the receiver instead.
   if (Node.isPropertyAccessExpression(node) || Node.isElementAccessExpression(node)) {
+    assertStoredAccess(node);
     const arg = Node.isElementAccessExpression(node) ? node.getArgumentExpression() : undefined;
     const symbol = Node.isPropertyAccessExpression(node) ? node.getSymbol()
       : arg && Node.isStringLiteral(arg) ? node.getExpression().getType().getProperty(arg.getLiteralValue()) : undefined;
@@ -947,6 +949,7 @@ function extractExpr(node: Expression): RawExpr {
 
   // Object literal: { res: true, done: false } or { ...obj, res: true }
   if (Node.isObjectLiteralExpression(node)) {
+    assertNoAccessors(node.getProperties());
     const entries: RawObjectEntry[] = [];
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
@@ -1554,8 +1557,35 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
   return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
 }
 
+/** Accessors execute code; neither dropping them nor storing their return type
+ *  as a record field preserves that behavior. Type extraction errors already
+ *  participate in selective-verification reachability. */
+function assertNoAccessors(declarations: readonly Node[]): void {
+  const accessor = declarations.find(d => Node.isGetAccessorDeclaration(d) || Node.isSetAccessorDeclaration(d));
+  if (accessor && (Node.isGetAccessorDeclaration(accessor) || Node.isSetAccessorDeclaration(accessor))) {
+    throw new Error(`Accessor '${accessor.getName()}' cannot be translated as a stored field`);
+  }
+}
+
+function assertStoredAccess(node: Node): void {
+  if (Node.isPropertyAccessExpression(node)) {
+    assertNoAccessors(node.getSymbol()?.getDeclarations() ?? []);
+    assertStoredAccess(node.getExpression());
+  } else if (Node.isElementAccessExpression(node)) {
+    const type = node.getExpression().getType().getNonNullableType();
+    const key = node.getArgumentExpression()?.getType();
+    const props = isBuiltinArrayType(type) || type.isTuple() ? []
+      : key?.isStringLiteral() || key?.isNumberLiteral()
+      ? [type.getProperty(String(key.getLiteralValue()))].filter((p): p is MorphSymbol => !!p)
+      : type.getProperties();
+    assertNoAccessors(props.flatMap(p => p.getDeclarations()));
+    assertStoredAccess(node.getExpression());
+  }
+}
+
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
   const props = type.getProperties();
+  assertNoAccessors(props.flatMap(p => p.getDeclarations()));
   if (props.length === 0) return null;
   const ctx = currentTypeCtx();
   const fields: FieldInfo[] = [];
@@ -1612,6 +1642,7 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
 }
 
 function findDiscriminant(members: Type[]): string | null {
+  for (const member of members) assertNoAccessors(member.getProperties().flatMap(p => p.getDeclarations()));
   if (members.length === 0) return null;
   const firstProps = members[0].getProperties();
   for (const prop of firstProps) {
@@ -1678,6 +1709,7 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
   if (Node.isBinaryExpression(expr)) {
     const opText = expr.getOperatorToken().getText();
     const left = unwrapParens(expr.getLeft());
+    assertStoredAccess(left);
     if (opText === "=" && Node.isElementAccessExpression(left)) {
       const receiver = unwrapParens(left.getExpression());
       const obj = extractExpr(receiver);
@@ -3248,6 +3280,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const methodNodes = cls.getMethods().filter(method =>
       !hasLeadingDirective(method, "skip") && hasLineDirective(method.getFullText(), "verify"));
     if (methodNodes.length === 0) { skipSpan(cls); continue; }
+    assertNoAccessors([...cls.getGetAccessors(), ...cls.getSetAccessors()]);
     for (const method of cls.getMethods()) if (!methodNodes.includes(method)) skipSpan(method);
     const name = cls.getName() ?? "Anonymous";
     const methods = methodNodes.map(node => {
