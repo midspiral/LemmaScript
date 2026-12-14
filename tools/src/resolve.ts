@@ -1440,6 +1440,7 @@ function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
 
 /** Look up the type of `field` on `objTy`. Returns `unknown` if not found. */
 function lookupFieldTy(objTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscriminant: boolean } {
+  assertStoredFields(objTy, ctx, [field]);
   if (field === "length" && (objTy.kind === "array" || objTy.kind === "string")) {
     return { ty: { kind: "nat" }, isDiscriminant: false };
   }
@@ -1468,6 +1469,16 @@ function lookupFieldTy(objTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscrimi
   return { ty: { kind: "unknown" }, isDiscriminant: false };
 }
 
+/** Specs have no TS nodes. Use the accessor identity retained by extraction,
+ *  including when a copy/destructuring operation reads several properties. */
+function assertStoredFields(ty: Ty, ctx: Ctx, names?: readonly string[]): void {
+  ty = expandAlias(ty, ctx.typeDecls);
+  if (ty.kind === "optional" || ty.kind === "nullish") ty = ty.inner;
+  const decl = ty.kind === "user" ? findDecl(ctx, tyBaseName(ty.name)) : undefined;
+  const accessor = decl?.accessors?.find(name => names === undefined || names.includes(name));
+  if (accessor !== undefined) throw new Error(`Accessor '${accessor}' cannot be translated as a stored field`);
+}
+
 // ── Resolve expressions ──────────────────────────────────────
 
 // Fresh-binder counter for the someMatches synthesized by object-spread merge.
@@ -1481,6 +1492,8 @@ let mergeBinder = 0;
 function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
   const tbase = resolveExpr(base, ctx);
   const tover = resolveExpr(override, ctx);
+  assertStoredFields(tbase.ty, ctx);
+  assertStoredFields(tover.ty, ctx);
   const overInner = (tover.ty.kind === "optional" || tover.ty.kind === "nullish") ? tover.ty.inner : tover.ty;
   // Result record type: prefer the override's (an optional/nullish override still merges
   // into its inner type), else the base's.
@@ -1926,6 +1939,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const obj = resolveExpr(e.obj, ctx);
       let idx = resolveExpr(e.idx, ctx);
+      const keys = idx.kind === "str" || idx.kind === "num" ? [String(idx.value)]
+        : idx.ty.kind === "string" ? idx.ty.values
+        : idx.ty.kind === "user" ? findDecl(ctx, tyBaseName(idx.ty.name))?.values : undefined;
+      assertStoredFields(obj.ty, ctx, keys);
       // Map bracket access: default to Option<V>. But if the enclosing scope has a
       // known `k in m` atom matching (obj, idx) — from requires, assert, an enclosing
       // `if (k in m)`, or a loop invariant — narrow to V. Parallels how `narrowedPaths`
@@ -1981,6 +1998,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const member = resolveConstEnumMember(e.obj, e.field, ctx);
       if (member) return member;
       const obj = resolveExpr(e.obj, ctx);
+      const lookup = lookupFieldTy(obj.ty, e.field, ctx);
       let isDiscriminant = false;
       let ty: Ty = { kind: "unknown" };
 
@@ -2023,7 +2041,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
 
       if (ty.kind === "unknown") {
-        const lookup = lookupFieldTy(obj.ty, e.field, ctx);
         ty = lookup.ty;
         isDiscriminant = lookup.isDiscriminant;
       }
@@ -2144,6 +2161,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "record": {
+      // Allocating an accessor does not execute it. Omit its implementation only
+      // when the receiving type also retains it as an accessor, never as data.
+      if (e.accessors?.length) {
+        let target = expandAlias(e.assertedType ?? ctx.returnTy, ctx.typeDecls);
+        if (target.kind === "optional" || target.kind === "nullish") target = target.inner;
+        const decl = target.kind === "user" ? findDecl(ctx, tyBaseName(target.name)) : undefined;
+        const erased = e.accessors.find(name => !decl?.accessors?.includes(name));
+        if (erased !== undefined) throw new Error(`Accessor '${erased}' cannot be translated as a stored field`);
+      }
       const resolveFields = (
         rawFields: { name: string; value: RawExpr }[],
         declFields: FieldInfo[] | undefined,
@@ -2203,6 +2229,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
       let spread = e.spread ? resolveExpr(e.spread, ctx) : null;
       if (spread) {
+        assertStoredFields(spread.ty, ctx);
         const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
         // Spreading `undefined` or `null` copies zero properties.
         if (spreadTy.kind === "void" || spreadTy.kind === "null") {
@@ -3393,7 +3420,7 @@ function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInf
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
-  const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, tsType: f.tsType, type: fields[i].ty })) };
+  const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, tsType: f.tsType, type: fields[i].ty })), accessors: cls.accessors };
   const allTypeDecls = [...typeDecls, thisDecl];
 
   const methods = cls.methods.map(fn =>

@@ -88,7 +88,7 @@ export type RawExpr =
   | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
-  | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }
+  | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty; accessors?: string[] }
   | { kind: "recordMerge"; base: RawExpr; override: RawExpr }   // { ...base, ...override } — field-wise merge; resolve expands to a record using the result type's fields
   | { kind: "arrayLiteral"; elems: RawExpr[] }
   | { kind: "lambda"; params: RawLambdaParam[]; body: RawExpr | RawStmt[]; returnTsType?: string; returnTy?: Ty }
@@ -269,6 +269,7 @@ export interface RawFunction {
 export interface RawClass {
   name: string;
   fields: { name: string; tsType: string; type?: Ty }[];
+  accessors?: string[];
   methods: RawFunction[];
 }
 

@@ -40,6 +40,8 @@ export interface TypeDeclInfo {
   variants?: VariantInfo[];
   /** For records: the fields */
   fields?: FieldInfo[];
+  /** Executable properties, kept out of stored fields until accessor calls are modeled. */
+  accessors?: string[];
   /** For alias: the underlying type string */
   aliasOf?: string;
   aliasOfTy?: Ty;  // pre-computed Ty for aliasOf

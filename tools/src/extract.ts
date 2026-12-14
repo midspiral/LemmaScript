@@ -193,7 +193,6 @@ function detectCrossFileExtern(
     // Replacing a receiver by an extern name must preserve its evaluation.
     const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
       || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
-        && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
         && isStaticCallee(n.getExpression()));
     if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
       throw new Error(`Imported overload '${qualified}' requires a static, non-optional callee`);
@@ -879,6 +878,7 @@ function extractExpr(node: Expression): RawExpr {
       if (!Node.isObjectBindingPattern(nameNode)) {
         throw new Error(`unsupported arrow parameter binding: ${p.getName()}`);
       }
+      assertStoredBinding(nameNode, pType);
       if (p.getInitializer()) {
         throw new Error(`defaulted object binding pattern in arrow parameter not yet supported: ${p.getText()}`);
       }
@@ -949,7 +949,12 @@ function extractExpr(node: Expression): RawExpr {
 
   // Object literal: { res: true, done: false } or { ...obj, res: true }
   if (Node.isObjectLiteralExpression(node)) {
-    assertNoAccessors(node.getProperties());
+    const accessors = node.getProperties().filter(isAccessor);
+    for (const accessor of accessors) {
+      if (Node.isComputedPropertyName(accessor.getNameNode())) {
+        throw new Error(`Computed accessor names are not supported: ${accessor.getName()}`);
+      }
+    }
     const entries: RawObjectEntry[] = [];
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
@@ -971,7 +976,10 @@ function extractExpr(node: Expression): RawExpr {
         }
       }
     }
-    return foldObjectLiteral(entries);
+    const result = foldObjectLiteral(entries);
+    if (accessors.length === 0) return result;
+    if (result.kind !== "record") throw new Error("Accessors with computed properties or multiple spreads are not supported");
+    return { ...result, accessors: accessors.map(a => a.getName()) };
   }
 
   // Ternary: cond ? then : else
@@ -1422,7 +1430,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const tag = tagType?.isStringLiteral() ? String(tagType.getLiteralValue())
             : tagType?.getText() ?? "unknown";
           const fields: FieldInfo[] = [];
-          for (const prop of m.getProperties()) {
+          for (const prop of m.getProperties().filter(p => !p.getDeclarations().some(isAccessor))) {
             if (prop.getName() === discriminant) continue;
             const propType = prop.getTypeAtLocation(decl);
             let tsType = typeToString(propType);
@@ -1441,7 +1449,8 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           }
           return { name: tag, fields };
         });
-        return { name, typeParams: tpField, kind: "discriminated-union", discriminant, variants };
+        return { name, typeParams: tpField, kind: "discriminated-union", discriminant, variants,
+          ...accessorMetadata(...members) };
       }
     }
   }
@@ -1460,12 +1469,12 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
         const tag = tagType?.isStringLiteral() ? String(tagType.getLiteralValue()) : null;
         if (tag) {
           const fields: FieldInfo[] = [];
-          for (const prop of type.getProperties()) {
+          for (const prop of type.getProperties().filter(p => !p.getDeclarations().some(isAccessor))) {
             if (prop.getName() === disc) continue;
             const propType = prop.getTypeAtLocation(decl);
             fields.push({ name: prop.getName(), tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) });
           }
-          return { name, typeParams: tpField, kind: "discriminated-union", discriminant: disc, variants: [{ name: tag, fields }] };
+          return { name, typeParams: tpField, kind: "discriminated-union", discriminant: disc, variants: [{ name: tag, fields }], ...accessorMetadata(type) };
         }
       }
     }
@@ -1557,18 +1566,41 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
   return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
 }
 
-/** Accessors execute code; neither dropping them nor storing their return type
- *  as a record field preserves that behavior. Type extraction errors already
- *  participate in selective-verification reachability. */
+const isAccessor = (d: Node): d is import("ts-morph").GetAccessorDeclaration | import("ts-morph").SetAccessorDeclaration =>
+  Node.isGetAccessorDeclaration(d) || Node.isSetAccessorDeclaration(d);
+
+function accessorMetadata(...types: Type[]): Pick<TypeDeclInfo, "accessors"> {
+  const accessors = [...new Set(types.flatMap(type =>
+    type.getProperties().filter(p => p.getDeclarations().some(isAccessor)).map(p => p.getName())))];
+  return accessors.length ? { accessors } : {};
+}
+
+/** Reject execution of an accessor, not the type that happens to declare it. */
 function assertNoAccessors(declarations: readonly Node[]): void {
-  const accessor = declarations.find(d => Node.isGetAccessorDeclaration(d) || Node.isSetAccessorDeclaration(d));
-  if (accessor && (Node.isGetAccessorDeclaration(accessor) || Node.isSetAccessorDeclaration(accessor))) {
+  const accessor = declarations.find(isAccessor);
+  if (accessor) {
     throw new Error(`Accessor '${accessor.getName()}' cannot be translated as a stored field`);
   }
 }
 
+/** Destructuring performs property reads even though it has no access nodes. */
+function assertStoredBinding(pattern: Node, type: Type): void {
+  if (!Node.isObjectBindingPattern(pattern)) return;
+  for (const el of pattern.getElements()) {
+    const key = el.getPropertyNameNode() ?? el.getNameNode();
+    const name = Node.isIdentifier(key) ? key.getText()
+      : Node.isStringLiteral(key) || Node.isNumericLiteral(key) ? String(key.getLiteralValue()) : undefined;
+    const props = el.getDotDotDotToken() || name === undefined ? type.getProperties()
+      : [type.getProperty(name)].filter((p): p is MorphSymbol => !!p);
+    assertNoAccessors(props.flatMap(p => p.getDeclarations()));
+  }
+}
+
 function assertStoredAccess(node: Node): void {
-  if (Node.isPropertyAccessExpression(node)) {
+  if (Node.isParenthesizedExpression(node) || Node.isNonNullExpression(node) ||
+      Node.isAsExpression(node) || Node.isTypeAssertion(node) || Node.isSatisfiesExpression(node)) {
+    assertStoredAccess(node.getExpression());
+  } else if (Node.isPropertyAccessExpression(node)) {
     assertNoAccessors(node.getSymbol()?.getDeclarations() ?? []);
     assertStoredAccess(node.getExpression());
   } else if (Node.isElementAccessExpression(node)) {
@@ -1585,11 +1617,11 @@ function assertStoredAccess(node: Node): void {
 
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
   const props = type.getProperties();
-  assertNoAccessors(props.flatMap(p => p.getDeclarations()));
   if (props.length === 0) return null;
   const ctx = currentTypeCtx();
   const fields: FieldInfo[] = [];
   for (const prop of props) {
+    if (prop.getDeclarations().some(isAccessor)) continue;
     const propDecl = prop.getDeclarations()[0];
     const optionalKey = propDecl && (propDecl as any).hasQuestionToken?.() ? { optionalKey: true } : {};
     const override = overrides?.get(prop.getName());
@@ -1638,11 +1670,10 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
 
     fields.push({ name: prop.getName(), tsType, type: fieldTy, ...optionalKey });
   }
-  return { name, kind: "record", fields };
+  return { name, kind: "record", fields, ...accessorMetadata(type) };
 }
 
 function findDiscriminant(members: Type[]): string | null {
-  for (const member of members) assertNoAccessors(member.getProperties().flatMap(p => p.getDeclarations()));
   if (members.length === 0) return null;
   const firstProps = members[0].getProperties();
   for (const prop of firstProps) {
@@ -1898,6 +1929,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         // Skipped if any element has a computed property (handled by the rest+
         // computed branch below) or a rest element (also handled below).
         if (!isHavoc && Node.isObjectBindingPattern(nameNode)) {
+          const source = d.getInitializer();
+          if (source) assertStoredBinding(nameNode, source.getType());
           const elements = nameNode.getElements();
           const hasRest = elements.some(el => el.getDotDotDotToken());
           const hasComputed = elements.some(el => {
@@ -2105,6 +2138,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
           const method = callee.getName();
           if ((method === "entries" || method === "values") && iterableExpr.getArguments().length === 1) {
             iterableExpr = iterableExpr.getArguments()[0] as Expression;
+            assertNoAccessors(iterableExpr.getType().getProperties().flatMap(p => p.getDeclarations()));
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
               names.unshift("_");
@@ -2622,6 +2656,7 @@ function extractFunctionSignature(
     const nameNode = p.getNameNode();
     if (Node.isObjectBindingPattern(nameNode)) {
       const type = p.getType();
+      assertStoredBinding(nameNode, type);
       // `//@ declare-type` types are invisible to the TS checker, so
       // `type.getProperty` finds nothing for them and the bindings would
       // collapse to `unknown`. Fall back to the declared record's field types.
@@ -3280,7 +3315,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const methodNodes = cls.getMethods().filter(method =>
       !hasLeadingDirective(method, "skip") && hasLineDirective(method.getFullText(), "verify"));
     if (methodNodes.length === 0) { skipSpan(cls); continue; }
-    assertNoAccessors([...cls.getGetAccessors(), ...cls.getSetAccessors()]);
     for (const method of cls.getMethods()) if (!methodNodes.includes(method)) skipSpan(method);
     const name = cls.getName() ?? "Anonymous";
     const methods = methodNodes.map(node => {
@@ -3303,7 +3337,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     });
     const clsSym = unwrapAliasSymbol(cls.getSymbol());
     if (clsSym) claimSymbolName(name, clsSym);
-    classes.push({ name, fields, methods });
+    classes.push({ name, fields, methods, ...accessorMetadata(cls.getType()) });
   }
 
   // Resolve type references in function signatures via ts-morph's type
