@@ -279,3 +279,65 @@ test("lsc info --typed reports UTF-16 verifyFlags and degrades cleanly on missin
     assert.match(badRes.stderr, /--axioms is only valid with `lsc info --typed`/);
   });
 });
+
+test("lsc info --typed --axioms reflects extern:<name> overrides (axiom-free, inline {:axiom}, and include {:axiom})", () => {
+  withTempDir(root => {
+    mkdirSync(path.join(root, "dafny"));
+    writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    const tsPath = path.join(root, "trig.ts");
+    writeFileSync(tsPath, [
+      "//@ backend dafny",
+      "//@ extern Math.sin",
+      "//@ type x real",
+      "//@ type \\result real",
+      "declare function mathSin(x: number): number;",
+      "",
+      "export function helper(x: number): number {",
+      "  //@ extern",
+      "  return x;",
+      "}",
+      "",
+      "export function useBoth(x: number, n: number): number {",
+      "  //@ verify",
+      "  //@ type x real",
+      "  //@ type \\result real",
+      "  return Math.sin(x) + helper(n);",
+      "}",
+      "",
+    ].join("\n"));
+
+    // Case 1: axiom-free include for Math.sin + axiom-free inline for helper → 0 axioms, 0 unprobedAxioms.
+    writeFileSync(path.join(root, "dafny", "trig.dfy"), "function Math_sin(x: real): real { 0.0 }\n");
+    writeFileSync(path.join(root, "lemmascript.json"), JSON.stringify({
+      "dafny-preambles": {
+        "extern:Math.sin": { include: "dafny/trig.dfy" },
+        "extern:helper": { inline: "function helper(x: int): int { x }" },
+      },
+    }));
+    const clean = runTypedInfo(tsPath, root);
+    assert.equal(clean.dafny.error, undefined);
+    assert.deepEqual(clean.dafny.verifyFlags, ["--verify-included-files", "--unicode-char:true"]);
+    assert.deepEqual(clean.dafny.axioms, []);
+    assert.deepEqual(clean.dafny.unprobedAxioms, []);
+
+    // Case 2: {:axiom} in included extern file and inline extern override both land in unprobedAxioms.
+    writeFileSync(path.join(root, "dafny", "trig.dfy"), [
+      "function {:axiom} Math_sin(x: real): real",
+      "  ensures -1.0 <= Math_sin(x) <= 1.0",
+      "",
+    ].join("\n"));
+    writeFileSync(path.join(root, "lemmascript.json"), JSON.stringify({
+      "dafny-preambles": {
+        "extern:Math.sin": { include: "dafny/trig.dfy" },
+        "extern:helper": { inline: "function {:axiom} helper(x: int): int" },
+      },
+    }));
+    const withAxioms = runTypedInfo(tsPath, root);
+    assert.equal(withAxioms.dafny.error, undefined);
+    assert.deepEqual(withAxioms.dafny.axioms, []);
+    assert.deepEqual(withAxioms.dafny.unprobedAxioms, [
+      { line: 1, preamble: "extern:helper" },
+      { line: 1, file: path.join(root, "dafny", "trig.dfy") },
+    ]);
+  });
+});

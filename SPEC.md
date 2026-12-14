@@ -1504,7 +1504,7 @@ and stops before generating Dafny.
 `dafny-library` selects standard-library
 or generated local helpers for `filter`, `every`, and `reduce`. UTF-16 requires an explicit
 `"dafny-library": "local"`; omitting it keeps the `stdlib` default and reports an incompatibility.
-Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `lsc config foo.ts` prints the config path, effective
+Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier or `//@ extern` declarations by `"extern:<name>"` (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `lsc config foo.ts` prints the config path, effective
 options, and resolved Dafny artifact directory; `lsc config` reports defaults
 from the current directory. `backend` is deliberately not a config option.
 

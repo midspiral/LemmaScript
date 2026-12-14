@@ -10,6 +10,9 @@ import { freshNameWhere, userNames } from "./names.js";
 import {
   DEFAULT_OPTIONS,
   resolveOptions,
+  type DafnyPreambleOverride,
+  type DafnyPreambleOverrideKey,
+  type ExternPreambleKey,
   type LscOptions,
   type ResolvedDafnyPreambles,
 } from "./config.js";
@@ -1119,6 +1122,16 @@ function emitDecl(d: Decl): string {
     }
 
     case "extern": {
+      const externKey: ExternPreambleKey = `extern:${d.qualified ?? d.name}`;
+      const override = _preambleOverrides[externKey];
+      if (override) {
+        _activeExternPreambles.add(externKey);
+        if (override.inline !== undefined) {
+          _emittedExternUnprobedAxioms.push(...findAxiomTokens(override.inline, { preamble: externKey }));
+          return override.inline;
+        }
+        return "";
+      }
       // `:axiom` makes Dafny accept the missing body. Pure externs are
       // uninterpreted functions (deterministic/extensional); impure externs are
       // methods, so every invocation gets an independent arbitrary result
@@ -1178,15 +1191,18 @@ function emitDecl(d: Decl): string {
 
 /** Preamble tracking — emitters add keys via `needPreamble(key)`, emitDafnyFile emits them. */
 const _neededPreambles = new Set<DafnyPreambleKey>();
+const _activeExternPreambles = new Set<ExternPreambleKey>();
+let _preambleOverrides: Readonly<Partial<Record<DafnyPreambleOverrideKey, DafnyPreambleOverride>>> = {};
 function needPreamble(key: DafnyPreambleKey) { _neededPreambles.add(key); }
 
-/** Preamble keys required by the most recent `emitDafnyFile` call. */
-export function activePreambleKeys(): ReadonlySet<DafnyPreambleKey> {
-  return new Set(_neededPreambles);
+/** Built-in preamble keys and overridden `extern:<name>` keys active in the most recent `emitDafnyFile` call. */
+export function activePreambleKeys(): ReadonlySet<DafnyPreambleOverrideKey> {
+  return new Set<DafnyPreambleOverrideKey>([..._neededPreambles, ..._activeExternPreambles]);
 }
 
 /** Declaration-level `{:axiom}` entries emitted by the most recent `emitDafnyFile` call. */
 let _emittedExternAxioms: DafnyAxiomInfo[] = [];
+let _emittedExternUnprobedAxioms: UnprobedAxiom[] = [];
 let _emittedAxioms: DafnyAxiomInfo[] = [];
 let _emittedUnprobedAxioms: UnprobedAxiom[] = [];
 export function emittedAxioms(): DafnyAxiomInfo[] {
@@ -1350,8 +1366,12 @@ export function emitDafnyFile(
   _dafnyLibrary = options["dafny-library"];
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
+  const preambleOverrides = resolvedPreambles ?? options["dafny-preambles"];
+  _preambleOverrides = preambleOverrides;
   _neededPreambles.clear();
+  _activeExternPreambles.clear();
   _emittedExternAxioms = [];
+  _emittedExternUnprobedAxioms = [];
   _emittedAxioms = [];
   _emittedUnprobedAxioms = [];
   _havocedTypeNames.clear();
@@ -1366,13 +1386,18 @@ export function emitDafnyFile(
   // emitter state.
   const emitDeclTx = (d: Decl): string => {
     const saved = new Set(_neededPreambles);
+    const savedExterns = new Set(_activeExternPreambles);
     const savedAxioms = _emittedExternAxioms.length;
+    const savedExternUnprobed = _emittedExternUnprobedAxioms.length;
     try {
       return emitDecl(d);
     } catch (e) {
       _neededPreambles.clear();
       for (const k of saved) _neededPreambles.add(k);
+      _activeExternPreambles.clear();
+      for (const k of savedExterns) _activeExternPreambles.add(k);
       _emittedExternAxioms.length = savedAxioms;
+      _emittedExternUnprobedAxioms.length = savedExternUnprobed;
       throw e;
     }
   };
@@ -1386,8 +1411,11 @@ export function emitDafnyFile(
       // pure declaration that could not be translated.
       for (const inner of decl.decls) {
         try {
-          declLines.push("");
-          declLines.push(emitDeclTx(inner));
+          const emitted = emitDeclTx(inner);
+          if (emitted.length > 0) {
+            declLines.push("");
+            declLines.push(emitted);
+          }
           if (inner.kind === "def") emittedPureDefs.add(inner.name);
         } catch (e) {
           const name = "name" in inner ? inner.name : "unknown";
@@ -1399,8 +1427,11 @@ export function emitDafnyFile(
       continue;
     }
     try {
-      declLines.push("");
-      declLines.push(emitDeclTx(decl));
+      const emitted = emitDeclTx(decl);
+      if (emitted.length > 0) {
+        declLines.push("");
+        declLines.push(emitted);
+      }
       if (decl.kind === "def-by-method") emittedPureDefs.add(decl.name);
     } catch (e) {
       const name = "name" in decl ? decl.name : "unknown";
@@ -1416,10 +1447,13 @@ export function emitDafnyFile(
   // Record every UTF-16 selection, including strings introduced by helpers.
   if (isUtf16()) lines.push("// lsc options: string-semantics=javascript-utf16");
 
-  const preambleOverrides = resolvedPreambles ?? options["dafny-preambles"];
   const includes = new Set<string>();
   for (const key of DAFNY_PREAMBLE_KEYS) {
     if (!_neededPreambles.has(key)) continue;
+    const inc = preambleOverrides[key]?.include;
+    if (inc !== undefined) includes.add(inc.replace(/\\/g, "/"));
+  }
+  for (const key of _activeExternPreambles) {
     const inc = preambleOverrides[key]?.include;
     if (inc !== undefined) includes.add(inc.replace(/\\/g, "/"));
   }
@@ -1449,6 +1483,7 @@ export function emitDafnyFile(
   }
   lines.push(...declLines);
   emittedAxiomsList.push(..._emittedExternAxioms);
+  unprobedList.push(..._emittedExternUnprobedAxioms);
   _emittedAxioms = emittedAxiomsList;
   _emittedUnprobedAxioms = unprobedList;
   return lines.join("\n") + "\n";

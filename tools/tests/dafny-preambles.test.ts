@@ -105,6 +105,8 @@ test("dafny-preambles validates include, inline (string & array), and combined e
           "}",
         ],
       },
+      "extern:Math.sin": { include: "dafny/./trig.dfy" },
+      "extern:helper": { inline: "function helper(x: int): int { x + 1 }" },
     },
   }, "lemmascript.json");
 
@@ -115,6 +117,8 @@ test("dafny-preambles validates include, inline (string & array), and combined e
       include: path.normalize("dafny/strings.dfy"),
       inline: "function StringToLower(s: string): string {\n  MyStrings.ToLower(s)\n}",
     },
+    "extern:Math.sin": { include: path.normalize("dafny/trig.dfy") },
+    "extern:helper": { inline: "function helper(x: int): int { x + 1 }" },
   });
 });
 
@@ -124,6 +128,13 @@ test("dafny-preambles rejects invalid shapes, unknown keys, unknown fields, and 
     [[], /must map preamble identifiers/],
     ["split.dfy", /must map preamble identifiers/],
     [{ NotAPreamble: { inline: "function X(): int { 0 }" } }, /unknown preamble 'NotAPreamble'/],
+    [{ "extern:": { include: "a.dfy" } }, /invalid extern key 'extern:'/],
+    [{ "extern:Math.": { include: "a.dfy" } }, /invalid extern key 'extern:Math\.'/],
+    [{ "extern:.sin": { include: "a.dfy" } }, /invalid extern key 'extern:\.sin'/],
+    [{ "extern:Math..sin": { include: "a.dfy" } }, /invalid extern key 'extern:Math\.\.sin'/],
+    [{ "extern:123": { include: "a.dfy" } }, /invalid extern key 'extern:123'/],
+    [{ "extern:foo bar": { include: "a.dfy" } }, /invalid extern key 'extern:foo bar'/],
+    [{ "extern:Math.sin": {} }, /must specify 'include' and\/or 'inline'/],
     [{ StringSplit: "split.dfy" }, /must be an object with 'include' and\/or 'inline'/],
     [{ StringSplit: {} }, /must specify 'include' and\/or 'inline'/],
     [{ StringSplit: { include: "a.dfy", extra: true } }, /unknown field 'extra'/],
@@ -148,6 +159,7 @@ test("resolveDafnyPreambles computes POSIX relative paths for nested dirs and pr
     "dafny-preambles": {
       StringSplit: { include: "dafny/string-split.dfy" },
       StringToUpper: { inline: "function StringToUpper(s: string): string { AsciiToUpper(s) }" },
+      "extern:Math.sin": { include: "dafny/trig.dfy" },
     },
   }, "lemmascript.json"), "lemmascript.json");
 
@@ -159,6 +171,8 @@ test("resolveDafnyPreambles computes POSIX relative paths for nested dirs and pr
   assert.equal(resolved.StringSplit?.includeAbs, path.join(REPO_ROOT, "fake-proj", "dafny", "string-split.dfy"));
   assert.equal(resolved.StringToUpper?.include, undefined);
   assert.equal(resolved.StringToUpper?.inline, "function StringToUpper(s: string): string { AsciiToUpper(s) }");
+  assert.equal(resolved["extern:Math.sin"]?.include, "../../../dafny/trig.dfy");
+  assert.equal(resolved["extern:Math.sin"]?.includeAbs, path.join(REPO_ROOT, "fake-proj", "dafny", "trig.dfy"));
 });
 
 // ── Emission behavior ────────────────────────────────────────
@@ -463,4 +477,208 @@ test("DAFNY_PREAMBLE_KEYS contains expected built-in identifiers", () => {
   for (const key of ["OptionType", "StringSplit", "StringToUpper", "SeqSort", "Perm"] as const) {
     assert.ok(DAFNY_PREAMBLE_KEYS.includes(key));
   }
+});
+
+// ── Extern overrides (`extern:<name>`) ───────────────────────
+
+function externTrigModule(): Module {
+  return moduleWith(
+    {
+      kind: "extern",
+      name: "Math_sin",
+      qualified: "Math.sin",
+      typeParams: [],
+      params: [{ name: "x", type: { kind: "real" } }],
+      returnType: { kind: "real" },
+      requires: [],
+      ensures: [],
+      impure: false,
+    },
+    {
+      kind: "extern",
+      name: "Math_cos",
+      qualified: "Math.cos",
+      typeParams: [],
+      params: [{ name: "x", type: { kind: "real" } }],
+      returnType: { kind: "real" },
+      requires: [],
+      ensures: [],
+      impure: false,
+    },
+    {
+      kind: "extern",
+      name: "untouched",
+      qualified: "untouched",
+      typeParams: [],
+      params: [{ name: "x", type: { kind: "int" } }],
+      returnType: { kind: "int" },
+      requires: [],
+      ensures: [],
+      impure: false,
+    },
+  );
+}
+
+test("extern:<name> overrides replace {:axiom} externs, deduplicate includes, and leave unoverridden externs intact", () => {
+  const options = resolveOptions(validateOptions({
+    "dafny-preambles": {
+      StringSplit: { include: "dafny/shared.dfy" },
+      "extern:Math.sin": { include: "dafny/shared.dfy" },
+      "extern:Math.cos": {
+        include: "dafny/shared.dfy",
+        inline: "function Math_cos(x: real): real { Shared.Cos(x) }",
+      },
+      "extern:unusedExtern": { include: "dafny/unused.dfy", inline: "function unusedExtern(): int { 0 }" },
+    },
+  }, "lemmascript.json"), "lemmascript.json");
+
+  const mod = moduleWith(...splitModule().decls, ...externTrigModule().decls);
+  const out = emitDafnyFile(mod, "trig.ts", options);
+
+  assert.equal((out.match(/^include "dafny\/shared\.dfy"$/gm) ?? []).length, 1, out);
+  assert.doesNotMatch(out, /unused\.dfy|unusedExtern/);
+  assert.doesNotMatch(out, /function \{:axiom\} Math_sin/);
+  assert.doesNotMatch(out, /function \{:axiom\} Math_cos/);
+  assert.match(out, /function Math_cos\(x: real\): real \{ Shared\.Cos\(x\) \}/);
+  assert.match(out, /function \{:axiom\} untouched\(x: int\): int/);
+  // Include-only extern override leaves no blank-line gap.
+  assert.doesNotMatch(out, /\n\n\n/);
+
+  const active = activePreambleKeys();
+  assert.ok(active.has("StringSplit"));
+  assert.ok(active.has("extern:Math.sin"));
+  assert.ok(active.has("extern:Math.cos"));
+  assert.equal(active.has("extern:unusedExtern"), false);
+  assert.equal(active.has("extern:untouched"), false);
+});
+
+test("end-to-end: verified extern:<name> include & inline overrides work with lsc check, proof-dir, and run-log", () => {
+  withTempProject(root => {
+    mkdirSync(path.join(root, "dafny"));
+    mkdirSync(path.join(root, "src"));
+    writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(path.join(root, "lemmascript.json"), JSON.stringify({
+      "proof-dir": "proofs",
+      "dafny-preambles": {
+        "extern:Math.sin": { include: "dafny/trig.dfy" },
+        "extern:Math.cos": { include: "dafny/trig.dfy" },
+        "extern:doubleIt": { inline: "function doubleIt(x: int): int { x + x }" },
+        "extern:neverUsed": { include: "dafny/does-not-exist.dfy" },
+      },
+    }));
+
+    writeFileSync(path.join(root, "dafny", "trig.dfy"), [
+      "function Math_sin(x: real): real",
+      "  ensures -1.0 <= Math_sin(x) <= 1.0",
+      "{ 0.0 }",
+      "",
+      "function Math_cos(x: real): real",
+      "  ensures -1.0 <= Math_cos(x) <= 1.0",
+      "{ 1.0 }",
+      "",
+    ].join("\n"));
+
+    const tsPath = path.join(root, "src", "geom.ts");
+    writeFileSync(tsPath, [
+      "//@ backend dafny",
+      "//@ extern Math.sin",
+      "//@ type x real",
+      "//@ type \\result real",
+      "declare function mathSin(x: number): number;",
+      "",
+      "//@ extern Math.cos",
+      "//@ type x real",
+      "//@ type \\result real",
+      "declare function mathCos(x: number): number;",
+      "",
+      "export function doubleIt(x: number): number {",
+      "  //@ extern",
+      "  return x * 2;",
+      "}",
+      "",
+      "export function trigSum(a: number): number {",
+      "  //@ verify",
+      "  //@ type a real",
+      "  //@ type \\result real",
+      "  //@ ensures -2.0 <= \\result && \\result <= 2.0",
+      "  return Math.sin(a) + Math.cos(a);",
+      "}",
+      "",
+      "export function twicePlusOne(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x + x + 1",
+      "  return doubleIt(x) + 1;",
+      "}",
+      "",
+    ].join("\n"));
+
+    const check = runLsc(["check", "--backend=dafny", tsPath], root, { LSC_RUN_LOG: "true" });
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+
+    const genDfy = readFileSync(path.join(root, "proofs", "src", "geom.dfy.gen"), "utf8");
+    assert.equal((genDfy.match(/^include "\.\.\/\.\.\/dafny\/trig\.dfy"$/gm) ?? []).length, 1, genDfy);
+    assert.doesNotMatch(genDfy, /\{:axiom\}/);
+    assert.match(genDfy, /function doubleIt\(x: int\): int \{ x \+ x \}/);
+
+    const firstHash = readRecords(root).at(-1)?.dfyHash;
+    assert.ok(firstHash);
+
+    // Editing the included extern file updates dfyHash in RunLog.
+    writeFileSync(path.join(root, "dafny", "trig.dfy"), [
+      "// updated",
+      "function Math_sin(x: real): real",
+      "  ensures -1.0 <= Math_sin(x) <= 1.0",
+      "{ 0.0 }",
+      "",
+      "function Math_cos(x: real): real",
+      "  ensures -1.0 <= Math_cos(x) <= 1.0",
+      "{ 1.0 }",
+      "",
+    ].join("\n"));
+    const check2 = runLsc(["check", "--backend=dafny", tsPath], root, { LSC_RUN_LOG: "true" });
+    assert.equal(check2.status, 0, check2.stdout + check2.stderr);
+    assert.notEqual(readRecords(root).at(-1)?.dfyHash, firstHash);
+
+    // A failing lemma in the extern include fails lsc check (--verify-included-files).
+    writeFileSync(path.join(root, "dafny", "trig.dfy"), [
+      "lemma Bad() ensures false {}",
+      "function Math_sin(x: real): real ensures -1.0 <= Math_sin(x) <= 1.0 { 0.0 }",
+      "function Math_cos(x: real): real ensures -1.0 <= Math_cos(x) <= 1.0 { 1.0 }",
+      "",
+    ].join("\n"));
+    const checkFail = runLsc(["check", "--backend=dafny", tsPath], root);
+    assert.notEqual(checkFail.status, 0, "expected failing lemma in extern include to fail lsc check");
+  });
+});
+
+test("end-to-end: missing extern:<name> include fails before writing artifacts", () => {
+  withTempProject(root => {
+    writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(path.join(root, "lemmascript.json"), JSON.stringify({
+      "dafny-preambles": {
+        "extern:Math.sin": { include: "dafny/missing-trig.dfy" },
+      },
+    }));
+    const tsPath = path.join(root, "trig.ts");
+    writeFileSync(tsPath, [
+      "//@ backend dafny",
+      "//@ extern Math.sin",
+      "//@ type x real",
+      "//@ type \\result real",
+      "declare function mathSin(x: number): number;",
+      "export function f(x: number): number {",
+      "  //@ verify",
+      "  //@ type x real",
+      "  //@ type \\result real",
+      "  return Math.sin(x);",
+      "}",
+      "",
+    ].join("\n"));
+
+    const res = runLsc(["gen", "--backend=dafny", tsPath], root);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /dafny-preambles\['extern:Math\.sin'\]\.include not found: dafny\/missing-trig\.dfy/);
+    assert.equal(existsSync(path.join(root, "trig.dfy.gen")), false);
+    assert.equal(existsSync(path.join(root, "trig.dfy")), false);
+  });
 });
