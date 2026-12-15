@@ -6,7 +6,7 @@ For the annotation language, see [SPEC.md](SPEC.md). For backend-specific behavi
 
 ## Prerequisites
 
-- **Node.js >= 18**
+- **Node.js 20.x or >= 22**
 - **Dafny >= 4.x** ([install](https://github.com/dafny-lang/dafny))
 - **git**
 - **lemmascript** — `npm install -g lemmascript`

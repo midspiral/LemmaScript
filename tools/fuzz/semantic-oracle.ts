@@ -31,8 +31,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import fc from "fast-check";
-import ts from "typescript";
-import { Project, ScriptTarget } from "ts-morph";
+import { Project, ScriptTarget, ts } from "ts-morph";
 import {
   BOOL_POSITIONS,
   PARAMS,
