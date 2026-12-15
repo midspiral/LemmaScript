@@ -193,7 +193,7 @@ Developers adopt incrementally: start with contracts, then add `//@ ` annotation
 
 ### The Lean foundation
 
-Velvet 2 builds on Lean's `Std.Internal.Do` framework for weakest preconditions
+Velvet 2 builds on Lean's `Std.WP` framework for weakest preconditions
 and Hoare triples, and uses symbolic simplification and grind for VC generation
 and discharging. LemmaScript pins its Lean version in `lean-toolchain` and
 imports supporting Mathlib tactics and lemmas. The current backend does not
@@ -239,7 +239,7 @@ The LLM can help with proof tactics and ghost definitions. It cannot help with m
 | **Frama-C / ACSL** | Closest architectural precedent. ACSL puts specs in C comments; Frama-C verifies them. LemmaScript's `//@ ` annotations follow this model. |
 | **JML** | External specification for Java. Similar separation of code and specs. |
 | **Dafny** | One of LemmaScript's verification backends. Also the model for Velvet's design. |
-| **Velvet 2** | LemmaScript generates its method syntax and uses its VC generator on top of Lean's `Std.Internal.Do` framework. |
+| **Velvet 2** | LemmaScript generates its method syntax and uses its VC generator on top of Lean's `Std.WP` framework. |
 | **Loom** | Framework used by the previous Velvet backend; the current Velvet 2 backend has no Loom dependency. |
 | **RSC** | Prior art for TS verification. LemmaScript uses explicit annotations on a restricted fragment with full proving power, rather than refinement type inference. |
 | **runtime guard** | The enforcement layer between verified and unverified TypeScript. |

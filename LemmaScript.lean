@@ -1,4 +1,4 @@
--- LemmaScript support for Velvet 2 and Lean 4.34.
+-- LemmaScript support for Velvet 2 and Lean 4.35.
 import Velvet
 import Mathlib.Tactic.SplitIfs
 import Mathlib.Tactic.NormNum

@@ -58,7 +58,7 @@ import «binarySearch.def»
 
 All files live in `src/`, which Lake is configured to scan. No nested `lean/` directory.
 
-To set up a new project, adapt `lakefile.lean` from a Velvet 2 case study to your source directories and module roots, and use the same `lean-toolchain` as LemmaScript (currently Lean 4.34.0). Keep LemmaScript and Velvet as sibling checkouts, with Velvet on **`lemma2`**. The older `lemma` branch is incompatible with this setup. The current Lake configuration does not use the legacy solver-version file `dependencies.toml`.
+To set up a new project, adapt `lakefile.lean` from a Velvet 2 case study to your source directories and module roots, and use the same `lean-toolchain` as LemmaScript (currently Lean 4.35.0). Keep LemmaScript and Velvet as sibling checkouts, with Velvet on **`lemma2`**. The older `lemma` branch is incompatible with this setup. The current Lake configuration does not use the legacy solver-version file `dependencies.toml`.
 
 ### 1.4 Overriding the Module Base — `//@ lean-module`
 
@@ -83,7 +83,7 @@ x ← f a b          -- mutation: rebinds existing variable
 let x ← f a b      -- new binding
 ```
 
-This follows Lean's do-notation desugaring rules (Ullrich & de Moura, "'do' Unchained", 2022). The `←` carries monadic semantics that Velvet's VC generator reasons about through Lean's `Std.Internal.Do` framework.
+This follows Lean's do-notation desugaring rules (Ullrich & de Moura, "'do' Unchained", 2022). The `←` carries monadic semantics that Velvet's VC generator reasons about through Lean's `Std.WP` framework.
 
 **Monadic HOF variants:** When a lambda callback passed to a HOF calls a method, the transform selects the monadic variant of the HOF (e.g., `arr.mapM f` instead of `arr.map f`). The monadic HOF call is itself monadic — it gets `←` at the call site. The transform checks the transformed lambda body for `←` binds and selects the variant automatically.
 
@@ -188,16 +188,16 @@ prove_correct runSession by
   velvet_vcgen [runSession] with finish
 
 -- Property proved separately as a Hoare triple
-open Std.Internal.Do in
+open Std.WP in
 theorem runSession_timeout_resets (events : Array Event)
     (h1 : events.size > 0) (h2 : lastEvent events = .timeout) :
     Triple (runSession events)
            (events.size > 0 ∧ lastEvent events = .timeout)
-           (fun res => res = State.idle) False := by
+           (fun res => res = State.idle) (fun _ => False) := by
   velvet_vcgen [runSession] with finish
 ```
 
-Supply the method in the `velvet_vcgen` argument list and discharge its VCs with `with finish`.
+Supply the method in the `velvet_vcgen` argument list and discharge its VCs with `with finish`. For `Option` computations, the exception postcondition has type `Unit → Prop`; `(fun _ => False)` rules out failure.
 
 ---
 
@@ -214,9 +214,9 @@ The library depends on:
 - Velvet 2 from the sibling `../velvet` checkout on `lemma2`.
 - Mathlib, pinned in [lakefile.lean](lakefile.lean) to match [lean-toolchain](lean-toolchain).
 
-Lake builds the Lean dependencies. VC generation uses Lean's `Std.Internal.Do` and grind infrastructure; Loom and external Z3/cvc5 binaries are not dependencies of this backend.
+Lake builds the Lean dependencies. VC generation uses Lean's `Std.WP` and grind infrastructure; Loom and external Z3/cvc5 binaries are not dependencies of this backend.
 
-**Future: LemmaScript-native macros.** A future interface could build directly on Lean's `Std.Internal.Do` framework to support TS-specific constructs and diagnostics. The current backend generates Velvet 2 methods and uses `velvet_vcgen`.
+**Future: LemmaScript-native macros.** A future interface could build directly on Lean's `Std.WP` framework to support TS-specific constructs and diagnostics. The current backend generates Velvet 2 methods and uses `velvet_vcgen`.
 
 ---
 

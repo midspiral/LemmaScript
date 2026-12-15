@@ -62,7 +62,7 @@ example : arrayRange #[] = none := rfl
 example : guardedHighest #[] = some 0 := rfl
 
 -- Even a vacuous postcondition cannot verify an empty spread as total.
-example : ¬ Std.Internal.Do.Triple (arrayRange #[]) True (fun _ => True) False := by
+example : ¬ Std.WP.Triple (arrayRange #[]) True (fun _ => True) (fun _ => False) := by
   intro h
   simpa [arrayRange, highestInArray, LemmaScript.maxOfArray,
-    Std.Internal.Do.WP.wp, Std.Internal.Do.WP.wpTrans] using h.le_wp trivial
+    Std.WP.WP.wp, Std.WP.WP.wpTrans] using h.le_wp trivial
