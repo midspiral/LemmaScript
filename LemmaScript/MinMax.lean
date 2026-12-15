@@ -6,7 +6,7 @@ nonemptiness before these operations can satisfy total correctness. -/
 
 namespace LemmaScript
 
-open Std.Internal.Do
+open Std.WP
 
 def maxOfArray (xs : Array Int) : Option Int := xs.toList.max?
 
@@ -16,7 +16,7 @@ def minOfArray (xs : Array Int) : Option Int := xs.toList.min?
 theorem maxOfArray_spec (xs : Array Int) :
     Triple (maxOfArray xs) (0 < xs.size)
       (fun result => (∀ i, i < xs.size → xs[i]! ≤ result) ∧
-        ∃ i, i < xs.size ∧ xs[i]! = result) False := by
+        ∃ i, i < xs.size ∧ xs[i]! = result) (fun _ => False) := by
   constructor
   intro h
   have hn : xs.toList ≠ [] := by
@@ -38,7 +38,7 @@ theorem maxOfArray_spec (xs : Array Int) :
 theorem minOfArray_spec (xs : Array Int) :
     Triple (minOfArray xs) (0 < xs.size)
       (fun result => (∀ i, i < xs.size → result ≤ xs[i]!) ∧
-        ∃ i, i < xs.size ∧ xs[i]! = result) False := by
+        ∃ i, i < xs.size ∧ xs[i]! = result) (fun _ => False) := by
   constructor
   intro h
   have hn : xs.toList ≠ [] := by

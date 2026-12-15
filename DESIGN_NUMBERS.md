@@ -298,7 +298,7 @@ describes a canonical-NaN `UInt64` model with logical definitions for a core set
 of operations, while warning that it is not a general floating-point theorem
 library and that some operations remain opaque.
 
-The Velvet 2 checkout now pins Lean 4.34.0 in `lean-toolchain`. Revalidate this
+The Velvet 2 checkout now pins Lean 4.35.0 in `lean-toolchain`. Revalidate this
 research against that pinned version in an isolated branch; this proposal has
 not yet established floating-point proof support there. The Lean spike must answer:
 

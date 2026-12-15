@@ -5,7 +5,7 @@ Generated methods use `Option`: total correctness requires every invoked callbac
 to succeed. Mapping also preserves the input length.
 -/
 
-open Std.Internal.Do
+open Std.WP
 
 private theorem listMapM_some (f : α → Option β) (xs : List α)
     (hf : ∀ a ∈ xs, ∃ b, f a = some b) :
@@ -19,8 +19,8 @@ private theorem listMapM_some (f : α → Option β) (xs : List α)
 
 @[spec]
 theorem LemmaScript.arrayMapM (f : α → Option β) (xs : Array α) (pre : Prop)
-    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) False) :
-    Triple (xs.mapM f) pre (fun ys => ys.size = xs.size) False := by
+    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) (fun _ => False)) :
+    Triple (xs.mapM f) pre (fun ys => ys.size = xs.size) (fun _ => False) := by
   constructor
   intro hp
   have hh : ∀ a ∈ xs.toList, ∃ b, f a = some b := by
@@ -33,7 +33,7 @@ theorem LemmaScript.arrayMapM (f : α → Option β) (xs : Array α) (pre : Prop
   simpa [Array.mapM_eq_mapM_toList, hbs, WP.wp, WP.wpTrans] using hlen
 
 private theorem callback_some (f : α → Option β) (xs : Array α) (pre : Prop)
-    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) False) (hp : pre) :
+    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) (fun _ => False)) (hp : pre) :
     ∀ a ∈ xs.toList, ∃ b, f a = some b := by
   intro a ha
   have h := (hf a (by simpa using ha)).le_wp hp
@@ -81,8 +81,8 @@ private theorem listAnyM_some (f : α → Option Bool) (xs : List α)
 
 @[spec]
 theorem LemmaScript.arrayFilterM (f : α → Option Bool) (xs : Array α) (pre : Prop)
-    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) False) :
-    Triple (xs.filterM f) pre (fun _ => True) False := by
+    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) (fun _ => False)) :
+    Triple (xs.filterM f) pre (fun _ => True) (fun _ => False) := by
   constructor
   intro hp
   obtain ⟨ys, hys⟩ := listFilterM_some f xs.toList (callback_some f xs pre hf hp)
@@ -92,8 +92,8 @@ theorem LemmaScript.arrayFilterM (f : α → Option Bool) (xs : Array α) (pre :
 
 @[spec]
 theorem LemmaScript.arrayAllM (f : α → Option Bool) (xs : Array α) (pre : Prop)
-    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) False) :
-    Triple (xs.allM f) pre (fun _ => True) False := by
+    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) (fun _ => False)) :
+    Triple (xs.allM f) pre (fun _ => True) (fun _ => False) := by
   constructor
   intro hp
   obtain ⟨b, hb⟩ := listAllM_some f xs.toList (callback_some f xs pre hf hp)
@@ -102,8 +102,8 @@ theorem LemmaScript.arrayAllM (f : α → Option Bool) (xs : Array α) (pre : Pr
 
 @[spec]
 theorem LemmaScript.arrayAnyM (f : α → Option Bool) (xs : Array α) (pre : Prop)
-    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) False) :
-    Triple (xs.anyM f) pre (fun _ => True) False := by
+    (hf : ∀ a ∈ xs, Triple (f a) pre (fun _ => True) (fun _ => False)) :
+    Triple (xs.anyM f) pre (fun _ => True) (fun _ => False) := by
   constructor
   intro hp
   obtain ⟨b, hb⟩ := listAnyM_some f xs.toList (callback_some f xs pre hf hp)
