@@ -14,12 +14,21 @@ import { DAFNY_PREAMBLE_KEYS, type DafnyPreambleKey } from "./dafny-preambles.js
 export { DAFNY_PREAMBLE_KEYS, type DafnyPreambleKey };
 const DAFNY_PREAMBLE_KEY_SET: ReadonlySet<string> = new Set(DAFNY_PREAMBLE_KEYS);
 
+export type ExternPreambleKey = `extern:${string}`;
+export type DafnyPreambleOverrideKey = DafnyPreambleKey | ExternPreambleKey;
+
+const EXTERN_PREAMBLE_KEY_RE = /^extern:[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
+
+export function isExternPreambleKey(key: string): key is ExternPreambleKey {
+  return EXTERN_PREAMBLE_KEY_RE.test(key);
+}
+
 export interface DafnyPreambleOverride {
   readonly include?: string;
   readonly inline?: string;
 }
 
-export type DafnyPreambleOverrides = Readonly<Partial<Record<DafnyPreambleKey, DafnyPreambleOverride>>>;
+export type DafnyPreambleOverrides = Readonly<Partial<Record<DafnyPreambleOverrideKey, DafnyPreambleOverride>>>;
 
 export interface ResolvedDafnyPreamble {
   readonly include?: string;
@@ -28,7 +37,7 @@ export interface ResolvedDafnyPreamble {
   readonly inline?: string;
 }
 
-export type ResolvedDafnyPreambles = Readonly<Partial<Record<DafnyPreambleKey, ResolvedDafnyPreamble>>>;
+export type ResolvedDafnyPreambles = Readonly<Partial<Record<DafnyPreambleOverrideKey, ResolvedDafnyPreamble>>>;
 
 export const OPTION_SPECS = {
   "extern-default": {
@@ -75,7 +84,7 @@ export const OPTION_SPECS = {
     type: "dafny-preambles",
     default: {},
     fileOverride: false,
-    description: "Per-identifier overrides for generated Dafny helper preambles (include .dfy file and/or inline Dafny).",
+    description: "Per-identifier overrides for generated Dafny helper preambles or 'extern:<name>' declarations (include .dfy file and/or inline Dafny).",
   },
   "run-log": {
     type: "boolean",
@@ -165,10 +174,14 @@ export function parseOptionValue(key: keyof LscOptions, raw: unknown, source: st
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       fail(source, "'dafny-preambles' must map preamble identifiers to override objects");
     }
-    const overrides: Partial<Record<DafnyPreambleKey, DafnyPreambleOverride>> = {};
+    const overrides: Partial<Record<DafnyPreambleOverrideKey, DafnyPreambleOverride>> = {};
     for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
-      if (!DAFNY_PREAMBLE_KEY_SET.has(name)) {
-        fail(source, `unknown preamble '${name}' in 'dafny-preambles' (known preambles: ${DAFNY_PREAMBLE_KEYS.join(", ")})`);
+      if (name.startsWith("extern:")) {
+        if (!isExternPreambleKey(name)) {
+          fail(source, `invalid extern key '${name}' in 'dafny-preambles' (expected 'extern:<name>' with dot-separated identifiers)`);
+        }
+      } else if (!DAFNY_PREAMBLE_KEY_SET.has(name)) {
+        fail(source, `unknown preamble '${name}' in 'dafny-preambles' (known preambles: ${DAFNY_PREAMBLE_KEYS.join(", ")}; or 'extern:<name>')`);
       }
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
         fail(source, `dafny-preambles['${name}'] must be an object with 'include' and/or 'inline'`);
@@ -207,7 +220,7 @@ export function parseOptionValue(key: keyof LscOptions, raw: unknown, source: st
       if (include === undefined && inline === undefined) {
         fail(source, `dafny-preambles['${name}'] must specify 'include' and/or 'inline'`);
       }
-      overrides[name as DafnyPreambleKey] = {
+      overrides[name as DafnyPreambleOverrideKey] = {
         ...(include !== undefined ? { include } : {}),
         ...(inline !== undefined ? { inline } : {}),
       };
@@ -413,11 +426,10 @@ export function resolveDafnyPreambles(
   options: LscOptions,
 ): ResolvedDafnyPreambles {
   const preambles = options["dafny-preambles"];
-  const resolved: Partial<Record<DafnyPreambleKey, ResolvedDafnyPreamble>> = {};
+  const resolved: Partial<Record<DafnyPreambleOverrideKey, ResolvedDafnyPreamble>> = {};
   const absArtifactDir = path.resolve(artifactDir);
   const configDir = configFile ? path.dirname(path.resolve(configFile)) : null;
-  for (const key of DAFNY_PREAMBLE_KEYS) {
-    const entry = preambles[key];
+  for (const [key, entry] of Object.entries(preambles) as [DafnyPreambleOverrideKey, DafnyPreambleOverride | undefined][]) {
     if (!entry) continue;
     if (entry.include !== undefined) {
       if (!configDir) {

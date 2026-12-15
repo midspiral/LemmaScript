@@ -157,11 +157,13 @@ Those imports must still be compatible with the selected string model (see §5).
 Both settings support file directives; see [examples/utf16.ts](examples/utf16.ts).
 
 **Overriding preambles.** `dafny-preambles` in `lemmascript.json` overrides individual
-`PREAMBLE_CODE` entries by identifier (e.g., `StringSplit`, `StringToUpper`, `SeqSort`).
+`PREAMBLE_CODE` entries by identifier (e.g., `StringSplit`, `StringToUpper`, `SeqSort`)
+or individual `//@ extern` / cross-file auto-extern declarations by `"extern:<name>"`
+(e.g., `"extern:Math.sin"`, `"extern:helper"`).
 Each entry specifies an `"include"` path (`.dfy` relative to `lemmascript.json`), an
 `"inline"` Dafny snippet (`string` or `string[]`), or both. `include` lines are emitted
 once (deduplicated) at the top of `.dfy.gen` relative to the artifact directory; `inline`
-code is emitted in the preamble's normal slot. When active `include` overrides are
+code is emitted in the preamble's or extern's normal slot. When active `include` overrides are
 present, `lsc check` and `lsc regen` verify them with `--verify-included-files` and
 include them in the run log's proof hash. Overrides may contain `{:axiom}` declarations;
 use `dafny audit` to inspect axioms. See [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and

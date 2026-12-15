@@ -207,6 +207,7 @@ export interface OpaqueType {
 export interface ExternDecl {
   kind: "extern";
   name: string;                                 // flat name (dots → underscores)
+  qualified?: string;                           // source qualified name (e.g. "Math.sin")
   typeParams: string[];                         // generic type parameters (e.g. ["S", "A"])
   params: Param[];
   returnType: Ty;
