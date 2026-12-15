@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "20 || >=22"
+  },
   "bin": {
     "lsc": "src/lsc.ts"
   },
@@ -14,12 +17,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "ts-morph": "^25.0.0"
+    "ts-morph": "^28.0.0"
   },
   "devDependencies": {
-    "@types/node": "^25.5.0",
-    "fast-check": "^4.10.2",
-    "tsx": "^4.22.4",
-    "typescript": "^5.7.0"
+    "@types/node": "^26.6.12",
+    "fast-check": "^4.11.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
   }
 }

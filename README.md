@@ -24,7 +24,7 @@ See the [examples](examples) and [case studies](CASE_STUDIES.md) for verified Ty
 
 ## Setup
 
-**Prerequisites:** Node.js >= 18. For the Lean backend: [elan](https://github.com/leanprover/elan). For the Dafny backend: [Dafny](https://github.com/dafny-lang/dafny) >= 4.x.
+**Prerequisites:** Node.js 20.x or >= 22. For the Lean backend: [elan](https://github.com/leanprover/elan). For the Dafny backend: [Dafny](https://github.com/dafny-lang/dafny) >= 4.x.
 
 **Install from npm:**
 

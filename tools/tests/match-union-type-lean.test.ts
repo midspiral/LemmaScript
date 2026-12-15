@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Project, ScriptTarget, ModuleResolutionKind } from "ts-morph";
+import { Project, ScriptTarget, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -140,7 +140,8 @@ test("Lean emits transitively referenced imported types before the union that us
       lib: ["lib.esnext.d.ts"],
       types: [],
       skipLibCheck: true,
-      moduleResolution: ModuleResolutionKind.NodeJs,
+      module: ModuleKind.NodeNext,
+      moduleResolution: ModuleResolutionKind.NodeNext,
     },
     useInMemoryFileSystem: true,
   });

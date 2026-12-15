@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import { ts } from "ts-morph";
 
 // Build first: these tests exercise the CLI and guard forwarder shipped on npm.
 const cli = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));

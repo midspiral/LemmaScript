@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Project, ScriptTarget, ModuleResolutionKind } from "ts-morph";
+import { Project, ScriptTarget, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { zTruth, zNot } from "../fixtures/numeric-union-truthiness.ts";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
@@ -14,7 +14,7 @@ const fixture = readFileSync(new URL("../fixtures/numeric-union-truthiness.ts", 
 
 function typed(source = fixture, dependencies: Record<string, string> = {}) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
-    strict: true, target: ScriptTarget.ESNext, moduleResolution: ModuleResolutionKind.NodeJs,
+    strict: true, target: ScriptTarget.ESNext, module: ModuleKind.NodeNext, moduleResolution: ModuleResolutionKind.NodeNext,
     lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
   } });
   for (const [name, text] of Object.entries(dependencies)) project.createSourceFile(`/${name}`, text);

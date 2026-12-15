@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Project, ScriptTarget, ModuleResolutionKind } from "ts-morph";
+import { Project, ScriptTarget, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -13,7 +13,7 @@ import { emitDafnyFile } from "../src/dafny-emit.ts";
 
 function extract(source: string, dependency?: string) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
-    strict: true, target: ScriptTarget.ES2022, moduleResolution: ModuleResolutionKind.NodeJs,
+    strict: true, target: ScriptTarget.ES2022, module: ModuleKind.NodeNext, moduleResolution: ModuleResolutionKind.NodeNext,
   } });
   if (dependency) project.createSourceFile("/dep.ts", dependency);
   const sf = project.createSourceFile("/main.ts", source);

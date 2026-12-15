@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Project, ModuleResolutionKind } from "ts-morph";
+import { Project, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -16,7 +16,8 @@ import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
 function resolve(source: string, dependencies: Record<string, string> = {}, strict = false) {
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
-    moduleResolution: ModuleResolutionKind.NodeJs,
+    module: ModuleKind.NodeNext,
+    moduleResolution: ModuleResolutionKind.NodeNext,
     strict,
   } });
   for (const [name, contents] of Object.entries(dependencies)) project.createSourceFile(`/${name}`, contents);
@@ -471,7 +472,8 @@ export function useAll(k: number): number {
 }
 `;
   const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
-    moduleResolution: ModuleResolutionKind.NodeJs,
+    module: ModuleKind.NodeNext,
+    moduleResolution: ModuleResolutionKind.NodeNext,
   } });
   const depSf = project.createSourceFile("/dep.ts", dep);
   const callerSf = project.createSourceFile("/main.ts", caller);
