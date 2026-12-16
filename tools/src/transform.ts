@@ -268,14 +268,12 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
 
-/** Names of same-file functions safe to call inline inside a `while` condition
- *  without lifting: on Lean, emitted `Pure.` mirrors with no `requires`
- *  (emitting `Pure.<fn>` directly would skip checking `requires`); on Dafny,
- *  all emitted pure `function`s (Dafny checks `requires` on `function` calls
- *  natively). */
-let _pureInlineInWhileNames: Set<string> = new Set();
+/** Names of same-file functions safe to call inline as `Pure.<fn>` inside a
+ *  Lean `while` condition without lifting: emitted `Pure.` mirrors with no
+ *  `requires` (calling `Pure.<fn>` directly would skip checking `requires`). */
+let _leanWhilePureNames: Set<string> = new Set();
 
-/** True while lowering a `while` condition expression (not nested lambdas). */
+/** True while lowering a Lean `while` condition expression (not nested lambdas). */
 let _inWhileCond = false;
 
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
@@ -718,10 +716,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
-    if (_inWhileCond && _pureInlineInWhileNames.has(e.fn.name)) {
+    if (_inWhileCond && _leanWhilePureNames.has(e.fn.name)) {
       const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
-      const prefix = _opts.backend === "lean" ? "Pure." : "";
-      return { kind: "app", fn: prefix + e.fn.name, args,
+      return { kind: "app", fn: `Pure.${e.fn.name}`, args,
         ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
     }
     const name = freshName(`_t${_liftCounter++}`);
@@ -3210,30 +3207,27 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "while": {
-      const { binds, expr: cond } = liftWhileCondition(asCondition(s.cond));
       const body = eliminateTopLevelContinue(transformStmts(s.body, typeDecls));
-      if (binds.length > 0) {
-        return [{
-          kind: "while",
-          cond: { kind: "bool", value: true },
-          invariants: s.invariants.map(transformSpecExpr),
-          decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
-          doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
-          body: [
-            ...binds,
-            { kind: "if", cond: negateExpr(cond), then: [{ kind: "break" }], else: [] },
-            ...body,
-          ],
-        }];
+      const invariants = s.invariants.map(transformSpecExpr);
+      const decreasing = s.decreases ? transformDecreasesExpr(s.decreases) : null;
+      const doneWith = s.doneWith ? transformSpecExpr(s.doneWith) : null;
+      if (_opts.backend === "lean") {
+        const { binds, expr: cond } = liftWhileCondition(asCondition(s.cond));
+        if (binds.length > 0) {
+          return [{
+            kind: "while",
+            cond: { kind: "bool", value: true },
+            invariants, decreasing, doneWith,
+            body: [
+              ...binds,
+              { kind: "if", cond: negateExpr(cond), then: [{ kind: "break" }], else: [] },
+              ...body,
+            ],
+          }];
+        }
+        return [{ kind: "while", cond, invariants, decreasing, doneWith, body }];
       }
-      return [{
-        kind: "while",
-        cond,
-        invariants: s.invariants.map(transformSpecExpr),
-        decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
-        doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
-        body,
-      }];
+      return [{ kind: "while", cond: transformExpr(asCondition(s.cond)), invariants, decreasing, doneWith, body }];
     }
 
     case "throw":
@@ -3770,7 +3764,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
-  _pureInlineInWhileNames = _opts.backend === "dafny" ? new Set(_pureDefNames) : new Set();
+  _leanWhilePureNames = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3844,15 +3838,12 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
     for (let i = pureDefs.length - 1; i >= 0; i--) {
       if (checked.has(pureDefs[i].name)) {
-        _pureDefNames.delete(pureDefs[i].name);
         pureDefs.splice(i, 1);
       }
     }
+    _pureDefNames = new Set(pureDefs.map(d => d.name));
+    _leanWhilePureNames = new Set(pureDefs.filter(d => d.requires.length === 0).map(d => d.name));
   }
-  _pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
-  _pureInlineInWhileNames = _opts.backend === "lean"
-    ? new Set(pureDefs.filter(d => d.requires.length === 0).map(d => d.name))
-    : new Set(_pureDefNames);
 
   const base = mod.file.split("/").pop()?.replace(/\.ts$/, "") ?? "module";
   // Lean module base — overridable via `//@ lean-module` (see lsc.ts). Only the

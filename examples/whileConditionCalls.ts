@@ -1,9 +1,10 @@
+//@ backend lean
 /**
- * Function calls inside `while` loop conditions (#465):
- *   1. Pure without `requires` — inlined as `Pure.<fn>` in Lean (no `break` / `done_with`).
- *   2. Pure with `requires` — lifted via `method` in `while true` + `break` in Lean so
+ * Function calls inside `while` loop conditions on Lean (#465):
+ *   1. Pure without `requires` — inlined as `Pure.<fn>` (no `break` / `done_with`).
+ *   2. Pure with `requires` — lifted via `method` in `while true` + `break` so
  *      preconditions are checked on every iteration (preserving `&&` short-circuiting).
- *   3. Non-pure method — lifted in `while true` + `break` in both Lean and Dafny.
+ *   3. Non-pure method — lifted via `method` in `while true` + `break`.
  */
 
 //@ pure
