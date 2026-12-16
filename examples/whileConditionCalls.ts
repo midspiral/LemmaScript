@@ -98,3 +98,19 @@ export function countImpure(): number {
   }
   return k;
 }
+
+export type Predicate = (k: number) => boolean;
+
+// Shadowing parameter typed via a function alias must call the parameter, not `Pure.small`.
+export function countShadowedCallback(small: Predicate): number {
+  //@ ensures 0 <= \result && \result <= 3
+  //@ ensures !small(0) ==> \result === 0
+  let k = 0;
+  while (k < 3 && small(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ invariant !small(0) ==> k === 0
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}

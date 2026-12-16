@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+abbrev Predicate := Int → Bool
+
 namespace Pure
 
 def small (k : Int) : Bool :=

@@ -38,3 +38,6 @@ prove_correct stepNeeded by
 
 prove_correct countImpure by
   velvet_vcgen [countImpure] with finish
+
+prove_correct countShadowedCallback by
+  velvet_vcgen [countShadowedCallback] with finish

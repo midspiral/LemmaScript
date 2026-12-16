@@ -112,3 +112,18 @@ method countImpure  returns (res : Int)
         break
       k := k + 1
     return k
+
+method countShadowedCallback (small : Predicate) returns (res : Int)
+  ensures ensures_1: (0 ≤ res : Prop)
+  ensures ensures_2: (res ≤ 3 : Prop)
+  ensures ensures_3: (¬(small 0) → res = 0 : Prop)
+  do
+    let mut k : Int := 0
+    while k < 3 && small k
+      invariant invariant_1: (0 ≤ k : Prop)
+      invariant invariant_2: (k ≤ 3 : Prop)
+      invariant invariant_3: (¬(small 0) → k = 0 : Prop)
+      decreasing _root_.Int.toNat ((3 : Int) - (k : Int))
+    do
+      k := k + 1
+    return k

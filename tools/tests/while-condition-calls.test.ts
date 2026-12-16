@@ -324,3 +324,71 @@ export function readInMethod(xs: number[], k: number): number {
   assert.match(dafny, /var len := \|makeTag\(k\)\|;/, dafny);
   assert.match(dafny, /return xs\[nextIdx\(k\)\];/, dafny);
 });
+
+test("shadowed callback parameter (including via function alias) calls parameter, not Pure.<fn>", () => {
+  const src = `
+type Predicate = (k: number) => boolean;
+type ChainedPredicate = Predicate;
+type Thunk = () => boolean;
+
+//@ pure
+export function small(k: number): boolean {
+  return k < 3;
+}
+
+//@ pure
+export function flag(): boolean {
+  return true;
+}
+
+export function countUnshadowed(): number {
+  let k = 0;
+  while (small(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+
+export function countShadowed(small: Predicate): number {
+  let k = 0;
+  while (small(k)) {
+    //@ invariant 0 <= k
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+
+export function countChainedShadowed(small: ChainedPredicate): number {
+  let k = 0;
+  while (small(k)) {
+    //@ invariant 0 <= k
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+
+export function countShadowedThunk(flag: Thunk): number {
+  let k = 0;
+  while (flag()) {
+    //@ invariant 0 <= k
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop_shadowed_callback.ts");
+  // Unshadowed top-level call still emits Pure.small k
+  assert.match(lean, /method countUnshadowed[\s\S]*?while Pure\.small k\n/, lean);
+  // Shadowed callback parameters emit `while small k` / `while flag ()`, never `Pure.` or `←`
+  assert.match(lean, /method countShadowed \(small : Predicate\)[\s\S]*?while small k\n/, lean);
+  assert.match(lean, /method countChainedShadowed \(small : ChainedPredicate\)[\s\S]*?while small k\n/, lean);
+  assert.match(lean, /method countShadowedThunk \(flag : Thunk\)[\s\S]*?while flag \(\)\n/, lean);
+  assert.doesNotMatch(lean, /method countShadowed[\s\S]*?Pure\.small/, lean);
+  assert.doesNotMatch(lean, /method countShadowed[\s\S]*?← small/, lean);
+  assert.doesNotMatch(lean, /method countShadowedThunk[\s\S]*?Pure\.flag/, lean);
+});

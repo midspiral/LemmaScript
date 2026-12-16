@@ -161,6 +161,8 @@ export type TExpr =
       /** Resolved parameter types for a named callee. Kept so nominal
        *  backends can realize TypeScript structural argument conversions. */
       paramTys?: Ty[];
+      /** True when the callee resolved to an unshadowed top-level same-file function. */
+      topLevelFn?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;

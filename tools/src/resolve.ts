@@ -7,7 +7,7 @@
 
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
-import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
+import { isBigInt, optAbsent, tyEqual, isTerminatorKind, unwrapAlias } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
@@ -879,9 +879,18 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
   return null;
 }
 
+function resolveAliasTy(typeDecls: TypeDeclInfo[]): (name: string) => Ty | undefined {
+  return (name: string) => {
+    const decl = declOfDotted(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+    return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
+  };
+}
+
 function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
-  if (fn.kind === "var" && binding(ctx.env, fn.name))
-    return lookup(ctx.env, fn.name)?.kind === "fn" ? "pure" : "method";
+  if (fn.kind === "var" && binding(ctx.env, fn.name)) {
+    const boundTy = lookup(ctx.env, fn.name);
+    return boundTy && unwrapAlias(boundTy, resolveAliasTy(ctx.typeDecls)).kind === "fn" ? "pure" : "method";
+  }
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Math") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") return "pure";
@@ -1896,8 +1905,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           args.length === 1 && (args[0].ty.kind === "int" || args[0].ty.kind === "nat")) {
         ty = fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" };
       }
-      // Call through a function-typed value: its fn type carries the result
-      if (ty.kind === "unknown" && fn.ty.kind === "fn") ty = fn.ty.result;
+      // Call through a function-typed value (including function-type aliases): its fn type carries the result
+      const fnUnwrapped = unwrapAlias(fn.ty, resolveAliasTy(ctx.typeDecls));
+      if (ty.kind === "unknown" && fnUnwrapped.kind === "fn") ty = fnUnwrapped.result;
       // filterMap: `seqOfOption.filter(x => x !== undefined)` (a defined-check,
       // typically with an `x is T` type guard) drops the Nones AND unwraps to
       // seq<T>. Rewrite to a synthetic `filterSome` call lowered to the proven
@@ -1910,9 +1920,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           && (filterSentinel === "both" || filterSentinel === optAbsent(fn.obj.ty.elem))) {
         return { kind: "call", fn: { ...fn, field: "filterSome" }, args: [], ty: { kind: "array", elem: fn.obj.ty.elem.inner }, callKind: "method" };
       }
+      const topLevelFn = fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnParams.has(fn.name);
       return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
         ...(builtinId ? { builtinId } : {}),
-        ...(paramTypes ? { paramTys: paramTypes } : {}) };
+        ...(paramTypes ? { paramTys: paramTypes } : {}),
+        ...(topLevelFn ? { topLevelFn: true as const } : {}) };
     }
 
     case "index": {

@@ -716,7 +716,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
-    const inlineInWhile = _inWhileCond &&
+    const inlineInWhile = _inWhileCond && e.topLevelFn &&
       (_opts.backend === "lean" ? _leanWhilePureNames.has(e.fn.name) : _pureDefNames.has(e.fn.name));
     if (inlineInWhile) {
       const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
@@ -1641,12 +1641,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
+      const fnTy = unwrapAlias(e.fn.ty, resolveAliasInModule);
+      const paramTys = e.paramTys ?? (fnTy.kind === "fn" ? fnTy.params : undefined);
       const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
       // a `fn` variable type and stay bare names.
-      if (_opts.backend === "lean" && callArgs.length === 0 && e.fn.ty.kind === "fn" && e.fn.ty.params.length === 0) {
+      if (_opts.backend === "lean" && callArgs.length === 0 && fnTy.kind === "fn" && fnTy.params.length === 0) {
         callArgs.push({ kind: "var", name: "()" });
       }
       return { kind: "app", fn: prefix + e.fn.name, args: callArgs,
