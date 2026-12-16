@@ -330,7 +330,14 @@ export function anyExprInStmts(stmts: Stmt[], pred: ExprPred): boolean {
 const _refsName = (name: string): ExprPred =>
   (e: Expr) => (e.kind === "var" && e.name === name) ||
        (e.kind === "app" && e.fn === name) ||
-       (e.kind === "constructor" && e.name === name);
+       (e.kind === "constructor" && (e.name === name || e.name.replace(/^\./, "") === name));
+
+const _bindsName = (name: string): ExprPred =>
+  (e: Expr) =>
+    ((e.kind === "forall" || e.kind === "exists") && e.var === name) ||
+    (e.kind === "let" && e.name === name) ||
+    (e.kind === "lambda" && e.params.some(p => p.name === name)) ||
+    (e.kind === "match" && e.arms.some(a => patternBinds(a.pattern, name)));
 
 export function usesName(e: Expr, name: string): boolean {
   return anyExpr(e, _refsName(name));
@@ -338,6 +345,14 @@ export function usesName(e: Expr, name: string): boolean {
 
 export function usesNameInStmts(stmts: Stmt[], name: string): boolean {
   return anyExprInStmts(stmts, _refsName(name));
+}
+
+/** True when `e` introduces a local binder named `name` (`forall`/`exists`,
+ *  `let`, `lambda`, or `match` arm pattern). Separate from `usesName` because
+ *  an unused inner binder still shadows an outer result binder, while
+ *  reference-only callers (peephole, callback lowering) only care about uses. */
+export function bindsNameInExpr(e: Expr, name: string): boolean {
+  return anyExpr(e, _bindsName(name));
 }
 
 /** Names a statement tree *binds, targets, or introduces* — `let`/`let-bind`/
@@ -359,10 +374,14 @@ export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
   });
 }
 
-/** Every occurrence of `name` a method's out-parameter binder must dodge —
- *  referenced in a spec (requires/ensures) or body, *or* bound/targeted anywhere
- *  in the body (an unread local still duplicate-declares). Both emitters share it. */
-export function usesNameInDecl(requires: Expr[], ensures: Expr[], body: Stmt[], name: string): boolean {
-  return requires.some(e => usesName(e, name)) || ensures.some(e => usesName(e, name))
-    || usesNameInStmts(body, name) || bindsNameInStmts(body, name);
+/** Every occurrence of `name` a result binder must dodge — referenced or bound
+ *  in a spec/expr (`requires`, `ensures`, `extraExprs` like `decreases`/pure body),
+ *  or referenced/bound/targeted anywhere in a statement body (an unread local or
+ *  quantifier variable still collides with or shadows the result binder). */
+export function usesNameInDecl(requires: Expr[], ensures: Expr[], body: Stmt[], name: string,
+                               extraExprs: Expr[] = []): boolean {
+  const exprMentions = (e: Expr): boolean => usesName(e, name) || bindsNameInExpr(e, name);
+  return requires.some(exprMentions) || ensures.some(exprMentions) || extraExprs.some(exprMentions)
+    || usesNameInStmts(body, name) || anyExprInStmts(body, _bindsName(name))
+    || bindsNameInStmts(body, name);
 }
