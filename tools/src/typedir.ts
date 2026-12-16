@@ -144,6 +144,19 @@ export type TChainStep =
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
   | { kind: "index"; idx: TExpr; ty: Ty };
 
+/** Dafny/backend helper ops referenced directly by name in unbound specs. */
+export type TSpecHelperOp =
+  | "OptionSome" | "OptionNone"
+  | "SetToSeq" | "SetFromSeq" | "Perm"
+  | "NatToString" | "IntToString"
+  | "JSFloorDiv" | "JSRem" | "JSTruncDiv" | "JSStringLt"
+  | "CeilReal" | "FloorReal" | "TruncReal"
+  | "StringFromCharCode" | "IsSafeIntegerReal"
+  | "MathAbs" | "MathMin" | "MathMax"
+  | "MathAbsReal" | "MathMinReal" | "MathMaxReal"
+  | "MaxOfSeqReal" | "MinOfSeqReal"
+  | "SeqIntToReal";
+
 export type TBuiltinOp =
   | "maxOfSeq" | "minOfSeq"
   | "mathAbs" | "mathMin" | "mathMax" | "mathCeil" | "mathFloor" | "mathTrunc" | "mathRound"
@@ -156,7 +169,8 @@ export type TBuiltinOp =
   | "perm"
   | "optionSome"
   | "nullishValue"
-  | "optNullToNullish" | "optUndefToNullish" | "nullishToOption";
+  | "optNullToNullish" | "optUndefToNullish" | "nullishToOption"
+  | TSpecHelperOp;
 
 // ── Expressions ──────────────────────────────────────────────
 

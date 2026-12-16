@@ -307,6 +307,15 @@ export interface RawExtern {
   requires: string[];      // copied `//@ requires` annotation strings
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)
+  /** Defining source file path for cross-file auto-externs (omitted for
+   *  explicit `//@ extern` declarations written in the caller module). */
+  sourceFile?: string;
+  /** Module-scope value/namespace bindings in `sourceFile`, carried so lifted
+   *  contracts keep the defining file's shadowing instead of the caller's. */
+  shadowedGlobals?: string[];
+  /** Extern callees resolved from `sourceFile` (source callee spelling → key
+   *  in `RawModule.externs`), isolating lifted contracts from caller externs. */
+  scopedExterns?: Record<string, string>;
 }
 
 export interface RawModule {

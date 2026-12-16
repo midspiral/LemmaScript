@@ -560,4 +560,178 @@ export function ch(StringFromCharCode: (n: number) => string): string {
 `),
     /Unsupported Lean builtin: StringFromCharCode/,
   );
+
+  // `return undefined` emits `_root_.Option.none` when a parameter is named `none`.
+  const leanNone = compileLean(String.raw`
+export function alwaysUndef(none: number | undefined): number | undefined {
+  const _ = none;
+  return undefined;
+}
+`);
+  assert.match(leanNone.types ?? "", /_root_\.Option\.none/);
+});
+
+test("unrelated parameter named MathMax does not break another function's MathMax(x, x) contract", () => {
+  const gen = compileDafny(String.raw`
+//@ ensures \result === MathMax
+export function takeParam(MathMax: number): number {
+  return MathMax;
+}
+
+//@ ensures \result === MathMax(x, x)
+export function useHelper(x: number): number {
+  return x;
+}
+`);
+  assert.match(gen, /function MathMax\(a: int, b: int\): int/);
+  assert.match(gen, /function takeParam\(MathMax': int\): int/);
+  assert.match(gen, /ensures \(useHelper\(x\) == MathMax\(x, x\)\)/);
+  const res = verifyDafny(gen);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("lifted cross-file contracts preserve defining-file bindings or fail closed", () => {
+  const compileMulti = (files: Record<string, string>, entry: string): string => {
+    const project = new Project({
+      useInMemoryFileSystem: true,
+      compilerOptions: {
+        strict: true,
+        target: ScriptTarget.ESNext,
+        lib: ["lib.esnext.d.ts"],
+        types: [],
+        skipLibCheck: true,
+      },
+    });
+    for (const [path, content] of Object.entries(files)) {
+      project.createSourceFile(path, content);
+    }
+    const diagnostics = project.getPreEmitDiagnostics();
+    assert.equal(diagnostics.length, 0, project.formatDiagnosticsWithColorAndContext(diagnostics));
+    const sf = project.getSourceFileOrThrow(entry);
+    const typed = autoHavocModule(narrowModule(resolveModule(extractModule(sf))));
+    const { typesFile, defFile } = transformModuleDafny(typed);
+    const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+    return emitDafnyFile(mod, "caller.ts");
+  };
+
+  const fakeMath0 = String.raw`
+//@ ensures \result === 0
+export function abs(x: number): number {
+  return 0;
+}
+`;
+  const fakeMath7 = String.raw`
+//@ ensures \result === 7
+export function abs(x: number): number {
+  return 7;
+}
+`;
+
+  // Defining file imports Math.abs (0) and uses it ONLY in external's ensures:
+  // lifting must fail closed instead of rewriting to global MathAbs (-7 -> 7).
+  assert.throws(
+    () => compileMulti({
+      "/fake-math.ts": fakeMath0,
+      "/definer.ts": String.raw`
+import * as Math from "./fake-math";
+//@ ensures \result === Math.abs(-7)
+export function external(): number {
+  return 0;
+}
+`,
+      "/caller.ts": String.raw`
+import { external } from "./definer";
+//@ ensures \result === 7
+export function bogus(): number {
+  return external();
+}
+`,
+    }, "/caller.ts"),
+    /cannot preserve defining-file binding 'Math\.abs' in lifted contract/,
+  );
+
+  // Defining file calls imported Math.abs (0) in external's body AND caller
+  // independently imports a different Math.abs (7): both keep their own bindings.
+  const preserved = compileMulti({
+    "/fake-math-0.ts": fakeMath0,
+    "/fake-math-7.ts": fakeMath7,
+    "/definer.ts": String.raw`
+import * as Math from "./fake-math-0";
+//@ ensures \result === Math.abs(-7)
+export function external(): number {
+  return Math.abs(-7);
+}
+`,
+    "/caller.ts": String.raw`
+import * as Math from "./fake-math-7";
+import { external } from "./definer";
+
+//@ ensures \result === 7
+export function callerMath(): number {
+  return Math.abs(-7);
+}
+
+//@ ensures \result === 0
+export function honestExternal(): number {
+  return external();
+}
+
+//@ ensures \result === 7
+export function bogusExternal(): number {
+  return external();
+}
+`,
+  }, "/caller.ts");
+  assert.doesNotMatch(preserved, /function MathAbs\(/);
+  assert.equal(verifyDafny(preserved, "callerMath_ensures").status, 0);
+  assert.equal(verifyDafny(preserved, "honestExternal_ensures").status, 0);
+  assert.notEqual(verifyDafny(preserved, "bogusExternal_ensures").status, 0);
+});
+
+test("local receiver parameter takes precedence over same-named namespace import", () => {
+  const project = new Project({
+    useInMemoryFileSystem: true,
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+    },
+  });
+  project.createSourceFile("/fake-math.ts", String.raw`
+//@ ensures \result === 0
+export function abs(x: number): number {
+  return 0;
+}
+`);
+  const sf = project.createSourceFile("/main.ts", String.raw`
+import * as Math from "./fake-math";
+
+interface CustomMath {
+  abs: (x: number) => number;
+}
+
+//@ ensures \result === 0
+export function useImport(): number {
+  return Math.abs(-7);
+}
+
+//@ ensures \result === 0
+export function useParam(Math: CustomMath): number {
+  return Math.abs(-7);
+}
+`);
+  const diagnostics = project.getPreEmitDiagnostics();
+  assert.equal(diagnostics.length, 0, project.formatDiagnosticsWithColorAndContext(diagnostics));
+  const typed = autoHavocModule(narrowModule(resolveModule(extractModule(sf))));
+  const { typesFile, defFile } = transformModuleDafny(typed);
+  const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+  // `useParam`'s `Math.abs(-7)` must stay a receiver call on parameter `Math`
+  // (failing emission as unsupported method call) rather than resolving to
+  // the imported `Math_abs` extern and falsely verifying `useParam === 0`.
+  assert.throws(
+    () => emitDafnyFile(mod, "main.ts"),
+    /Unsupported Dafny method call: \.abs\(\)/,
+  );
 });

@@ -383,10 +383,6 @@ function emitExpr(e: Expr): string {
   switch (e.kind) {
     case "var":
       if (e.name === "undefined") { needPreamble("OptionType"); return "None"; }
-      if (e.name === "None" && !_activeLexicalBinders.has("None") && !_userDafnyNames.has("None")) {
-        needPreamble("OptionType");
-        return "None";
-      }
       return escapeName(e.name);
     case "num": return decimalNumberLiteral(e.value);
     // Already canonical decimal; Dafny's `int` is mathematical, so no `n` suffix.
@@ -858,15 +854,6 @@ function emitExpr(e: Expr): string {
         return _ambiguousCtors.has(e.fn) || isEmittedUserName(ctor)
           ? `${escapeName(e.ctorOf)}.${ctor}(${args.join(", ")})`
           : `${ctor}(${args.join(", ")})`;
-      }
-      // Unbound spec-level calls written directly with a Dafny preamble helper
-      // name (e.g. `MathMax(x, y)` in `//@ ensures` when the body doesn't call
-      // `Math.max`) pull in the needed preamble(s), while never intercepting
-      // user declarations or enclosing lexical binders.
-      if (!_activeLexicalBinders.has(e.fn) && !_userDafnyNames.has(e.fn)) {
-        const reqs = DAFNY_HELPER_PREAMBLES.get(e.fn);
-        if (reqs) for (const key of reqs) needPreamble(key);
-        else if (e.fn === "Some") needPreamble("OptionType");
       }
       return `${escapeName(e.fn)}(${args.join(", ")})`;
     }
@@ -1352,34 +1339,6 @@ export function declaredNames(text: string): string[] {
 export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
   DAFNY_PREAMBLE_KEYS.flatMap(key => declaredNames(renderPreamble(key, false))),
 );
-
-const PREAMBLE_DEPS: Partial<Record<DafnyPreambleKey, readonly DafnyPreambleKey[]>> = {
-  IntToString: ["NatToString"],
-  MaxOfSeq: ["MathMax"],
-  MinOfSeq: ["MathMin"],
-  MaxOfSeqReal: ["MathMaxReal"],
-  MinOfSeqReal: ["MathMinReal"],
-  SeqFilterSome: ["OptionType"],
-  SeqFind: ["OptionType"],
-  SeqFindLast: ["OptionType"],
-  StringStartsWithAt: ["StringSearchPosition"],
-  StringEndsWithAt: ["StringSearchPosition"],
-  StringToLower: ["StringIsAscii"],
-  StringToUpper: ["StringIsAscii"],
-};
-
-/** Helper declaration name → preamble key(s) needed to define it (including
- *  inter-preamble prerequisites), used for unbound spec-level helper calls. */
-const DAFNY_HELPER_PREAMBLES: ReadonlyMap<string, readonly DafnyPreambleKey[]> = (() => {
-  const m = new Map<string, readonly DafnyPreambleKey[]>();
-  for (const key of DAFNY_PREAMBLE_KEYS) {
-    const reqs: DafnyPreambleKey[] = [...(PREAMBLE_DEPS[key] ?? []), key];
-    for (const name of declaredNames(renderPreamble(key, false))) {
-      m.set(name, reqs);
-    }
-  }
-  return m;
-})();
 
 /** All top-level names introduced by an active preamble entry (functions,
  *  predicates, lemmas, methods, datatypes/types, and built-in constructors). */

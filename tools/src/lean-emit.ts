@@ -435,7 +435,7 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
 function emitExpr(e: Expr, parentPrec?: number): string {
   switch (e.kind) {
     // `undefined` is the IR's spelling of the absent optional (mirrors dafny-emit's None)
-    case "var": return e.name === "undefined" ? "none" : escapeName(e.name);
+    case "var": return e.name === "undefined" ? leanGlobal("none", "none", "_root_.Option.none") : escapeName(e.name);
     case "num": return decimalNumberLiteral(e.value);
     // Already canonical decimal; Lean's `Int` is mathematical, so no `n` suffix.
     case "bigint": return e.value;
@@ -448,7 +448,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // like `match ... | .none => Type.some x` where elaboration can't infer).
       // Without type: emit `.name` (dotted form; works in pattern positions
       // and where the expected type is clear from context).
-      const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
+      const typeHead = e.type
+        ? ((e.type === "Option" || e.type === "Nullish") ? leanGlobal(e.type, e.type) : escapeName(e.type))
+        : "";
+      const head = e.type ? `${typeHead}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a =>
         (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
