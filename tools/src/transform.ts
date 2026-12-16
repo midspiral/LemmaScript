@@ -275,6 +275,26 @@ let _leanWhilePureMirrors: Set<string> = new Set();
 let _leanWhileMirrorWithRequires: Set<string> = new Set();
 let _inWhileCond = false;
 
+/** Verify that every resolved same-file call inside a Lean `while` condition
+ *  is eligible for `Pure.<fn>`. Runs on the original typed guard *before*
+ *  `asCondition` so truthiness folding (e.g. array/record-returning helpers)
+ *  cannot silently erase an ineligible call and its preconditions. */
+function checkLeanWhileCondCalls(cond: TExpr): void {
+  mapTExpr(cond, e => {
+    if (e.kind === "lambda") return e;
+    if (e.kind === "call" && e.topLevelFn && e.fn.kind === "var" && !_leanWhilePureMirrors.has(e.fn.name)) {
+      const reason = _leanWhileMirrorWithRequires.has(e.fn.name)
+        ? "it declares //@ requires, which a Lean Pure mirror would drop"
+        : "it has no Lean Pure mirror (it is emitted only as a Velvet method)";
+      throw new Error(
+        `Lean: cannot call '${e.fn.name}' directly in a while condition because ${reason}. ` +
+        `For a simple guard \`while (${e.fn.name}(...))\`, rewrite as \`while (true)\`, evaluate \`${e.fn.name}(...)\` at the top of each iteration, and \`break\` when it returns false (with a \`//@ done_with\` clause on Lean); for a compound guard, keep the call on its original short-circuit path.`,
+      );
+    }
+    return null;
+  });
+}
+
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
  *  to another union's tag, passed as an argument, …). Each gets a generated
  *  `<Union>_<disc>` discriminator function beside its datatype, returning
@@ -1630,18 +1650,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn) {
-        if (_leanWhilePureMirrors.has(e.fn.name)) {
-          prefix = "Pure.";
-        } else {
-          const reason = _leanWhileMirrorWithRequires.has(e.fn.name)
-            ? "it declares //@ requires, which a Lean Pure mirror would drop"
-            : "it has no Lean Pure mirror (it is emitted only as a Velvet method)";
-          throw new Error(
-            `Lean: cannot call '${e.fn.name}' directly in a while condition because ${reason}. ` +
-            `For a simple guard \`while (${e.fn.name}(...))\`, rewrite as \`while (true)\`, evaluate \`${e.fn.name}(...)\` at the top of each iteration, and \`break\` when it returns false (with a \`//@ done_with\` clause on Lean); for a compound guard, keep the call on its original short-circuit path.`,
-          );
-        }
+      if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn && _leanWhilePureMirrors.has(e.fn.name)) {
+        prefix = "Pure.";
       }
       const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
       const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
@@ -3201,6 +3211,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "while": {
+      if (_opts.backend === "lean") checkLeanWhileCondCalls(s.cond);
       const prevInWhileCond = _inWhileCond;
       _inWhileCond = true;
       let cond: Expr;

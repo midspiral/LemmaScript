@@ -205,3 +205,28 @@ export function run(n: bigint): number {
   const lean = compileLean(src, "while_builtin_extern.ts");
   assert.match(lean, /while i < .* && extGuard i/, lean);
 });
+
+test("Lean rejects truthiness-folded same-file call with //@ requires before asCondition erases it", () => {
+  const src = `
+export function small(k: number): boolean {
+  return k < 3;
+}
+
+export function onlyPositive(k: number): number[] {
+  //@ requires k > 0
+  return [k];
+}
+
+export function run(): number {
+  let k = 0;
+  while (small(k) && onlyPositive(k)) {
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  assert.throws(
+    () => compileLean(src, "while_truthiness_folded_requires.ts"),
+    /cannot call 'onlyPositive' directly in a while condition because it declares \/\/@ requires/,
+  );
+});
