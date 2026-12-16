@@ -1402,6 +1402,118 @@ function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
   return expr;
 }
 
+function isSetSourceRawExpr(raw: RawExpr): boolean {
+  let inner = raw.kind === "nonNull" ? raw.expr : raw;
+  while (inner.kind === "setClone") {
+    inner = inner.expr.kind === "nonNull" ? inner.expr.expr : inner.expr;
+  }
+  return inner.kind === "setFromArray" ||
+    (inner.kind === "emptyCollection" && inner.collectionType === "Set");
+}
+
+function describeCallTarget(fn: RawExpr): string {
+  if (fn.kind === "var") return fn.name;
+  if (fn.kind === "field") return fn.obj.kind === "var" ? `${fn.obj.name}.${fn.field}` : `.${fn.field}`;
+  return fn.kind;
+}
+
+function unsupportedSpreadCallError(callee: string): Error {
+  return new Error(
+    `Spread arguments in call to '${callee}' are not supported; spread call arguments are currently supported only for Math.max/Math.min and array .push(...)`,
+  );
+}
+
+function assertArrayPushSpreadElemCompatible(
+  spreadElem: Ty,
+  targetElem: Ty,
+  typeDecls: TypeDeclInfo[],
+): void {
+  const conflation = arrayConcatConflation(targetElem, spreadElem, typeDecls);
+  if (conflation) {
+    throw new Error(`Cannot spread into array.push(...): ${conflation}`);
+  }
+  const expTarget = expandAlias(targetElem, typeDecls);
+  const expSpread = expandAlias(spreadElem, typeDecls);
+  if (expSpread.kind === "unknown" || expTarget.kind === "unknown") return;
+  if ((expTarget.kind === "optional" && expSpread.kind !== "optional") ||
+      (expTarget.kind === "nullish" && expSpread.kind !== "nullish")) {
+    throw new Error(
+      `Cannot spread '${tyToCanonical(spreadElem)}[]' into array.push(...) on '${tyToCanonical(targetElem)}[]' without wrapping elements`,
+    );
+  }
+}
+
+/** Lower `array.push(a, ...xs, b)` with spread operands into a single
+ *  concatenated sequence expression preserving left-to-right evaluation order
+ *  and single evaluation of every spread operand. */
+function resolveArrayPushSpreadArgs(
+  rawArgs: RawExpr[],
+  recvTy: { kind: "array"; elem: Ty },
+  ctx: Ctx,
+): TExpr {
+  const segments: TExpr[] = [];
+  let currentElems: TExpr[] = [];
+  const elemSlot = recvTy.elem;
+  const elemCtx = (elemSlot.kind === "user" || elemSlot.kind === "array" ||
+      elemSlot.kind === "optional" || elemSlot.kind === "nullish")
+    ? { ...ctx, returnTy: elemSlot } : ctx;
+
+  const flushElems = () => {
+    if (currentElems.length > 0) {
+      segments.push({ kind: "arrayLiteral", elems: currentElems, ty: recvTy });
+      currentElems = [];
+    }
+  };
+
+  for (const a of rawArgs) {
+    if (a.kind !== "spread") {
+      currentElems.push(coerceToTargetTy(resolveExpr(a, elemCtx), elemSlot, ctx.typeDecls));
+      continue;
+    }
+    if (isSetSourceRawExpr(a.expr)) {
+      const arr = resolveSpreadSegment(a.expr, ctx);
+      const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+      if (arrTy.kind === "array") {
+        assertArrayPushSpreadElemCompatible(arrTy.elem, elemSlot, ctx.typeDecls);
+      }
+      flushElems();
+      segments.push(arr);
+      continue;
+    }
+    if (a.expr.kind === "arrayLiteral") {
+      for (const el of a.expr.elems) {
+        currentElems.push(coerceToTargetTy(resolveExpr(el, elemCtx), elemSlot, ctx.typeDecls));
+      }
+      continue;
+    }
+    const spread = resolveExpr(a.expr, ctx);
+    const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
+    if (spreadTy.kind === "array") {
+      assertArrayPushSpreadElemCompatible(spreadTy.elem, elemSlot, ctx.typeDecls);
+      flushElems();
+      segments.push(spread);
+      continue;
+    }
+    if (spreadTy.kind === "set") {
+      throw new Error(
+        "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
+      );
+    }
+    throw new Error(
+      `Spread argument in array.push(...) requires an array or new Set(...) (got ${tyToCanonical(spreadTy)})`,
+    );
+  }
+  flushElems();
+  if (segments.length === 0) {
+    return { kind: "arrayLiteral", elems: [], ty: recvTy };
+  }
+  let combined = segments[0]!;
+  for (let i = 1; i < segments.length; i++) {
+    combined = { kind: "binop", op: "arrayConcat", left: combined, right: segments[i]!, ty: recvTy };
+  }
+  return combined;
+}
+
 /** Infer return type for collection/string method calls. */
 function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
   if (fn.kind !== "field") return { kind: "unknown" };
@@ -1839,6 +1951,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
           if (ext.impure && ctx.inLambda)
             throw new Error(`impure extern ${qualified} cannot be called from a lambda`);
+          if (e.args.some(a => a.kind === "spread")) {
+            throw unsupportedSpreadCallError(qualified);
+          }
           const args = projectStructuralCallArgs(e.args.map(a => resolveExpr(a, ctx)), ext.params, ctx);
           const fn: TExpr = { kind: "var", name: ext.flat, ty: { kind: "unknown" } };
           return {
@@ -1849,8 +1964,19 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       const fn = resolveExpr(e.fn, ctx);
-      const builtinId = fn.kind === "field" ? recognizeBuiltin(fn.obj.ty, fn.field) : null;
+      const recvTy = fn.kind === "field" ? expandAlias(fn.obj.ty, ctx.typeDecls) : null;
+      const builtinId = fn.kind === "field" && recvTy ? recognizeBuiltin(recvTy, fn.field) : null;
       const bSpec = builtinId ? builtinSpec(builtinId) : null;
+      if (e.args.some(a => a.kind === "spread")) {
+        if (builtinId === "array.push" && fn.kind === "field" && recvTy?.kind === "array") {
+          const combined = resolveArrayPushSpreadArgs(e.args, recvTy, ctx);
+          return {
+            kind: "call", fn, args: [combined], ty: recvTy,
+            callKind: classifyCall(e.fn, ctx), builtinId, spreadConcat: true,
+          };
+        }
+        throw unsupportedSpreadCallError(describeCallTarget(e.fn));
+      }
       const rawArgs = inferLambdaParamTypes(fn, e.args, ctx);
       // Propagate parameter / builtin-slot types to arguments for record literal
       // resolution and collection element/key/value coercion (e.g., narrowed `T`
@@ -2103,8 +2229,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
               : ((obj.ty.kind === "optional" || obj.ty.kind === "nullish") ? obj.ty.inner : obj.ty);
             const fakeObj: TExpr = { kind: "var", name: "_chain_recv", ty: priorInTy };
             const fakeFn: TExpr = { kind: "field", obj: fakeObj, field: lastField.name, ty: lastField.ty };
-            const builtinId = recognizeBuiltin(priorInTy, lastField.name);
+            const priorExpanded = expandAlias(priorInTy, ctx.typeDecls);
+            const builtinId = recognizeBuiltin(priorExpanded, lastField.name);
             const bSpec = builtinId ? builtinSpec(builtinId) : null;
+            if (rawArgs.some(a => a.kind === "spread")) {
+              if (builtinId === "array.push" && priorExpanded.kind === "array") {
+                const combined = resolveArrayPushSpreadArgs(rawArgs, priorExpanded, ctx);
+                chain.push({ kind: "call", args: [combined], ty: priorExpanded, callKind: "method", builtinId, spreadConcat: true });
+                stepInTy = priorExpanded;
+                continue;
+              }
+              throw unsupportedSpreadCallError(`.${lastField.name}`);
+            }
             rawArgs = inferLambdaParamTypes(fakeFn, rawArgs);
             const initial = lastField.name === "reduce" && rawArgs.length >= 2 ? resolveExpr(rawArgs[1], ctx) : undefined;
             const callback = callbackContext(fakeFn, initial);
@@ -2123,6 +2259,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
               ...(builtinId ? { builtinId } : {}) });
             stepInTy = callTy;
             continue;
+          }
+          if (rawArgs.some(a => a.kind === "spread")) {
+            throw unsupportedSpreadCallError("optional-chaining call");
           }
           const args = rawArgs.map(a => resolveExpr(a, ctx));
           chain.push({ kind: "call", args, ty: callTy, callKind });

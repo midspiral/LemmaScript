@@ -98,7 +98,7 @@ export type RawExpr =
   | { kind: "emptyCollection"; collectionType: "Map" | "Set"; tsType: string; type?: Ty; initElems?: RawExpr[]; fromSpec?: true }  // new Map<K,V>() / new Set<T>()
   | { kind: "setFromArray"; expr: RawExpr; elemType?: Ty; freshClone?: true }  // new Set(arr)
   | { kind: "setClone"; expr: RawExpr; elemType?: Ty; freshClone?: true }      // new Set(existingSet)
-  | { kind: "spread"; expr: RawExpr; freshClone?: true }        // ...expr inside [...] or Math.max/min(...)
+  | { kind: "spread"; expr: RawExpr; freshClone?: true }        // ...expr inside [...], Math.max/min(...), or call args
   | { kind: "nonNull"; expr: RawExpr }   // expr! (non-null assertion)
   // Spec-only (from //@ annotations, produced by specparser):
   | { kind: "result" }                                    // \result

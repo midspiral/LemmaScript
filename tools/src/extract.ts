@@ -736,7 +736,8 @@ function extractExpr(node: Expression): RawExpr {
     if (Node.isPropertyAccessExpression(callee) &&
         callee.getExpression().getText() === "Object" &&
         callee.getName() === "fromEntries" &&
-        node.getArguments().length === 1) {
+        node.getArguments().length === 1 &&
+        !Node.isSpreadElement(node.getArguments()[0])) {
       return extractExpr(node.getArguments()[0] as Expression);
     }
     // Math.max(...) / Math.min(...) with spread args → MaxOfSeq(seq) / MinOfSeq(seq)
@@ -763,7 +764,11 @@ function extractExpr(node: Expression): RawExpr {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
     }
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
-    const args = node.getArguments().map(a => extractExpr(a as Expression));
+    const args = node.getArguments().map(a =>
+      Node.isSpreadElement(a)
+        ? { kind: "spread" as const, expr: extractExpr(a.getExpression()) }
+        : extractExpr(a as Expression)
+    );
     if (node.hasQuestionDotToken()) {
       return { kind: "optChain", obj: fn, chain: [{ kind: "call", args }] };
     }
@@ -1009,6 +1014,9 @@ function extractExpr(node: Expression): RawExpr {
                 : extractTy(node.getType(), undefined, colCtx))
           : extractTy(node.getType(), undefined, colCtx);
       const args = node.getArguments();
+      if (args && args.some(Node.isSpreadElement)) {
+        throw new Error(`Spread arguments in \`new ${name}(...)\` are not supported`);
+      }
       // new Map(source) — clone existing map or build from entries
       if (name === "Map" && args && args.length === 1) {
         const argType = (args[0] as Expression).getType();
@@ -2124,7 +2132,9 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         if (Node.isPropertyAccessExpression(callee) &&
             callee.getExpression().getText() === "Object") {
           const method = callee.getName();
-          if ((method === "entries" || method === "values") && iterableExpr.getArguments().length === 1) {
+          if ((method === "entries" || method === "values") &&
+              iterableExpr.getArguments().length === 1 &&
+              !Node.isSpreadElement(iterableExpr.getArguments()[0])) {
             iterableExpr = iterableExpr.getArguments()[0] as Expression;
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
