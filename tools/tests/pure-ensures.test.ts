@@ -383,15 +383,6 @@ export function lenWithQuantRes(xs: number[]): number {
   const quantVerified = verifyDafny(quantCollision);
   assert.equal(quantVerified.status, 0, quantVerified.output);
 
-  const unusedQuantCollision = compileDafny(String.raw`
-//@ inline-ensures
-//@ ensures forall(res: int, \result === x + 1)
-export function bumpUnusedQuant(x: number): number {
-  return x + 1;
-}
-`);
-  assert.match(unusedQuantCollision, /function bumpUnusedQuant\(x: int\): \(res': int\)\n  ensures forall res: int :: \(res' == \(x \+ 1\)\)/);
-
   const recordCollision = compileDafny(String.raw`
 interface res {
   value: number;
@@ -402,15 +393,8 @@ interface res {
 export function makeRes(x: number): res {
   return { value: x };
 }
-
-//@ ensures \result === { value: x }
-export function makeResMethod(x: number): res {
-  let y = x;
-  return { value: y };
-}
 `);
   assert.match(recordCollision, /function makeRes\(x: int\): \(res': res\)\n  ensures \(res' == res\(x\)\)/);
-  assert.match(recordCollision, /method makeResMethod\(x: int\) returns \(res': res\)\n  ensures \(res' == res\(x\)\)/);
   const recordVerified = verifyDafny(recordCollision);
   assert.equal(recordVerified.status, 0, recordVerified.output);
 

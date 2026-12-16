@@ -3,7 +3,7 @@
  */
 
 import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
-import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import { replaceVar } from "./transform.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
@@ -205,51 +205,24 @@ function paramList(params: { name: string; type: Ty }[]): string {
   return params.map(p => `${escapeName(p.name)}: ${tyToDafny(p.type)}`).join(", ");
 }
 
-/** Choose a fresh Dafny result binder (`res`, `res'`, …) for a method or pure
- *  function with inline `ensures`, setting `_resultName` so `\result` resolves
- *  to it. Checks only this declaration's own signature/specs/body (plus record
- *  constructors whose bare spelling `res(...)` would be shadowed) so unrelated
- *  module-wide `res` identifiers do not prime spuriously. */
-function chooseResultBinder(
-  params: { name: string; type: Ty }[],
-  scope?: {
-    name?: string;
-    typeParams?: string[];
-    requires: Expr[];
-    ensures: Expr[];
-    decreases?: Expr | null;
-    body?: Stmt[];
-    exprBody?: Expr;
-    extraTaken?: string[];
-  },
-): string {
-  const extraExprs: Expr[] = [
-    ...(scope?.decreases ? [scope.decreases] : []),
-    ...(scope?.exprBody ? [scope.exprBody] : []),
-  ];
-  const taken = (n: string): boolean =>
-    _structureDecls.has(n) ||
-    params.some(p => escapeName(p.name) === n) ||
-    (scope !== undefined && (
-      (scope.extraTaken?.includes(n) ?? false) ||
-      (scope.name !== undefined && escapeName(scope.name) === n) ||
-      (scope.typeParams?.some(t => t.replace(/\(.*\)/, "") === n) ?? false) ||
-      usesNameInDecl(scope.requires, scope.ensures, scope.body ?? [], n, extraExprs)
-    ));
-  const resName = freshNameWhere("res", taken);
-  _resultName = resName;
-  return resName;
-}
-
 /** Format a method signature header, normally omitting `returns` for void
  *  methods. A body-less impure extern opts into a Unit out-parameter so the
  *  shared method-call lifting can bind its call like any other expression. */
 function methodHeader(prefix: string, params: { name: string; type: Ty }[], returnType: Ty,
-                      scope?: { name?: string; typeParams?: string[]; requires: Expr[]; ensures: Expr[]; decreases?: Expr | null; body: Stmt[] },
+                      scope?: { requires: Expr[]; ensures: Expr[]; body: Stmt[] },
                       includeVoidReturn = false): string {
   const sig = `${prefix}(${paramList(params)})`;
   if (returnType.kind === "void" && !includeVoidReturn) return sig;
-  const resName = chooseResultBinder(params, scope);
+  // The out-parameter is `res` by default, but a param (an Express handler's
+  // `(req, res)`), body local, or callee named `res` would shadow it. Check only
+  // *this method's own* signature and body — `res` is common module-wide (fields,
+  // unrelated params), so a module-wide check would prime spuriously. The primed
+  // name is recorded so `\result` references resolve to it.
+  const taken = (n: string): boolean =>
+    params.some(p => escapeName(p.name) === n) ||
+    (scope !== undefined && usesNameInDecl(scope.requires, scope.ensures, scope.body, n));
+  const resName = freshNameWhere("res", taken);
+  _resultName = resName;
   return `${sig} returns (${resName}: ${tyToDafny(returnType)})`;
 }
 
@@ -1013,6 +986,45 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ────────────────────────────────────
 
+/** True when `e` references or binds `name` (in its escaped Dafny spelling),
+ *  including quantifier/let/lambda/match binders so a named function result
+ *  binder never collides with or gets shadowed by them. */
+function bindsOrUsesName(e: Expr, name: string): boolean {
+  return anyExpr(e, x =>
+    (x.kind === "var" && x.name !== "\\result" && escapeName(x.name) === name) ||
+    (x.kind === "app" && (x.ctorOf ? dafnyCtorName(x.fn) : escapeName(x.fn)) === name) ||
+    (x.kind === "constructor" && dafnyCtorName(x.name.replace(/^\./, "")) === name) ||
+    ((x.kind === "forall" || x.kind === "exists") && escapeName(x.var) === name) ||
+    (x.kind === "let" && escapeName(x.name) === name) ||
+    (x.kind === "lambda" && x.params.some(p => escapeName(p.name) === name)) ||
+    (x.kind === "match" && x.arms.some(a =>
+      a.pattern.kind === "ctor" && a.pattern.binders.some(b => b !== "_" && escapeName(b) === name)))
+  );
+}
+
+/** Choose a fresh Dafny result binder (`res`, `res'`, …) for a pure function
+ *  with inline `ensures`, dodging its name, params, specs, quantifiers, and body. */
+function choosePureResultBinder(d: FnDef | FnDefByMethod, extraTaken: string[] = []): string {
+  const exprs: Expr[] = [
+    ...d.requires,
+    ...d.ensures,
+    ...(d.decreases ? [d.decreases] : []),
+    ...(d.kind === "def" ? [d.body] : []),
+  ];
+  const taken = (n: string): boolean =>
+    extraTaken.includes(n) ||
+    _structureDecls.has(n) ||
+    escapeName(d.name) === n ||
+    d.typeParams.some(t => t.replace(/\(.*\)/, "") === n) ||
+    d.params.some(p => escapeName(p.name) === n) ||
+    exprs.some(e => bindsOrUsesName(e, n)) ||
+    (d.kind === "def-by-method" && (
+      anyExprInStmts(d.methodBody, x => bindsOrUsesName(x, n)) ||
+      bindsNameInStmts(d.methodBody, n)
+    ));
+  return freshNameWhere("res", taken);
+}
+
 /** Emit companion `<name>_ensures` lemma for a pure function's postconditions. */
 function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
   if (d.ensures.length === 0) return [];
@@ -1082,14 +1094,8 @@ function emitDecl(d: Decl): string {
       const hasInlineEnsures = inlineEnsures && d.ensures.length > 0;
       let ret = tyToDafny(d.returnType);
       if (hasInlineEnsures) {
-        const resName = chooseResultBinder(d.params, {
-          name: d.name,
-          typeParams: d.typeParams,
-          requires: d.requires,
-          ensures: d.ensures,
-          decreases: d.decreases,
-          exprBody: d.body,
-        });
+        const resName = choosePureResultBinder(d);
+        _resultName = resName;
         ret = `(${resName}: ${ret})`;
       }
       const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${ret}`];
@@ -1119,15 +1125,8 @@ function emitDecl(d: Decl): string {
       const spec = escapeGeneratedName(`${d.name}${SPEC_FUNCTION_SUFFIX}`);
       let fnRet = retTyStr;
       if (hasInlineEnsures) {
-        const resName = chooseResultBinder(d.params, {
-          name: d.name,
-          typeParams: d.typeParams,
-          requires: d.requires,
-          ensures: d.ensures,
-          decreases: d.decreases,
-          body: d.methodBody,
-          extraTaken: [spec],
-        });
+        const resName = choosePureResultBinder(d, [spec]);
+        _resultName = resName;
         fnRet = `(${resName}: ${retTyStr})`;
       }
       const fnSignature = `${tp}(${paramsStr}): ${fnRet}`;
