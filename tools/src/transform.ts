@@ -878,7 +878,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return {
           kind: "binop",
           op: e.op === "===" ? "=" : "≠",
-          left: lowerExpr(e.left.obj, _inWhileCond ? binds : null),
+          left: lowerExpr(e.left.obj, _opts.backend === "lean" ? binds : null),
           right: { kind: "constructor", name: e.right.value, type: objTy, args: [] },
         };
       }
@@ -1319,7 +1319,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "field": {
-      const subBinds = _inWhileCond ? binds : null;
+      const subBinds = _opts.backend === "lean" ? binds : null;
       if (e.field === "length" && isArray(e.obj.ty))
         return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: "size" };
       if (e.field === "length" && e.obj.ty.kind === "string")
@@ -1381,7 +1381,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.obj.ty.kind === "string") {
         return { kind: "stringIndex", str: lowerExpr(e.obj, binds), idx: lowerExpr(e.idx, binds) };
       }
-      const subBinds = _inWhileCond ? binds : null;
+      const subBinds = _opts.backend === "lean" ? binds : null;
       const idx = lowerExpr(e.idx, subBinds);
       if (e.obj.ty.kind === "tuple") {
         // resolve guarantees a numeric-literal index here; project at that slot.

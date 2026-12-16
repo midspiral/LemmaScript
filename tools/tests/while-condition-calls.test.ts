@@ -293,3 +293,34 @@ export function loopPureWithImpureArg(): number {
   // Pure outer call with impure argument lifts the argument and calls `Pure.small _t1`
   assert.match(lean, /let _t1 ← nextVal k\n\s+if !\(Pure\.small _t1\) then\n\s+break/, lean);
 });
+
+test("Lean lifts method calls inside field/index receivers in imperative statements too", () => {
+  const src = `
+//@ pure
+export function makeTag(k: number): string {
+  return k < 3 ? "a" : "";
+}
+
+//@ pure
+export function nextIdx(k: number): number {
+  return k;
+}
+
+export function readInMethod(xs: number[], k: number): number {
+  //@ requires 0 <= k && k < xs.length
+  let len = makeTag(k).length;
+  if (len > 0) {
+    return xs[nextIdx(k)]!;
+  }
+  return 0;
+}
+`;
+  const lean = compileLean(src, "lean_field_index_lift.ts");
+  assert.match(lean, /let _t0 ← makeTag k\n\s+let mut len : Int := _t0\.length/, lean);
+  assert.match(lean, /let _t1 ← nextIdx k\n\s+return xs\[_t1\.toNat\]!/, lean);
+
+  // Dafny keeps pure function calls inline in field/index expressions.
+  const dafny = compileDafny(src, "lean_field_index_lift.ts");
+  assert.match(dafny, /var len := \|makeTag\(k\)\|;/, dafny);
+  assert.match(dafny, /return xs\[nextIdx\(k\)\];/, dafny);
+});
