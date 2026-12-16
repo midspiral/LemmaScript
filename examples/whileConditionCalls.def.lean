@@ -4,6 +4,7 @@
 -/
 import «whileConditionCalls.types»
 import LemmaScript.JSString
+import LemmaScript.Nullish
 
 set_option velvet.semantics.termination "total"
 
@@ -125,5 +126,92 @@ method countShadowedCallback (small : Predicate) returns (res : Int)
       invariant invariant_3: (¬(small 0) → k = 0 : Prop)
       decreasing _root_.Int.toNat ((3 : Int) - (k : Int))
     do
+      k := k + 1
+    return k
+
+method fallbackEmpty (s : String) returns (res : String)
+  requires require_1: (s.length = 0 : Prop)
+  ensures ensures_1: (res = "x" : Prop)
+  do
+    let mut out : String := s
+    out := "x"
+    return out
+
+method guardedStringFallback (s : String) returns (res : Bool)
+  ensures ensures_1: (res = (s = "" ∨ s = "x") : Prop)
+  do
+    let mut _branch1 : String := (default : String)
+    if s.length > 0 then
+      _branch1 := s
+    else
+      let _t3 ← fallbackEmpty s
+      _branch1 := _t3
+    return _branch1 = "x"
+
+method fallbackNullish (x : Nullish String) returns (res : String)
+  requires require_1: ((x).isNull ∨ (x).isUndefined : Prop)
+  ensures ensures_1: (res = "x" : Prop)
+  do
+    let mut out : String := "x"
+    out := "x"
+    return out
+
+method guardedNullishFallback (x : Nullish String) returns (res : Bool)
+  ensures ensures_1: (res = (if _h0 : (x).isNull ∨ (x).isUndefined then True else (((x).get (by grind)) = "x")) : Prop)
+  do
+    let mut _branch2 : String := (default : String)
+    if _h1 : ((x).isValue) = true then
+      let _oc4_val := ((x).get (by grind))
+      _branch2 := _oc4_val
+    else
+      let _t5 ← fallbackNullish x
+      _branch2 := _t5
+    return _branch2 = "x"
+
+method keepWithAssert (k : Int) returns (res : Bool)
+  requires require_1: (k ≥ 0 : Prop)
+  ensures ensures_1: (res = (k < 3) : Prop)
+  do
+    assertGadget (k ≥ 0)
+    return k < 3
+
+method countAssertHelper  returns (res : Int)
+  ensures ensures_1: (res = 3 : Prop)
+  do
+    let mut k : Int := 0
+    while true
+      invariant invariant_1: (0 ≤ k : Prop)
+      invariant invariant_2: (k ≤ 3 : Prop)
+      decreasing _root_.Int.toNat ((3 : Int) - (k : Int))
+      done_with (k = 3 : Prop)
+    do
+      let _t6 ← keepWithAssert k
+      if !(_t6) then
+        break
+      k := k + 1
+    return k
+
+method lettersMethod (k : Int) returns (res : String)
+  requires require_1: (k ≥ 0 : Prop)
+  ensures ensures_1: ((res.length > 0) = (k < 3) : Prop)
+  do
+    let mut s : String := ""
+    if k < 3 then
+      s := "a"
+    return s
+
+method countMethodLength  returns (res : Int)
+  ensures ensures_1: (res = 3 : Prop)
+  do
+    let mut k : Int := 0
+    while true
+      invariant invariant_1: (0 ≤ k : Prop)
+      invariant invariant_2: (k ≤ 3 : Prop)
+      decreasing _root_.Int.toNat ((3 : Int) - (k : Int))
+      done_with (k = 3 : Prop)
+    do
+      let _t7 ← lettersMethod k
+      if !(_t7.length > 0) then
+        break
       k := k + 1
     return k

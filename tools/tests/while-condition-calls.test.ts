@@ -392,3 +392,132 @@ export function countShadowedThunk(flag: Thunk): number {
   assert.doesNotMatch(lean, /method countShadowed[\s\S]*?← small/, lean);
   assert.doesNotMatch(lean, /method countShadowedThunk[\s\S]*?Pure\.flag/, lean);
 });
+
+test("short-circuiting || and ?? keep lifted fallback calls inside the fallback branch", () => {
+  const src = `
+export function fallbackStr(s: string): string {
+  //@ requires s.length === 0
+  //@ ensures \\result === "x"
+  let out = s;
+  out = "x";
+  return out;
+}
+
+export function fallbackNullish(x: string | null | undefined): string {
+  //@ requires x === null || x === undefined
+  //@ ensures \\result === "x"
+  let out = "x";
+  out = "x";
+  return out;
+}
+
+export function fallbackNum(n: number): number {
+  //@ requires n === 0
+  //@ ensures \\result === 1
+  let out = n;
+  out = 1;
+  return out;
+}
+
+export function checkStr(s: string): boolean {
+  return (s || fallbackStr(s)) === "x";
+}
+
+export function checkNullish(x: string | null | undefined): boolean {
+  return (x ?? fallbackNullish(x)) === "x";
+}
+
+export function checkNum(n: number): boolean {
+  return (n || fallbackNum(n)) > 0;
+}
+`;
+  const lean = compileLean(src, "short_circuit_fallbacks.ts");
+  assert.match(
+    lean,
+    /if s\.length > 0 then\n\s+_branch\d+ := s\n\s+else\n\s+let _t\d+ ← fallbackStr s\n\s+_branch\d+ := _t\d+/,
+    lean,
+  );
+  assert.match(
+    lean,
+    /if _h\d+ : \(\(x\)\.isValue\) = true then\n\s+let _oc\d+_val := \(\(x\)\.get \(by grind\)\)\n\s+_branch\d+ := _oc\d+_val\n\s+else\n\s+let _t\d+ ← fallbackNullish x\n\s+_branch\d+ := _t\d+/,
+    lean,
+  );
+  assert.match(
+    lean,
+    /if n ≠ 0 then\n\s+_branch\d+ := n\n\s+else\n\s+let _t\d+ ← fallbackNum n\n\s+_branch\d+ := _t\d+/,
+    lean,
+  );
+});
+
+test("index expressions evaluate receiver before index when lifting calls", () => {
+  const src = `
+export function make(k: number): number[] {
+  let arr = [k, k + 1];
+  arr = [k, k + 1];
+  return arr;
+}
+
+export function ix(k: number): number {
+  let i = 0;
+  if (k > 0) {
+    i = 1;
+  }
+  return i;
+}
+
+export function readElem(k: number): number {
+  return make(k)[ix(k)]!;
+}
+`;
+  const lean = compileLean(src, "index_eval_order.ts");
+  assert.match(lean, /let _t0 ← make k\n\s+let _t1 ← ix k\n\s+return _t0\[_t1\.toNat\]!/, lean);
+});
+
+test("Dafny lifts while-condition helpers emitted as methods (assert helper and method under .length)", () => {
+  const src = `
+export function keep(k: number): boolean {
+  //@ requires k >= 0
+  //@ ensures \\result === (k < 3)
+  //@ assert k >= 0
+  return k < 3;
+}
+
+export function letters(k: number): string {
+  //@ requires k >= 0
+  //@ ensures (\\result.length > 0) === (k < 3)
+  let s = "";
+  if (k < 3) {
+    s = "a";
+  }
+  return s;
+}
+
+export function countKeep(): number {
+  let k = 0;
+  while (keep(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
+
+export function countLetters(): number {
+  let k = 0;
+  while (letters(k).length > 0) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const dafny = compileDafny(src, "dafny_while_methods.ts");
+  assert.match(dafny, /method keep\(k: int\)/, dafny);
+  assert.match(dafny, /method countKeep[\s\S]*?while true[\s\S]*?var i_t\d+ := keep\(k\);\n\s+if !\(i_t\d+\) \{\n\s+break;/, dafny);
+  assert.doesNotMatch(dafny, /while keep\(k\)/, dafny);
+  assert.match(dafny, /method countLetters[\s\S]*?while true[\s\S]*?var i_t\d+ := letters\(k\);\n\s+if !\(\(\|i_t\d+\| > 0\)\) \{\n\s+break;/, dafny);
+  assert.doesNotMatch(dafny, /while \(\|letters\(k\)\| > 0\)/, dafny);
+});

@@ -41,3 +41,41 @@ prove_correct countImpure by
 
 prove_correct countShadowedCallback by
   velvet_vcgen [countShadowedCallback] with finish
+
+prove_correct fallbackEmpty by
+  velvet_vcgen [fallbackEmpty] with finish
+
+private theorem string_length_eq_zero_iff (s : String) : s.length = 0 ↔ s = "" := by
+  rw [← String.length_toList, List.length_eq_zero_iff]
+  constructor
+  · intro h
+    rw [← String.ofList_toList (s := s), h]
+  · rintro rfl
+    rfl
+
+prove_correct guardedStringFallback by
+  velvet_vcgen [guardedStringFallback] with finish [string_length_eq_zero_iff]
+
+prove_correct fallbackNullish by
+  velvet_vcgen [fallbackNullish] with finish
+
+prove_correct guardedNullishFallback by
+  velvet_vcgen [guardedNullishFallback] with
+    (expose_names; tactic =>
+      cases x <;> simp [Nullish.isValue, Nullish.isNull, Nullish.isUndefined, Nullish.get] at * <;> grind)
+
+prove_correct keepWithAssert by
+  velvet_vcgen [keepWithAssert] with finish
+
+prove_correct countAssertHelper by
+  velvet_vcgen [countAssertHelper] with finish
+
+prove_correct lettersMethod by
+  velvet_vcgen [lettersMethod] with
+    (expose_names; tactic =>
+      have ha : ("a" : String).length = 1 := by decide
+      have he : ("" : String).length = 0 := by decide
+      simp_all)
+
+prove_correct countMethodLength by
+  velvet_vcgen [countMethodLength] with finish

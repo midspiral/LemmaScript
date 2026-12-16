@@ -114,3 +114,73 @@ export function countShadowedCallback(small: Predicate): number {
   }
   return k;
 }
+
+// Short-circuiting `||` and `??` with precondition-bearing fallback calls.
+export function fallbackEmpty(s: string): string {
+  //@ requires s.length === 0
+  //@ ensures \result === "x"
+  let out = s;
+  out = "x";
+  return out;
+}
+
+export function guardedStringFallback(s: string): boolean {
+  //@ ensures \result === (s === "" || s === "x")
+  return (s || fallbackEmpty(s)) === "x";
+}
+
+export function fallbackNullish(x: string | null | undefined): string {
+  //@ requires x === null || x === undefined
+  //@ ensures \result === "x"
+  let out = "x";
+  out = "x";
+  return out;
+}
+
+export function guardedNullishFallback(x: string | null | undefined): boolean {
+  //@ ensures \result === (x === null || x === undefined || x === "x")
+  return (x ?? fallbackNullish(x)) === "x";
+}
+
+// Helper containing `//@ assert` falls back to a method in Dafny (not a function).
+export function keepWithAssert(k: number): boolean {
+  //@ requires k >= 0
+  //@ ensures \result === (k < 3)
+  //@ assert k >= 0
+  return k < 3;
+}
+
+export function countAssertHelper(): number {
+  //@ ensures \result === 3
+  let k = 0;
+  while (keepWithAssert(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
+
+// Non-pure method under `.length` in a `while` guard must lift in both backends.
+export function lettersMethod(k: number): string {
+  //@ requires k >= 0
+  //@ ensures (\result.length > 0) === (k < 3)
+  let s = "";
+  if (k < 3) {
+    s = "a";
+  }
+  return s;
+}
+
+export function countMethodLength(): number {
+  //@ ensures \result === 3
+  let k = 0;
+  while (lettersMethod(k).length > 0) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
