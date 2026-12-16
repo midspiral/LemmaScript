@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v6
 
@@ -65,8 +65,8 @@ jobs:
 
       - uses: ./.github/actions/setup-dafny
 
-      - name: Unit tests (shard ${{ matrix.shard }} of 2)
-        run: ./tools/test-fixtures.sh --unit --test-shard=${{ matrix.shard }}/2
+      - name: Unit tests (shard ${{ matrix.shard }} of 4)
+        run: ./tools/test-fixtures.sh --unit --test-shard=${{ matrix.shard }}/4
 
   generated-lean:
     runs-on: ubuntu-latest
