@@ -9,7 +9,7 @@ import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { containsNat, optAbsent } from "./typedir.js";
-import { freshName, freshNameWhere, isUserName } from "./names.js";
+import { freshName, freshNameWhere, isUserName, userNames } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
 
@@ -125,6 +125,28 @@ const LEAN_KEYWORDS = new Set([
 let _resultName = "res";
 let _invariantIndex = 0;
 let _rangeIndex = 0;
+let _leanBoundOrUserNames = new Set<string>();
+
+function collectLeanNames(v: unknown, out: Set<string>): void {
+  if (Array.isArray(v)) {
+    for (const x of v) collectLeanNames(x, out);
+    return;
+  }
+  if (v === null || typeof v !== "object") return;
+  const n = v as Record<string, unknown>;
+  if (typeof n.name === "string") out.add(n.name);
+  if (typeof n.var === "string") out.add(n.var);
+  if (Array.isArray(n.binders)) for (const b of n.binders) if (typeof b === "string") out.add(b);
+  if (Array.isArray(n.typeParams)) for (const t of n.typeParams) if (typeof t === "string") out.add(t);
+  for (const x of Object.values(n)) collectLeanNames(x, out);
+}
+
+/** Qualify a Lean library identifier with `_root_.` whenever a user/bound
+ *  identifier in the module shares its head segment, preventing shadowing
+ *  without changing output for unshadowed modules. */
+function leanGlobal(head: string, unshadowed: string, rooted = `_root_.${unshadowed}`): string {
+  return _leanBoundOrUserNames.has(head) ? rooted : unshadowed;
+}
 
 function escapeName(name: string): string {
   // \result is carried through the IR as the var name "\\result"; render it
@@ -603,24 +625,25 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       });
       switch (e.op) {
-        case "OptionSome": return `some ${args[0]}`;
-        case "OptionNone": return `none`;
+        case "OptionSome": return `${leanGlobal("some", "some", "_root_.Option.some")} ${args[0]}`;
+        case "OptionNone": return leanGlobal("none", "none", "_root_.Option.none");
         case "SetToSeq": return `${args[0]}.toArray`;
-        case "SetFromSeq": return `Std.HashSet.ofList ${args[0]}.toList`;
-        case "ToString": return `toString ${args[0]}`;
-        case "JSRem": return `Int.tmod ${args[0]} ${args[1]}`;
-        case "JSTruncDiv": return `Int.tdiv ${args[0]} ${args[1]}`;
+        case "SetFromSeq": return `${leanGlobal("Std", "Std.HashSet.ofList")} ${args[0]}.toList`;
+        case "ToString": return `${leanGlobal("toString", "toString")} ${args[0]}`;
+        case "JSRem": return `${leanGlobal("Int", "Int.tmod")} ${args[0]} ${args[1]}`;
+        case "JSTruncDiv": return `${leanGlobal("Int", "Int.tdiv")} ${args[0]} ${args[1]}`;
         case "Perm": return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
         case "LeanIntToNat": return `_root_.Int.toNat ${args[0]}`;
-        case "LeanIntFdiv": return `Int.fdiv ${args[0]} ${args[1]}`;
-        case "LeanMin": return `Min.min ${args[0]} ${args[1]}`;
-        case "LeanMax": return `Max.max ${args[0]} ${args[1]}`;
-        case "LeanMaxOfArray": return `LemmaScript.maxOfArray ${args[0]}`;
-        case "LeanMinOfArray": return `LemmaScript.minOfArray ${args[0]}`;
-        case "LeanArrayMapIntOfNat": return `Array.map Int.ofNat ${args[0]}`;
-        case "MathAbs": return `MathAbs ${args[0]}`;
-        case "NumberConvert": return `Number ${args[0]}`;
-        case "BigIntConvert": return `BigInt ${args[0]}`;
+        case "LeanIntFdiv": return `${leanGlobal("Int", "Int.fdiv")} ${args[0]} ${args[1]}`;
+        case "LeanIntAbs": return `_root_.Int.ofNat (_root_.Int.natAbs ${args[0]})`;
+        case "LeanMin": return `${leanGlobal("Min", "Min.min")} ${args[0]} ${args[1]}`;
+        case "LeanMax": return `${leanGlobal("Max", "Max.max")} ${args[0]} ${args[1]}`;
+        case "LeanMaxOfArray": return `${leanGlobal("LemmaScript", "LemmaScript.maxOfArray")} ${args[0]}`;
+        case "LeanMinOfArray": return `${leanGlobal("LemmaScript", "LemmaScript.minOfArray")} ${args[0]}`;
+        case "LeanArrayMapIntOfNat": return `${leanGlobal("Array", "Array.map")} ${leanGlobal("Int", "Int.ofNat")} ${args[0]}`;
+        case "MathAbs":
+        case "NumberConvert":
+        case "BigIntConvert":
         case "SetLiteral":
         case "StringFromCharCode":
         case "NatToString":
@@ -641,7 +664,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         case "MaxOfSeqReal":
         case "MinOfSeqReal":
         case "SeqIntToReal":
-          return args.length ? `${e.op} ${args.join(" ")}` : e.op;
+          throw new Error(`Unsupported Lean builtin: ${e.op}`);
       }
     }
 
@@ -1230,6 +1253,8 @@ export function emitLeanFile(file: Module): string {
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
+  _leanBoundOrUserNames = new Set(userNames());
+  collectLeanNames(file.decls, _leanBoundOrUserNames);
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
   const decls = [

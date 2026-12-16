@@ -1481,6 +1481,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             return _opts.backend === "lean" && minMax && e.ty.kind === "int" && isNat(arg.ty)
               ? { kind: "toInt", expr: lowered } : lowered;
           });
+          if (e.op === "mathAbs" && _opts.backend === "lean" && !real) {
+            if (isNat(e.args[0]!.ty)) return args[0]!;
+            return { kind: "builtin", op: "LeanIntAbs", args };
+          }
           const op: import("./ir.js").IrBuiltinOp = e.op === "mathAbs"
             ? (real ? "MathAbsReal" : "MathAbs")
             : e.op === "mathMin"
@@ -1539,10 +1543,24 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             args: [{ kind: "binop", op: "+", left: x, right: { kind: "num", value: 0.5 } }],
           };
         }
-        case "numberConvert":
-          return { kind: "builtin", op: "NumberConvert", args: [lowerExpr(e.args[0]!, binds)] };
-        case "bigintConvert":
-          return { kind: "builtin", op: "BigIntConvert", args: [lowerExpr(e.args[0]!, binds)] };
+        case "numberConvert": {
+          const arg = e.args[0]!;
+          const lowered = lowerExpr(arg, binds);
+          if (_opts.backend === "lean") {
+            if (isNat(arg.ty)) return { kind: "toInt", expr: lowered };
+            if (arg.ty.kind === "int") return lowered;
+          }
+          return { kind: "builtin", op: "NumberConvert", args: [lowered] };
+        }
+        case "bigintConvert": {
+          const arg = e.args[0]!;
+          const lowered = lowerExpr(arg, binds);
+          if (_opts.backend === "lean") {
+            if (isNat(arg.ty)) return { kind: "toInt", expr: lowered };
+            if (arg.ty.kind === "int") return lowered;
+          }
+          return { kind: "builtin", op: "BigIntConvert", args: [lowered] };
+        }
         case "setFromSeq":
           return { kind: "builtin", op: "SetFromSeq", args: [lowerExpr(e.args[0]!, binds)] };
         case "perm":

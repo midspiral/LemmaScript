@@ -33,15 +33,6 @@ function freshBinder(base: string, ...wrapped: Expr[]): string {
   return freshNameWhere(base, name => wrapped.some(w => usesName(w, name)));
 }
 
-/** Binder for lowering a single-return lambda to a comprehension whose
- *  receiver is emitted inside the binder's scope. A source parameter is used
- *  as is: extraction renames one that shares a name with anything its receiver
- *  reads (see LexicalNames), so `mk(n).some(n => …)` arrives as `n_2 => …`.
- *  The zero-param default is minted here and must dodge free names itself. */
-function comprehensionBinder(lam: Extract<Expr, { kind: "lambda" }>, value: Expr, receiver: Expr): string {
-  return escapeName(lam.params[0]?.name ?? freshBinder("x", receiver, value));
-}
-
 // ── Ty → Dafny type string ─────────────────────────────────
 
 function tyToDafny(ty: Ty): string {
@@ -135,6 +126,10 @@ function dafnyBaseName(name: string): string {
 let _userDafnyNames = new Map<string, string>();
 let _generatedDafnyNames = new Map<string, string>();
 let _takenDafnyNames = new Set<string>();
+let _reservedDafnyHelpers: ReadonlySet<string> = new Set();
+const _boundNamesSeen = new Set<string>();
+const _activeLexicalBinders = new Map<string, number>();
+const _lexicalRenames = new Map<string, string>();
 
 /** `base`, primed until free in the Dafny namespace. A prime can't occur in a
  *  TS identifier, so priming always leaves user-name space. */
@@ -147,6 +142,10 @@ function freshDafnyName(base: string): string {
 function resetDafnyNameCache(reservedHelpers: ReadonlySet<string> = new Set()): void {
   _userDafnyNames = new Map();
   _generatedDafnyNames = new Map();
+  _reservedDafnyHelpers = reservedHelpers;
+  _boundNamesSeen.clear();
+  _activeLexicalBinders.clear();
+  _lexicalRenames.clear();
   // Reserve active Dafny preamble helper names so user locals, parameters,
   // callbacks, types, and functions are freshened away from them and cannot
   // capture or collide with compiler-emitted preamble calls.
@@ -177,12 +176,78 @@ function escapeName(name: string): string {
   // \result is carried through the IR as var "\\result"; render it as the
   // current method's out-parameter name (chosen locally by methodHeader).
   if (name === "\\result") return _resultName;
+  const lex = _lexicalRenames.get(name);
+  if (lex !== undefined) return lex;
   const user = _userDafnyNames.get(name);
   if (user !== undefined) return user;
   // Unbound spec-level references to Dafny preamble helpers (not declared as
-  // TS identifiers) keep their preamble spelling rather than priming away.
-  if (DAFNY_HELPER_NAMES.has(name)) return name;
+  // TS identifiers and not bound by an enclosing quantifier/let/match/lambda)
+  // keep their preamble spelling rather than priming away.
+  if (!_activeLexicalBinders.has(name) && DAFNY_HELPER_NAMES.has(name)) return name;
   return escapeGeneratedName(name);
+}
+
+/** Scope lexical binders (`forall`/`exists`, `let`, `match` arm, `lambda`) so
+ *  spec-only binders that share a name with an active Dafny preamble helper
+ *  are detected in Pass 1 and freshened locally in Pass 2 without renaming
+ *  unbound helper references elsewhere in the module. */
+function withLexicalBinders<T>(names: readonly string[], body: (emitted: string[]) => T): T {
+  const prevRenames = new Map<string, string | undefined>();
+  const pushed: string[] = [];
+  const emitted: string[] = [];
+  for (const name of names) {
+    if (name === "_") {
+      emitted.push("_");
+      continue;
+    }
+    _boundNamesSeen.add(name);
+    const user = _userDafnyNames.get(name);
+    if (user !== undefined) {
+      _activeLexicalBinders.set(name, (_activeLexicalBinders.get(name) ?? 0) + 1);
+      pushed.push(name);
+      emitted.push(user);
+      continue;
+    }
+    if (_reservedDafnyHelpers.has(name)) {
+      const takenNow = new Set(_lexicalRenames.values());
+      const fresh = freshNameWhere(dafnyBaseName(name), n => _takenDafnyNames.has(n) || takenNow.has(n));
+      if (!prevRenames.has(name)) prevRenames.set(name, _lexicalRenames.get(name));
+      _lexicalRenames.set(name, fresh);
+      _activeLexicalBinders.set(name, (_activeLexicalBinders.get(name) ?? 0) + 1);
+      pushed.push(name);
+      emitted.push(fresh);
+      continue;
+    }
+    const base = DAFNY_HELPER_NAMES.has(name) ? dafnyBaseName(name) : escapeName(name);
+    if (DAFNY_HELPER_NAMES.has(name)) {
+      if (!prevRenames.has(name)) prevRenames.set(name, _lexicalRenames.get(name));
+      _lexicalRenames.set(name, base);
+    }
+    _activeLexicalBinders.set(name, (_activeLexicalBinders.get(name) ?? 0) + 1);
+    pushed.push(name);
+    emitted.push(base);
+  }
+  try {
+    return body(emitted);
+  } finally {
+    for (const name of pushed) {
+      const count = (_activeLexicalBinders.get(name) ?? 1) - 1;
+      if (count <= 0) _activeLexicalBinders.delete(name);
+      else _activeLexicalBinders.set(name, count);
+    }
+    for (const [name, old] of prevRenames) {
+      if (old === undefined) _lexicalRenames.delete(name);
+      else _lexicalRenames.set(name, old);
+    }
+  }
+}
+
+/** Escape a Dafny type parameter (preserving optional characteristics like `(==)`). */
+function escapeTypeParam(tp: string, stripCharacteristics = false): string {
+  const m = tp.match(/^([^(]+)(\(.*\))?$/);
+  if (!m) return escapeName(tp);
+  const name = escapeName(m[1]);
+  return stripCharacteristics || !m[2] ? name : `${name}${m[2]}`;
 }
 
 function isEmittedUserName(name: string): boolean {
@@ -288,15 +353,20 @@ function emitScrutinee(s: Expr): string {
 
 /** Collapse nested forall/exists into a single quantifier with multiple bound vars. */
 function emitQuantifier(e: Expr & { kind: "forall" | "exists" }, keyword: string): string {
-  const vars: string[] = [];
+  const rawVars: { name: string; type: Ty }[] = [];
   let body: Expr = e;
   while (body.kind === e.kind) {
-    const dty = tyToDafny((body as typeof e).type);
-    const ann = dty === "string" ? "" : `: ${dty}`;
-    vars.push(`${escapeName((body as typeof e).var)}${ann}`);
+    rawVars.push({ name: (body as typeof e).var, type: (body as typeof e).type });
     body = (body as typeof e).body;
   }
-  return `${keyword} ${vars.join(", ")} :: ${emitExpr(body)}`;
+  return withLexicalBinders(rawVars.map(v => v.name), emittedNames => {
+    const vars = rawVars.map((v, i) => {
+      const dty = tyToDafny(v.type);
+      const ann = dty === "string" ? "" : `: ${dty}`;
+      return `${emittedNames[i]}${ann}`;
+    });
+    return `${keyword} ${vars.join(", ")} :: ${emitExpr(body)}`;
+  });
 }
 
 // Dafny's `forall`/`exists ::` body extends as far as possible. So
@@ -313,6 +383,10 @@ function emitExpr(e: Expr): string {
   switch (e.kind) {
     case "var":
       if (e.name === "undefined") { needPreamble("OptionType"); return "None"; }
+      if (e.name === "None" && !_activeLexicalBinders.has("None") && !_userDafnyNames.has("None")) {
+        needPreamble("OptionType");
+        return "None";
+      }
       return escapeName(e.name);
     case "num": return decimalNumberLiteral(e.value);
     // Already canonical decimal; Dafny's `int` is mathematical, so no `n` suffix.
@@ -423,7 +497,9 @@ function emitExpr(e: Expr): string {
             const idx = fresh("i_map", taken);
             const p = lam.params[0];
             const ty = lam.typedParams ? tyToDafny(p.type) : "int";
-            return `seq(${n}, ${idx} requires 0 <= ${idx} < ${n} => var ${escapeName(p.name)}: ${ty} := ${idx}; ${emitExpr(lam.body[0].value)})`;
+            const retVal = lam.body[0].value;
+            return withLexicalBinders([p.name], ([pName]) =>
+              `seq(${n}, ${idx} requires 0 <= ${idx} < ${n} => var ${pName}: ${ty} := ${idx}; ${emitExpr(retVal)})`);
           }
           const bind = e.obj.kind !== "var";
           const s = bind ? fresh("s_map", taken) : obj;
@@ -431,8 +507,9 @@ function emitExpr(e: Expr): string {
           let core: string;
           if (lam.kind === "lambda" && lam.params.length === 1 &&
               lam.body.length === 1 && lam.body[0].kind === "return") {
-            const p = escapeName(lam.params[0].name);
-            core = `var ${p} := ${s}[${idx}]; ${emitExpr(lam.body[0].value)}`;
+            const retVal = lam.body[0].value;
+            core = withLexicalBinders([lam.params[0].name], ([p]) =>
+              `var ${p} := ${s}[${idx}]; ${emitExpr(retVal)}`);
           } else {
             core = `(${args[0]})(${s}[${idx}])`;
           }
@@ -483,8 +560,9 @@ function emitExpr(e: Expr): string {
           const lam = e.args[0];
           let p: string, body: string;
           if (lam.kind === "lambda" && lam.body.length === 1 && lam.body[0].kind === "return") {
-            p = comprehensionBinder(lam, lam.body[0].value, e.obj);
-            body = emitExpr(lam.body[0].value);
+            const retVal = lam.body[0].value;
+            const rawParam = lam.params[0]?.name ?? freshBinder("x", retVal, e.obj);
+            [p, body] = withLexicalBinders([rawParam], ([pName]) => [pName, emitExpr(retVal)]);
           } else {
             p = escapeName(freshBinder("x", e.obj, e.args[0]));
             body = `${args[0]}(${p})`;
@@ -633,18 +711,21 @@ function emitExpr(e: Expr): string {
           const lam = e.args[0];
           const ret = lam.body[0];
           if (ret.kind !== "return") throw new Error("unreachable");
-          const p = comprehensionBinder(lam, ret.value, e.obj);
-          const body = emitExpr(ret.value);
-          return `(set ${p} | ${p} in ${obj} && ${body})`;
+          const rawParam = lam.params[0]?.name ?? freshBinder("x", ret.value, e.obj);
+          return withLexicalBinders([rawParam], ([p]) => `(set ${p} | ${p} in ${obj} && ${emitExpr(ret.value)})`);
         }
       }
       throw new Error(`Unsupported Dafny method call: .${e.method}() on ${ty}`);
     }
 
     case "lambda": {
-      const ps = paramList(e.params);
-      if (e.body.length === 1 && e.body[0].kind === "return")
-        return `(${ps}) => ${emitExpr(e.body[0].value)}`;
+      if (e.body.length === 1 && e.body[0].kind === "return") {
+        const retVal = e.body[0].value;
+        return withLexicalBinders(e.params.map(p => p.name), emitted => {
+          const ps = e.params.map((p, i) => `${emitted[i]}: ${tyToDafny(p.type)}`).join(", ");
+          return `(${ps}) => ${emitExpr(retVal)}`;
+        });
+      }
       throw new Error("Unsupported: multi-statement lambda in Dafny");
     }
 
@@ -752,6 +833,7 @@ function emitExpr(e: Expr): string {
         case "ToString":
         case "LeanIntToNat":
         case "LeanIntFdiv":
+        case "LeanIntAbs":
         case "LeanMin":
         case "LeanMax":
         case "LeanMaxOfArray":
@@ -776,6 +858,15 @@ function emitExpr(e: Expr): string {
         return _ambiguousCtors.has(e.fn) || isEmittedUserName(ctor)
           ? `${escapeName(e.ctorOf)}.${ctor}(${args.join(", ")})`
           : `${ctor}(${args.join(", ")})`;
+      }
+      // Unbound spec-level calls written directly with a Dafny preamble helper
+      // name (e.g. `MathMax(x, y)` in `//@ ensures` when the body doesn't call
+      // `Math.max`) pull in the needed preamble(s), while never intercepting
+      // user declarations or enclosing lexical binders.
+      if (!_activeLexicalBinders.has(e.fn) && !_userDafnyNames.has(e.fn)) {
+        const reqs = DAFNY_HELPER_PREAMBLES.get(e.fn);
+        if (reqs) for (const key of reqs) needPreamble(key);
+        else if (e.fn === "Some") needPreamble("OptionType");
       }
       return `${escapeName(e.fn)}(${args.join(", ")})`;
     }
@@ -882,14 +973,18 @@ function emitExpr(e: Expr): string {
 
     case "match": {
       const scrut = emitScrutinee(e.scrutinee);
-      const arms = e.arms.map(a => `case ${translatePattern(a.pattern)} => ${emitExpr(a.body)}`);
+      const arms = e.arms.map(a => emitMatchArm(a.pattern, () => emitExpr(a.body), false));
       return `(match ${scrut} { ${arms.join(" ")} })`;
     }
 
     case "forall": return emitQuantifier(e, "forall");
     case "exists": return emitQuantifier(e, "exists");
 
-    case "let": return `(var ${escapeName(e.name)}${e.type ? `: ${tyToDafny(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
+    case "let": {
+      const val = emitExpr(e.value);
+      const tyAnn = e.type ? `: ${tyToDafny(e.type)}` : "";
+      return withLexicalBinders([e.name], ([v]) => `(var ${v}${tyAnn} := ${val}; ${emitExpr(e.body)})`);
+    }
     case "havoc": return "*";
     // No Dafny producer: the only `default` source is the Lean return-in-loop
     // rewrite, which never runs on the Dafny path (native in-loop returns).
@@ -907,14 +1002,16 @@ function emitPureExpr(e: Expr, indent: number): string {
       const scrut = emitScrutinee(e.scrutinee);
       const lines = [`${pad}match ${scrut} {`];
       for (const arm of e.arms) {
-        lines.push(`${pad}  case ${translatePattern(arm.pattern)} =>`);
-        lines.push(emitPureExpr(arm.body, indent + 2));
+        lines.push(emitMatchArm(arm.pattern, () => emitPureExpr(arm.body, indent + 2), true, pad));
       }
       lines.push(`${pad}}`);
       return lines.join("\n");
     }
-    case "let":
-      return `${pad}var ${escapeName(e.name)}${e.type ? `: ${tyToDafny(e.type)}` : ""} := ${emitExpr(e.value)};\n${emitPureExpr(e.body, indent)}`;
+    case "let": {
+      const val = emitExpr(e.value);
+      const tyAnn = e.type ? `: ${tyToDafny(e.type)}` : "";
+      return withLexicalBinders([e.name], ([v]) => `${pad}var ${v}${tyAnn} := ${val};\n${emitPureExpr(e.body, indent)}`);
+    }
     default:
       return `${pad}${emitExpr(e)}`;
   }
@@ -1019,7 +1116,7 @@ function emitStmt(s: Stmt, indent: number): string {
 function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
   if (d.ensures.length === 0) return [];
   // Strip constraints like (==) from type params — ghost lemmas don't need them
-  const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, "")).join(", ")}>` : "";
+  const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => escapeTypeParam(t, true)).join(", ")}>` : "";
   const lines = [
     "",
     `lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`,
@@ -1035,7 +1132,7 @@ function emitDecl(d: Decl): string {
   _resultName = "res";  // default; methodHeader bumps it if a param is named `res`
   switch (d.kind) {
     case "inductive": {
-      const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams?.length ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       // Dafny requires a destructor shared across constructors to have a single
       // type. Two TS variants can legitimately share a field name with different
       // types (e.g. label.targetId: string vs leaf.targetId: string?). Detect
@@ -1060,7 +1157,7 @@ function emitDecl(d: Decl): string {
     }
 
     case "structure": {
-      const tp = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams?.length ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       return `datatype ${escapeName(d.name)}${tp} = ${escapeName(d.name)}(${paramList(d.fields)})`;
     }
 
@@ -1078,7 +1175,7 @@ function emitDecl(d: Decl): string {
     }
 
     case "def": {
-      const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams.length > 0 ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
@@ -1090,7 +1187,7 @@ function emitDecl(d: Decl): string {
     }
 
     case "def-by-method": {
-      const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams.length > 0 ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       const signature = `${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`;
       const requires = d.requires.map(r => `  requires ${emitExpr(r)}`);
       // The functional specification is the proof author's to write: a bodyless
@@ -1115,7 +1212,7 @@ function emitDecl(d: Decl): string {
     }
 
     case "method": {
-      const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams.length > 0 ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       const lines = [methodHeader(`method ${escapeName(d.name)}${tp}`, d.params, d.returnType, d)];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
       for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
@@ -1154,7 +1251,7 @@ function emitDecl(d: Decl): string {
       // methods, so every invocation gets an independent arbitrary result
       // constrained only by its per-call contract.
       const name = escapeName(d.name);
-      const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const tp = d.typeParams.length > 0 ? `<${d.typeParams.map(t => escapeTypeParam(t)).join(", ")}>` : "";
       const params = d.params.map(p => ({ name: escapeName(p.name), type: tyToDafny(p.type) }));
       const returnType = tyToDafny(d.returnType);
       if (d.impure) {
@@ -1170,7 +1267,7 @@ function emitDecl(d: Decl): string {
           name,
           kind: "method",
           source: "extern",
-          typeParams: [...d.typeParams],
+          typeParams: d.typeParams.map(t => escapeTypeParam(t)),
           params,
           returnType,
           returns: [{ name: _resultName, type: returnType }],
@@ -1186,7 +1283,7 @@ function emitDecl(d: Decl): string {
         name,
         kind: "function",
         source: "extern",
-        typeParams: [...d.typeParams],
+        typeParams: d.typeParams.map(t => escapeTypeParam(t)),
         params,
         returnType,
         returns: [],
@@ -1255,6 +1352,34 @@ export function declaredNames(text: string): string[] {
 export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
   DAFNY_PREAMBLE_KEYS.flatMap(key => declaredNames(renderPreamble(key, false))),
 );
+
+const PREAMBLE_DEPS: Partial<Record<DafnyPreambleKey, readonly DafnyPreambleKey[]>> = {
+  IntToString: ["NatToString"],
+  MaxOfSeq: ["MathMax"],
+  MinOfSeq: ["MathMin"],
+  MaxOfSeqReal: ["MathMaxReal"],
+  MinOfSeqReal: ["MathMinReal"],
+  SeqFilterSome: ["OptionType"],
+  SeqFind: ["OptionType"],
+  SeqFindLast: ["OptionType"],
+  StringStartsWithAt: ["StringSearchPosition"],
+  StringEndsWithAt: ["StringSearchPosition"],
+  StringToLower: ["StringIsAscii"],
+  StringToUpper: ["StringIsAscii"],
+};
+
+/** Helper declaration name → preamble key(s) needed to define it (including
+ *  inter-preamble prerequisites), used for unbound spec-level helper calls. */
+const DAFNY_HELPER_PREAMBLES: ReadonlyMap<string, readonly DafnyPreambleKey[]> = (() => {
+  const m = new Map<string, readonly DafnyPreambleKey[]>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    const reqs: DafnyPreambleKey[] = [...(PREAMBLE_DEPS[key] ?? []), key];
+    for (const name of declaredNames(renderPreamble(key, false))) {
+      m.set(name, reqs);
+    }
+  }
+  return m;
+})();
 
 /** All top-level names introduced by an active preamble entry (functions,
  *  predicates, lemmas, methods, datatypes/types, and built-in constructors). */
@@ -1379,6 +1504,18 @@ function translatePattern(p: MatchPattern): string {
   return `${ctorName}(${p.binders.map(b => b === "_" ? "_" : escapeName(b)).join(", ")})`;
 }
 
+function emitMatchArm(pattern: MatchPattern, emitBody: () => string, multiline: boolean, pad = ""): string {
+  if (pattern.kind !== "ctor") {
+    const p = translatePattern(pattern);
+    return multiline ? `${pad}  case ${p} =>\n${emitBody()}` : `case ${p} => ${emitBody()}`;
+  }
+  return withLexicalBinders(pattern.binders, emittedBinders => {
+    const ctorName = (Object.hasOwn(CTOR_MAP, pattern.ctor) ? CTOR_MAP[pattern.ctor] : undefined) ?? dafnyCtorName(pattern.ctor);
+    const p = emittedBinders.length === 0 ? ctorName : `${ctorName}(${emittedBinders.join(", ")})`;
+    return multiline ? `${pad}  case ${p} =>\n${emitBody()}` : `case ${p} => ${emitBody()}`;
+  });
+}
+
 
 export function emitDafnyFile(
   file: Module,
@@ -1466,7 +1603,7 @@ export function emitDafnyFile(
     const text = preambleOverrides[key]?.inline ?? renderPreamble(key, isUtf16());
     for (const name of preambleDeclaredNames(key, text)) activeHelperNames.add(name);
   }
-  if ([...activeHelperNames].some(n => _takenDafnyNames.has(n))) {
+  if ([...activeHelperNames].some(n => _takenDafnyNames.has(n) || _boundNamesSeen.has(n))) {
     _resultName = "res";
     resetDafnyNameCache(activeHelperNames);
     _neededPreambles.clear();

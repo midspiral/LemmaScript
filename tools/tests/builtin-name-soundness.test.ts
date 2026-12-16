@@ -354,3 +354,210 @@ export function idSeq(xs: number[]): number[] {
   const activeRes = verifyDafny(activeGen);
   assert.equal(activeRes.status, 0, activeRes.output);
 });
+
+test("imported Math/Number shadow global built-ins in ensures, including spec-only imports", () => {
+  const compileMultiDafny = (files: Record<string, string>, entry: string): string => {
+    const project = new Project({
+      useInMemoryFileSystem: true,
+      compilerOptions: {
+        strict: true,
+        target: ScriptTarget.ESNext,
+        lib: ["lib.esnext.d.ts"],
+        types: [],
+        skipLibCheck: true,
+      },
+    });
+    for (const [path, content] of Object.entries(files)) {
+      project.createSourceFile(path, content);
+    }
+    const diagnostics = project.getPreEmitDiagnostics();
+    assert.equal(diagnostics.length, 0, project.formatDiagnosticsWithColorAndContext(diagnostics));
+    const sf = project.getSourceFileOrThrow(entry);
+    const typed = autoHavocModule(narrowModule(resolveModule(extractModule(sf))));
+    const { typesFile, defFile } = transformModuleDafny(typed);
+    const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+    return emitDafnyFile(mod, "main.ts");
+  };
+
+  const fakeMath = String.raw`
+//@ ensures \result === 0
+export function abs(x: number): number {
+  return 0;
+}
+`;
+
+  // Body and contract both refer to imported Math.abs: claiming 7 === Math.abs(-7) must fail.
+  const badBoth = compileMultiDafny({
+    "/fake-math.ts": fakeMath,
+    "/main.ts": String.raw`
+import * as Math from "./fake-math";
+
+export function callInBody(): number {
+  return Math.abs(-7);
+}
+
+//@ ensures \result === Math.abs(-7)
+export function bogus(): number {
+  return 7;
+}
+
+//@ ensures \result === Math.abs(-7)
+export function honest(): number {
+  return 0;
+}
+`,
+  }, "/main.ts");
+  assert.match(badBoth, /function {:axiom} Math_abs\(x: int\): int/);
+  assert.doesNotMatch(badBoth, /function MathAbs\(/);
+  assert.match(badBoth, /lemma bogus_ensures\(\)\n  ensures \(bogus\(\) == Math_abs\(-7\)\)/);
+  assert.notEqual(verifyDafny(badBoth, "bogus_ensures").status, 0);
+  assert.equal(verifyDafny(badBoth, "honest_ensures").status, 0);
+
+  // Spec-only import `import * as Math from "./fake-math"` must never fall back to global MathAbs.
+  assert.throws(
+    () => compileMultiDafny({
+      "/fake-math.ts": fakeMath,
+      "/main.ts": String.raw`
+import * as Math from "./fake-math";
+
+//@ ensures \result === Math.abs(-7)
+export function specOnly(): number {
+  return 7;
+}
+`,
+    }, "/main.ts"),
+    /Unsupported Dafny method call: \.abs\(\)/,
+  );
+
+  // Spec-only import `import { Number } from "./fake-num"` must never erase Number(x) to x.
+  const specOnlyNum = compileMultiDafny({
+    "/fake-num.ts": String.raw`export function Number(x: number): number { return x + 1; }`,
+    "/main.ts": String.raw`
+import { Number } from "./fake-num";
+
+//@ ensures \result === Number(x)
+export function specOnlyNum(x: number): number {
+  return x;
+}
+`,
+  }, "/main.ts");
+  assert.doesNotMatch(specOnlyNum, /ensures \(specOnlyNum\(x\) == x\)/);
+  assert.match(specOnlyNum, /Number\(x\)/);
+  assert.notEqual(verifyDafny(specOnlyNum).status, 0);
+});
+
+test("quantifier binders named like active Dafny helpers cannot capture helper calls (#522)", () => {
+  const gen = compileDafny(String.raw`
+type Combiner = (a: number, b: number) => number;
+
+//@ ensures forall(MathMax: Combiner, Math.max(1, 2) === MathMax(1, 2))
+export function bogusQuant(): number {
+  return 0;
+}
+
+//@ ensures \result === MathMax(x, y)
+export function honestOutside(x: number, y: number): number {
+  return x >= y ? x : y;
+}
+`);
+  assert.match(gen, /forall MathMax': Combiner :: \(MathMax\(1, 2\) == MathMax'\(1, 2\)\)/);
+  assert.match(gen, /ensures \(honestOutside\(x, y\) == MathMax\(x, y\)\)/);
+  assert.notEqual(verifyDafny(gen, "bogusQuant_ensures").status, 0);
+  assert.equal(verifyDafny(gen, "honestOutside_ensures").status, 0);
+});
+
+test("unbound Dafny helper names in specs pull in their preambles when body omits them", () => {
+  const gen = compileDafny(String.raw`
+//@ ensures \result === MathMax(x, y)
+export function bigger(x: number, y: number): number {
+  return x >= y ? x : y;
+}
+`);
+  assert.match(gen, /function MathMax\(a: int, b: int\): int/);
+  const res = verifyDafny(gen);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("type parameters colliding with active preamble helpers escape consistently in declaration and uses", () => {
+  const gen = compileDafny(String.raw`
+//@ ensures \result === x
+export function id<SetFromSeq>(x: SetFromSeq): SetFromSeq {
+  return x;
+}
+
+export function mkSet(xs: number[]): Set<number> {
+  return new Set(xs);
+}
+`);
+  assert.match(gen, /function id<SetFromSeq'>\(x: SetFromSeq'\): SetFromSeq'/);
+  assert.match(gen, /lemma id_ensures<SetFromSeq'>\(x: SetFromSeq'\)/);
+  const res = verifyDafny(gen);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("parenthesized global built-in callees are recognized while parenthesized shadowed ones are not", () => {
+  const gen = compileDafny(String.raw`
+//@ ensures \result === 7
+export function parenBuiltins(x: number): number {
+  const a = (Math.abs)(-7);
+  const b = ((Math).max)(a, 0);
+  const c = (Number)((BigInt)(b));
+  const s = new (Set)([c]);
+  return s.size === 1 ? c : 0;
+}
+`);
+  assert.match(gen, /MathAbs\(-7\)/);
+  assert.match(gen, /MathMax\(a, 0\)/);
+  assert.match(gen, /var s := \{c\};/);
+  const res = verifyDafny(gen);
+  assert.equal(res.status, 0, res.output);
+
+  assert.throws(
+    () => compileDafny(String.raw`
+interface CustomMath { abs: (x: number) => number; }
+export function shadowedParen(Math: CustomMath, x: number): number {
+  return (Math.abs)(x);
+}
+`),
+    /Unsupported Dafny method call: \.abs\(\)/,
+  );
+});
+
+test("Lean built-ins cannot be captured by callback parameters named MathAbs or some", () => {
+  const leanAbs = compileLean(String.raw`
+//@ ensures \result === 7
+export function absWithShadow(MathAbs: (x: number) => number): number {
+  const ignored = MathAbs(-7);
+  return Math.abs(-7);
+}
+`);
+  // User callback calls MathAbs; Math.abs(-7) emits root-qualified Lean Int.natAbs.
+  assert.match(leanAbs.types ?? "", /MathAbs \(-7\)/);
+  assert.match(leanAbs.types ?? "", /_root_\.Int\.ofNat \(_root_\.Int\.natAbs \(-7\)\)/);
+  assert.doesNotMatch(leanAbs.types ?? "", /return MathAbs/);
+
+  const leanSome = compileLean(String.raw`
+export function optWithShadow(some: (x: number) => number, x: number): number | undefined {
+  const y = some(x);
+  return y > 0 ? y : undefined;
+}
+export function strWithShadow(toString: (x: number) => string, n: number): string {
+  const _ = toString(n);
+  return ` + "`v=${n}`;" + String.raw`
+}
+`);
+  assert.match(leanSome.types ?? "", /some x/);
+  assert.match(leanSome.types ?? "", /(?:_root_\.)?Option\.some y/);
+  assert.match(leanSome.types ?? "", /_root_\.toString n/);
+
+  // Dafny-only built-ins fail closed on Lean instead of emitting an unguarded bare identifier.
+  assert.throws(
+    () => compileLean(String.raw`
+export function ch(StringFromCharCode: (n: number) => string): string {
+  const _ = StringFromCharCode(65);
+  return String.fromCharCode(65);
+}
+`),
+    /Unsupported Lean builtin: StringFromCharCode/,
+  );
+});

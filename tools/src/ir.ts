@@ -22,7 +22,7 @@ export type IrBuiltinOp =
   | "MathAbsReal" | "MathMinReal" | "MathMaxReal"
   | "MaxOfSeq" | "MinOfSeq" | "MaxOfSeqReal" | "MinOfSeqReal"
   | "SeqIntToReal"
-  | "LeanIntToNat" | "LeanIntFdiv" | "LeanMin" | "LeanMax"
+  | "LeanIntToNat" | "LeanIntFdiv" | "LeanIntAbs" | "LeanMin" | "LeanMax"
   | "LeanMaxOfArray" | "LeanMinOfArray" | "LeanArrayMapIntOfNat";
 
 export type Expr =

@@ -316,4 +316,7 @@ export interface RawModule {
   constants: RawConst[];
   functions: RawFunction[];
   classes: RawClass[];
+  /** Module-scope value bindings (imports, functions, vars, classes, enums,
+   *  namespaces) that shadow ambient JS globals in comment specifications. */
+  shadowedGlobals?: string[];
 }

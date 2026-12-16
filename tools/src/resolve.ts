@@ -168,6 +168,7 @@ interface Ctx {
   fnParams: Map<string, Ty[]>;  // function name → parameter types
   fnReturns: Map<string, Ty>;  // function name → return type
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
+  shadowedGlobals: ReadonlySet<string>;  // module-scope value bindings/imports shadowing ambient JS globals
   inSpec: boolean;
   inLambda: boolean;
   narrowedPaths: NarrowedPath[];  // pure access path narrowing for conditional then-branches
@@ -1851,8 +1852,33 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return resolveBuiltin(e.op, e.args, ctx);
 
     case "call": {
+      // Extern dispatch: `NS.method(args)` where NS.method is declared via
+      // `//@ extern` or auto-imported from another `.ts` file. Must run BEFORE
+      // spec-level JS global built-ins so an imported namespace like
+      // `import * as Math from "./fake-math"` resolves consistently in bodies
+      // and contracts.
+      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
+        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
+        const ext = ctx.externs.get(qualified);
+        if (ext) {
+          if (ext.impure && ctx.inSpec)
+            throw new Error(`impure extern ${qualified} cannot be called from a specification`);
+          if (ext.impure && ctx.inLambda)
+            throw new Error(`impure extern ${qualified} cannot be called from a lambda`);
+          const args = projectStructuralCallArgs(e.args.map(a => resolveExpr(a, ctx)), ext.params, ctx);
+          const fn: TExpr = { kind: "var", name: ext.flat, ty: { kind: "unknown" } };
+          return {
+            kind: "call", fn, args, ty: ext.returnTy,
+            callKind: ext.impure ? "method" : "pure",
+            paramTys: ext.params,
+          };
+        }
+      }
       const isUnshadowed = (name: string) =>
-        !binding(ctx.env, name) && !ctx.fnReturns.has(name) && !ctx.externs.has(name);
+        !binding(ctx.env, name) &&
+        !ctx.fnReturns.has(name) &&
+        !ctx.externs.has(name) &&
+        !ctx.shadowedGlobals.has(name);
       // perm(a, b): spec-only permutation predicate — true iff `a` and `b` are
       // reorderings of each other (equal as multisets). Only intercepted when
       // unshadowed so a user function actually named `perm` keeps its identity.
@@ -1863,7 +1889,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         return { kind: "builtin", op: "perm", args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
       }
       // Specs are parsed from comments without ts-morph, so recognize global
-      // built-ins in spec expressions when the head identifier is unshadowed.
+      // built-ins in spec expressions only when the head identifier is unshadowed
+      // by locals, module declarations, externs, or value/namespace imports.
       if (ctx.inSpec) {
         if (e.fn.kind === "var" && e.args.length === 1 && isUnshadowed(e.fn.name)) {
           if (e.fn.name === "MaxOfSeq") return resolveBuiltin("maxOfSeq", e.args, ctx);
@@ -1884,27 +1911,6 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           if (e.fn.obj.name === "Number" && e.fn.field === "isSafeInteger" && e.args.length === 1) {
             return resolveBuiltin("numberIsSafeInteger", e.args, ctx);
           }
-        }
-      }
-      // Extern dispatch: `NS.method(args)` where NS.method is declared via
-      // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
-      // rest of the pipeline sees an ordinary named call. Pure externs remain
-      // expressions; `//@ impure` externs are lifted as method calls.
-      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = ctx.externs.get(qualified);
-        if (ext) {
-          if (ext.impure && ctx.inSpec)
-            throw new Error(`impure extern ${qualified} cannot be called from a specification`);
-          if (ext.impure && ctx.inLambda)
-            throw new Error(`impure extern ${qualified} cannot be called from a lambda`);
-          const args = projectStructuralCallArgs(e.args.map(a => resolveExpr(a, ctx)), ext.params, ctx);
-          const fn: TExpr = { kind: "var", name: ext.flat, ty: { kind: "unknown" } };
-          return {
-            kind: "call", fn, args, ty: ext.returnTy,
-            callKind: ext.impure ? "method" : "pure",
-            paramTys: ext.params,
-          };
         }
       }
       const fn = resolveExpr(e.fn, ctx);
@@ -3396,6 +3402,7 @@ function resolveFunction(
   fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(),
   externs: Map<string, ExternSignature> = new Map(),
   moduleConstants: Map<string, Ty> = new Map(),
+  shadowedGlobals: ReadonlySet<string> = new Set(),
   opts?: { thisBinding?: { name: string; ty: Ty }; forcePure?: boolean }
 ): TFunction {
 
@@ -3410,7 +3417,7 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, shadowedGlobals, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3441,7 +3448,7 @@ function resolveFunction(
   };
 }
 
-function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map()): import("./typedir.js").TClass {
+function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map(), shadowedGlobals: ReadonlySet<string> = new Set()): import("./typedir.js").TClass {
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
@@ -3449,7 +3456,7 @@ function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInf
   const allTypeDecls = [...typeDecls, thisDecl];
 
   const methods = cls.methods.map(fn =>
-    resolveFunction(fn, allTypeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, {
+    resolveFunction(fn, allTypeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, shadowedGlobals, {
       thisBinding: { name: "this", ty: thisType },
       forcePure: false,  // class methods are never pure (they access this)
     })
@@ -3517,7 +3524,7 @@ export function resolveModule(raw: RawModule): TModule {
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, shadowedGlobals: new Set(), inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
     const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
     const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
       try {
@@ -3538,7 +3545,8 @@ export function resolveModule(raw: RawModule): TModule {
       impure: ext.impure,
     };
   });
-  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const shadowedGlobals = new Set(raw.shadowedGlobals ?? []);
+  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, shadowedGlobals, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);
@@ -3559,7 +3567,7 @@ export function resolveModule(raw: RawModule): TModule {
     typeDecls: raw.typeDecls,
     externs: tExterns,
     constants,
-    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
-    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants)),
+    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, shadowedGlobals)),
+    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, shadowedGlobals)),
   };
 }

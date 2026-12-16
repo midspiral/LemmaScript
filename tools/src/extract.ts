@@ -582,13 +582,56 @@ function unsupportedAssignmentExpr(node: Expression): never {
   throw new Error(`Unsupported ${kind} expression at ${source.getFilePath()}:${line}:${column}: ${node.getText().slice(0, 80)}. Use a separate assignment statement.`);
 }
 
-/** True when `node` is an identifier referring to the global/ambient JS
- *  built-in `name`, not a local variable, parameter, top-level declaration, or
- *  TypeScript import shadowing it. */
+/** True when `node` is an identifier (possibly parenthesized) referring to the
+ *  global/ambient JS built-in `name`, not a local variable, parameter,
+ *  top-level declaration, or TypeScript import shadowing it. */
 function isGlobalBuiltin(node: Node, name: string): boolean {
-  if (!Node.isIdentifier(node) || node.getText() !== name) return false;
-  const decls = node.getSymbol()?.getDeclarations() ?? [];
+  const inner = Node.isExpression(node) ? unwrapParens(node) : node;
+  if (!Node.isIdentifier(inner) || inner.getText() !== name) return false;
+  const decls = inner.getSymbol()?.getDeclarations() ?? [];
   return decls.every(d => d.getSourceFile().isDeclarationFile());
+}
+
+function collectBindingNames(node: Node, out: Set<string>): void {
+  if (Node.isIdentifier(node)) {
+    out.add(node.getText());
+  } else if (Node.isObjectBindingPattern(node) || Node.isArrayBindingPattern(node)) {
+    for (const el of node.getElements()) {
+      if (Node.isBindingElement(el)) collectBindingNames(el.getNameNode(), out);
+    }
+  }
+}
+
+function collectShadowedGlobals(sourceFile: SourceFile): string[] {
+  const names = new Set<string>();
+  const hasValueFlag = (sym: MorphSymbol | undefined): boolean => {
+    if (!sym) return true;
+    const target = unwrapAliasSymbol(sym) ?? sym;
+    return (target.getFlags() & (ts.SymbolFlags.Value | ts.SymbolFlags.Namespace)) !== 0;
+  };
+  for (const stmt of sourceFile.getStatements()) {
+    if (Node.isImportDeclaration(stmt)) {
+      if (stmt.isTypeOnly()) continue;
+      const ns = stmt.getNamespaceImport();
+      if (ns) names.add(ns.getText());
+      const def = stmt.getDefaultImport();
+      if (def && hasValueFlag(def.getSymbol())) names.add(def.getText());
+      for (const named of stmt.getNamedImports()) {
+        if (named.isTypeOnly()) continue;
+        const local = named.getAliasNode() ?? named.getNameNode();
+        if (hasValueFlag(local.getSymbol())) names.add(local.getText());
+      }
+    } else if (Node.isFunctionDeclaration(stmt) || Node.isClassDeclaration(stmt)
+        || Node.isEnumDeclaration(stmt) || Node.isModuleDeclaration(stmt)) {
+      const name = stmt.getName();
+      if (name) names.add(name);
+    } else if (Node.isVariableStatement(stmt)) {
+      for (const decl of stmt.getDeclarationList().getDeclarations()) {
+        collectBindingNames(decl.getNameNode(), names);
+      }
+    }
+  }
+  return Array.from(names);
 }
 
 const MATH_BUILTIN_OPS: Readonly<Record<string, import("./rawir.js").RawBuiltinOp>> = {
@@ -750,10 +793,10 @@ function extractExpr(node: Expression): RawExpr {
 
   // Call expression: f(a, b), x?.foo() (`?.` on the property), or x?.() (`?.` on call)
   if (Node.isCallExpression(node)) {
-    const callee = node.getExpression();
+    const callee = unwrapParens(node.getExpression());
     if (!node.hasQuestionDotToken()) {
       if (Node.isPropertyAccessExpression(callee) && !callee.hasQuestionDotToken()) {
-        const recv = callee.getExpression();
+        const recv = unwrapParens(callee.getExpression());
         const method = callee.getName();
         const argNodes = node.getArguments();
         // Object.fromEntries(map) → identity (Map IS Record in Dafny)
@@ -1024,8 +1067,8 @@ function extractExpr(node: Expression): RawExpr {
 
   // new Map<K,V>() / new Set<T>() — with or without initializer
   if (Node.isNewExpression(node)) {
-    const ctorExpr = node.getExpression();
-    const name = ctorExpr.getText();
+    const ctorExpr = unwrapParens(node.getExpression());
+    const name = Node.isIdentifier(ctorExpr) ? ctorExpr.getText() : ctorExpr.getText();
     if ((name === "Map" || name === "Set") && isGlobalBuiltin(ctorExpr, name)) {
       const typeArgs = node.getTypeArguments();
       const colCtx = currentTypeCtx({ eraseGenerics: true });
@@ -2145,9 +2188,9 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         names.push("_");
       }
       // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration
-      let iterableExpr = s.getExpression();
+      let iterableExpr = unwrapParens(s.getExpression());
       if (Node.isCallExpression(iterableExpr)) {
-        const callee = iterableExpr.getExpression();
+        const callee = unwrapParens(iterableExpr.getExpression());
         if (Node.isPropertyAccessExpression(callee) &&
             !callee.hasQuestionDotToken() &&
             isGlobalBuiltin(callee.getExpression(), "Object")) {
@@ -3927,6 +3970,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     constants,
     functions,
     classes,
+    shadowedGlobals: collectShadowedGlobals(sourceFile),
   };
 }
 
