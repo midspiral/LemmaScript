@@ -611,6 +611,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const base = escapeName(e.ctorOf);
         return args.length ? `${base}.${ctor} ${args.join(" ")}` : `${base}.${ctor}`;
       }
+      if (e.declaredFn) {
+        const fnName = escapeName(e.fn);
+        return args.length ? `${fnName} ${args.join(" ")}` : fnName;
+      }
       // Option constructors arrive Dafny-spelled from transform (`app "Some"`);
       // Lean core exports the lowercase forms as top-level names.
       if (e.fn === "Some" && args.length === 1) return `some ${args[0]}`;

@@ -1205,8 +1205,8 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): 
     if (fnBody && Node.isBlock(fnBody)) body = fnBody.getStatements() as Node[];
   }
   const nodes = body && body.length > 0 ? [node, body[0]] : [node];
-  // A function's purity applies to its overload group as well as its body.
-  if (Node.isFunctionDeclaration(node)) nodes.push(...node.getOverloads());
+  // A function's or method's directives apply to its overload group as well as its body.
+  if (Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
     for (const range of n.getLeadingCommentRanges()) {
       if (range.getText().trim() === `//@ ${keyword}`) return true;
@@ -3188,11 +3188,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     if (hasSkip(f) || !hasExtern(f)) continue;
     const qualified = externName(f) ?? f.name;
     const pureEnsures = extractPureEnsuresOverride(f.node, qualified, f.parentStmt);
-    if (pureEnsures !== undefined) {
-      throw new Error(
-        `${qualified}: //@ ${pureEnsures}-ensures is not allowed on //@ extern (extern contracts are always emitted inline as {:axiom})`,
-      );
-    }
     const flat = qualified.replace(/\./g, "_");
     if (_externs.has(qualified)) continue;
     if (Node.isFunctionDeclaration(f.node as Node)) {
@@ -3209,6 +3204,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         returnType: fnSig.returnType, returnTy: fnSig.returnTy,
         requires: fnSig.requires, ensures: fnSig.ensures,
         impure: externIsImpure(f.node, qualified, f.parentStmt),
+        ...(pureEnsures !== undefined ? { pureEnsures } : {}),
       });
       continue;
     }
@@ -3237,6 +3233,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     _externs.set(qualified, {
       qualified, flat, typeParams, params, returnType, returnTy, requires, ensures,
       impure: externIsImpure(f.node, qualified, f.parentStmt),
+      ...(pureEnsures !== undefined ? { pureEnsures } : {}),
     });
   }
 

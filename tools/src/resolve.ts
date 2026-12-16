@@ -1803,7 +1803,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "call": {
       // Extract rewrites spread min/max calls to a single sequence argument.
-      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
+      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1
+          && !binding(ctx.env, e.fn.name) && !ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name)) {
         const name = e.fn.name === "MaxOfSeq" ? "Math.max" : "Math.min";
         const { expr, types } = resolveMinMaxSequence(e.args[0], ctx, name);
         // Integral spreads retain the existing int helper/result, including
@@ -1845,6 +1846,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             kind: "call", fn, args, ty: ext.returnTy,
             callKind: ext.impure ? "method" : "pure",
             paramTys: ext.params,
+            declaredFn: true as const,
           };
         }
       }
@@ -1912,10 +1914,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
+      const isDeclaredFn = e.fn.kind === "var" && (
+        binding(ctx.env, e.fn.name)
+          ? fn.ty.kind === "fn"
+          : (ctx.fnReturns.has(e.fn.name) || ctx.externs.has(e.fn.name))
+      );
       return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
         ...(builtinId ? { builtinId } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
-        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}),
+        ...(isDeclaredFn ? { declaredFn: true as const } : {}) };
     }
 
     case "index": {
@@ -3489,6 +3497,7 @@ export function resolveModule(raw: RawModule): TModule {
       requires: resolveClauses("requires", baseCtx),
       ensures: resolveClauses("ensures", ensuresCtx),
       impure: ext.impure,
+      ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
   const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };

@@ -282,7 +282,7 @@ export function countPositive(xs: number[]): number {
   assert.notEqual(bodyless.status, 0, bodyless.output);
 
   // Completing _fun_spec (with its own inline ensures as a proof addition) and the loop invariant verifies cleanly.
-  const proof = gen
+  const addPassingProof = (source: string) => source
     .replace(
       "function countPositive_fun_spec(xs: seq<int>): int\n",
       `function countPositive_fun_spec(xs: seq<int>): int
@@ -314,23 +314,65 @@ export function countPositive(xs: number[]): number {
 `,
     );
 
+  const proof = addPassingProof(gen);
   assert.deepEqual(proofAdditionViolations(gen, proof, "pureEnsures.dfy"), []);
   const verified = verifyDafny(proof);
   assert.equal(verified.status, 0, verified.output);
 
-  // Soundness negative test: false ensures on def-by-method fails verification even with a valid _fun_spec body.
+  // Soundness negative test: start from the same passing proof and change only
+  // the wrapper's upper-bound postcondition to `false`; Dafny must report
+  // exactly one error at that postcondition (not in the loop proof).
   const badGen = compileDafny(ts.replace("\\result <= xs.length", "false"));
-  const badProof = badGen.replace(
-    "function countPositive_fun_spec(xs: seq<int>): int\n",
-    `function countPositive_fun_spec(xs: seq<int>): int
-{
-  if |xs| == 0 then 0
-  else countPositive_fun_spec(xs[..|xs| - 1]) + (if xs[|xs| - 1] > 0 then 1 else 0)
-}
-`,
-  );
-  const badRes = verifyDafny(badProof, "countPositive");
+  const badProof = addPassingProof(badGen);
+  assert.deepEqual(proofAdditionViolations(badGen, badProof, "pureEnsures.dfy"), []);
+  const badRes = verifyDafny(badProof);
   assert.notEqual(badRes.status, 0, badRes.output);
+  assert.match(badRes.output, /a postcondition could not be proved/);
+  assert.match(badRes.output, /ensures false/);
+  assert.match(badRes.output, /1 error/);
+});
+
+test("declared pure function named Number or BigInt retains call identity in both inline and lemma modes", () => {
+  for (const mode of ["inline", "lemma"] as const) {
+    const directive = mode === "inline" ? "//@ inline-ensures\n" : "";
+    for (const fnName of ["Number", "BigInt"] as const) {
+      const gen = compileDafny(String.raw`
+${directive}//@ ensures \result === x
+export function ${fnName}(x: number): number {
+  return x + 1;
+}
+
+//@ ensures \result === x
+export function call${fnName}(x: number): number {
+  return ${fnName}(x);
+}
+`);
+      if (mode === "inline") {
+        assert.match(gen, new RegExp(`function ${fnName}\\(x: int\\): int\\n  ensures \\(${fnName}\\(x\\) == x\\)`));
+        assert.doesNotMatch(gen, new RegExp(`lemma ${fnName}_ensures`));
+      } else {
+        assert.match(gen, new RegExp(`lemma ${fnName}_ensures\\(x: int\\)\\n  ensures \\(${fnName}\\(x\\) == x\\)`));
+      }
+      assert.match(gen, new RegExp(`function call${fnName}\\(x: int\\): int\\n\\{\\n  ${fnName}\\(x\\)\\n\\}`));
+      assert.doesNotMatch(gen, /ensures \(x == x\)/);
+
+      const res = verifyDafny(gen, mode === "inline" ? fnName : `${fnName}_ensures`);
+      assert.notEqual(res.status, 0, res.output);
+    }
+  }
+
+  // Built-in Number(n) / BigInt(n) conversions still work when not shadowed by a declaration.
+  const builtinGen = compileDafny(String.raw`
+//@ inline-ensures
+//@ ensures \result === x
+export function roundTrip(x: number): number {
+  const b = BigInt(x);
+  return Number(b);
+}
+`);
+  assert.match(builtinGen, /function roundTrip\(x: int\): int\n  ensures \(roundTrip\(x\) == x\)/);
+  const builtinRes = verifyDafny(builtinGen);
+  assert.equal(builtinRes.status, 0, builtinRes.output);
 });
 
 test("arrow functions support //@ inline-ensures and //@ lemma-ensures", () => {
@@ -469,6 +511,24 @@ export class Counter {
       new RegExp(`Counter\\.get: //@ ${directive} can only be used on pure functions, not class methods`),
     );
   });
+
+  test(`rejects explicit //@ ${directive} on a class method overload signature`, () => {
+    assert.throws(
+      () => compileDafny(String.raw`
+export class Counter {
+  n: number = 0;
+  //@ ${directive}
+  get(delta: number): number;
+  //@ verify
+  //@ ensures \result === this.n + delta
+  get(delta: number): number {
+    return this.n + delta;
+  }
+}
+`),
+      new RegExp(`Counter\\.get: //@ ${directive} can only be used on pure functions, not class methods`),
+    );
+  });
 }
 
 test("cross-file auto-extern of a verified pure function carrying //@ inline-ensures succeeds", () => {
@@ -492,9 +552,16 @@ export function useAbs(x: number): number {
   assert.match(res.generated!, /function \{:axiom\} absVal\(x: int\): int\n  ensures \(absVal\(x\) >= 0\)/);
 });
 
-test("Lean backend ignores pure-ensures option and per-function directives", () => {
-  const { types, def } = compileLean(String.raw`
+test("Lean backend ignores pure-ensures option and per-function directives (including on //@ extern)", () => {
+  const source = String.raw`
 //@ option pure-ensures inline
+
+//@ extern
+//@ inline-ensures
+//@ ensures \result >= 0
+export function ext(x: number): number {
+  return x;
+}
 
 //@ inline-ensures
 //@ ensures \result >= 0
@@ -507,10 +574,14 @@ export function absVal(x: number): number {
 export function inc(x: number): number {
   return x + 1;
 }
-`);
+`;
+  const { types, def } = compileLean(source);
   assert.ok(types && types.includes("def absVal"));
   assert.ok(def.includes("method absVal"));
   assert.ok(def.includes("method inc"));
+
+  const cliRes = runCli({ "source.ts": source }, ["gen", "--backend=lean", "source.ts"]);
+  assert.equal(cliRes.status, 0, cliRes.stderr);
 });
 
 test("unread-annotations: error accepts //@ inline-ensures and //@ lemma-ensures", () => {

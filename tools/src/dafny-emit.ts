@@ -702,6 +702,11 @@ function emitExpr(e: Expr): string {
 
     case "app": {
       const args = e.args.map(emitExpr);
+      // A call to a declared function/extern/closure keeps its identity and
+      // must not be intercepted by built-in/preamble name dispatches below
+      // (e.g. a user function named `Number` or `BigInt` must call itself, not
+      // collapse to `args[0]`).
+      if (e.declaredFn) return `${escapeName(e.fn)}(${args.join(", ")})`;
       // Optional coercions also arrive as applications, including locals
       // whose inferred types never pass through tyToDafny.
       if (!e.ctorOf && (e.fn === "Some" || e.fn === "None")) needPreamble("OptionType");

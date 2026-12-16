@@ -712,7 +712,7 @@ function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null)
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
-  if (_opts.backend === "lean" && e.kind === "call" && e.fn.kind === "var" &&
+  if (_opts.backend === "lean" && e.kind === "call" && e.fn.kind === "var" && !e.declaredFn &&
       (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
     const name = binds ? freshName(`_t${_liftCounter++}`) : null;
     const value: Expr = { kind: "app",
@@ -733,7 +733,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
-    binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
+    binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args,
+      ...(e.declaredFn ? { declaredFn: true as const } : {}) } });
     return { kind: "var", name };
   }
 
@@ -1403,7 +1404,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "call": {
-      if (_opts.backend === "dafny" && e.fn.kind === "var" &&
+      if (_opts.backend === "dafny" && e.fn.kind === "var" && !e.declaredFn &&
           (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
         const real = e.ty.kind === "real";
         return { kind: "app", fn: real ? `${e.fn.name}Real` : e.fn.name,
@@ -1658,7 +1659,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         callArgs.push({ kind: "var", name: "()" });
       }
       return { kind: "app", fn: prefix + e.fn.name, args: callArgs,
-        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
+        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}),
+        ...(e.declaredFn ? { declaredFn: true as const } : {}) };
     }
 
     case "record": {
@@ -3779,8 +3781,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _typeParams = typeParamSet(fn.typeParams);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
-      // For pure-function lemmas, replace \result with the function call.
-      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
+      // For pure-function specs, replace \result with a call to the declared function.
+      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })), declaredFn: true };
       const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
       pureDefs.push({
         kind: "def",
@@ -3799,8 +3801,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
-      // For pure-function lemmas, replace \result with the function call.
-      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
+      // For pure-function specs, replace \result with a call to the declared function.
+      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })), declaredFn: true };
       const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
       defByMethods.push({
         kind: "def-by-method",
@@ -3856,7 +3858,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // application; an impure extern keeps `\result` for the method out-parameter.
   const externDecls: Decl[] = (mod.externs ?? []).map(ext => {
     _typeParams = typeParamSet(ext.typeParams);
-    const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })) };
+    const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })), declaredFn: true };
     return {
       kind: "extern" as const,
       name: ext.flat,
@@ -3877,6 +3879,13 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // def-by-method functions also skip their method wrappers
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
   if (_opts.backend === "dafny") {
+    for (const ext of mod.externs ?? []) {
+      if (ext.pureEnsures !== undefined) {
+        throw new Error(
+          `${ext.qualified}: //@ ${ext.pureEnsures}-ensures is not allowed on //@ extern (extern contracts are always emitted inline as {:axiom})`,
+        );
+      }
+    }
     for (const fn of mod.functions) {
       if (fn.pureEnsures !== undefined && !pureDefNames.has(fn.name)) {
         throw new Error(
@@ -3913,7 +3922,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
     let body = pureDefNames.has(fn.name)
-      ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
+      ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })), declaredFn: true as const } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
 
     // Lean-only method-body rewrites (Velvet can't WP-synthesize monadic matches

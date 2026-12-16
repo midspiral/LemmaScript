@@ -164,6 +164,9 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
+      /** True when the callee resolves to a declared same-file function, extern,
+       *  or local function-typed binding (not a built-in conversion or helper). */
+      declaredFn?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
@@ -280,6 +283,7 @@ export interface TExtern {
   requires: TExpr[];
   ensures: TExpr[];
   impure: boolean;
+  pureEnsures?: "inline" | "lemma";
 }
 
 export interface TModule {
