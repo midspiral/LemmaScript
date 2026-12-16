@@ -340,6 +340,27 @@ export function usesNameInStmts(stmts: Stmt[], name: string): boolean {
   return anyExprInStmts(stmts, _refsName(name));
 }
 
+/** True when `e` contains an inner binder named `name` (`forall`/`exists`,
+ *  `let`, `lambda`, or `match` arm pattern) whose scope references `\result`,
+ *  so naming an enclosing result binder `name` would be captured. */
+export function capturesResult(e: Expr, name: string): boolean {
+  return anyExpr(e, x => {
+    switch (x.kind) {
+      case "forall":
+      case "exists":
+        return x.var === name && usesName(x.body, "\\result");
+      case "let":
+        return x.name === name && usesName(x.body, "\\result");
+      case "lambda":
+        return x.params.some(p => p.name === name) && usesNameInStmts(x.body, "\\result");
+      case "match":
+        return x.arms.some(a => patternBinds(a.pattern, name) && usesName(a.body, "\\result"));
+      default:
+        return false;
+    }
+  });
+}
+
 /** Names a statement tree *binds, targets, or introduces* — `let`/`let-bind`/
  *  `ghostLet` names, `assign`/`bind`/`ghostAssign` targets, `for-in` indices,
  *  and `match`-arm pattern binders — recursing through nested blocks. Distinct
@@ -363,6 +384,6 @@ export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
  *  referenced in a spec (requires/ensures) or body, *or* bound/targeted anywhere
  *  in the body (an unread local still duplicate-declares). Both emitters share it. */
 export function usesNameInDecl(requires: Expr[], ensures: Expr[], body: Stmt[], name: string): boolean {
-  return requires.some(e => usesName(e, name)) || ensures.some(e => usesName(e, name))
+  return requires.some(e => usesName(e, name)) || ensures.some(e => usesName(e, name) || capturesResult(e, name))
     || usesNameInStmts(body, name) || bindsNameInStmts(body, name);
 }

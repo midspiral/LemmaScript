@@ -383,6 +383,15 @@ export function lenWithQuantRes(xs: number[]): number {
   const quantVerified = verifyDafny(quantCollision);
   assert.equal(quantVerified.status, 0, quantVerified.output);
 
+  const unusedQuantCollision = compileDafny(String.raw`
+//@ inline-ensures
+//@ ensures forall(res: int, \result === x + 1)
+export function bumpUnusedQuant(x: number): number {
+  return x + 1;
+}
+`);
+  assert.match(unusedQuantCollision, /function bumpUnusedQuant\(x: int\): \(res': int\)\n  ensures forall res: int :: \(res' == \(x \+ 1\)\)/);
+
   const recordCollision = compileDafny(String.raw`
 interface res {
   value: number;
@@ -393,10 +402,71 @@ interface res {
 export function makeRes(x: number): res {
   return { value: x };
 }
+
+//@ ensures \result === { value: x }
+export function makeResMethod(x: number): res {
+  let y = x;
+  return { value: y };
+}
+
+//@ inline-ensures
+//@ ensures \result === x
+export function idRes(x: res): res {
+  return x;
+}
+
+//@ inline-ensures
+//@ ensures \result === a + b
+export function unrelatedAdd(a: number, b: number): number {
+  return a + b;
+}
 `);
   assert.match(recordCollision, /function makeRes\(x: int\): \(res': res\)\n  ensures \(res' == res\(x\)\)/);
+  assert.match(recordCollision, /method makeResMethod\(x: int\) returns \(res': res\)\n  ensures \(res' == res\(x\)\)/);
+  // Declarations that do not invoke the `res(...)` constructor keep unprimed `res`.
+  assert.match(recordCollision, /function idRes\(x: res\): \(res: res\)\n  ensures \(res == x\)/);
+  assert.match(recordCollision, /function unrelatedAdd\(a: int, b: int\): \(res: int\)\n  ensures \(res == \(a \+ b\)\)/);
   const recordVerified = verifyDafny(recordCollision);
   assert.equal(recordVerified.status, 0, recordVerified.output);
+
+  const unionVariantCollision = compileDafny(String.raw`
+type Choice = { kind: "res"; value: number } | { kind: "absent" };
+
+//@ inline-ensures
+//@ ensures \result === { kind: "res", value: x }
+export function make(x: number): Choice {
+  return { kind: "res", value: x };
+}
+
+//@ ensures \result === { kind: "res", value: x }
+export function makeMethod(x: number): Choice {
+  let y = x;
+  return { kind: "res", value: y };
+}
+`);
+  assert.match(unionVariantCollision, /function make\(x: int\): \(res': Choice\)\n  ensures \(res' == res\(x\)\)/);
+  assert.match(unionVariantCollision, /method makeMethod\(x: int\) returns \(res': Choice\)\n  ensures \(res' == res\(x\)\)/);
+  const unionVerified = verifyDafny(unionVariantCollision);
+  assert.equal(unionVerified.status, 0, unionVerified.output);
+
+  const nonCollidingPure = compileDafny(String.raw`
+//@ inline-ensures
+//@ ensures \result === x + 1
+export function bodyLocalRes(x: number): number {
+  const res = x + 1;
+  return res;
+}
+
+//@ inline-ensures
+//@ ensures \result === x + 1
+export function res(x: number): number {
+  return x + 1;
+}
+`);
+  assert.match(nonCollidingPure, /function bodyLocalRes\(x: int\): \(res: int\)\n  ensures \(res == \(x \+ 1\)\)/);
+  assert.match(nonCollidingPure, /function res\(x: int\): \(res: int\)\n  ensures \(res == \(x \+ 1\)\)/);
+  const nonCollidingVerified = verifyDafny(nonCollidingPure);
+  assert.equal(nonCollidingVerified.status, 0, nonCollidingVerified.output);
 
   const byMethodLocalCollision = compileDafny(String.raw`
 export function sumPos(xs: number[]): number {
