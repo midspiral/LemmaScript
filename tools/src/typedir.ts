@@ -167,6 +167,10 @@ export type TExpr =
       /** True when the callee resolves to a declared same-file function, extern,
        *  or local function-typed binding (not a built-in conversion or helper). */
       declaredFn?: true;
+      /** True when this call was synthesized by extraction for a built-in spread
+       *  helper (`Math.max(...xs)` / `Math.min(...xs)`), so a user function of
+       *  the same name cannot capture it. */
+      syntheticBuiltin?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;

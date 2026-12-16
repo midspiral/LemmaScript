@@ -712,7 +712,7 @@ function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null)
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
-  if (_opts.backend === "lean" && e.kind === "call" && e.fn.kind === "var" && !e.declaredFn &&
+  if (_opts.backend === "lean" && e.kind === "call" && e.syntheticBuiltin && e.fn.kind === "var" &&
       (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
     const name = binds ? freshName(`_t${_liftCounter++}`) : null;
     const value: Expr = { kind: "app",
@@ -1404,7 +1404,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "call": {
-      if (_opts.backend === "dafny" && e.fn.kind === "var" && !e.declaredFn &&
+      if (_opts.backend === "dafny" && e.syntheticBuiltin && e.fn.kind === "var" &&
           (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
         const real = e.ty.kind === "real";
         return { kind: "app", fn: real ? `${e.fn.name}Real` : e.fn.name,

@@ -749,7 +749,7 @@ function extractExpr(node: Expression): RawExpr {
       if (argNodes.some(a => Node.isSpreadElement(a))) {
         const combined = buildSpreadConcat(argNodes);
         const fnName = callee.getName() === "max" ? "MaxOfSeq" : "MinOfSeq";
-        return { kind: "call", fn: { kind: "var", name: fnName }, args: [combined] };
+        return { kind: "call", fn: { kind: "var", name: fnName }, args: [combined], syntheticBuiltin: true };
       }
     }
     // Auto-extern: if the callee resolves (via ts-morph) to a symbol declared

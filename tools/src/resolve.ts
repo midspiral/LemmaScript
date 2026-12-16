@@ -1802,19 +1802,22 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "call": {
-      // Extract rewrites spread min/max calls to a single sequence argument.
-      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1
-          && !binding(ctx.env, e.fn.name) && !ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name)) {
+      // Extract rewrites spread min/max calls to a single sequence argument
+      // tagged with `syntheticBuiltin: true`, keeping them distinct from any
+      // user-declared function or extern named `MaxOfSeq` / `MinOfSeq`.
+      if (e.syntheticBuiltin && e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
         const name = e.fn.name === "MaxOfSeq" ? "Math.max" : "Math.min";
         const { expr, types } = resolveMinMaxSequence(e.args[0], ctx, name);
         // Integral spreads retain the existing int helper/result, including
         // empty literals (whose nonemptiness obligation will fail verification).
         const ty: Ty = minMaxNumericTy(types, name).kind === "real" ? { kind: "real" } : { kind: "int" };
-        // Integral helpers keep their historical call classification so method
-        // temporaries in existing proof files remain byte-identical. Real calls
-        // use the specialized lowering that promotes their sequence segments.
+        // Integral helpers keep their historical call classification (`method`
+        // in bodies, `pure` in specs) without consulting user declarations, so
+        // existing proof temporaries remain byte-identical and same-named user
+        // functions/externs cannot hijack `Math.max(...xs)` / `Math.min(...xs)`.
+        const callKind: CallKind = ty.kind === "real" || ctx.inSpec ? "pure" : "method";
         return { kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
-          args: [expr], ty, callKind: ty.kind === "real" ? "pure" : classifyCall(e.fn, ctx) };
+          args: [expr], ty, callKind, syntheticBuiltin: true as const };
       }
       // perm(a, b): spec-only permutation predicate — true iff `a` and `b` are
       // reorderings of each other (equal as multisets). Lowers to the `Perm`
@@ -3221,8 +3224,8 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
 function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void {
   switch (e.kind) {
     case "call":
-      if (e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
-      collectCallsExpr(e.fn, fns, out);
+      if (!e.syntheticBuiltin && e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
+      if (!e.syntheticBuiltin) collectCallsExpr(e.fn, fns, out);
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
@@ -3296,8 +3299,8 @@ function rawCalleeName(e: RawExpr): string | null {
 function containsImpureExternCall(v: unknown, names: Set<string>): boolean {
   if (Array.isArray(v)) return v.some(x => containsImpureExternCall(x, names));
   if (v === null || typeof v !== "object") return false;
-  const node = v as { kind?: string; fn?: RawExpr };
-  if (node.kind === "call" && node.fn) {
+  const node = v as { kind?: string; fn?: RawExpr; syntheticBuiltin?: true };
+  if (node.kind === "call" && !node.syntheticBuiltin && node.fn) {
     const callee = rawCalleeName(node.fn);
     if (callee && names.has(callee)) return true;
   }

@@ -375,6 +375,76 @@ export function roundTrip(x: number): number {
   assert.equal(builtinRes.status, 0, builtinRes.output);
 });
 
+test("user-declared MaxOfSeq/MinOfSeq does not capture Math.max/Math.min spread calls", () => {
+  for (const [fnName, mathMethod, leanHelper] of [
+    ["MaxOfSeq", "max", "LemmaScript.maxOfArray"],
+    ["MinOfSeq", "min", "LemmaScript.minOfArray"],
+  ] as const) {
+    // Both calls in the same file: MaxOfSeq([7]) calls the user declaration,
+    // while Math.max(...[7]) stays the built-in spread helper (pulling in the
+    // preamble so Dafny rejects the name collision rather than falsely verifying
+    // peak() == 0).
+    const sameFileTs = String.raw`
+export function ${fnName}(xs: number[]): number {
+  return 0;
+}
+
+//@ ensures \result === 0
+export function callUser(): number {
+  return ${fnName}([7]);
+}
+
+//@ ensures \result === 0
+export function peak(): number {
+  return Math.${mathMethod}(...[7]);
+}
+`;
+    const dafnyGen = compileDafny(sameFileTs);
+    // Built-in preamble is emitted for Math.max/min(...[7]) alongside the user function,
+    // so Dafny rejects the collision and never falsely verifies peak() == 0.
+    assert.match(dafnyGen, new RegExp(`function ${fnName}\\(s: seq<int>\\): int`));
+    assert.match(dafnyGen, new RegExp(`function ${fnName}\\(xs: seq<int>\\): int\\n\\{\\n  0\\n\\}`));
+    const dafnyRes = verifyDafny(dafnyGen);
+    assert.notEqual(dafnyRes.status, 0, dafnyRes.output);
+
+    // On Lean, both calls coexist in the same file with distinct targets:
+    // callUser invokes the user's MaxOfSeq/MinOfSeq while peak invokes LemmaScript.maxOfArray/minOfArray.
+    const lean = compileLean(sameFileTs);
+    assert.match(lean.types ?? "", new RegExp(`def ${fnName} `));
+    assert.match(lean.types ?? "", new RegExp(`def callUser[\\s\\S]*?${fnName} #\\[7\\]`));
+    assert.match(lean.def, new RegExp(`method peak[\\s\\S]*?${leanHelper.replace(".", "\\.")} #\\[\\(7 : Int\\)\\]`));
+    assert.doesNotMatch(lean.types ?? "", /def peak /);
+
+    // Distinct real spread proves both retain separate semantics end-to-end in Dafny:
+    // MaxOfSeq([7]) == 0 (user fn) while Math.max(...[7.5]) == 7.5 (MaxOfSeqReal built-in).
+    const realAndUserTs = String.raw`
+export function ${fnName}(xs: number[]): number {
+  return 0;
+}
+
+//@ inline-ensures
+//@ ensures \result === 0
+export function callUser(): number {
+  return ${fnName}([7]);
+}
+
+//@ inline-ensures
+//@ type \result real
+//@ ensures \result === 7.5
+export function peakReal(): number {
+  return Math.${mathMethod}(...[7.5]);
+}
+`;
+    const realGen = compileDafny(realAndUserTs);
+    assert.match(realGen, new RegExp(`function ${fnName}Real\\(s: seq<real>\\): real`));
+    assert.doesNotMatch(realGen, new RegExp(`function ${fnName}\\(s: seq<int>\\): int`));
+    assert.match(realGen, new RegExp(`function callUser\\(\\): int\\n  ensures \\(callUser\\(\\) == 0\\)\\n\\{\\n  ${fnName}\\(\\[7\\]\\)\\n\\}`));
+    assert.match(realGen, new RegExp(`function peakReal\\(\\): real\\n  ensures \\(peakReal\\(\\) == 7\\.5\\)\\n\\{\\n  ${fnName}Real\\(\\[7\\.5\\]\\)\\n\\}`));
+    const realRes = verifyDafny(realGen);
+    assert.equal(realRes.status, 0, realRes.output);
+  }
+});
+
 test("arrow functions support //@ inline-ensures and //@ lemma-ensures", () => {
   const gen = compileDafny(String.raw`
 //@ inline-ensures
