@@ -13,7 +13,7 @@ import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
-import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
+import { applyChain, excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
 import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
@@ -517,6 +517,153 @@ function asCondition(e: TExpr): TExpr {
   return e;
 }
 
+/** 3-arm `match` on `Nullish<T>` when `Null` and `Undefined` share the same result. */
+function nullishMatch(scrutinee: Expr, binder: string, valueBody: Expr, absentBody: Expr): Expr {
+  return {
+    kind: "match", scrutinee,
+    arms: [
+      { pattern: pCtor("nullishValue", binder), body: valueBody },
+      { pattern: pCtor("nullishNull"), body: absentBody },
+      { pattern: pCtor("nullishUndefined"), body: absentBody },
+    ],
+  };
+}
+
+/** Narrow `Nullish<T>` to `Option<T>` (`Value(v) → Some(v)`, `Null`/`Undefined → None`). */
+function nullishToOptionMatch(scrutinee: Expr): Expr {
+  const bound = matchBinder("value");
+  return nullishMatch(
+    scrutinee,
+    bound,
+    { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }] },
+    { kind: "constructor", name: "none", type: "Option", args: [] },
+  );
+}
+
+/** Widen `Option<T>` to `Nullish<T>` (`Some(v) → Value(v)`, `None → Null`/`Undefined`). */
+function optionToNullishMatch(scrutinee: Expr, absent: "null" | "undefined"): Expr {
+  const bound = matchBinder("value");
+  const noneCtor = absent === "null" ? "nullishNull" : "nullishUndefined";
+  return {
+    kind: "match", scrutinee,
+    arms: [
+      { pattern: pCtor("some", bound), body: { kind: "constructor", name: "nullishValue", type: "Nullish", args: [{ kind: "var", name: bound }] } },
+      { pattern: pCtor("none"), body: { kind: "constructor", name: noneCtor, type: "Nullish", args: [] } },
+    ],
+  };
+}
+
+/** Lower `!x` (`negated = true`) or `!!x` (`negated = false`, synthesized by
+ *  `asCondition`) for `Option<T>` and `Nullish<T>` operands. */
+function lowerNullableTruthy(inner: TExpr, negated: boolean, binds: Stmt[] | null): Expr {
+  const innerExpr = lowerExpr(inner, binds);
+  const bound = matchBinder("value");
+  const innerTy = inner.ty as Extract<Ty, { kind: "optional" | "nullish" }>;
+  const truthy = valueTruthyCond({ kind: "var", name: bound }, innerTy.inner);
+  if (innerTy.kind === "nullish") {
+    if (!truthy) {
+      const isVal: Expr = { kind: "methodCall", obj: innerExpr, objTy: innerTy, method: "isValue", args: [], monadic: false };
+      return negated ? { kind: "unop", op: "¬", expr: isVal } : isVal;
+    }
+    return nullishMatch(
+      innerExpr,
+      bound,
+      negated ? { kind: "unop", op: "¬", expr: truthy } : truthy,
+      { kind: "bool", value: negated },
+    );
+  }
+  const someBody: Expr = truthy
+    ? (negated ? { kind: "unop", op: "¬", expr: truthy } : truthy)
+    : { kind: "bool", value: !negated };
+  return {
+    kind: "match", scrutinee: innerExpr,
+    arms: [
+      { pattern: pCtor("some", bound), body: someBody },
+      { pattern: pCtor("none"), body: { kind: "bool", value: negated } },
+    ],
+  };
+}
+
+/** Lower one-sided `Nullish<T>` or `Option<T>` comparisons against a sentinel
+ *  (`null`/`undefined`) or a concrete value, hoisting precondition-bearing
+ *  non-nullable operands into `let _cmpN` before matching (#304, #349). */
+function lowerNullableComparison(
+  rawOp: string,
+  left: TExpr,
+  right: TExpr,
+  nullableKind: "nullish" | "optional",
+  binds: Stmt[] | null,
+): Expr {
+  const isLeftNullable = left.ty.kind === nullableKind;
+  const [nullSide, valSide] = isLeftNullable ? [left, right] : [right, left];
+  const nullExpr = lowerExpr(nullSide, binds);
+
+  // Sentinel comparison: `x === undefined`, `x === null`, `x == null`, etc.
+  if (valSide.kind === "var" && (valSide.name === "undefined" || valSide.name === "null")) {
+    const isLoose = rawOp === "==" || rawOp === "!=";
+    const isEq = rawOp === "===" || rawOp === "==";
+    if (nullableKind === "nullish") {
+      const nulTy = nullSide.ty as Extract<Ty, { kind: "nullish" }>;
+      if (isLoose) {
+        const isVal: Expr = { kind: "methodCall", obj: nullExpr, objTy: nulTy, method: "isValue", args: [], monadic: false };
+        return isEq ? { kind: "unop", op: "¬", expr: isVal } : isVal;
+      }
+      const pred: Expr = {
+        kind: "methodCall", obj: nullExpr, objTy: nulTy,
+        method: valSide.name === "null" ? "isNull" : "isUndefined", args: [], monadic: false,
+      };
+      return isEq ? pred : { kind: "unop", op: "¬", expr: pred };
+    }
+    const optTy = nullSide.ty as Extract<Ty, { kind: "optional" }>;
+    // Strict comparison against the OTHER sentinel (`x: T | undefined; x === null`
+    // or `x: T | null; x === undefined`) is always false (and `!==` is always true).
+    if (!isLoose && valSide.name !== optAbsent(optTy)) {
+      return { kind: "bool", value: !isEq };
+    }
+    return {
+      kind: "match", scrutinee: nullExpr,
+      arms: [
+        { pattern: pCtor("some", "_"), body: { kind: "bool", value: !isEq } },
+        { pattern: pCtor("none"), body: { kind: "bool", value: isEq } },
+      ],
+    };
+  }
+
+  // A string literal compared against an optional/nullish user type is the variant
+  // constructor (`o === "red"` → `Some(v) => v == Color.red`).
+  const innerTy = (nullSide.ty as Extract<Ty, { kind: "optional" | "nullish" }>).inner;
+  const valExpr: Expr = valSide.kind === "str" && innerTy.kind === "user"
+    ? { kind: "constructor", name: valSide.value, type: innerTy.name, args: [] }
+    : lowerExpr(valSide, binds);
+  const op = isLeftNullable ? rawOp : MIRROR_OP[rawOp] ?? rawOp;
+  const cmpOp = BOOL_OP_MAP[op] ?? op;
+  const absentVal = (rawOp === "!==" || rawOp === "!=") ? true : false;
+  const bound = matchBinder("value");
+  const makeMatch = (rhs: Expr): Expr => {
+    const cmpBody: Expr = { kind: "binop", op: cmpOp, left: { kind: "var", name: bound }, right: rhs };
+    const absentBody: Expr = { kind: "bool", value: absentVal };
+    return nullableKind === "nullish"
+      ? nullishMatch(nullExpr, bound, cmpBody, absentBody)
+      : {
+        kind: "match", scrutinee: nullExpr,
+        arms: [
+          { pattern: pCtor("some", bound), body: cmpBody },
+          { pattern: pCtor("none"), body: absentBody },
+        ],
+      };
+  };
+  // Precondition preservation (#349): JavaScript evaluates BOTH operands of
+  // `===`, `!==`, `<`, `<=`, `>`, `>=` unconditionally. When `valSide` can
+  // carry preconditions (calls, indexing, checked reads, div/mod), bind
+  // `valExpr` in a `let` BEFORE matching so every precondition is checked even
+  // on absent values while keeping Z3's sequence/map triggers unwrapped.
+  if (!_inSpec && valExpr.kind !== "var" && hasPreconditionExpr(valSide)) {
+    const tmp = freshName(`_cmp${_cmpCounter++}`);
+    return { kind: "let", name: tmp, value: valExpr, body: makeMatch({ kind: "var", name: tmp }) };
+  }
+  return makeMatch(valExpr);
+}
+
 /** Wrap an expression in Some/None for optional-typed conditionals.
  *  If the raw TExpr is `undefined`/`null`, emit `.none`; otherwise wrap in `Some`. */
 function wrapOptionalBranch(expr: Expr, raw: TExpr): Expr {
@@ -526,15 +673,7 @@ function wrapOptionalBranch(expr: Expr, raw: TExpr): Expr {
   // `Some` equivalently — the qualification is harmless there.
   if (raw.kind === "var" && (raw.name === "undefined" || raw.name === "null")) return { kind: "constructor", name: "none", type: "Option", args: [] };
   if (raw.ty.kind === "nullish" || (raw.ty.kind === "optional" && raw.ty.fromNullish)) {
-    const bound = matchBinder("value");
-    return {
-      kind: "match", scrutinee: expr,
-      arms: [
-        { pattern: pCtor("nullishValue", bound), body: { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }] } },
-        { pattern: pCtor("nullishNull"), body: { kind: "constructor", name: "none", type: "Option", args: [] } },
-        { pattern: pCtor("nullishUndefined"), body: { kind: "constructor", name: "none", type: "Option", args: [] } },
-      ],
-    };
+    return nullishToOptionMatch(expr);
   }
   if (raw.ty.kind === "optional") return expr;  // already Option<T>, don't double-wrap
   return { kind: "constructor", name: "some", type: "Option", args: [expr] };
@@ -563,15 +702,7 @@ function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
     };
   }
   if (raw.ty.kind === "optional") {
-    const bound = matchBinder("value");
-    const noneCtor = optAbsent(raw.ty) === "null" ? "nullishNull" : "nullishUndefined";
-    return {
-      kind: "match", scrutinee: expr,
-      arms: [
-        { pattern: pCtor("some", bound), body: { kind: "constructor", name: "nullishValue", type: "Nullish", args: [{ kind: "var", name: bound }] } },
-        { pattern: pCtor("none"), body: { kind: "constructor", name: noneCtor, type: "Nullish", args: [] } },
-      ],
-    };
+    return optionToNullishMatch(expr, optAbsent(raw.ty));
   }
   return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr] };
 }
@@ -770,71 +901,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // String truthiness: !str → str == ""
       if (e.op === "!" && e.expr.ty.kind === "string")
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "str", value: "" } };
-      // Double negation of Nullish<T> (synthesized by asCondition for `if (x)`):
-      // true iff `x` is Value(v) and `v` is truthy.
-      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" && e.expr.expr.ty.kind === "nullish") {
-        const inner = e.expr.expr;
-        const innerTy = e.expr.expr.ty;
-        const innerExpr = lowerExpr(inner, binds);
-        const bound = matchBinder("value");
-        const truthy = valueTruthyCond({ kind: "var", name: bound }, innerTy.inner);
-        if (!truthy) {
-          return { kind: "methodCall", obj: innerExpr, objTy: innerTy, method: "isValue", args: [], monadic: false };
-        }
-        return {
-          kind: "match", scrutinee: innerExpr,
-          arms: [
-            { pattern: pCtor("nullishValue", bound), body: truthy },
-            { pattern: pCtor("nullishNull"), body: { kind: "bool", value: false } },
-            { pattern: pCtor("nullishUndefined"), body: { kind: "bool", value: false } },
-          ],
-        };
+      // Double negation / negation of Nullish<T> or Option<T> truthiness.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" &&
+          (e.expr.expr.ty.kind === "nullish" || e.expr.expr.ty.kind === "optional")) {
+        return lowerNullableTruthy(e.expr.expr, false, binds);
       }
-      // Nullish<T> truthiness: !x → true on Null/Undefined; on Value(v), !(truthy v).
-      if (e.op === "!" && e.expr.ty.kind === "nullish") {
-        const innerExpr = lowerExpr(e.expr, binds);
-        const bound = matchBinder("value");
-        const truthy = valueTruthyCond({ kind: "var", name: bound }, e.expr.ty.inner);
-        if (!truthy) {
-          return { kind: "unop", op: "¬", expr: { kind: "methodCall", obj: innerExpr, objTy: e.expr.ty, method: "isValue", args: [], monadic: false } };
-        }
-        return {
-          kind: "match", scrutinee: innerExpr,
-          arms: [
-            { pattern: pCtor("nullishValue", bound), body: { kind: "unop", op: "¬", expr: truthy } },
-            { pattern: pCtor("nullishNull"), body: { kind: "bool", value: true } },
-            { pattern: pCtor("nullishUndefined"), body: { kind: "bool", value: true } },
-          ],
-        };
-      }
-      // Double negation of Option<T> (synthesized by asCondition for indexed `if (rs[0].v)`
-      // or spec premise `rs[0].v ==> ...`): true iff `x` is Some(v) and `v` is truthy.
-      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" && e.expr.expr.ty.kind === "optional") {
-        const innerExpr = lowerExpr(e.expr.expr, binds);
-        const bound = matchBinder("value");
-        const truthy = valueTruthyCond({ kind: "var", name: bound }, e.expr.expr.ty.inner);
-        return {
-          kind: "match", scrutinee: innerExpr,
-          arms: [
-            { pattern: pCtor("some", bound), body: truthy ?? { kind: "bool", value: true } },
-            { pattern: pCtor("none"), body: { kind: "bool", value: false } },
-          ],
-        };
-      }
-      // Optional truthiness: !opt → None negates to `true`. The Some branch is
-      // `!(value truthy)`: always-truthy inners (array/user) give a plain `false`,
-      // while falsy-capable inners re-test the wrapped value (`!Some(0)` is `true`).
-      // Mirrors the `||` falsiness rule.
-      if (e.op === "!" && e.expr.ty.kind === "optional") {
-        const bound = matchBinder("value");
-        const truthy = valueTruthyCond({ kind: "var", name: bound }, e.expr.ty.inner);
-        return {
-          kind: "match", scrutinee: lowerExpr(e.expr, binds),
-          arms: [
-            { pattern: pCtor("some", bound), body: truthy ? { kind: "unop", op: "¬", expr: truthy } : { kind: "bool", value: false } },
-            { pattern: pCtor("none"), body: { kind: "bool", value: true } },
-          ],
-        };
+      if (e.op === "!" && (e.expr.ty.kind === "nullish" || e.expr.ty.kind === "optional")) {
+        return lowerNullableTruthy(e.expr, true, binds);
       }
       // Number truthiness: !n → n == 0
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
@@ -1004,113 +1077,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           };
         }
       }
-      // Nullish<T> comparison against null / undefined / non-nullish value (#304).
-      if (["===", "!==", "==", "!=", ">=", "<=", ">", "<"].includes(e.op) &&
-          (e.left.ty.kind === "nullish") !== (e.right.ty.kind === "nullish")) {
-        const [nulSide, valSide] = e.left.ty.kind === "nullish" ? [e.left, e.right] : [e.right, e.left];
-        const nulExpr = lowerExpr(nulSide, binds);
-        const nulTy = nulSide.ty as Extract<Ty, { kind: "nullish" }>;
-        if (valSide.kind === "var" && (valSide.name === "undefined" || valSide.name === "null")) {
-          const isLoose = e.op === "==" || e.op === "!=";
-          const isEq = e.op === "===" || e.op === "==";
-          if (isLoose) {
-            // x == null / x == undefined → !x.isValue; x != null / x != undefined → x.isValue
-            const isVal: Expr = { kind: "methodCall", obj: nulExpr, objTy: nulTy, method: "isValue", args: [], monadic: false };
-            return isEq ? { kind: "unop", op: "¬", expr: isVal } : isVal;
-          }
-          const pred: Expr = {
-            kind: "methodCall", obj: nulExpr, objTy: nulTy,
-            method: valSide.name === "null" ? "isNull" : "isUndefined", args: [], monadic: false,
-          };
-          return isEq ? pred : { kind: "unop", op: "¬", expr: pred };
+      // One-sided Nullish<T> or Option<T> comparison against null/undefined/value (#304, #349).
+      if (["===", "!==", "==", "!=", ">=", "<=", ">", "<"].includes(e.op)) {
+        const oneNullish = (e.left.ty.kind === "nullish") !== (e.right.ty.kind === "nullish");
+        const oneOptional = !oneNullish && (e.left.ty.kind === "optional") !== (e.right.ty.kind === "optional");
+        if (oneNullish || oneOptional) {
+          return lowerNullableComparison(e.op, e.left, e.right, oneNullish ? "nullish" : "optional", binds);
         }
-        const innerTy = nulTy.inner;
-        const valExpr: Expr = valSide.kind === "str" && innerTy.kind === "user"
-          ? { kind: "constructor", name: valSide.value, type: innerTy.name, args: [] }
-          : lowerExpr(valSide, binds);
-        const op = e.left.ty.kind === "nullish" ? e.op : MIRROR_OP[e.op] ?? e.op;
-        const cmpOp = BOOL_OP_MAP[op] ?? op;
-        const absentVal = (e.op === "!==" || e.op === "!=") ? true : false;
-        const bound = matchBinder("value");
-        const makeNullishCmpMatch = (rhs: Expr): Expr => ({
-          kind: "match", scrutinee: nulExpr,
-          arms: [
-            { pattern: pCtor("nullishValue", bound), body: { kind: "binop", op: cmpOp, left: { kind: "var", name: bound }, right: rhs } },
-            { pattern: pCtor("nullishNull"), body: { kind: "bool", value: absentVal } },
-            { pattern: pCtor("nullishUndefined"), body: { kind: "bool", value: absentVal } },
-          ],
-        });
-        if (!_inSpec && valExpr.kind !== "var" && hasPreconditionExpr(valSide)) {
-          const tmp = freshName(`_cmp${_cmpCounter++}`);
-          return { kind: "let", name: tmp, value: valExpr, body: makeNullishCmpMatch({ kind: "var", name: tmp }) };
-        }
-        return makeNullishCmpMatch(valExpr);
-      }
-      // Optional comparison: optExpr op val → match optExpr { Some(v) => v op val, None => false/true }
-      if (["===", "!==", "==", "!=", ">=", "<=", ">", "<"].includes(e.op) &&
-          (e.left.ty.kind === "optional") !== (e.right.ty.kind === "optional")) {
-        const [optSide, valSide] = e.left.ty.kind === "optional" ? [e.left, e.right] : [e.right, e.left];
-        const optExpr = lowerExpr(optSide, binds);
-        const optTy = optSide.ty as Extract<Ty, { kind: "optional" }>;
-        // x === undefined / x === null / loose x == null / x == undefined
-        if (valSide.kind === "var" && (valSide.name === "undefined" || valSide.name === "null")) {
-          const isLoose = e.op === "==" || e.op === "!=";
-          const isEq = e.op === "===" || e.op === "==";
-          // Strict comparison against the OTHER sentinel (`x: T | undefined; x === null`
-          // or `x: T | null; x === undefined`) is always false (and `!==` is always true).
-          if (!isLoose && valSide.name !== optAbsent(optTy)) {
-            return { kind: "bool", value: !isEq };
-          }
-          return {
-            kind: "match", scrutinee: optExpr,
-            arms: [
-              { pattern: pCtor("some", "_"), body: { kind: "bool", value: !isEq } },
-              { pattern: pCtor("none"), body: { kind: "bool", value: isEq } },
-            ],
-          };
-        }
-        // A string literal compared against an optional user type is the variant
-        // constructor (`o === "red"` → `Some(v) => v == Color.red`), mirroring the
-        // non-optional string-literal rule above.
-        const innerTy = optSide.ty.kind === "optional" ? optSide.ty.inner : optSide.ty;
-        const valExpr: Expr = valSide.kind === "str" && innerTy.kind === "user"
-          ? { kind: "constructor", name: valSide.value, type: innerTy.name, args: [] }
-          : lowerExpr(valSide, binds);
-        // Precondition preservation (#349): JavaScript evaluates BOTH operands of
-        // `===`, `!==`, `<`, `<=`, `>`, `>=` unconditionally. When `valSide` can
-        // carry preconditions (calls, indexing, checked reads, div/mod), bind
-        // `valExpr` in a `let` BEFORE matching `optExpr` so:
-        //   1. Every precondition in `valSide` is checked even when `optExpr` is `None`.
-        //   2. Comparing `bound op _cmp` unwrapped inside `Some` preserves Z3's
-        //      sequence/map extensionality triggers (unlike `opt == Some(val)`).
-        // Pure comparisons (e.g. `res.truncatedBy === "bytes"` in pi-lemmascript)
-        // skip the `let` binding completely (zero temporary churn).
-        const op = e.left.ty.kind === "optional" ? e.op : MIRROR_OP[e.op] ?? e.op;
-        const cmpOp = BOOL_OP_MAP[op] ?? op;
-        const noneVal = (e.op === "!==" || e.op === "!=") ? true : false;
-        const bound = matchBinder("value");
-        if (!_inSpec && valExpr.kind !== "var" && hasPreconditionExpr(valSide)) {
-          const tmp = freshName(`_cmp${_cmpCounter++}`);
-          return {
-            kind: "let",
-            name: tmp,
-            value: valExpr,
-            body: {
-              kind: "match", scrutinee: optExpr,
-              arms: [
-                { pattern: pCtor("some", bound), body: { kind: "binop", op: cmpOp, left: { kind: "var", name: bound }, right: { kind: "var", name: tmp } } },
-                { pattern: pCtor("none"), body: { kind: "bool", value: noneVal } },
-              ],
-            },
-          };
-        }
-        return {
-          kind: "match", scrutinee: optExpr,
-          arms: [
-            { pattern: pCtor("some", bound), body: { kind: "binop", op: cmpOp, left: { kind: "var", name: bound }, right: valExpr } },
-            { pattern: pCtor("none"), body: { kind: "bool", value: noneVal } },
-          ],
-        };
       }
       // Definite non-nullable value compared against `null` or `undefined`
       // (e.g. `x === null` inside a `someMatch` body where `x` was already unwrapped
@@ -1624,26 +1597,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)] };
       }
       if ((e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
-        const bound = matchBinder("value");
-        const noneCtor = e.fn.name === "__optNullToNullish" ? "nullishNull" : "nullishUndefined";
-        return {
-          kind: "match", scrutinee: lowerExpr(e.args[0], binds),
-          arms: [
-            { pattern: pCtor("some", bound), body: { kind: "constructor", name: "nullishValue", type: "Nullish", args: [{ kind: "var", name: bound }] } },
-            { pattern: pCtor("none"), body: { kind: "constructor", name: noneCtor, type: "Nullish", args: [] } },
-          ],
-        };
+        return optionToNullishMatch(lowerExpr(e.args[0], binds), e.fn.name === "__optNullToNullish" ? "null" : "undefined");
       }
       if (e.fn.name === "__nullishToOption" && e.args.length === 1) {
-        const bound = matchBinder("value");
-        return {
-          kind: "match", scrutinee: lowerExpr(e.args[0], binds),
-          arms: [
-            { pattern: pCtor("nullishValue", bound), body: { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }] } },
-            { pattern: pCtor("nullishNull"), body: { kind: "constructor", name: "none", type: "Option", args: [] } },
-            { pattern: pCtor("nullishUndefined"), body: { kind: "constructor", name: "none", type: "Option", args: [] } },
-          ],
-        };
+        return nullishToOptionMatch(lowerExpr(e.args[0], binds));
       }
       let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
       if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn && _leanWhilePureMirrors.has(e.fn.name)) {
@@ -1951,13 +1908,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.obj.ty.kind === "nullish") {
         const scrutinee = lowerExpr(e.obj, binds);
         const binder = freshName(`_oc${_liftCounter++}_val`);
-        let bodyT: TExpr = { kind: "var", name: binder, ty: e.obj.ty.inner };
-        for (const step of e.chain) {
-          if (step.kind === "field") bodyT = { kind: "field", obj: bodyT, field: step.name, ty: step.ty };
-          else if (step.kind === "index") bodyT = { kind: "index", obj: bodyT, idx: step.idx, ty: step.ty };
-          else bodyT = { kind: "call", fn: bodyT, args: step.args, ty: step.ty, callKind: step.callKind,
-            ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
-        }
+        const bodyT = applyChain({ kind: "var", name: binder, ty: e.obj.ty.inner }, e.chain);
         let valBody = lowerExpr(bodyT, binds);
         let absentBody: Expr;
         if (e.ty.kind === "nullish") {
@@ -1967,14 +1918,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           valBody = wrapOptionalBranch(valBody, bodyT);
           absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
         }
-        return {
-          kind: "match", scrutinee,
-          arms: [
-            { pattern: pCtor("nullishValue", binder), body: valBody },
-            { pattern: pCtor("nullishNull"), body: absentBody },
-            { pattern: pCtor("nullishUndefined"), body: absentBody },
-          ],
-        };
+        return nullishMatch(scrutinee, binder, valBody, absentBody);
       }
       // Narrow should have rewritten non-nullish optChain to someMatch.
       throw new Error(`optChain reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
@@ -1994,14 +1938,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           valBody = wrapNullishBranch(valBody, rawBinder);
           rightBody = wrapNullishBranch(rightBody, e.right);
         }
-        return {
-          kind: "match", scrutinee,
-          arms: [
-            { pattern: pCtor("nullishValue", binder), body: valBody },
-            { pattern: pCtor("nullishNull"), body: rightBody },
-            { pattern: pCtor("nullishUndefined"), body: rightBody },
-          ],
-        };
+        return nullishMatch(scrutinee, binder, valBody, rightBody);
       }
       // Narrow should have rewritten non-nullish ?? to someMatch.
       throw new Error(`nullish reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 300)}`);
@@ -2145,6 +2082,9 @@ function splitConj(e: TExpr): TExpr[] {
 }
 
 // ── Ensures-to-match for discriminated unions ────────────────
+// Lives in transform (for method ensures) rather than narrow because Lean lacks
+// Dafny's `.variant?`/`.field` destructors on multi-constructor inductives, while
+// Dafny's pure-function lemmas keep the cleaner `.variant? ==>` form.
 
 function ensuresToMatch(e: TExpr, typeDecls: TypeDeclInfo[]): Expr | null {
   if (e.kind !== "binop" || e.op !== "==>") return null;
