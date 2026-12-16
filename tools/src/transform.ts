@@ -166,7 +166,6 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
         : s.kind === "index" ? { ...s, idx: r(s.idx) }
         : s) };
     case "nullish": return { ...e, left: r(e.left), right: r(e.right) };
-    case "let": return { ...e, value: r(e.value), body: r(e.body) };
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
@@ -1577,15 +1576,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
-        // arr.push(...spread) / arr.unshift(...spread): lowered to a single
-        // concatenated sequence arg in resolve; emit as array concatenation.
-        if (e.spreadConcat && e.fn.obj.ty.kind === "array" && args.length === 1) {
-          if (method === "push") {
-            return { kind: "binop", op: "arrayConcat", left: recv, right: args[0] };
-          }
-          if (method === "unshift") {
-            return { kind: "binop", op: "arrayConcat", left: args[0], right: recv };
-          }
+        // arr.push(...spread): lowered to a single concatenated sequence arg in
+        // resolve; emit as array concatenation.
+        if (e.spreadConcat && e.fn.obj.ty.kind === "array" && method === "push" && args.length === 1) {
+          return { kind: "binop", op: "arrayConcat", left: recv, right: args[0] };
         }
         // arr.concat(...args): each array arg is spread, each value arg appended.
         if (method === "concat" && e.fn.obj.ty.kind === "array") {
@@ -2043,16 +2037,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return ctorExpr;
       }
       return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
-    }
-
-    case "let": {
-      const val = lowerExpr(e.value, binds);
-      if (binds) {
-        binds.push({ kind: "let", name: e.name, type: e.value.ty, mutable: false, value: val });
-        return lowerExpr(e.body, binds);
-      }
-      const type = e.value.ty.kind !== "unknown" ? e.value.ty : undefined;
-      return { kind: "let", name: e.name, ...(type ? { type } : {}), value: val, body: lowerExpr(e.body, null) };
     }
 
     case "someMatch": {
@@ -2921,8 +2905,6 @@ function hasPreconditionExpr(e: TExpr): boolean {
       return hasPreconditionExpr(e.cond) || hasPreconditionExpr(e.then) || hasPreconditionExpr(e.else);
     case "nullish":
       return hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
-    case "let":
-      return hasPreconditionExpr(e.value) || hasPreconditionExpr(e.body);
     case "someMatch":
       return hasPreconditionExpr(e.scrutinee) || hasPreconditionExpr(e.someBody) || hasPreconditionExpr(e.noneBody);
     case "tagMatch":

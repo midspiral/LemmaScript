@@ -764,19 +764,11 @@ function extractExpr(node: Expression): RawExpr {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
     }
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
-    const args = node.getArguments().map(a => {
-      if (!Node.isSpreadElement(a)) return extractExpr(a as Expression);
-      const spreadExpr = a.getExpression();
-      const spreadType = spreadExpr.getType();
-      const tupleArity = spreadType.isTuple() && !isVariadicOrRestTuple(spreadType)
-        ? spreadType.getTupleElements().length
-        : undefined;
-      return {
-        kind: "spread" as const,
-        expr: extractExpr(spreadExpr),
-        ...(tupleArity !== undefined ? { tupleArity } : {}),
-      };
-    });
+    const args = node.getArguments().map(a =>
+      Node.isSpreadElement(a)
+        ? { kind: "spread" as const, expr: extractExpr(a.getExpression()) }
+        : extractExpr(a as Expression)
+    );
     if (node.hasQuestionDotToken()) {
       return { kind: "optChain", obj: fn, chain: [{ kind: "call", args }] };
     }

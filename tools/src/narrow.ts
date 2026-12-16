@@ -77,7 +77,6 @@ function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
     case "nullish": return { ...e, left: re(e.left), right: re(e.right) };
     case "forall": return { ...e, body: re(e.body) };
     case "exists": return { ...e, body: re(e.body) };
-    case "let": return { ...e, value: re(e.value), body: re(e.body) };
     case "someMatch": return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: re(e.expr) };
     case "seqDistinct": return { ...e, expr: re(e.expr) };
@@ -620,7 +619,6 @@ function containsMethodCall(e: TExpr): boolean {
     case "optChain": return containsMethodCall(e.obj);
     case "nullish": return containsMethodCall(e.left) || containsMethodCall(e.right);
     case "forall": case "exists": return containsMethodCall(e.body);
-    case "let": return containsMethodCall(e.value) || containsMethodCall(e.body);
     case "someMatch": return containsMethodCall(e.scrutinee) ||
       containsMethodCall(e.someBody) || containsMethodCall(e.noneBody);
     case "tagMatch": return containsMethodCall(e.scrutinee) ||

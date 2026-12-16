@@ -164,8 +164,8 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
-      /** True when a variadic array `.push`/`.unshift` call with spread args
-       *  has been lowered to a single concatenated sequence argument. */
+      /** True when a variadic array `.push` call with spread args has been
+       *  lowered to a single concatenated sequence argument. */
       spreadConcat?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
@@ -185,7 +185,6 @@ export type TExpr =
   | { kind: "conditional"; cond: TExpr; then: TExpr; else: TExpr; ty: Ty }
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }
   | { kind: "nullish"; left: TExpr; right: TExpr; ty: Ty }
-  | { kind: "let"; name: string; value: TExpr; body: TExpr; ty: Ty }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
       someBody: TExpr; noneBody: TExpr; ty: Ty }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;

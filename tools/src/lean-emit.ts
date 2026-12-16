@@ -777,7 +777,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "let": {
       const letName = escapeName(e.name);
-      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish") || e.name.startsWith("_sp")) {
+      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish")) {
         return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
       return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;

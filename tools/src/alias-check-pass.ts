@@ -262,11 +262,6 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
       }
       return { direct: [], shallow: [...shallow], derefBases: [] };
     }
-    case "let":
-      return mergeSourceInfo([
-        aliasSourceInfo(e.value, typeDecls, true),
-        aliasSourceInfo(e.body, typeDecls),
-      ]);
     case "someMatch":
       return mergeSourceInfo([
         aliasSourceInfo(e.someBody, typeDecls),
@@ -338,14 +333,6 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
       collectFreeVarsExpr(e.left, out);
       collectFreeVarsExpr(e.right, out);
       return;
-    case "let": {
-      collectFreeVarsExpr(e.value, out);
-      const bodyVars = new Set<string>();
-      collectFreeVarsExpr(e.body, bodyVars);
-      bodyVars.delete(e.name);
-      for (const v of bodyVars) out.add(v);
-      return;
-    }
     case "someMatch":
       collectFreeVarsExpr(e.scrutinee, out);
       {
@@ -880,10 +867,6 @@ function checkLambdasInExpr(
     case "nullish":
       checkLambdasInExpr(e.left, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       checkLambdasInExpr(e.right, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "let":
-      checkLambdasInExpr(e.value, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.body, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
     case "someMatch":
       checkLambdasInExpr(e.scrutinee, state, liveAfter, ensuresVars, typeDecls, fnName, out);

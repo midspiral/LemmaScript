@@ -357,12 +357,6 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       };
     case "nullish":
       return { ...e, left: rewriteExpr(e.left, scope, mod), right: rewriteExpr(e.right, scope, mod) };
-    case "let":
-      return {
-        ...e,
-        value: rewriteExpr(e.value, scope, mod),
-        body: rewriteExpr(e.body, scope, mod),
-      };
     case "someMatch": {
       // Do NOT unwrap the scrutinee itself (it is supposed to remain Option<T>),
       // but DO rewrite subexpressions inside non-var scrutinees (e.g. `box.inner`

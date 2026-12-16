@@ -119,7 +119,7 @@ export function good(x: number): number {
   }
 });
 
-test("array.push and array.unshift with array spreads, mixed args, call results, and empty spreads verify in Dafny and emit Lean", () => {
+test("array.push with array spreads, call results, mixed args, and empty spreads verifies in Dafny and emits Lean", () => {
   const source = String.raw`
 function resolveValues(values: readonly string[]): string[] {
   return [...values];
@@ -167,15 +167,6 @@ export function pushMixed(base: number[], head: number, mid: readonly number[], 
   return target;
 }
 
-//@ ensures \result.length === base.length + prefix.length + 2
-//@ ensures \result[0] === head
-//@ ensures \result[prefix.length + 1] === tail
-export function unshiftMixed(base: number[], head: number, prefix: readonly number[], tail: number): number[] {
-  let target = [...base];
-  target.unshift(head, ...prefix, tail);
-  return target;
-}
-
 //@ ensures \result.length === base.length
 export function pushEmptySpread(base: number[]): number[] {
   let target = [...base];
@@ -187,7 +178,7 @@ export function pushEmptySpread(base: number[]): number[] {
   const res = verifyDafny(dfy);
   assert.equal(res.status, 0, res.output);
 
-  // Also check exact void parameter-mutation shape from #481 verifies cleanly.
+  // Check exact void parameter-mutation shape from #481 verifies cleanly.
   const voidDfy = compileDafny(String.raw`
 function resolve(values: readonly string[]): string[] {
   return [...values];
@@ -206,7 +197,7 @@ export function appendResolvedVoid(target: string[], values: readonly string[]):
 
   const lean = compileLean(source);
   assert.match(lean.def, /target := target \+\+ additions/);
-  assert.match(lean.def, /target := #\[head\] \+\+ «prefix» \+\+ #\[tail\] \+\+ target/);
+  assert.match(lean.def, /target := target \+\+ #\[head\] \+\+ mid \+\+ #\[tail\]/);
 });
 
 test("array.push with spread supports Set deduplication, field paths, and map.get optional chaining", () => {
@@ -242,169 +233,57 @@ export function pushMapOpt(m: Map<string, number[]>, k: string, more: readonly n
   assert.equal(res.status, 0, res.output);
 });
 
-test("array.concat with spread handles non-array spreads and tuple spreads, and rejects nested-array spreads", () => {
-  const okSource = String.raw`
-//@ ensures \result.length === a.length + more.length + 2
-//@ ensures \result[a.length] === x
-//@ ensures \result[\result.length - 1] === y
-export function concatSpread(a: number[], x: number, more: readonly number[], y: number): number[] {
-  return a.concat(x, ...more, y);
+test("other spread call shapes extract cleanly and fail closed with targeted diagnostics in resolve", () => {
+  // 1. Mutating collection call with spread (`m.set(...entry())`): must NOT drop write-back.
+  const mapSetSpread = String.raw`
+function entry(): [string, number] {
+  return ["x", 1];
 }
-
-//@ ensures \result.length === a.length + pair[1].length + 1
-//@ ensures \result[a.length] === pair[0]
-export function concatTupleSpread(a: number[], pair: [number, number[]]): number[] {
-  return a.concat(...pair);
-}
-
-//@ ensures \result.length === a.length + 1
-function getArr(a: number[]): number[] {
-  let out = [...a];
-  out.push(0);
-  return out;
-}
-
-//@ ensures \result[0] === x && \result[1].length === 1
-function getPair(x: number): [number, number[]] {
-  let tail: number[] = [];
-  tail.push(x + 1);
-  return [x, tail];
-}
-
-//@ ensures \result.length === a.length + 3
-export function concatReceiverOrder(a: number[], x: number): number[] {
-  return getArr(a).concat(...getPair(x));
+export function setViaSpread(): boolean {
+  const m = new Map<string, number>();
+  m.set(...entry());
+  return m.has("x");
 }
 `;
-  const dfy = compileDafny(okSource);
-  const orderStart = dfy.indexOf("method concatReceiverOrder");
-  assert.ok(orderStart >= 0, dfy);
-  const orderFn = dfy.slice(orderStart, dfy.indexOf("\n}\n", orderStart) + 3);
-  assert.ok(orderFn.indexOf("getArr(a)") < orderFn.indexOf("getPair(x)"), orderFn);
-  assert.equal((orderFn.match(/getPair\(x\)/g) ?? []).length, 1, orderFn);
-  const res = verifyDafny(dfy);
-  assert.equal(res.status, 0, res.output);
-
+  assert.equal(extractModule(createSource(mapSetSpread), DEFAULT_OPTIONS).functions.length, 2);
   assert.throws(
-    () => compileDafny(String.raw`
-export function concatNested(a: number[], nested: number[][]): number[] {
-  return a.concat(...nested);
-}
-`),
-    /array\.concat\(\.\.\.\) is not supported when element type 'seq<int>' may be an array/,
-  );
-});
-
-test("tuple and literal spreads in ordinary calls preserve left-to-right order and evaluate each spread once", () => {
-  const source = String.raw`
-function add3(a: number, b: number, c: number): number {
-  return a + b + c;
-}
-
-function makePair(x: number): [number, number] {
-  return [x, x + 1];
-}
-
-function formatPair(prefix: string, n: number, tag: string): string {
-  return prefix + tag;
-}
-
-function makeHetero(x: number): [number, string] {
-  return [x, "ok"];
-}
-
-//@ ensures \result.length === 2 && \result[0] === x && \result[1] === x + 1
-function impurePair(x: number): [number, number] {
-  let a = x;
-  let b = x + 1;
-  return [a, b];
-}
-
-//@ ensures \result === x + 10
-function bump(x: number): number {
-  let y = x + 10;
-  return y;
-}
-
-//@ requires p.length === 2
-//@ ensures \result === p[0] + p[1] + 5
-export function callWithTupleVar(p: [number, number]): number {
-  return add3(...p, 5);
-}
-
-//@ ensures \result === p[1]
-export function callWithHeteroTuple(p: [number, string]): string {
-  return formatPair("", ...p);
-}
-
-//@ ensures \result === "a:ok"
-export function callWithHeteroTupleCall(x: number): string {
-  return formatPair("a:", ...makeHetero(x));
-}
-
-//@ ensures \result === 2 * x + 11
-export function callWithPureTupleCall(x: number): number {
-  return add3(10, ...makePair(x));
-}
-
-//@ ensures \result === (x + 10) + x + (x + 1)
-export function callWithMixedOrder(x: number): number {
-  return add3(bump(x), ...impurePair(x));
-}
-
-//@ ensures \result === a + b + c
-export function callWithLiteralSpread(a: number, b: number, c: number): number {
-  return add3(a, ...[b, c]);
-}
-
-//@ ensures \result.length === base.length + 4
-//@ ensures \result[base.length] === x + 10
-//@ ensures \result[base.length + 1] === x
-//@ ensures \result[base.length + 2] === x + 1
-//@ ensures \result[base.length + 3] === 99
-export function pushWithMixedTupleSpread(base: number[], x: number): number[] {
-  let target = [...base];
-  target.push(bump(x), ...impurePair(x), 99);
-  return target;
-}
-`;
-  const dfy = compileDafny(source);
-  // Single evaluation: impurePair(x) is invoked once in callWithMixedOrder (bound to a temp).
-  const mixedStart = dfy.indexOf("method callWithMixedOrder");
-  assert.ok(mixedStart >= 0, dfy);
-  const mixedEnd = dfy.indexOf("\n}\n", mixedStart);
-  const mixedFn = dfy.slice(mixedStart, mixedEnd + 3);
-  assert.equal((mixedFn.match(/impurePair\(x\)/g) ?? []).length, 1, mixedFn);
-  // Left-to-right order: bump(x) appears before impurePair(x).
-  assert.ok(mixedFn.indexOf("bump(x)") < mixedFn.indexOf("impurePair(x)"), mixedFn);
-
-  const res = verifyDafny(dfy);
-  assert.equal(res.status, 0, res.output);
-
-  const lean = compileLean(source);
-  assert.match(lean.types ?? "", /def callWithPureTupleCall/);
-  assert.match(lean.def, /method callWithMixedOrder/);
-});
-
-test("unsupported spread call shapes fail closed with targeted diagnostics, and alias check catches live-alias spread push", () => {
-  // 1. Variable-length array spread into an ordinary fixed-arity function:
-  //    lsc extract succeeds, resolve fails with a targeted diagnostic.
-  const badOrdinary = String.raw`
-function sum2(a: number, b: number): number {
-  return a + b;
-}
-export function bad(xs: number[]): number {
-  return sum2(...(xs as any));
-}
-`;
-  const raw = extractModule(createSource(badOrdinary, false), DEFAULT_OPTIONS);
-  assert.equal(raw.functions.length, 2);
-  assert.throws(
-    () => compileDafny(badOrdinary, {}, false),
-    /Spread argument in call to 'sum2' requires a tuple type/,
+    () => compileDafny(mapSetSpread),
+    /Spread arguments in call to 'm\.set' are not supported/,
   );
 
-  // 2. Spreading a Set variable into array.push is rejected cleanly.
+  // 2. Mutable tuple spread into ordinary call (`third(...p, 9)` after `p.push(7)`):
+  //    must NOT trust declared tuple arity.
+  const mutableTupleSpread = String.raw`
+function third(a: number, b: number, c: number): number {
+  return c;
+}
+export function callWithMutatedTuple(): number {
+  let p: [number, number] = [1, 2];
+  p.push(7);
+  return third(...p, 9);
+}
+`;
+  assert.equal(extractModule(createSource(mutableTupleSpread), DEFAULT_OPTIONS).functions.length, 2);
+  assert.throws(
+    () => compileDafny(mutableTupleSpread),
+    /Spread arguments in call to 'third' are not supported/,
+  );
+
+  // 3. Array.concat with spread over tuple elements (`a.concat(...b)`):
+  //    tuples are arrays at runtime so JS concat flattens them.
+  const concatTupleArraySpread = String.raw`
+export function concatTuples(b: [number, string][]): unknown[] {
+  const a: unknown[] = [];
+  return a.concat(...b);
+}
+`;
+  assert.equal(extractModule(createSource(concatTupleArraySpread), DEFAULT_OPTIONS).functions.length, 1);
+  assert.throws(
+    () => compileDafny(concatTupleArraySpread),
+    /Spread arguments in call to 'a\.concat' are not supported/,
+  );
+
+  // 4. Spreading a Set variable into array.push is rejected cleanly.
   assert.throws(
     () => compileDafny(String.raw`
 export function pushSet(target: number[], s: Set<number>): number[] {
@@ -416,7 +295,7 @@ export function pushSet(target: number[], s: Set<number>): number[] {
     /Spreading a Set value into an array is not supported/,
   );
 
-  // 3. Spreading T[] into (T | undefined)[] without wrapping fails closed.
+  // 5. Spreading T[] into (T | undefined)[] without wrapping fails closed.
   assert.throws(
     () => compileDafny(String.raw`
 export function pushOptMismatch(target: (number | undefined)[], more: number[]): (number | undefined)[] {
@@ -428,7 +307,7 @@ export function pushOptMismatch(target: (number | undefined)[], more: number[]):
     /Cannot spread 'int\[\]' into array\.push\(\.\.\.\)/,
   );
 
-  // 4. Live-alias mutation detection still fires for target.push(...additions).
+  // 6. Live-alias mutation detection still fires for target.push(...additions).
   assert.throws(
     () => compileDafny(String.raw`
 export function aliasPush(base: number[], more: readonly number[]): number {
