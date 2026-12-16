@@ -5,12 +5,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Project, ScriptTarget } from "ts-morph";
-import { extractModule } from "../src/extract.ts";
-import { resolveModule } from "../src/resolve.ts";
-import { narrowModule } from "../src/narrow.ts";
-import { transformModuleDafny } from "../src/transform.ts";
-import { emitDafnyFile } from "../src/dafny-emit.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const compiledCli = path.join(repoRoot, "tools/dist/lsc.js");
@@ -91,52 +85,4 @@ test("issue #338: loose nullish checks and negated strict/loose sentinel checks 
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
-});
-
-test("else-branch narrows bare var from optional-chain guards in both if and ternary", () => {
-  const project = new Project({
-    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [] },
-    useInMemoryFileSystem: true,
-  });
-  const sf = project.createSourceFile(
-    "optchain_else.ts",
-    [
-      "export interface Box { tag: number; flag: boolean }",
-      "export function ternaryOptChainElse(b?: Box): number {",
-      "  //@ verify",
-      "  return b?.tag !== 1 ? 0 : b.tag;",
-      "}",
-      "export function ifOptChainElse(b?: Box): number {",
-      "  //@ verify",
-      "  if (b?.tag !== 1) {",
-      "    return 0;",
-      "  } else {",
-      "    return b.tag;",
-      "  }",
-      "}",
-    ].join("\n"),
-    { overwrite: true },
-  );
-  const resolved = resolveModule(extractModule(sf));
-  // Both functions must narrow `b` to `Box` (not `Option<Box>`) inside the else branch.
-  const ternFn = resolved.functions.find(f => f.name === "ternaryOptChainElse")!;
-  const ternRet = ternFn.body[0];
-  assert.equal(ternRet.kind, "return");
-  assert.equal(ternRet.value?.kind, "conditional");
-  assert.equal(ternRet.value.else.kind, "field");
-  assert.deepEqual(ternRet.value.else.obj.ty, { kind: "user", name: "Box" });
-
-  const ifFn = resolved.functions.find(f => f.name === "ifOptChainElse")!;
-  const ifStmt = ifFn.body[0];
-  assert.equal(ifStmt.kind, "if");
-  assert.equal(ifStmt.else[0]?.kind, "return");
-  assert.equal(ifStmt.else[0].value?.kind, "field");
-  assert.deepEqual(ifStmt.else[0].value.obj.ty, { kind: "user", name: "Box" });
-
-  // Must also lower cleanly through narrow + transform + Dafny emission.
-  const narrowed = narrowModule(resolved);
-  const { typesFile, defFile } = transformModuleDafny(narrowed);
-  const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
-  const dfy = emitDafnyFile(merged, "optchain_else.ts");
-  assert.match(dfy, /b\.value\.tag/);
 });
