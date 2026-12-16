@@ -8,8 +8,9 @@ The `lsc` toolchain translates annotated TypeScript to formal verification artif
 TS source (.ts)
   → extract       (ts-morph → Raw IR)
   → resolve       (Raw IR → Typed IR; types, storageTy, callback bindings, flow narrowing)
-  → narrow        (Typed IR → Typed IR; `someMatch`/`tagMatch` rewrites + `checked-reads.ts`)
   → alias-check   (Typed IR check; rejects in-place mutations through live aliases)
+  → narrow        (Typed IR → Typed IR; `someMatch`/`tagMatch` rewrites + `checked-reads.ts`)
+  → autohavoc     (Typed IR → Typed IR; opt-in `//@ autohavoc` over-approximation)
   → transform     (Typed IR → IR; `Place` write-back, callback lowering, `#349` `let _cmpN`)
   → peephole      (IR → IR, local rewrites that eliminate Some/None ceremony)
   → emit          (IR → Lean text or Dafny text)
@@ -50,9 +51,11 @@ Type names: `Expr`, `Stmt`, `Module`, `MatchArm`, `StmtMatchArm`, and `Decl` = `
 
 **Resolve** (`resolve.ts`): Raw IR → Typed IR. Resolves types from ts-morph type info and `//@ type` annotations. Classifies calls. Identifies discriminants. Rejects unsupported patterns. Parses `//@ ` annotations with the specparser. Carries narrowing context (env, `narrowedPaths`) so that the then-branch of `if (e !== undefined)` resolves with `e`'s unwrapped type — TS-faithful: simple vars and pure access paths (`a.b.c`, any depth) narrow, plus pure indexed paths (`rs[0].version`, `xs[i]`, `m[k].version`, `t[0]`) in spec contexts (`inSpec`). `&&` chains and split spec conjunctions accumulate narrowings (and `k in m` map-membership atoms); `==>` propagates premise narrowings into the conclusion. Narrowing here changes types; structural narrowing remains in `narrow.ts`. Resolve also binds inline callbacks to their actual arguments and simplifies symbolic rest observations; see [Callback binding and lowering](#callback-binding-and-lowering).
 
-**Narrow** (`narrow.ts` + `checked-reads.ts`): Typed IR → Typed IR. Owns all structural narrowing — both for optional checks and for discriminated unions. `Option` patterns rewrite to `someMatch` (deferring when the narrowed path may be reassigned inside the branch, or for spec indexed paths so bounds guards like `rs.length > 0` are never reordered past the subscript); discriminant patterns (`x.kind === "v"`, `'k' in x`, `Array.isArray(x)` for synthesized array-unions, `x.kind !== "v") return; ...`) rewrite to `tagMatch`. Also handles `==>` premise narrowing in specs, `left ?? right` (nullish coalescing, including non-optional operands), `k in m ? m[k] : default` for map-typed `m`, and `obj?.<chain>` for any combination of `?.field`, `?.foo()`, `?.[i]`, and continuations (via the `optChain` IR node). At the end of `narrow`, `checked-reads.ts` wraps remaining narrowed reads of `Option<T>` or `Nullish<T>` storage (e.g. `while` conditions, definite assignment, `||` chains, reassigning branches, or spec indexed paths) in `checkedUnwrap` nodes and projects narrowed synthesized array-union reads to `.arr` / `.val`. `narrow-checks.ts` validates post-narrow IR invariants. The pass owns *where* a condition sits; *what* a condition establishes lives in `condition-facts.ts` (shared with resolve). See [Narrow rules](#narrow-rules) below and [ARCHITECTURE_NARROWING.md](ARCHITECTURE_NARROWING.md).
+**Alias check** (`alias-check-pass.ts` + self-verified `alias-check.ts`): Typed IR validation pass run right after resolve (before narrow). Combines backward liveness with forward alias tracking to reject in-place mutations (`push`, index assignment, `Map.set`, `Set.add`, field writes) on a binding while another alias to the same mutable container is still read afterward. Read-only sharing, dead-source moves, and explicit clones are allowed.
 
-**Alias check** (`alias-check-pass.ts` + self-verified `alias-check.ts`): Typed IR validation pass run before transform. Combines backward liveness with forward alias tracking to reject in-place mutations (`push`, index assignment, `Map.set`, `Set.add`, field writes) on a binding while another alias to the same mutable container is still read afterward. Read-only sharing, dead-source moves, and explicit clones are allowed.
+**Narrow** (`narrow.ts` + `checked-reads.ts`): Typed IR → Typed IR. Owns all structural narrowing — both for optional checks and for discriminated unions. `Option` patterns rewrite to `someMatch` (deferring when the narrowed path may be reassigned inside the branch, or for spec indexed paths so bounds guards like `rs.length > 0` are never reordered past the subscript); discriminant patterns (`x.kind === "v"`, `'k' in x`, `Array.isArray(x)` for synthesized array-unions, `x.kind !== "v") return; ...`) rewrite to `tagMatch`. Also handles `==>` premise narrowing in specs, `left ?? right` (nullish coalescing, including non-optional operands), `k in m ? m[k] : default` for map-typed `m`, and `obj?.<chain>` for any combination of `?.field`, `?.foo()`, `?.[i]`, and continuations (via the `optChain` IR node). At the end of `narrow`, `checked-reads.ts` wraps remaining narrowed reads of `Option<T>` or `Nullish<T>` storage (e.g. `while` conditions, definite assignment, `||` chains, reassigning branches, or spec indexed paths) in `checkedUnwrap` nodes and projects narrowed synthesized array-union reads to `.arr` / `.val`. `narrow-checks.ts` validates post-narrow IR invariants in unit tests and fuzzers (sharing storage-type lookup helpers with `checked-reads.ts`). The pass owns *where* a condition sits; *what* a condition establishes lives in `condition-facts.ts` (shared with resolve). See [Narrow rules](#narrow-rules) below and [ARCHITECTURE_NARROWING.md](ARCHITECTURE_NARROWING.md).
+
+**Auto-havoc** (`autohavoc.ts`): Opt-in (`//@ autohavoc`) Typed IR pass run after narrow. Replaces unmodellable expressions with arbitrary `havoc` values while preserving contracted sinks (`//@ requires`); no-op unless a function opts in.
 
 **Transform** (`transform.ts` + `place-lowering.ts` + self-verified `places.ts`): Typed IR → IR. Consumes resolved types and classifications. Pattern-matches on `ty` to decide: constructor vs string, `.toNat` vs direct, `if` vs `match`, pure def vs method. Configured with `TransformOptions` for backend-specific behavior (`backend`, `monadic`). Lowers `someMatch` to IR `match` Some/None — substituting the binder for any pure access path scrutinee, or lowering naively when the scrutinee is complex (narrow pre-bound the someBody) — and routes in-place mutations through `Place` write-back frames so `someMatch` binders and underlying `Option` storage stay in sync. Imperative union `switch` / `tagMatch` arms match with wildcards and operate directly on live scrutinee storage (while pure functions destructure into match binders). For executable optional comparisons with precondition-bearing operands, hoists the operand into `let _cmpN` before matching.
 
@@ -165,12 +168,14 @@ interface Env { name: string; ty: Ty; parent: Env | null }
 
 ```
 TS source (.ts)
-  → extract    (ts-morph → Raw IR)
-  → resolve    (Raw IR → Typed IR)
-  → narrow     (Typed IR → Typed IR)
-  → transform  (Typed IR → IR, with LEAN_OPTIONS)
-  → peephole   (IR → IR)
-  → emit       (IR → Lean text)
+  → extract     (ts-morph → Raw IR)
+  → resolve     (Raw IR → Typed IR)
+  → alias-check (Typed IR check)
+  → narrow      (Typed IR → Typed IR; incl. `checked-reads.ts`)
+  → autohavoc   (Typed IR → Typed IR; opt-in)
+  → transform   (Typed IR → IR, with LEAN_OPTIONS)
+  → peephole    (IR → IR)
+  → emit        (IR → Lean text)
 ```
 
 ### Commands (`lean-commands.ts`)
@@ -187,12 +192,14 @@ The Lean workspace uses Velvet 2 from the sibling `../velvet` checkout on the
 
 ```
 TS source (.ts)
-  → extract    (ts-morph → Raw IR)
-  → resolve    (Raw IR → Typed IR)
-  → narrow     (Typed IR → Typed IR)
-  → transform  (Typed IR → IR, with DAFNY_OPTIONS)
-  → peephole   (IR → IR)
-  → dafny-emit (IR → Dafny text)
+  → extract     (ts-morph → Raw IR)
+  → resolve     (Raw IR → Typed IR)
+  → alias-check (Typed IR check)
+  → narrow      (Typed IR → Typed IR; incl. `checked-reads.ts`)
+  → autohavoc   (Typed IR → Typed IR; opt-in)
+  → transform   (Typed IR → IR, with DAFNY_OPTIONS)
+  → peephole    (IR → IR)
+  → dafny-emit  (IR → Dafny text)
 ```
 
 ### Two-File System
@@ -337,31 +344,41 @@ The Dafny emitter wraps `if-then-else` and `let` (var-binding) expressions in pa
 |------|-------|------|
 | `rawir.ts` | Types | Raw IR type definitions |
 | `extract.ts` | Extract | ts-morph → Raw IR |
+| `extract-types.ts` | Extract | Lowers ts-morph `Type`/`TypeNode` → `Ty`; synthesizes array unions & opaques |
 | `lexical-names.ts` | Extract | Source and ghost binding names, annotation renaming, forward-capture checks |
 | `specparser.ts` | (parser) | Parses `//@ ` annotations → RawExpr |
+| `spec-type-parser.ts` | (parser) | Self-verified tokenizer and parser for `//@` type annotations (verified in CI via `LemmaScript-files.txt`) |
+| `spec-type.ts` | (parser) | Thin adapter from `spec-type-parser.ts`'s `SpecTy` → `Ty` |
 | `resolve.ts` | Resolve | Raw IR → Typed IR (types, `storageTy`, callback binding, flow narrowing) |
 | `typedir.ts` | Types | Typed IR type definitions (incl. `someMatch`/`tagMatch`/`checkedUnwrap`/`nullish`) |
-| `narrow.ts` | Narrow | Typed IR → Typed IR (structural narrowing → `someMatch` / `tagMatch`) |
-| `checked-reads.ts` | Narrow | Post-narrow `checkedUnwrap` insertion (`Option`/`Nullish`) and synth array-union `.arr`/`.val` projections |
-| `narrow-checks.ts` | (check) | Post-narrow IR invariant checks (unwrapped optional/nullish and binder-collision checks) |
-| `condition-facts.ts` | (shared) | What a condition establishes — detection + materializers, used by narrow, resolve, transform |
 | `alias-check.ts` | Alias check | Self-verified pure live-alias conflict kernel (verified in CI via `LemmaScript-files.txt`) |
 | `alias-check-pass.ts` | Alias check | Backward liveness + forward alias tracking; rejects live-alias mutations |
+| `narrow.ts` | Narrow | Typed IR → Typed IR (structural narrowing → `someMatch` / `tagMatch`) |
+| `checked-reads.ts` | Narrow | Post-narrow `checkedUnwrap` insertion (`Option`/`Nullish`), synth array-union `.arr`/`.val` projections, and shared storage-type helpers |
+| `narrow-checks.ts` | (test/fuzz) | Post-narrow IR invariant checks (unwrapped optional/nullish and binder-collision checks; used by tests and fuzzers) |
+| `condition-facts.ts` | (shared) | What a condition establishes — detection + materializers, used by narrow, resolve, transform |
+| `autohavoc.ts` | Auto-havoc | Opt-in `//@ autohavoc` abstraction replacing unmodellable expressions with `havoc` |
 | `places.ts` | Transform | Self-verified pure `PlacePath` kernel (verified in CI via `LemmaScript-files.txt`) |
 | `place-lowering.ts` | Transform | Unified write-back through active `someMatch` unwrap frames and nested field updates |
+| `callback-lowering.ts` | Transform | Lowers multi-parameter JS array callbacks `(el, idx, arr)` to `arrayRange` |
 | `ir.ts` | Types | Backend-neutral IR type definitions |
 | `transform.ts` | Transform | Typed IR → IR (`Place` write-back, callbacks, `#349` `let _cmpN`, `Nullish` lowering) |
 | `peephole.ts` | Peephole | IR → IR (Some/None ceremony elimination) |
-| `types.ts` | (shared) | TypeDeclInfo, parseTsType |
+| `types.ts` | (shared) | `TypeDeclInfo`, `FieldInfo`, `VariantInfo`, `tyToCanonical` |
 | `typedecls.ts` | (shared) | Declaration lookup (exact / dotted / generic-base-sliced) |
 | `builtins.ts` | (shared) | Builtin classification table — one `BuiltinId` per operation, stamped by resolve |
 | `names.ts` | (shared) | Fresh-name minting — collision-safe internal identifiers |
 | `lean-emit.ts` | Emit | IR → Lean text |
 | `dafny-emit.ts` | Emit | IR → Dafny text |
+| `dafny-preambles.ts` | Emit | Built-in Dafny helper/datatype preamble registry (`PREAMBLE_CODE`, `DAFNY_PREAMBLE_KEYS`) |
+| `dafny-axioms.ts` | Emit/CLI | Built-in preamble axiom metadata and `{:axiom}` scanner for user overrides |
+| `dafny-proof-additions.ts` | CLI | Token-level Dafny lexer and additions-only proof-soundness checker |
 | `lean-commands.ts` | CLI | Lean gen/check commands |
 | `dafny-commands.ts` | CLI | Dafny gen/gen-check/regen/check commands |
 | `info-command.ts` | CLI | `lsc info` — per-function spec summary JSON; `--typed` — Typed IR contract for satellites |
 | `config.ts` | CLI/shared | Option registry, config discovery/validation, file overrides, artifact path mapping |
 | `run-log.ts` | CLI | Run log: `.lemmascript/` directory, source snapshots, one record per Dafny `check`/`regen`; reads records back |
 | `runs-command.ts` | CLI | `lsc runs` — catches, open and dropped failures from the run log, with diff evidence and change hints |
+| `guard-command.ts` | CLI | `lsc guard` — forwards to optional `lemmascript-guard` CLI |
+| `source-projects.ts` | CLI | Per-`tsconfig.json` `ts-morph` `Project` cache for batch and multi-file runs |
 | `lsc.ts` | CLI | Wires the pipeline, dispatches to backend |
