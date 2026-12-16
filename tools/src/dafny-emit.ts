@@ -228,12 +228,21 @@ function resolveRecordCtorName(e: Extract<Expr, { kind: "record" }>): string | u
   return ctorName;
 }
 
+/** Emit the head of a constructor application: qualify with `ctorOf.` whenever
+ *  two datatypes share the variant name or the emitted spelling is already
+ *  claimed in the user namespace (e.g. a local named `error` alongside
+ *  `{ kind: "error", error }`); otherwise emit the bare constructor name. */
+function ctorAppHead(fn: string, ctorOf: string): string {
+  const ctor = dafnyCtorName(fn);
+  return _ambiguousCtors.has(fn) || isEmittedUserName(ctor) ? `${ctorOf}.${ctor}` : ctor;
+}
+
 /** True when IR node `x` emits a bare Dafny value identifier spelled `name`
  *  (variable, unqualified call/constructor, or bare record constructor). */
 function refsDafnyValueNode(x: Expr, name: string): boolean {
   return (x.kind === "var" && x.name !== "\\result" && escapeName(x.name) === name) ||
-    (x.kind === "app" && !x.ctorOf && escapeName(x.fn) === name) ||
-    (x.kind === "constructor" && !x.type && qualifyCtor(x.name) === name) ||
+    (x.kind === "app" && (x.ctorOf ? ctorAppHead(x.fn, x.ctorOf) : escapeName(x.fn)) === name) ||
+    (x.kind === "constructor" && qualifyCtor(x.name, x.type) === name) ||
     (x.kind === "record" && !x.spread && resolveRecordCtorName(x) === name);
 }
 
@@ -784,17 +793,7 @@ function emitExpr(e: Expr): string {
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
       // tags come from source strings ("spec-pure") that escapeName leaves alone.
-      if (e.ctorOf) {
-        const ctor = dafnyCtorName(e.fn);
-        // A source local may have the same name as a discriminated-union
-        // variant (`const error = ...; return { kind: "error", error }`).
-        // The bare `error(error)` is then parsed as a call through the local.
-        // Qualify whenever the emitted constructor spelling is already claimed
-        // in the user namespace, as well as when two datatypes share it.
-        return _ambiguousCtors.has(e.fn) || isEmittedUserName(ctor)
-          ? `${e.ctorOf}.${ctor}(${args.join(", ")})`
-          : `${ctor}(${args.join(", ")})`;
-      }
+      if (e.ctorOf) return `${ctorAppHead(e.fn, e.ctorOf)}(${args.join(", ")})`;
       return `${escapeName(e.fn)}(${args.join(", ")})`;
     }
 

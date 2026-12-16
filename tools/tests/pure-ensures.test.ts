@@ -429,6 +429,26 @@ export function unrelatedAdd(a: number, b: number): number {
   const recordVerified = verifyDafny(recordCollision);
   assert.equal(recordVerified.status, 0, recordVerified.output);
 
+  const unionVariantCollision = compileDafny(String.raw`
+type Choice = { kind: "res"; value: number } | { kind: "absent" };
+
+//@ inline-ensures
+//@ ensures \result === { kind: "res", value: x }
+export function make(x: number): Choice {
+  return { kind: "res", value: x };
+}
+
+//@ ensures \result === { kind: "res", value: x }
+export function makeMethod(x: number): Choice {
+  let y = x;
+  return { kind: "res", value: y };
+}
+`);
+  assert.match(unionVariantCollision, /function make\(x: int\): \(res': Choice\)\n  ensures \(res' == res\(x\)\)/);
+  assert.match(unionVariantCollision, /method makeMethod\(x: int\) returns \(res': Choice\)\n  ensures \(res' == res\(x\)\)/);
+  const unionVerified = verifyDafny(unionVariantCollision);
+  assert.equal(unionVerified.status, 0, unionVerified.output);
+
   const nonCollidingPure = compileDafny(String.raw`
 //@ inline-ensures
 //@ ensures \result === x + 1
