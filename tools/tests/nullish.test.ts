@@ -582,3 +582,23 @@ test("Milestone 5 (#304): review regressions — alias check on Nullish, two-sid
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("collectTy collects imported opaque types wrapped inside Nullish<T>", () => {
+  const project = makeProject();
+  const sf = project.createSourceFile(
+    "use_foreign.ts",
+    [
+      'import type { ForeignHandle } from "external-pkg";',
+      "export function isAbsent(h: ForeignHandle | null | undefined): boolean {",
+      "  //@ verify",
+      "  return h == null;",
+      "}",
+    ].join("\n"),
+    { overwrite: true },
+  );
+  const { typesFile } = transformModuleDafny(narrowModule(resolveModule(extractModule(sf))));
+  assert.ok(
+    typesFile?.decls.some(d => d.kind === "opaque-type" && d.name === "ForeignHandle"),
+    `expected OpaqueType declaration for ForeignHandle inside Nullish<ForeignHandle>`,
+  );
+});

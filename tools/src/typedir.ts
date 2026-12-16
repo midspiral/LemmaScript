@@ -83,11 +83,6 @@ export function optAbsent(ty: Extract<Ty, { kind: "optional" }>): "undefined" | 
   return ty.absent ?? "undefined";
 }
 
-/** True for any nullable storage type (`Option<T>` or `Nullish<T>`). */
-export function isNullableTy(ty: Ty): ty is Extract<Ty, { kind: "optional" | "nullish" }> {
-  return ty.kind === "optional" || ty.kind === "nullish";
-}
-
 /** True when a value's runtime storage is `Nullish<T>` (either unnarrowed
  *  `nullish` or partially narrowed `optional` with `fromNullish: true`). */
 export function isNullishStorageTy(ty: Ty): boolean {

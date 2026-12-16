@@ -430,6 +430,31 @@ function collectEarlyReturnNarrowings(cond: TExpr): { varName: string; innerTy: 
   return n ? [n] : [];
 }
 
+/** Narrow `ctx` under the assumption that `cond` evaluated to false (else
+ *  branch of `if` / ternary, or continuation after a terminating `if`). */
+function narrowWhenFalse(cond: TExpr, ctx: Ctx): Ctx {
+  let out = ctx;
+  for (const n of collectEarlyReturnNarrowings(cond)) {
+    out = withEnv(out, refine(out.env, n.varName, n.innerTy));
+  }
+  for (const np of collectEarlyReturnPathNarrowings(cond, ctx)) {
+    if (np.path.steps.length === 0) {
+      out = withEnv(out, refine(out.env, np.path.rootVar, np.narrowedTy));
+    } else {
+      out = { ...out, narrowedPaths: [...out.narrowedPaths, np] };
+    }
+  }
+  const elseVariant = discriminantVariantWhen(cond, false, ctx);
+  if (elseVariant) {
+    out = { ...out, narrowedPaths: [...out.narrowedPaths, elseVariant] };
+  }
+  const elseSynth = synthVariantWhen(cond, false, ctx);
+  if (elseSynth) {
+    out = applyVariantNarrowing(out, elseSynth.path, elseSynth.unionTy, elseSynth.variant);
+  }
+  return withInAtoms(out, extractInAtomsNegated(cond));
+}
+
 /** Return the payload type of `variant` on a synth array-union (`__isArray__`),
  *  or null for non-synth types. */
 function synthVariantPayloadTy(ty: Ty, variant: string, ctx: Ctx): Ty | null {
@@ -2436,39 +2461,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // with method calls or index ops (bind-first required).
       // For &&-chains, all positive checks narrow the then-branch; earlier
       // checks are in scope when resolving later ones.
-      let thenCtx = collectAndChainNarrowings(cond, ctx);
-      let elseCtx = ctx;
-
-      // Truthiness — cond itself is optional/nullish (`opt ? a : b`), only for simple vars.
-      if ((cond.ty.kind === "optional" || cond.ty.kind === "nullish") && cond.kind === "var") {
-        thenCtx = withEnv(thenCtx, refine(thenCtx.env, cond.name, cond.ty.inner));
-      }
-
-      // Negated presence check (single or `||`-chain, var or field path) narrows else-branch.
-      const single = negatedVarPresence(cond);
-      if (single) {
-        elseCtx = withEnv(elseCtx, refine(elseCtx.env, single.varName, single.innerTy));
-      } else if (cond.kind === "binop" && cond.op === "||") {
-        for (const n of collectEarlyReturnNarrowings(cond)) {
-          elseCtx = withEnv(elseCtx, refine(elseCtx.env, n.varName, n.innerTy));
-        }
-      }
-      const negPaths = collectEarlyReturnPathNarrowings(cond, ctx);
-      if (negPaths.length > 0) {
-        elseCtx = { ...elseCtx, narrowedPaths: [...elseCtx.narrowedPaths, ...negPaths] };
-      }
-      const elseVariant = discriminantVariantWhen(cond, false, ctx);
-      if (elseVariant) {
-        elseCtx = { ...elseCtx, narrowedPaths: [...elseCtx.narrowedPaths, elseVariant] };
-      }
-      const elseSynth = synthVariantWhen(cond, false, ctx);
-      if (elseSynth) {
-        elseCtx = applyVariantNarrowing(elseCtx, elseSynth.path, elseSynth.unionTy, elseSynth.variant);
-      }
-      // Map-index narrowing: `k in m` in the cond narrows the then-branch; `!(k in m)`
-      // narrows the else-branch. Parallel to the if-statement hook in resolveStmt.
-      thenCtx = withInAtoms(thenCtx, extractInAtoms(cond));
-      elseCtx = withInAtoms(elseCtx, extractInAtomsNegated(cond));
+      const thenCtx = withInAtoms(collectAndChainNarrowings(cond, ctx), extractInAtoms(cond));
+      const elseCtx = narrowWhenFalse(cond, ctx);
 
       let then_ = resolveExpr(e.then, thenCtx);
       let else_ = resolveExpr(e.else, elseCtx);
@@ -2857,35 +2851,12 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
     // Any terminator counts (return/throw/break/continue — same set as narrow's
     // isTerminating): each exits the current block, so the rest of the block
     // only runs when the guard was false.
-    // Field chains are excluded — resolve can't substitute in statement lists;
-    // transform's emitOptionalMatch handles field chains in statement contexts.
     if (s.kind === "if" && s.then.length > 0 && isTerminatorKind(s.then[s.then.length - 1].kind) && s.else.length === 0) {
       if (typed.kind === "if") {
-        for (const n of collectEarlyReturnNarrowings(typed.cond)) {
-          env = refine(env, n.varName, n.innerTy);
-        }
-        for (const np of collectEarlyReturnPathNarrowings(typed.cond, currentCtx)) {
-          if (np.path.steps.length === 0) {
-            env = refine(env, np.path.rootVar, np.narrowedTy);
-          } else {
-            narrowedPaths = [...narrowedPaths, np];
-          }
-        }
-        const nv = discriminantVariantWhen(typed.cond, false, currentCtx);
-        if (nv) narrowedPaths = [...narrowedPaths, nv];
-        const nsv = synthVariantWhen(typed.cond, false, currentCtx);
-        if (nsv) {
-          const updated = applyVariantNarrowing({ ...currentCtx, env, narrowedPaths }, nsv.path, nsv.unionTy, nsv.variant);
-          env = updated.env;
-          narrowedPaths = updated.narrowedPaths;
-        }
-      }
-      // Map-index narrowing: `if (!(k in m)) return;` means `k in m` holds in rest.
-      if (typed.kind === "if") {
-        const addedAtoms = extractInAtomsNegated(typed.cond);
-        if (addedAtoms.length > 0) {
-          narrowedIndices = withInAtoms({ ...ctx, narrowedIndices }, addedAtoms).narrowedIndices;
-        }
+        const narrowed = narrowWhenFalse(typed.cond, { ...currentCtx, env, narrowedPaths, narrowedIndices });
+        env = narrowed.env;
+        narrowedPaths = narrowed.narrowedPaths;
+        narrowedIndices = narrowed.narrowedIndices;
       }
     }
     // Assert narrowing: `//@ assert k in m` adds atoms for the rest of the block.
@@ -3038,33 +3009,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // earlier checks are in scope when resolving later ones.
       // Single-check === undefined narrows the else-branch.
       const resolvedCond = resolveExpr(s.cond, ctx);
-      let thenCtx = collectAndChainNarrowings(resolvedCond, ctx);
-      let elseCtx = ctx;
-      const single = negatedVarPresence(resolvedCond);
-      if (single) {
-        elseCtx = withEnv(ctx, refine(ctx.env, single.varName, single.innerTy));
-      } else if (resolvedCond.kind === "binop" && resolvedCond.op === "||") {
-        for (const n of collectEarlyReturnNarrowings(resolvedCond)) {
-          elseCtx = withEnv(elseCtx, refine(elseCtx.env, n.varName, n.innerTy));
-        }
-      }
-      const negPaths = collectEarlyReturnPathNarrowings(resolvedCond, ctx);
-      if (negPaths.length > 0) {
-        elseCtx = { ...elseCtx, narrowedPaths: [...elseCtx.narrowedPaths, ...negPaths] };
-      }
-      const elseVariant = discriminantVariantWhen(resolvedCond, false, ctx);
-      if (elseVariant) {
-        elseCtx = { ...elseCtx, narrowedPaths: [...elseCtx.narrowedPaths, elseVariant] };
-      }
-      const elseSynth = synthVariantWhen(resolvedCond, false, ctx);
-      if (elseSynth) {
-        elseCtx = applyVariantNarrowing(elseCtx, elseSynth.path, elseSynth.unionTy, elseSynth.variant);
-      }
-      // Narrow map index access across `k in m` / `!(k in m)` in the cond:
-      // positive atoms (from `k in m` or &&-chains containing it) → then-branch;
-      // negated atoms (from `!(k in m)`) → else-branch.
-      thenCtx = withInAtoms(thenCtx, extractInAtoms(resolvedCond));
-      elseCtx = withInAtoms(elseCtx, extractInAtomsNegated(resolvedCond));
+      const thenCtx = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
+      const elseCtx = narrowWhenFalse(resolvedCond, ctx);
       return [{ kind: "if", cond: resolvedCond, then: resolveBlock(s.then, thenCtx), else: resolveBlock(s.else, elseCtx) }, ctx.env];
     }
 

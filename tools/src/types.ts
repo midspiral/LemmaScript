@@ -23,12 +23,6 @@ export interface VariantInfo {
   fields: FieldInfo[];
 }
 
-export interface UnionTypeInfo {
-  name: string;
-  discriminant: string;
-  variants: VariantInfo[];
-}
-
 export interface TypeDeclInfo {
   name: string;
   typeParams?: string[];

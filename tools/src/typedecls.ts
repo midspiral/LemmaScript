@@ -70,13 +70,6 @@ export function remainingVariant(decl: TypeDeclInfo | undefined, matched: readon
   return remaining.length === 1 ? remaining[0] : undefined;
 }
 
-/** Reverse lookup: the union declaration owning a variant (discriminated
- *  union) or literal value (string union) of this name. */
-export function declWithVariant(decls: TypeDecls, ctorOrValue: string): TypeDeclInfo | undefined {
-  return decls.find(d => (d.kind === "discriminated-union" || d.kind === "string-union") &&
-    ((d.variants?.some(v => v.name === ctorOrValue)) || (d.values?.includes(ctorOrValue) ?? false)));
-}
-
 /** Whether values of `ty` are guaranteed truthy in JS (collections, tuples,
  *  functions, records, discriminated unions, classes, or non-empty
  *  string-literal unions). Undeclared or opaque user types return `false`

@@ -61,11 +61,6 @@ export function unwrapAliasSymbol(sym: MorphSymbol | undefined): MorphSymbol | u
   return cur;
 }
 
-/** Canonical `ts.Symbol` identity after following import/re-export aliases. */
-export function canonicalCompilerSymbol(sym: MorphSymbol | undefined): ts.Symbol | undefined {
-  return unwrapAliasSymbol(sym)?.compilerSymbol;
-}
-
 /** True when `sym` resolves to a declaration in TypeScript's default library (`lib.*.d.ts`). */
 export function isDefaultLibSymbol(sym: MorphSymbol | undefined): boolean {
   const target = unwrapAliasSymbol(sym);
