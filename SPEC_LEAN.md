@@ -140,6 +140,8 @@ Functions containing checked min/max spreads, and their callers, remain methods 
 
 **Spec references:** In `//@ ensures`, `//@ requires`, and `//@ invariant` annotations, calls to pure functions are resolved as `Pure.fnName`. The resolve phase classifies these as `spec-pure` call kind, and the transform emits the qualified name. Calls to external Lean-defined spec helpers (e.g., `sumTo` in a hand-written `.spec.lean`) pass through unqualified.
 
+**`while` conditions:** Unshadowed same-file calls to functions with an emitted `Pure` mirror are also emitted as `Pure.fnName` in `while` guards (preserving the loop-exit fact `¬guard`). As with other Lean `Pure.` call sites (lambdas, HOF callbacks, and pure-to-pure calls — see #491), calling `Pure.fnName` does not re-check the callee's `//@ requires` clauses. Same-file functions without a `Pure` mirror (methods with loops, mutations, `//@ assert`, or checked min/max spreads) fail closed with a diagnostic.
+
 Deterministic extern declarations become opaque Lean functions. Impure externs are Dafny-only and are rejected by the Lean backend, whether selected explicitly with `//@ impure` or inherited from `extern-default: impure`; add `//@ pure` to an individual extern used by a Lean file.
 
 **Proof note:** Since the method body is `return Pure.foo ...`, supply its pure mirror to the discharger: `velvet_vcgen [foo] with finish [Pure.foo]`.

@@ -1910,9 +1910,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           && (filterSentinel === "both" || filterSentinel === optAbsent(fn.obj.ty.elem))) {
         return { kind: "call", fn: { ...fn, field: "filterSome" }, args: [], ty: { kind: "array", elem: fn.obj.ty.elem.inner }, callKind: "method" };
       }
+      const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
+        ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
       return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
         ...(builtinId ? { builtinId } : {}),
-        ...(paramTypes ? { paramTys: paramTypes } : {}) };
+        ...(paramTypes ? { paramTys: paramTypes } : {}),
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
     }
 
     case "index": {

@@ -267,6 +267,29 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
+/** Lean `while`-condition lowering (#465): same-file top-level declarations
+ *  that actually emitted a `Pure` mirror (safe to emit as `Pure.<fn>` in a
+ *  Velvet `while` guard). As with other Lean `Pure.` call sites (lambdas, HOFs,
+ *  pure callers — see #491), `Pure.<fn>` mirrors do not re-check `//@ requires`. */
+let _leanWhilePureMirrors: Set<string> = new Set();
+let _inWhileCond = false;
+
+/** Verify that every resolved same-file call inside a Lean `while` condition
+ *  has an emitted `Pure` mirror. Runs on the original typed guard *before*
+ *  `asCondition` so truthiness folding (e.g. array/record-returning helpers)
+ *  cannot silently erase an un-mirrored method call. */
+function checkLeanWhileCondCalls(cond: TExpr): void {
+  mapTExpr(cond, e => {
+    if (e.kind === "lambda") return e;
+    if (e.kind === "call" && e.topLevelFn && e.fn.kind === "var" && !_leanWhilePureMirrors.has(e.fn.name)) {
+      throw new Error(
+        `Lean: cannot call '${e.fn.name}' directly in a while condition because it has no Lean Pure mirror (it is emitted only as a Velvet method). ` +
+        `For a simple guard \`while (${e.fn.name}(...))\`, rewrite as \`while (true)\`, evaluate \`${e.fn.name}(...)\` at the top of each iteration, and \`break\` when it returns false (with a \`//@ done_with\` clause on Lean); for a compound guard, keep the call on its original short-circuit path.`,
+      );
+    }
+    return null;
+  });
+}
 
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
  *  to another union's tag, passed as an argument, …). Each gets a generated
@@ -1622,7 +1645,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
-      const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn && _leanWhilePureMirrors.has(e.fn.name)) {
+        prefix = "Pure.";
+      }
       const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
       const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
@@ -1864,7 +1890,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Pass the module typeDecls (not []), so type lookups inside the lambda
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
-      const body = transformStmts(e.body, _typeDecls);
+      const prevInWhileCond = _inWhileCond;
+      _inWhileCond = false;
+      let body: Stmt[];
+      try {
+        body = transformStmts(e.body, _typeDecls);
+      } finally {
+        _inWhileCond = prevInWhileCond;
+      }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
       // it (Dafny lambdas are expression-only; Lean prefers the expression form
@@ -3173,15 +3206,25 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [...binds, { kind: "if", cond, then: transformStmts(s.then, typeDecls), else: transformStmts(s.else, typeDecls) }];
     }
 
-    case "while":
+    case "while": {
+      if (_opts.backend === "lean") checkLeanWhileCondCalls(s.cond);
+      const prevInWhileCond = _inWhileCond;
+      _inWhileCond = true;
+      let cond: Expr;
+      try {
+        cond = transformExpr(asCondition(s.cond));
+      } finally {
+        _inWhileCond = prevInWhileCond;
+      }
       return [{
         kind: "while",
-        cond: transformExpr(asCondition(s.cond)),
+        cond,
         invariants: s.invariants.map(transformSpecExpr),
         decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
         body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
       }];
+    }
 
     case "throw":
       return [{ kind: "assert", expr: { kind: "bool", value: false } }];
@@ -3710,12 +3753,14 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
+  _inWhileCond = false;
   _writeBackFrames = [];
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
+  _leanWhilePureMirrors = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3792,6 +3837,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         _pureDefNames.delete(pureDefs[i].name);
         pureDefs.splice(i, 1);
       }
+    }
+    for (const def of pureDefs) {
+      _leanWhilePureMirrors.add(def.name);
     }
   }
 
