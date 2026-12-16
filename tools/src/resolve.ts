@@ -1549,23 +1549,9 @@ function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
       } };
     }),
   });
-  if (tover.ty.kind === "nullish" || (tover.ty.kind === "optional" && tover.ty.fromNullish)) {
-    // Nullish override: undefined/null spreads nothing → base unchanged; Value(v) merges.
-    const isPresent: TExpr = {
-      kind: "binop", op: "!=",
-      left: tover, right: { kind: "var", name: "null", ty: { kind: "null" } },
-      ty: { kind: "bool" },
-    };
-    const unwrappedOver: TExpr = { kind: "checkedUnwrap", expr: tover, ty: userTy };
-    return { kind: "conditional", cond: isPresent, then: merged(tbase, unwrappedOver), else: tbase, ty: userTy };
-  }
-  if (tover.ty.kind === "optional") {
-    // override may be absent (undefined spreads nothing) → base unchanged
-    const binder = freshName(`_mo${mergeBinder++}`);
-    return {
-      kind: "someMatch", scrutinee: tover, binder, binderTy: userTy,
-      someBody: merged(tbase, { kind: "var", name: binder, ty: userTy }), noneBody: tbase, ty: userTy,
-    };
+  if (tover.ty.kind === "nullish" || tover.ty.kind === "optional") {
+    // Nullish/optional override: undefined/null spreads nothing → base unchanged.
+    return wrapOptionalSpread(tover, userTy, v => merged(tbase, v), tbase, "_mo");
   }
   return merged(tbase, tover);
 }
@@ -1575,6 +1561,7 @@ function wrapOptionalSpread(
   innerTy: Ty,
   onPresent: (val: TExpr) => TExpr,
   onAbsent: TExpr,
+  binderPrefix = "_sp",
 ): TExpr {
   if (spread.ty.kind === "nullish" || (spread.ty.kind === "optional" && spread.ty.fromNullish)) {
     const isPresent: TExpr = {
@@ -1585,7 +1572,7 @@ function wrapOptionalSpread(
     const unwrapped: TExpr = { kind: "checkedUnwrap", expr: spread, ty: innerTy };
     return { kind: "conditional", cond: isPresent, then: onPresent(unwrapped), else: onAbsent, ty: innerTy };
   }
-  const binder = freshName(`_sp${mergeBinder++}`);
+  const binder = freshName(`${binderPrefix}${mergeBinder++}`);
   return {
     kind: "someMatch", scrutinee: spread, binder, binderTy: innerTy,
     someBody: onPresent({ kind: "var", name: binder, ty: innerTy }),

@@ -26,7 +26,7 @@ interface Scope {
   types: Map<string, Ty>;
 }
 
-function pathKey(e: TExpr): string | null {
+export function pathKey(e: TExpr): string | null {
   if (e.kind === "var") return e.name;
   if (e.kind === "checkedUnwrap") return pathKey(e.expr);
   if (e.kind === "field") {
@@ -36,7 +36,7 @@ function pathKey(e: TExpr): string | null {
   return null;
 }
 
-function isNullable(ty: Ty | null): ty is Extract<Ty, { kind: "optional" | "nullish" }> {
+export function isNullable(ty: Ty | null): ty is Extract<Ty, { kind: "optional" | "nullish" }> {
   return ty !== null && (ty.kind === "optional" || ty.kind === "nullish");
 }
 
@@ -102,32 +102,37 @@ function indexStorageTy(e: Extract<TExpr, { kind: "index" }>, objTy: Ty, mod: TM
   return null;
 }
 
-function storageTyOf(e: TExpr, scope: Scope, mod: TModule): Ty | null {
+export function storageTyOf(e: TExpr, types: ReadonlyMap<string, Ty>, mod: TModule): Ty | null {
   if (e.kind === "checkedUnwrap") return e.ty;
   const key = pathKey(e);
   if (key !== null) {
-    const bound = scope.types.get(key);
+    const bound = types.get(key);
     if (bound) return bound;
   }
   if (e.kind === "index") {
-    const objTy = storageTyOf(e.obj, scope, mod);
+    const objTy = storageTyOf(e.obj, types, mod);
     if (!objTy || objTy.kind === "optional" || objTy.kind === "nullish") return null;
     return indexStorageTy(e, objTy, mod);
   }
   if (e.kind !== "field") return null;
-  const objTy = storageTyOf(e.obj, scope, mod);
+  const objTy = storageTyOf(e.obj, types, mod);
   if (!objTy || objTy.kind === "optional" || objTy.kind === "nullish") return null;
   return fieldStorageTy(objTy, e.field, e.ofVariant, mod);
 }
 
+export function extendStorageTypes(types: ReadonlyMap<string, Ty>, names: { name: string; ty: Ty }[]): Map<string, Ty> {
+  const next = new Map(types);
+  for (const n of names) {
+    next.set(n.name, n.ty);
+    // A rebound name hides any facts about its old subpaths.
+    for (const k of [...next.keys()]) if (k.startsWith(`${n.name}.`)) next.delete(k);
+  }
+  return next;
+}
+
 function extendScope(scope: Scope, names: { name: string; ty: Ty }[]): Scope {
   if (names.length === 0) return scope;
-  const types = new Map(scope.types);
-  for (const n of names) {
-    types.set(n.name, n.ty);
-    for (const k of [...types.keys()]) if (k.startsWith(`${n.name}.`)) types.delete(k);
-  }
-  return { types };
+  return { types: extendStorageTypes(scope.types, names) };
 }
 
 function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty): Scope {
@@ -158,14 +163,14 @@ function synthArrayProjection(storage: Ty | null, flowTy: Ty, mod: TModule): { f
  *  `Array.isArray(x)`, `typeof x`, or `tagMatch` scrutinee) while still
  *  rewriting any optional/synth-union receiver prefix. */
 function rewriteUnionScrutinee(e: TExpr, scope: Scope, mod: TModule): TExpr {
-  const storage = storageTyOf(e, scope, mod);
+  const storage = storageTyOf(e, scope.types, mod);
   if (e.kind === "var" && storage && synthArrayProjection(storage, e.ty, mod)) {
     return { ...e, ty: storage };
   }
   if (e.kind === "field") {
     const obj = rewriteExpr(e.obj, scope, mod);
     const updated: TExpr = obj === e.obj ? e : { ...e, obj };
-    const fStorage = storageTyOf(updated, scope, mod);
+    const fStorage = storageTyOf(updated, scope.types, mod);
     if (fStorage && synthArrayProjection(fStorage, updated.ty, mod)) {
       return { ...updated, ty: fStorage };
     }
@@ -180,14 +185,14 @@ function rewriteUnionScrutinee(e: TExpr, scope: Scope, mod: TModule): TExpr {
  *  `transform.ts` emits the right presence check), while still rewriting any
  *  optional/nullish receiver prefix. */
 function rewritePresenceOperand(e: TExpr, scope: Scope, mod: TModule): TExpr {
-  const storage = storageTyOf(e, scope, mod);
+  const storage = storageTyOf(e, scope.types, mod);
   if (e.kind === "var" && isNullable(storage)) {
     return { ...e, ty: storage };
   }
   if (e.kind === "field") {
     const obj = rewriteExpr(e.obj, scope, mod);
     const updated: TExpr = obj === e.obj ? e : { ...e, obj };
-    const fStorage = storageTyOf(updated, scope, mod);
+    const fStorage = storageTyOf(updated, scope.types, mod);
     if (isNullable(fStorage)) return { ...updated, ty: fStorage };
     return updated;
   }
@@ -195,7 +200,7 @@ function rewritePresenceOperand(e: TExpr, scope: Scope, mod: TModule): TExpr {
     const obj = rewriteExpr(e.obj, scope, mod);
     const idx = rewriteExpr(e.idx, scope, mod);
     const updated: TExpr = obj === e.obj && idx === e.idx ? e : { ...e, obj, idx };
-    const iStorage = storageTyOf(updated, scope, mod);
+    const iStorage = storageTyOf(updated, scope.types, mod);
     if (isNullable(iStorage)) return { ...updated, ty: iStorage };
     return updated;
   }
@@ -209,7 +214,7 @@ function isNullishVar(e: TExpr): boolean {
 function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
   switch (e.kind) {
     case "var": {
-      const storage = storageTyOf(e, scope, mod);
+      const storage = storageTyOf(e, scope.types, mod);
       if (isNullable(storage)) {
         if (isDefinitelyUnwrappedStamp(e.ty)) {
           return { kind: "checkedUnwrap", expr: { ...e, ty: storage }, ty: e.ty };
@@ -238,7 +243,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       const obj = rewriteExpr(e.obj, scope, mod);
       const updated: TExpr = obj === e.obj ? e : { ...e, obj };
       // Check if this field itself is optional/nullish by declaration (or bound in scope) while stamped non-nullable.
-      const storage = storageTyOf(updated, scope, mod);
+      const storage = storageTyOf(updated, scope.types, mod);
       if (isNullable(storage)) {
         if (isDefinitelyUnwrappedStamp(updated.ty)) {
           return { kind: "checkedUnwrap", expr: { ...updated, ty: storage }, ty: updated.ty };
@@ -257,7 +262,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       const obj = rewriteExpr(e.obj, scope, mod);
       const idx = rewriteExpr(e.idx, scope, mod);
       const updated: TExpr = obj === e.obj && idx === e.idx ? e : { ...e, obj, idx };
-      const storage = storageTyOf(updated, scope, mod);
+      const storage = storageTyOf(updated, scope.types, mod);
       if (isNullable(storage)) {
         if (isDefinitelyUnwrappedStamp(updated.ty)) {
           return { kind: "checkedUnwrap", expr: { ...updated, ty: storage }, ty: updated.ty };
