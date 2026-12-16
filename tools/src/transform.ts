@@ -716,10 +716,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
-    if (_inWhileCond && _leanWhilePureNames.has(e.fn.name)) {
+    const inlineInWhile = _inWhileCond &&
+      (_opts.backend === "lean" ? _leanWhilePureNames.has(e.fn.name) : _pureDefNames.has(e.fn.name));
+    if (inlineInWhile) {
       const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
-      return { kind: "app", fn: `Pure.${e.fn.name}`, args,
-        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
+      const fn = _opts.backend === "lean" ? `Pure.${e.fn.name}` : e.fn.name;
+      return { kind: "app", fn, args, ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
     }
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
@@ -3207,27 +3209,24 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "while": {
+      const { binds, expr: cond } = liftWhileCondition(asCondition(s.cond));
       const body = eliminateTopLevelContinue(transformStmts(s.body, typeDecls));
       const invariants = s.invariants.map(transformSpecExpr);
       const decreasing = s.decreases ? transformDecreasesExpr(s.decreases) : null;
       const doneWith = s.doneWith ? transformSpecExpr(s.doneWith) : null;
-      if (_opts.backend === "lean") {
-        const { binds, expr: cond } = liftWhileCondition(asCondition(s.cond));
-        if (binds.length > 0) {
-          return [{
-            kind: "while",
-            cond: { kind: "bool", value: true },
-            invariants, decreasing, doneWith,
-            body: [
-              ...binds,
-              { kind: "if", cond: negateExpr(cond), then: [{ kind: "break" }], else: [] },
-              ...body,
-            ],
-          }];
-        }
-        return [{ kind: "while", cond, invariants, decreasing, doneWith, body }];
+      if (binds.length > 0) {
+        return [{
+          kind: "while",
+          cond: { kind: "bool", value: true },
+          invariants, decreasing, doneWith,
+          body: [
+            ...binds,
+            { kind: "if", cond: negateExpr(cond), then: [{ kind: "break" }], else: [] },
+            ...body,
+          ],
+        }];
       }
-      return [{ kind: "while", cond: transformExpr(asCondition(s.cond)), invariants, decreasing, doneWith, body }];
+      return [{ kind: "while", cond, invariants, decreasing, doneWith, body }];
     }
 
     case "throw":

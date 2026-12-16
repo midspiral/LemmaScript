@@ -147,7 +147,7 @@ export function scan(s: string): number {
   );
 });
 
-test("non-pure method in while condition lifts via while true + break on Lean", () => {
+test("non-pure method in while condition lifts via while true + break on Lean and Dafny", () => {
   const src = `
 export function stepNeeded(k: number): boolean {
   //@ requires k >= 0
@@ -174,6 +174,10 @@ export function count(): number {
   const lean = compileLean(src, "wloop_impure.ts");
   assert.match(lean, /while true\n/, lean);
   assert.match(lean, /let _t0 ← stepNeeded k\n\s+if !\(_t0\) then\n\s+break/, lean);
+
+  const dafny = compileDafny(src, "wloop_impure.ts");
+  assert.match(dafny, /while true\n/, dafny);
+  assert.match(dafny, /var i_t0 := stepNeeded\(k\);\n\s+if !\(i_t0\) \{\n\s+break;\n\s+\}/, dafny);
 });
 
 test("lifted while condition without //@ done_with is rejected clearly on Lean", () => {
