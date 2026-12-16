@@ -268,26 +268,22 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
 /** Lean `while`-condition lowering (#465): same-file top-level declarations
- *  that emitted a `Pure` mirror without `requires` (safe to call as `Pure.<fn>`
- *  in a Velvet `while` guard), and those that emitted a mirror *with* `requires`
- *  (for a targeted diagnostic). */
+ *  that actually emitted a `Pure` mirror (safe to emit as `Pure.<fn>` in a
+ *  Velvet `while` guard). As with other Lean `Pure.` call sites (lambdas, HOFs,
+ *  pure callers — see #491), `Pure.<fn>` mirrors do not re-check `//@ requires`. */
 let _leanWhilePureMirrors: Set<string> = new Set();
-let _leanWhileMirrorWithRequires: Set<string> = new Set();
 let _inWhileCond = false;
 
 /** Verify that every resolved same-file call inside a Lean `while` condition
- *  is eligible for `Pure.<fn>`. Runs on the original typed guard *before*
+ *  has an emitted `Pure` mirror. Runs on the original typed guard *before*
  *  `asCondition` so truthiness folding (e.g. array/record-returning helpers)
- *  cannot silently erase an ineligible call and its preconditions. */
+ *  cannot silently erase an un-mirrored method call. */
 function checkLeanWhileCondCalls(cond: TExpr): void {
   mapTExpr(cond, e => {
     if (e.kind === "lambda") return e;
     if (e.kind === "call" && e.topLevelFn && e.fn.kind === "var" && !_leanWhilePureMirrors.has(e.fn.name)) {
-      const reason = _leanWhileMirrorWithRequires.has(e.fn.name)
-        ? "it declares //@ requires, which a Lean Pure mirror would drop"
-        : "it has no Lean Pure mirror (it is emitted only as a Velvet method)";
       throw new Error(
-        `Lean: cannot call '${e.fn.name}' directly in a while condition because ${reason}. ` +
+        `Lean: cannot call '${e.fn.name}' directly in a while condition because it has no Lean Pure mirror (it is emitted only as a Velvet method). ` +
         `For a simple guard \`while (${e.fn.name}(...))\`, rewrite as \`while (true)\`, evaluate \`${e.fn.name}(...)\` at the top of each iteration, and \`break\` when it returns false (with a \`//@ done_with\` clause on Lean); for a compound guard, keep the call on its original short-circuit path.`,
       );
     }
@@ -3765,7 +3761,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   _leanWhilePureMirrors = new Set();
-  _leanWhileMirrorWithRequires = new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3844,8 +3839,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       }
     }
     for (const def of pureDefs) {
-      if (def.requires.length === 0) _leanWhilePureMirrors.add(def.name);
-      else _leanWhileMirrorWithRequires.add(def.name);
+      _leanWhilePureMirrors.add(def.name);
     }
   }
 

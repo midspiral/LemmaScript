@@ -112,7 +112,7 @@ export function countBounded(small: Predicate): number {
   assert.doesNotMatch(lean, /while .*Pure\.small/, lean);
 });
 
-test("Lean rejects same-file helper with //@ requires in while condition with actionable workaround", () => {
+test("Lean emits Pure.<fn> for pure helpers with //@ requires just like other pure mirrors", () => {
   const src = `
 export function smallChecked(k: number): boolean {
   //@ requires k >= 0
@@ -129,18 +129,8 @@ export function countChecked(): number {
   return k;
 }
 `;
-  assert.throws(
-    () => compileLean(src, "while_pure_requires.ts"),
-    (err: unknown) => {
-      assert.ok(err instanceof Error);
-      assert.match(err.message, /cannot call 'smallChecked' directly in a while condition/);
-      assert.match(err.message, /declares \/\/@ requires/);
-      assert.match(err.message, /while \(true\)/);
-      assert.match(err.message, /\/\/@ done_with/);
-      assert.match(err.message, /short-circuit/);
-      return true;
-    },
-  );
+  const lean = compileLean(src, "while_pure_requires.ts");
+  assert.match(lean, /while Pure\.smallChecked k\b/, lean);
 });
 
 test("Lean rejects same-file helper without a Pure mirror in while condition", () => {
@@ -165,7 +155,14 @@ export function run(): number {
 `;
   assert.throws(
     () => compileLean(impureSrc, "while_impure.ts"),
-    /cannot call 'stepGuard' directly in a while condition because it has no Lean Pure mirror/,
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /cannot call 'stepGuard' directly in a while condition because it has no Lean Pure mirror/);
+      assert.match(err.message, /while \(true\)/);
+      assert.match(err.message, /\/\/@ done_with/);
+      assert.match(err.message, /short-circuit/);
+      return true;
+    },
   );
 
   // A helper containing //@ assert is marked isPure internally but does not emit a Pure mirror.
@@ -206,14 +203,14 @@ export function run(n: bigint): number {
   assert.match(lean, /while i < .* && extGuard i/, lean);
 });
 
-test("Lean rejects truthiness-folded same-file call with //@ requires before asCondition erases it", () => {
+test("Lean rejects truthiness-folded un-mirrored call before asCondition erases it", () => {
   const src = `
 export function small(k: number): boolean {
   return k < 3;
 }
 
 export function onlyPositive(k: number): number[] {
-  //@ requires k > 0
+  //@ assert k > 0
   return [k];
 }
 
@@ -226,7 +223,7 @@ export function run(): number {
 }
 `;
   assert.throws(
-    () => compileLean(src, "while_truthiness_folded_requires.ts"),
-    /cannot call 'onlyPositive' directly in a while condition because it declares \/\/@ requires/,
+    () => compileLean(src, "while_truthiness_folded_no_mirror.ts"),
+    /cannot call 'onlyPositive' directly in a while condition because it has no Lean Pure mirror/,
   );
 });
