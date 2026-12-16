@@ -64,5 +64,6 @@ lean_lib Examples where
     `«mathTruncRound.types», `«mathTruncRound.def», `«mathTruncRound.proof»,
     `«optionReassign.types», `«optionReassign.def», `«optionReassign.proof»,
     `«unionReassign.types», `«unionReassign.def», `«unionReassign.proof»,
-    `«indexedPathNarrowing.types», `«indexedPathNarrowing.def», `«indexedPathNarrowing.proof»
+    `«indexedPathNarrowing.types», `«indexedPathNarrowing.def», `«indexedPathNarrowing.proof»,
+    `«whileConditionCalls.types», `«whileConditionCalls.def», `«whileConditionCalls.proof»
   ]
