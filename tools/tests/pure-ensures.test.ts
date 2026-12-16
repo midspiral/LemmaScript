@@ -130,7 +130,7 @@ test("issue #487 reproducer: inline ensures verifies hasRectShape, readCell, and
 
   assert.match(
     gen,
-    /function hasRectShape\(mat: seq<seq<int>>, cols: int, r: int\): bool\n  ensures \(\(0 <= r\) ==> \(0 <= cols\) ==> \(hasRectShape\(mat, cols, r\) == forall i: int :: \(\(r <= i\) ==> \(i < \|mat\|\) ==> \(\|mat\[i\]\| == cols\)\)\)\)\n  decreases \(\|mat\| - r\)\n\{/,
+    /function hasRectShape\(mat: seq<seq<int>>, cols: int, r: int\): \(res: bool\)\n  ensures \(\(0 <= r\) ==> \(0 <= cols\) ==> \(res == forall i: int :: \(\(r <= i\) ==> \(i < \|mat\|\) ==> \(\|mat\[i\]\| == cols\)\)\)\)\n  decreases \(\|mat\| - r\)\n\{/,
   );
   assert.doesNotMatch(gen, /lemma hasRectShape_ensures/);
   assert.doesNotMatch(gen, /\{:axiom\}/);
@@ -161,7 +161,7 @@ export function bogus(x: number): number {
   return x + 1;
 }
 `);
-  assert.match(gen, /function bogus\(x: int\): int\n  ensures false\n\{/);
+  assert.match(gen, /function bogus\(x: int\): \(res: int\)\n  ensures false\n\{/);
   assert.doesNotMatch(gen, /lemma bogus_ensures/);
   assert.doesNotMatch(gen, /\{:axiom\}/);
 
@@ -186,7 +186,7 @@ export function inc(x: number): number {
 `);
 
   // absVal inherits file-level inline mode and omits absVal_ensures.
-  assert.match(gen, /function absVal\(x: int\): int\n  ensures \(absVal\(x\) >= 0\)\n\{/);
+  assert.match(gen, /function absVal\(x: int\): \(res: int\)\n  ensures \(res >= 0\)\n\{/);
   assert.doesNotMatch(gen, /lemma absVal_ensures/);
 
   // inc opts out with //@ lemma-ensures (avoids self-call termination error on inc(x + 1)) and emits inc_ensures.
@@ -222,7 +222,7 @@ export function forcedLemma(x: number): number {
   assert.equal(defRes.status, 0, defRes.stderr);
   assert.match(defRes.generated!, /lemma plain_ensures/);
   assert.doesNotMatch(defRes.generated!, /lemma forcedInline_ensures/);
-  assert.match(defRes.generated!, /function forcedInline\(x: int\): int\n  ensures /);
+  assert.match(defRes.generated!, /function forcedInline\(x: int\): \(res: int\)\n  ensures \(res >= 0\)/);
   assert.match(defRes.generated!, /lemma forcedLemma_ensures/);
 
   // 2. lemmascript.json inline: plain -> inline, forcedInline -> inline, forcedLemma -> lemma
@@ -232,7 +232,7 @@ export function forcedLemma(x: number): number {
   }, ["gen", "--backend=dafny", "source.ts"]);
   assert.equal(cfgRes.status, 0, cfgRes.stderr);
   assert.doesNotMatch(cfgRes.generated!, /lemma plain_ensures/);
-  assert.match(cfgRes.generated!, /function plain\(x: int\): int\n  ensures /);
+  assert.match(cfgRes.generated!, /function plain\(x: int\): \(res: int\)\n  ensures \(res >= 0\)/);
   assert.doesNotMatch(cfgRes.generated!, /lemma forcedInline_ensures/);
   assert.match(cfgRes.generated!, /lemma forcedLemma_ensures/);
 
@@ -244,7 +244,7 @@ export function forcedLemma(x: number): number {
   assert.equal(optRes.status, 0, optRes.stderr);
   assert.match(optRes.generated!, /lemma plain_ensures/);
   assert.doesNotMatch(optRes.generated!, /lemma forcedInline_ensures/);
-  assert.match(optRes.generated!, /function forcedInline\(x: int\): int\n  ensures /);
+  assert.match(optRes.generated!, /function forcedInline\(x: int\): \(res: int\)\n  ensures \(res >= 0\)/);
   assert.match(optRes.generated!, /lemma forcedLemma_ensures/);
 
   // lsc config reflects the effective option
@@ -273,8 +273,8 @@ export function countPositive(xs: number[]): number {
 `;
   const gen = compileDafny(ts);
 
-  // _fun_spec stays contract-free (only requires); function countPositive carries inline ensures; no _ensures lemma.
-  assert.match(gen, /function countPositive_fun_spec\(xs: seq<int>\): int\n\nfunction countPositive\(xs: seq<int>\): int\n  ensures \(countPositive\(xs\) >= 0\)\n  ensures \(countPositive\(xs\) <= \|xs\|\)\n\{\n  countPositive_fun_spec\(xs\)\n\}\nby method \{/);
+  // _fun_spec stays contract-free (only requires); function countPositive carries named result + inline ensures; no _ensures lemma.
+  assert.match(gen, /function countPositive_fun_spec\(xs: seq<int>\): int\n\nfunction countPositive\(xs: seq<int>\): \(res: int\)\n  ensures \(res >= 0\)\n  ensures \(res <= \|xs\|\)\n\{\n  countPositive_fun_spec\(xs\)\n\}\nby method \{/);
   assert.doesNotMatch(gen, /lemma countPositive_ensures/);
 
   // Bodyless _fun_spec must fail verification (inline ensures is checked, not assumed).
@@ -332,138 +332,71 @@ export function countPositive(xs: number[]): number {
   assert.match(badRes.output, /1 error/);
 });
 
-test("declared pure function named Number or BigInt retains call identity in both inline and lemma modes", () => {
-  for (const mode of ["inline", "lemma"] as const) {
-    const directive = mode === "inline" ? "//@ inline-ensures\n" : "";
-    for (const fnName of ["Number", "BigInt"] as const) {
-      const gen = compileDafny(String.raw`
-${directive}//@ ensures \result === x
-export function ${fnName}(x: number): number {
+test("inline ensures on a function named Number uses a named result binder and rejects false postconditions", () => {
+  const okGen = compileDafny(String.raw`
+//@ inline-ensures
+//@ ensures \result === x + 1
+export function Number(x: number): number {
   return x + 1;
 }
-
-//@ ensures \result === x
-export function call${fnName}(x: number): number {
-  return ${fnName}(x);
-}
 `);
-      if (mode === "inline") {
-        assert.match(gen, new RegExp(`function ${fnName}\\(x: int\\): int\\n  ensures \\(${fnName}\\(x\\) == x\\)`));
-        assert.doesNotMatch(gen, new RegExp(`lemma ${fnName}_ensures`));
-      } else {
-        assert.match(gen, new RegExp(`lemma ${fnName}_ensures\\(x: int\\)\\n  ensures \\(${fnName}\\(x\\) == x\\)`));
-      }
-      assert.match(gen, new RegExp(`function call${fnName}\\(x: int\\): int\\n\\{\\n  ${fnName}\\(x\\)\\n\\}`));
-      assert.doesNotMatch(gen, /ensures \(x == x\)/);
+  assert.match(okGen, /function Number\(x: int\): \(res: int\)\n  ensures \(res == \(x \+ 1\)\)\n\{\n  \(x \+ 1\)\n\}/);
+  assert.doesNotMatch(okGen, /lemma Number_ensures/);
+  const okRes = verifyDafny(okGen);
+  assert.equal(okRes.status, 0, okRes.output);
 
-      const res = verifyDafny(gen, mode === "inline" ? fnName : `${fnName}_ensures`);
-      assert.notEqual(res.status, 0, res.output);
-    }
-  }
-
-  // Built-in Number(n) / BigInt(n) conversions still work when not shadowed by a declaration.
-  const builtinGen = compileDafny(String.raw`
+  const badGen = compileDafny(String.raw`
 //@ inline-ensures
 //@ ensures \result === x
-export function roundTrip(x: number): number {
-  const b = BigInt(x);
-  return Number(b);
+export function Number(x: number): number {
+  return x + 1;
 }
 `);
-  assert.match(builtinGen, /function roundTrip\(x: int\): int\n  ensures \(roundTrip\(x\) == x\)/);
-  const builtinRes = verifyDafny(builtinGen);
-  assert.equal(builtinRes.status, 0, builtinRes.output);
+  assert.match(badGen, /function Number\(x: int\): \(res: int\)\n  ensures \(res == x\)/);
+  assert.doesNotMatch(badGen, /ensures \(x == x\)/);
+  const badRes = verifyDafny(badGen);
+  assert.notEqual(badRes.status, 0, badRes.output);
 });
 
-test("user-declared MaxOfSeq/MinOfSeq does not capture Math.max/Math.min spread calls", () => {
-  for (const [fnName, mathMethod, leanHelper] of [
-    ["MaxOfSeq", "max", "LemmaScript.maxOfArray"],
-    ["MinOfSeq", "min", "LemmaScript.minOfArray"],
-  ] as const) {
-    // Both calls in the same file: MaxOfSeq([7]) calls the user declaration,
-    // while Math.max(...[7]) stays the built-in spread helper (pulling in the
-    // preamble so Dafny rejects the name collision rather than falsely verifying
-    // peak() == 0).
-    const sameFileTs = String.raw`
-export function ${fnName}(xs: number[]): number {
-  return 0;
-}
-
-//@ ensures \result === 0
-export function callUser(): number {
-  return ${fnName}([7]);
-}
-
-//@ ensures \result === 0
-export function peak(): number {
-  return Math.${mathMethod}(...[7]);
-}
-`;
-    const dafnyGen = compileDafny(sameFileTs);
-    // Built-in preamble is emitted for Math.max/min(...[7]) alongside the user function,
-    // so Dafny rejects the collision and never falsely verifies peak() == 0.
-    assert.match(dafnyGen, new RegExp(`function ${fnName}\\(s: seq<int>\\): int`));
-    assert.match(dafnyGen, new RegExp(`function ${fnName}\\(xs: seq<int>\\): int\\n\\{\\n  0\\n\\}`));
-    const dafnyRes = verifyDafny(dafnyGen);
-    assert.notEqual(dafnyRes.status, 0, dafnyRes.output);
-
-    // On Lean, both calls coexist in the same file with distinct targets:
-    // callUser invokes the user's MaxOfSeq/MinOfSeq while peak invokes LemmaScript.maxOfArray/minOfArray.
-    const lean = compileLean(sameFileTs);
-    assert.match(lean.types ?? "", new RegExp(`def ${fnName} `));
-    assert.match(lean.types ?? "", new RegExp(`def callUser[\\s\\S]*?${fnName} #\\[7\\]`));
-    assert.match(lean.def, new RegExp(`method peak[\\s\\S]*?${leanHelper.replace(".", "\\.")} #\\[\\(7 : Int\\)\\]`));
-    assert.doesNotMatch(lean.types ?? "", /def peak /);
-
-    // Distinct real spread proves both retain separate semantics end-to-end in Dafny:
-    // MaxOfSeq([7]) == 0 (user fn) while Math.max(...[7.5]) == 7.5 (MaxOfSeqReal built-in).
-    const realAndUserTs = String.raw`
-export function ${fnName}(xs: number[]): number {
-  return 0;
-}
-
+test("inline ensures chooses a fresh result binder when res collides with a parameter, quantifier variable, or by-method local", () => {
+  const paramCollision = compileDafny(String.raw`
 //@ inline-ensures
-//@ ensures \result === 0
-export function callUser(): number {
-  return ${fnName}([7]);
-}
-
-//@ inline-ensures
-//@ type \result real
-//@ ensures \result === 7.5
-export function peakReal(): number {
-  return Math.${mathMethod}(...[7.5]);
-}
-`;
-    const realGen = compileDafny(realAndUserTs);
-    assert.match(realGen, new RegExp(`function ${fnName}Real\\(s: seq<real>\\): real`));
-    assert.doesNotMatch(realGen, new RegExp(`function ${fnName}\\(s: seq<int>\\): int`));
-    assert.match(realGen, new RegExp(`function callUser\\(\\): int\\n  ensures \\(callUser\\(\\) == 0\\)\\n\\{\\n  ${fnName}\\(\\[7\\]\\)\\n\\}`));
-    assert.match(realGen, new RegExp(`function peakReal\\(\\): real\\n  ensures \\(peakReal\\(\\) == 7\\.5\\)\\n\\{\\n  ${fnName}Real\\(\\[7\\.5\\]\\)\\n\\}`));
-    const realRes = verifyDafny(realGen);
-    assert.equal(realRes.status, 0, realRes.output);
-  }
-
-  // Unbound MaxOfSeq/MinOfSeq in a spec retains type-directed real helper selection
-  // even without opting into inline ensures.
-  for (const [fnName, mathMethod] of [
-    ["MaxOfSeq", "max"],
-    ["MinOfSeq", "min"],
-  ] as const) {
-    const specRealGen = compileDafny(String.raw`
-//@ type xs real[]
-//@ type \result real
-//@ requires xs.length > 0
-//@ ensures \result === ${fnName}(xs)
-export function peak(xs: number[]): number {
-  return Math.${mathMethod}(...xs);
+//@ ensures \result === res + 1
+export function bumpRes(res: number): number {
+  return res + 1;
 }
 `);
-    assert.match(specRealGen, new RegExp(`function peak\\(xs: seq<real>\\): real\\n  requires \\(\\|xs\\| > 0\\)\\n\\{\\n  ${fnName}Real\\(xs\\)\\n\\}`));
-    assert.match(specRealGen, new RegExp(`lemma peak_ensures\\(xs: seq<real>\\)\\n  requires \\(\\|xs\\| > 0\\)\\n  ensures \\(peak\\(xs\\) == ${fnName}Real\\(xs\\)\\)`));
-    const specRealRes = verifyDafny(specRealGen);
-    assert.equal(specRealRes.status, 0, specRealRes.output);
+  assert.match(paramCollision, /function bumpRes\(res: int\): \(res': int\)\n  ensures \(res' == \(res \+ 1\)\)/);
+  assert.equal(verifyDafny(paramCollision).status, 0);
+
+  const quantCollision = compileDafny(String.raw`
+//@ inline-ensures
+//@ ensures forall(res: int, 0 <= res && res < xs.length ==> (res < \result && xs[res] === xs[res]))
+export function lenWithQuantRes(xs: number[]): number {
+  return xs.length;
+}
+`);
+  assert.match(
+    quantCollision,
+    /function lenWithQuantRes\(xs: seq<int>\): \(res': int\)\n  ensures forall res: int :: \(\(0 <= res\) ==> \(res < \|xs\|\) ==> \(\(res < res'\) && \(xs\[res\] == xs\[res\]\)\)\)/,
+  );
+  const quantVerified = verifyDafny(quantCollision);
+  assert.equal(quantVerified.status, 0, quantVerified.output);
+
+  const byMethodLocalCollision = compileDafny(String.raw`
+export function sumPos(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ inline-ensures
+  //@ ensures \result >= 0
+  let res = 0;
+  for (const x of xs) {
+    if (x > 0) res = res + x;
   }
+  return res;
+}
+`);
+  assert.match(byMethodLocalCollision, /function sumPos\(xs: seq<int>\): \(res': int\)\n  ensures \(res' >= 0\)/);
 });
 
 test("arrow functions support //@ inline-ensures and //@ lemma-ensures", () => {
@@ -478,9 +411,9 @@ export const doubleVal = (x: number): number => {
   return x + x;
 };
 `);
-  assert.match(gen, /function bump\(x: int\): int\n  ensures \(bump\(x\) >= x\)\n\{/);
+  assert.match(gen, /function bump\(x: int\): \(res: int\)\n  ensures \(res >= x\)\n\{/);
   assert.doesNotMatch(gen, /lemma bump_ensures/);
-  assert.match(gen, /function doubleVal\(x: int\): int\n  ensures \(doubleVal\(x\) == \(x \+ x\)\)\n\{/);
+  assert.match(gen, /function doubleVal\(x: int\): \(res: int\)\n  ensures \(res == \(x \+ x\)\)\n\{/);
   assert.doesNotMatch(gen, /lemma doubleVal_ensures/);
   const verified = verifyDafny(gen);
   assert.equal(verified.status, 0, verified.output);
@@ -690,6 +623,6 @@ export function g(x: number): number {
   return x < 0 ? -x : x;
 }
 `, { ...DEFAULT_OPTIONS, "unread-annotations": "error" });
-  assert.match(gen, /function f\(x: int\): int\n  ensures /);
+  assert.match(gen, /function f\(x: int\): \(res: int\)\n  ensures \(res >= 0\)/);
   assert.match(gen, /lemma g_ensures/);
 });

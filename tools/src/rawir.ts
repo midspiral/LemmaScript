@@ -85,7 +85,7 @@ export type RawExpr =
   | { kind: "bool"; value: boolean }
   | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
-  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; syntheticBuiltin?: true }
+  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
   | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }
