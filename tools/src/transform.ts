@@ -3689,35 +3689,14 @@ function findReassignedNames(stmts: TStmt[], names: Set<string>): Set<string> {
   return found;
 }
 
-/** Replace all occurrences of a variable name with a new expression. */
-/**
- * Replace all occurrences of variable `name` with `replacement`.
- * If `narrowing` is true, the replacement is an unwrapped Optional value
- * (e.g., replacing `x: Option<T>` with `x_val: T`). In that case, when the
- * variable appears directly as a record spread field value, it's wrapped in
- * Some() to preserve the field's Optional type.
- */
-export function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolean): Expr {
-  const rec = (expr: Expr) => replaceVar(expr, name, replacement, narrowing);
+/** Replace all occurrences of variable `name` with `replacement`. */
+export function replaceVar(e: Expr, name: string, replacement: Expr): Expr {
   return mapExpr(e, x => {
     if (x.kind === "var" && x.name === name) return replacement;
-    // Record spread: wrap direct variable uses in field values with Some when narrowing
-    if (narrowing && x.kind === "record" && x.spread) {
-      return {
-        ...x,
-        spread: rec(x.spread),
-        fields: x.fields.map(f => {
-          if (f.value.kind === "var" && f.value.name === name) {
-            return { ...f, value: { kind: "app" as const, fn: "Some", args: [replacement] } };
-          }
-          return { ...f, value: rec(f.value) };
-        }),
-      };
-    }
     // Don't descend past bindings that shadow the name
     if (x.kind === "forall" && x.var === name) return x;
     if (x.kind === "exists" && x.var === name) return x;
-    if (x.kind === "let" && x.name === name) return { ...x, value: replaceVar(x.value, name, replacement, narrowing) };
+    if (x.kind === "let" && x.name === name) return { ...x, value: replaceVar(x.value, name, replacement) };
     return null;
   });
 }
@@ -4028,7 +4007,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     switch (ty.kind) {
       case "user": referenced.add(tyBaseName(ty.name)); return;
       case "array": case "set": collectTy(ty.elem); return;
-      case "optional": collectTy(ty.inner); return;
+      case "optional": case "nullish": collectTy(ty.inner); return;
       case "map": collectTy(ty.key); collectTy(ty.value); return;
       case "tuple": ty.elems.forEach(collectTy); return;
       case "fn": ty.params.forEach(collectTy); collectTy(ty.result); return;

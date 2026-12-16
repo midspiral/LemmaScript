@@ -65,5 +65,6 @@ lean_lib Examples where
     `«optionReassign.types», `«optionReassign.def», `«optionReassign.proof»,
     `«unionReassign.types», `«unionReassign.def», `«unionReassign.proof»,
     `«indexedPathNarrowing.types», `«indexedPathNarrowing.def», `«indexedPathNarrowing.proof»,
-    `«whileConditionCalls.types», `«whileConditionCalls.def», `«whileConditionCalls.proof»
+    `«whileConditionCalls.types», `«whileConditionCalls.def», `«whileConditionCalls.proof»,
+    `«optChainElse.types», `«optChainElse.def», `«optChainElse.proof»
   ]

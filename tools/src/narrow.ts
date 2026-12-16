@@ -51,7 +51,7 @@ import { insertCheckedUnwraps } from "./checked-reads.js";
 
 function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
   const r = recurseExpr(e, ctx);
-  return ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
+  return ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
@@ -515,22 +515,6 @@ function ruleConditionalInMap(e: TExpr, ctx: CondCtx): TExpr | null {
     scrutinee: e.then, binder, binderTy: innerTy,
     someBody: { kind: "var", name: binder, ty: innerTy },
     noneBody: e.else, ty: innerTy,
-  };
-}
-
-/** Driver (expression): `opt ? a : b` (truthiness — cond itself is optional).
- *  Only fires for simple var or simple `obj.field` cond. Historical shape:
- *  no falsy gate on the bound value (unlike the other truthiness positions). */
-function ruleConditionalOptionalTruthy(e: TExpr, ctx: CondCtx): TExpr | null {
-  if (e.kind !== "conditional") return null;
-  if (e.cond.ty.kind !== "optional" || e.cond.ty.fromNullish) return null;
-  const binder = freshPathBinder(e.cond, ctx);
-  if (binder === null) return null;
-  return {
-    kind: "someMatch",
-    scrutinee: e.cond, binderTy: e.cond.ty.inner,
-    binder,
-    someBody: e.then, noneBody: e.else, ty: e.ty,
   };
 }
 
