@@ -3,7 +3,8 @@
  */
 
 import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
-import { decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
+import { replaceVar } from "./transform.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
@@ -985,17 +986,57 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ────────────────────────────────────
 
+/** True when `e` references or binds `name` (in its escaped Dafny spelling),
+ *  including quantifier/let/lambda/match binders so a named function result
+ *  binder never collides with or gets shadowed by them. */
+function bindsOrUsesName(e: Expr, name: string): boolean {
+  return anyExpr(e, x =>
+    (x.kind === "var" && x.name !== "\\result" && escapeName(x.name) === name) ||
+    (x.kind === "app" && (x.ctorOf ? dafnyCtorName(x.fn) : escapeName(x.fn)) === name) ||
+    (x.kind === "constructor" && dafnyCtorName(x.name.replace(/^\./, "")) === name) ||
+    ((x.kind === "forall" || x.kind === "exists") && escapeName(x.var) === name) ||
+    (x.kind === "let" && escapeName(x.name) === name) ||
+    (x.kind === "lambda" && x.params.some(p => escapeName(p.name) === name)) ||
+    (x.kind === "match" && x.arms.some(a =>
+      a.pattern.kind === "ctor" && a.pattern.binders.some(b => b !== "_" && escapeName(b) === name)))
+  );
+}
+
+/** Choose a fresh Dafny result binder (`res`, `res'`, …) for a pure function
+ *  with inline `ensures`, dodging its name, params, specs, quantifiers, and body. */
+function choosePureResultBinder(d: FnDef | FnDefByMethod, extraTaken: string[] = []): string {
+  const exprs: Expr[] = [
+    ...d.requires,
+    ...d.ensures,
+    ...(d.decreases ? [d.decreases] : []),
+    ...(d.kind === "def" ? [d.body] : []),
+  ];
+  const taken = (n: string): boolean =>
+    extraTaken.includes(n) ||
+    _structureDecls.has(n) ||
+    escapeName(d.name) === n ||
+    d.typeParams.some(t => t.replace(/\(.*\)/, "") === n) ||
+    d.params.some(p => escapeName(p.name) === n) ||
+    exprs.some(e => bindsOrUsesName(e, n)) ||
+    (d.kind === "def-by-method" && (
+      anyExprInStmts(d.methodBody, x => bindsOrUsesName(x, n)) ||
+      bindsNameInStmts(d.methodBody, n)
+    ));
+  return freshNameWhere("res", taken);
+}
+
 /** Emit companion `<name>_ensures` lemma for a pure function's postconditions. */
 function emitEnsuresLemma(d: FnDef | FnDefByMethod): string[] {
   if (d.ensures.length === 0) return [];
   // Strip constraints like (==) from type params — ghost lemmas don't need them
   const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, "")).join(", ")}>` : "";
+  const fnCall: Expr = { kind: "app", fn: d.name, args: d.params.map(p => ({ kind: "var" as const, name: p.name })) };
   const lines = [
     "",
     `lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`,
   ];
   for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
-  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+  for (const e of d.ensures) lines.push(`  ensures ${emitExpr(replaceVar(e, "\\result", fnCall))}`);
   lines.push(`{`);
   lines.push(`}`);
   return lines;
@@ -1049,19 +1090,32 @@ function emitDecl(d: Decl): string {
 
     case "def": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
+      const hasInlineEnsures = inlineEnsures && d.ensures.length > 0;
+      let ret = tyToDafny(d.returnType);
+      if (hasInlineEnsures) {
+        const resName = choosePureResultBinder(d);
+        _resultName = resName;
+        ret = `(${resName}: ${ret})`;
+      }
+      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${ret}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+      if (hasInlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(emitPureExpr(d.body, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
     case "def-by-method": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const signature = `${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`;
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
+      const hasInlineEnsures = inlineEnsures && d.ensures.length > 0;
+      const paramsStr = paramList(d.params);
+      const retTyStr = tyToDafny(d.returnType);
+      const specSignature = `${tp}(${paramsStr}): ${retTyStr}`;
       const requires = d.requires.map(r => `  requires ${emitExpr(r)}`);
       // The functional specification is the proof author's to write: a bodyless
       // `<name>_fun_spec` stub, which the .dfy completes by adding a body after its
@@ -1069,10 +1123,18 @@ function emitDecl(d: Decl): string {
       // function body would not), and the proof adds lines instead of editing
       // between generated braces.
       const spec = escapeGeneratedName(`${d.name}${SPEC_FUNCTION_SUFFIX}`);
+      let fnRet = retTyStr;
+      if (hasInlineEnsures) {
+        const resName = choosePureResultBinder(d, [spec]);
+        _resultName = resName;
+        fnRet = `(${resName}: ${retTyStr})`;
+      }
+      const fnSignature = `${tp}(${paramsStr}): ${fnRet}`;
       const lines = [
-        `function ${spec}${signature}`, ...requires, "",
-        `function ${escapeName(d.name)}${signature}`, ...requires,
+        `function ${spec}${specSignature}`, ...requires, "",
+        `function ${escapeName(d.name)}${fnSignature}`, ...requires,
       ];
+      if (hasInlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(`  ${spec}(${d.params.map(p => escapeName(p.name)).join(", ")})`);
@@ -1080,7 +1142,7 @@ function emitDecl(d: Decl): string {
       lines.push(`by method {`);
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1206,6 +1268,9 @@ let _dafnyLibrary: LscOptions["dafny-library"] = DEFAULT_OPTIONS["dafny-library"
 // The selected model controls literals, character helpers, and verifier flags.
 let _stringSemantics: LscOptions["string-semantics"] = DEFAULT_OPTIONS["string-semantics"];
 function isUtf16(): boolean { return _stringSemantics === "javascript-utf16"; }
+
+// Default placement of //@ ensures on locally defined pure functions.
+let _pureEnsures: LscOptions["pure-ensures"] = DEFAULT_OPTIONS["pure-ensures"];
 
 /**
  * The names of the functions, predicates, lemmas and methods declared in Dafny
@@ -1348,6 +1413,7 @@ export function emitDafnyFile(
   _useSafeSlice = options["safe-slice"];
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];
+  _pureEnsures = options["pure-ensures"];
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();

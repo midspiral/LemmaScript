@@ -33,7 +33,7 @@ silently seeding a new `.dfy`. Lean artifacts are not affected by this option.
 
 ## 2. Pure Functions
 
-Pure TS functions become Dafny `function` declarations (no wrapper, no namespace). `requires` and `ensures` are emitted directly. If the function has `ensures`, a companion `lemma` is generated as a proof target for the LLM:
+Pure TS functions become Dafny `function` declarations (no wrapper, no namespace). `requires` and `decreases` are emitted directly on the function. By default (`pure-ensures: lemma`), `//@ ensures` emits a companion `<name>_ensures` lemma as a proof target:
 
 ```dafny
 function clamp(v: int, lo: int, hi: int): int
@@ -51,6 +51,8 @@ lemma clamp_ensures(v: int, lo: int, hi: int)
 {
 }
 ```
+
+To emit checked `ensures` clauses directly on the Dafny `function` header (so callers and downstream signatures see the postcondition automatically, including for `//@ pure` `function by method`), set `"pure-ensures": "inline"` in `lemmascript.json`, add `//@ option pure-ensures inline`, or mark an individual function with `//@ inline-ensures`. When a pure function resolves to `inline`, its companion `<name>_ensures` lemma is omitted (checked directly on the function, never `{:axiom}`). Use `//@ lemma-ensures` to keep the companion `<name>_ensures` lemma for a single function under `pure-ensures: inline` (precedence: per-function directive > `//@ option` > `lemmascript.json` > `lemma`). Writing both directives on one function, or putting either on `//@ extern` or an impure method, is an error. See [examples/inlineEnsures.ts](examples/inlineEnsures.ts).
 
 Non-pure functions become Dafny `method` declarations.
 

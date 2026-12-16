@@ -45,9 +45,9 @@ For Dafny, the diff between `foo.dfy.gen` and `foo.dfy` must be **additions-only
 
 ### Function-level `ensures` for caller composition
 
-A TS `//@ ensures` always emits a separate `<fn>_ensures` **lemma**; the generated Dafny **function** carries only `requires`/`decreases`. Since a Dafny *function* can't invoke a lemma, a *function* caller can't see a callee's postcondition — e.g. `g()` calling `h(f(x))` where `h` requires `arg >= 0` and `f`'s `>= 0` lives only in `f_ensures` will not verify.
+By default (`pure-ensures: lemma`), a TS `//@ ensures` emits a separate `<fn>_ensures` **lemma**; the generated Dafny **function** carries only `requires`/`decreases`. Since a Dafny *function* can't invoke a lemma, a *function* caller can't see a callee's postcondition — e.g. `g()` calling `h(f(x))` where `h` requires `arg >= 0` and `f`'s `>= 0` lives only in `f_ensures` will not verify.
 
-Fix: **hand-add the `ensures` to the generated Dafny function** as an addition. Dafny discharges it inline against the body — even recursively (the function's own postcondition serves as the IH, e.g. `ensures scan(...) >= startDay` on a recursive scan). Callers then compose it with no lemma call. Keep it additions-only: put the `ensures` (and any comment) on their own new lines, above the `{`.
+Fix: opt the pure function into checked inline `ensures` with `//@ inline-ensures` (or `//@ option pure-ensures inline` / `"pure-ensures": "inline"` in `lemmascript.json`, using `//@ lemma-ensures` for any function that still needs a manual `<fn>_ensures` proof). When inlined, `lsc` emits the checked `ensures` directly on the Dafny `function` and omits `<fn>_ensures`. For proof-only helper postconditions not written in TypeScript, you can still **hand-add `ensures` to the generated Dafny function** as an addition in `.dfy` (on its own new lines, above `{`). Dafny discharges inline `ensures` against the body — even recursively (the function's own postcondition serves as the IH) — and callers compose it with no lemma call.
 
 ## Regen, don't rm
 

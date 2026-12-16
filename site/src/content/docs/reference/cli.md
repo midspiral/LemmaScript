@@ -95,6 +95,7 @@ at the current directory. Use `--config=<path>` to pin a particular file.
 ```json
 {
   "extern-default": "impure",
+  "pure-ensures": "lemma",
   "string-semantics": "unicode-scalar",
   "dafny-library": "stdlib",
   "safe-slice": true,
@@ -102,6 +103,8 @@ at the current directory. Use `--config=<path>` to pin a particular file.
   "run-log": true
 }
 ```
+
+`pure-ensures` (Dafny only) controls whether `//@ ensures` on locally defined pure functions emits a companion `<fn>_ensures` lemma (`"lemma"`, default) or checked inline `ensures` clauses on the Dafny `function` declaration (`"inline"`, omitting `<fn>_ensures`). Override per file with `//@ option pure-ensures inline|lemma` or per function with `//@ inline-ensures` / `//@ lemma-ensures`.
 
 `dafny-library` selects `stdlib` (default) or generated `local` helpers for collection
 operations. Enabling `"string-semantics": "javascript-utf16"` requires explicitly setting

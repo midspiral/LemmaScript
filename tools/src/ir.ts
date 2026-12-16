@@ -135,7 +135,8 @@ export interface FnDef {
   params: Param[];
   returnType: Ty;
   requires: Expr[];  // used by Dafny backend; Lean backend ignores
-  ensures: Expr[];   // used by Dafny backend for companion lemma
+  ensures: Expr[];   // used by Dafny backend (inline or companion lemma)
+  pureEnsures?: "inline" | "lemma";  // explicit per-function override for Dafny ensures placement
   decreases: Expr | null;
   body: Expr;
 }
@@ -148,6 +149,7 @@ export interface FnDefByMethod {
   returnType: Ty;
   requires: Expr[];
   ensures: Expr[];
+  pureEnsures?: "inline" | "lemma";  // explicit per-function override for Dafny ensures placement
   decreases: Expr | null;
   methodBody: Stmt[];
 }

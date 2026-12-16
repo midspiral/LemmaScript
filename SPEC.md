@@ -44,6 +44,8 @@ Annotations are TypeScript comments of the form `//@ <keyword> <expression>`.
 | `assert e` | Before any statement | Assertion (`assertGadget` in Lean, `assert` in Dafny). |
 | `assume e` | Before any statement | Trusted assumption — emits `assume e;` in Dafny. Dafny backend only. See §2.3. |
 | `pure` | Before function declaration | Force function to be pure — required to call from another function's `requires`/`ensures`. Dafny: `function by method` if body can't auto-convert (see §5.1). |
+| `inline-ensures` | Before or inside pure function | Emit `//@ ensures` as checked `ensures` clauses on the Dafny `function` declaration (omitting `<fn>_ensures`), overriding `pure-ensures: lemma`. Dafny only; rejected on `//@ extern` or impure methods. |
+| `lemma-ensures` | Before or inside pure function | Emit `//@ ensures` as a companion `<fn>_ensures` lemma, overriding `pure-ensures: inline`. Dafny only; rejected on `//@ extern` or impure methods. |
 | `havoc` | Before a variable declaration | Nondeterministic value — skip init expression (see §2.9). |
 | `havoc <key>` | Before a variable declaration | Nondeterministic subexpression — replace calls matching `<key>` (see §2.10). |
 | `declare-type N { f: T, ... }` | Before any statement | Declare a record type for cross-file types (see §2.5). |
@@ -1043,7 +1045,7 @@ function tagNameExists_fun_spec(m: Model, name: string, excludeTag: Option<TagId
 }
 ```
 
-Dafny then verifies that the `by method` block computes `tagNameExists_fun_spec`; left bodyless, the stub is uninterpreted and that proof fails. If the function has `//@ ensures` clauses, a companion `<name>_ensures` lemma is emitted just as for a normal pure function. `regen` three-way-merges the `by method` block when the TypeScript changes without touching the added body.
+Dafny then verifies that the `by method` block computes `tagNameExists_fun_spec`; left bodyless, the stub is uninterpreted and that proof fails. If the function has `//@ ensures` clauses, a companion `<name>_ensures` lemma is emitted by default, or checked inline `ensures` clauses are emitted on `function <name>` (omitting `<name>_ensures`) when `pure-ensures` resolves to `inline`. `regen` three-way-merges the `by method` block when the TypeScript changes without touching the added body.
 
 **Effect on callers:** Since `//@ pure` functions are `function`s in Dafny, callers that only invoke pure functions become pure automatically. For example, a large `switch`-based `apply` function becomes a `function` if all the map-iterating helpers it calls are marked `//@ pure`.
 
@@ -1491,6 +1493,7 @@ it; absent means current behavior. Unknown keys and bad values are errors.
 | `dafny-preambles` | preamble key → `{ include?, inline? }` | `{}` | no (Dafny only) |
 | `run-log` | boolean | `true` | no (Dafny only) |
 | `unread-annotations` | `off` \| `warn` \| `error` | `warn` | yes |
+| `pure-ensures` | `lemma` \| `inline` | `lemma` | yes (Dafny only) |
 
 Eligible settings use `//@ option <key> <value>` before the first source
 statement. File values override project values; duplicates are errors.
@@ -1504,7 +1507,7 @@ and stops before generating Dafny.
 `dafny-library` selects standard-library
 or generated local helpers for `filter`, `every`, and `reduce`. UTF-16 requires an explicit
 `"dafny-library": "local"`; omitting it keeps the `stdlib` default and reports an incompatibility.
-Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `lsc config foo.ts` prints the config path, effective
+Unicode-scalar strings support either library choice. `dafny-preambles` overrides individual Dafny helper preambles by `PREAMBLE_CODE` identifier (via a `.dfy` `include` path relative to `lemmascript.json` and/or an `inline` snippet; see [DESIGN_PREAMBLES.md](DESIGN_PREAMBLES.md) and SPEC_DAFNY.md §4). `pure-ensures` selects whether `//@ ensures` on locally defined pure functions (including `//@ pure` `function by method`) emits a companion `<fn>_ensures` lemma (`lemma`, default) or checked inline `ensures` clauses on the Dafny `function` declaration (`inline`, omitting `<fn>_ensures`); per-function `//@ inline-ensures` and `//@ lemma-ensures` override file and project settings (`per-function > //@ option > lemmascript.json > lemma`). `lsc config foo.ts` prints the config path, effective
 options, and resolved Dafny artifact directory; `lsc config` reports defaults
 from the current directory. `backend` is deliberately not a config option.
 

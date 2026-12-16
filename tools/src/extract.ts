@@ -1086,7 +1086,7 @@ const PREFIX = "//@ ";
 const KEYWORDS = ["requires", "ensures", "contract", "invariant", "decreases", "done_with", "type"] as const;
 /** The other directives (SPEC §2.1) besides options, read by keyword elsewhere.
  *  `guarded` is consumed by lemmascript-guard's manifest sweep. */
-const DIRECTIVES = ["verify", "pure", "impure", "skip", "extern", "havoc", "autohavoc", "assert", "assume",
+const DIRECTIVES = ["verify", "pure", "impure", "inline-ensures", "lemma-ensures", "skip", "extern", "havoc", "autohavoc", "assert", "assume",
   "ghost", "declare-type", "backend", "lean-module", "guarded"];
 export type AnnotKind = (typeof KEYWORDS)[number];
 /** `line` is set only for annotations in the file being extracted. */
@@ -1205,8 +1205,8 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): 
     if (fnBody && Node.isBlock(fnBody)) body = fnBody.getStatements() as Node[];
   }
   const nodes = body && body.length > 0 ? [node, body[0]] : [node];
-  // A function's purity applies to its overload group as well as its body.
-  if (Node.isFunctionDeclaration(node)) nodes.push(...node.getOverloads());
+  // A function's or method's directives apply to its overload group as well as its body.
+  if (Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
     for (const range of n.getLeadingCommentRanges()) {
       if (range.getText().trim() === `//@ ${keyword}`) return true;
@@ -1229,9 +1229,9 @@ function enclosingVariableStatement(node: Node): Node | undefined {
   return undefined;
 }
 
-/** `pure`/`impure` may be attached to a function, its first statement, or the
- *  variable statement that owns a const arrow. */
-function hasExternModeAnnotation(node: Node, keyword: "pure" | "impure", parentStmt?: Node): boolean {
+/** A bare directive may be attached to a function, its first statement,
+ *  an overload declaration, or the variable statement that owns a const arrow. */
+function hasFunctionDirective(node: Node, keyword: string, parentStmt?: Node): boolean {
   if (hasBareFunctionAnnotation(node, keyword)) return true;
   if (Node.isVariableDeclaration(node)) {
     const init = node.getInitializer();
@@ -1240,6 +1240,21 @@ function hasExternModeAnnotation(node: Node, keyword: "pure" | "impure", parentS
   const statement = parentStmt ?? enclosingVariableStatement(node);
   return !!statement && statement.getLeadingCommentRanges()
     .some(r => r.getText().trim() === `//@ ${keyword}`);
+}
+
+function extractPureEnsuresOverride(node: Node, name: string, parentStmt?: Node): "inline" | "lemma" | undefined {
+  const inline = hasFunctionDirective(node, "inline-ensures", parentStmt);
+  const lemma = hasFunctionDirective(node, "lemma-ensures", parentStmt);
+  if (inline && lemma) throw new Error(`${name}: cannot be both //@ inline-ensures and //@ lemma-ensures`);
+  if (inline) return "inline";
+  if (lemma) return "lemma";
+  return undefined;
+}
+
+/** `pure`/`impure` may be attached to a function, its first statement, or the
+ *  variable statement that owns a const arrow. */
+function hasExternModeAnnotation(node: Node, keyword: "pure" | "impure", parentStmt?: Node): boolean {
+  return hasFunctionDirective(node, keyword, parentStmt);
 }
 
 /** The first lone surrogate code unit in `value`, or -1. */
@@ -3172,6 +3187,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   for (const f of allFns) {
     if (hasSkip(f) || !hasExtern(f)) continue;
     const qualified = externName(f) ?? f.name;
+    const pureEnsures = extractPureEnsuresOverride(f.node, qualified, f.parentStmt);
     const flat = qualified.replace(/\./g, "_");
     if (_externs.has(qualified)) continue;
     if (Node.isFunctionDeclaration(f.node as Node)) {
@@ -3188,6 +3204,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         returnType: fnSig.returnType, returnTy: fnSig.returnTy,
         requires: fnSig.requires, ensures: fnSig.ensures,
         impure: externIsImpure(f.node, qualified, f.parentStmt),
+        ...(pureEnsures !== undefined ? { pureEnsures } : {}),
       });
       continue;
     }
@@ -3216,6 +3233,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     _externs.set(qualified, {
       qualified, flat, typeParams, params, returnType, returnTy, requires, ensures,
       impure: externIsImpure(f.node, qualified, f.parentStmt),
+      ...(pureEnsures !== undefined ? { pureEnsures } : {}),
     });
   }
 
@@ -3272,6 +3290,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     raw.name = f.name;  // use the const name, not "<anonymous>"
     raw.exported = exportedNames.has(f.name);
     raw.autohavoc = hasAutohavoc(f);
+    const pureEnsures = extractPureEnsuresOverride(f.node, f.name, f.parentStmt);
+    if (pureEnsures !== undefined) raw.pureEnsures = pureEnsures;
     return raw;
   });
 
@@ -3290,6 +3310,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     const name = cls.getName() ?? "Anonymous";
     const methods = methodNodes.map(node => {
       const fn = extractFunction(node);
+      const pureEnsures = extractPureEnsuresOverride(node, `${name}.${fn.name}`);
+      if (pureEnsures !== undefined) fn.pureEnsures = pureEnsures;
       selected.push({ node, fn, owner: name });
       return fn;
     });
