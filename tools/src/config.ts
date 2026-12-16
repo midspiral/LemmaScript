@@ -90,6 +90,13 @@ export const OPTION_SPECS = {
     fileOverride: true,
     description: "What lsc does with a //@ annotation it does not read: ignore it, warn, or fail.",
   },
+  "pure-ensures": {
+    type: "enum",
+    values: ["lemma", "inline"],
+    default: "lemma",
+    fileOverride: true,
+    description: "How //@ ensures on locally defined pure functions is emitted in Dafny: as a companion lemma or inline on the function.",
+  },
 } as const;
 
 type OptionSpecs = typeof OPTION_SPECS;

@@ -3388,6 +3388,7 @@ function resolveFunction(
     decreases: fn.decreases ? resolveSpec(fn.decreases, requiresCtx) : null,
     isPure: opts?.forcePure !== undefined ? opts.forcePure : pureFns.has(fn.name),
     forcePure: fn.pure,
+    ...(fn.pureEnsures !== undefined ? { pureEnsures: fn.pureEnsures } : {}),
     autohavoc: fn.autohavoc,
     body: resolveBlock(fn.body, bodyCtx),
   };

@@ -1049,18 +1049,21 @@ function emitDecl(d: Decl): string {
 
     case "def": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
       const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+      if (inlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(emitPureExpr(d.body, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
     case "def-by-method": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
+      const inlineEnsures = (d.pureEnsures ?? _pureEnsures) === "inline";
       const signature = `${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`;
       const requires = d.requires.map(r => `  requires ${emitExpr(r)}`);
       // The functional specification is the proof author's to write: a bodyless
@@ -1073,6 +1076,7 @@ function emitDecl(d: Decl): string {
         `function ${spec}${signature}`, ...requires, "",
         `function ${escapeName(d.name)}${signature}`, ...requires,
       ];
+      if (inlineEnsures) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(`  ${spec}(${d.params.map(p => escapeName(p.name)).join(", ")})`);
@@ -1080,7 +1084,7 @@ function emitDecl(d: Decl): string {
       lines.push(`by method {`);
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
-      lines.push(...emitEnsuresLemma(d));
+      if (!inlineEnsures) lines.push(...emitEnsuresLemma(d));
       return lines.join("\n");
     }
 
@@ -1206,6 +1210,9 @@ let _dafnyLibrary: LscOptions["dafny-library"] = DEFAULT_OPTIONS["dafny-library"
 // The selected model controls literals, character helpers, and verifier flags.
 let _stringSemantics: LscOptions["string-semantics"] = DEFAULT_OPTIONS["string-semantics"];
 function isUtf16(): boolean { return _stringSemantics === "javascript-utf16"; }
+
+// Default placement of //@ ensures on locally defined pure functions.
+let _pureEnsures: LscOptions["pure-ensures"] = DEFAULT_OPTIONS["pure-ensures"];
 
 /**
  * The names of the functions, predicates, lemmas and methods declared in Dafny
@@ -1348,6 +1355,7 @@ export function emitDafnyFile(
   _useSafeSlice = options["safe-slice"];
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];
+  _pureEnsures = options["pure-ensures"];
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();

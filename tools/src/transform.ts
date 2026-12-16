@@ -3790,6 +3790,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
+        ...(fn.pureEnsures !== undefined ? { pureEnsures: fn.pureEnsures } : {}),
         decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       });
@@ -3809,6 +3810,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
+        ...(fn.pureEnsures !== undefined ? { pureEnsures: fn.pureEnsures } : {}),
         decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         methodBody,
       });
@@ -3874,6 +3876,24 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // `Pure` namespace; Dafny flattens that namespace, so its call is unqualified.
   // def-by-method functions also skip their method wrappers
   const pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
+  if (_opts.backend === "dafny") {
+    for (const fn of mod.functions) {
+      if (fn.pureEnsures !== undefined && !pureDefNames.has(fn.name)) {
+        throw new Error(
+          `${fn.name}: //@ ${fn.pureEnsures}-ensures can only be used on pure functions, but '${fn.name}' resolves to an impure method`,
+        );
+      }
+    }
+    for (const cls of mod.classes) {
+      for (const m of cls.methods) {
+        if (m.pureEnsures !== undefined) {
+          throw new Error(
+            `${cls.name}.${m.name}: //@ ${m.pureEnsures}-ensures can only be used on pure functions, not class methods`,
+          );
+        }
+      }
+    }
+  }
   const methods: FnMethod[] = mod.functions.map(fn => {
     _typeParams = typeParamSet(fn.typeParams);
     const ensures: Expr[] = [];

@@ -145,9 +145,10 @@ for (const [directive, message] of [
   ["option", "expected //@ option <key> <value>"],
   ["option safe-slice", "expected //@ option <key> <value>"],
   ["option safe-slice true extra", "expected //@ option <key> <value>"],
-  ["option missing true", "unknown option 'missing' (known options: extern-default, safe-slice, proof-dir, proof-files, string-semantics, dafny-library, dafny-preambles, run-log, unread-annotations)"],
+  ["option missing true", "unknown option 'missing' (known options: extern-default, safe-slice, proof-dir, proof-files, string-semantics, dafny-library, dafny-preambles, run-log, unread-annotations, pure-ensures)"],
   ["option safe-slice yes", "option 'safe-slice' must be true or false"],
   ["option extern-default invalid", "option 'extern-default' must be one of: pure, impure"],
+  ["option pure-ensures invalid", "option 'pure-ensures' must be one of: lemma, inline"],
   ["option proof-dir proofs", "option 'proof-dir' is config-only"],
   ["option proof-files files", "option 'proof-files' is config-only"],
   ["option dafny-preambles files", "option 'dafny-preambles' is config-only"],
@@ -245,4 +246,32 @@ test("run-log defaults on and can be turned off in lemmascript.json", () => {
   assert.equal(resolveOptions({}, "lemmascript.json")["run-log"], true);
   const options = resolveOptions(validateOptions({ "run-log": false }, "lemmascript.json"), "lemmascript.json");
   assert.equal(options["run-log"], false);
+});
+
+test("pure-ensures defaults to lemma and accepts lemma or inline in config and file directives", () => {
+  assert.equal(resolveOptions({}, "lemmascript.json")["pure-ensures"], "lemma");
+  assert.deepEqual(
+    validateOptions({ "pure-ensures": "inline" }, "lemmascript.json"),
+    { "pure-ensures": "inline" },
+  );
+  assert.deepEqual(
+    parseFileOptions("//@ option pure-ensures inline\nconst x = 1;\n", "example.ts"),
+    { "pure-ensures": "inline" },
+  );
+  assert.deepEqual(
+    parseFileOptions("//@ option pure-ensures lemma\nconst x = 1;\n", "example.ts"),
+    { "pure-ensures": "lemma" },
+  );
+  assert.throws(
+    () => validateOptions({ "pure-ensures": "both" }, "lemmascript.json"),
+    /must be one of: lemma, inline/,
+  );
+  assert.throws(
+    () => parseFileOptions("//@ option pure-ensures inline\n//@ option pure-ensures lemma\n", "example.ts"),
+    /duplicate option/,
+  );
+  assert.throws(
+    () => parseFileOptions("const x = 1;\n//@ option pure-ensures inline\n", "example.ts"),
+    /before the first source statement/,
+  );
 });
