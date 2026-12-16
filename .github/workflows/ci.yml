@@ -18,6 +18,10 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -55,6 +59,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -76,6 +84,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -107,6 +119,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -156,6 +172,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -290,6 +310,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
 
       - run: cd tools && npm ci
 
@@ -391,6 +415,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            LemmaScript/package-lock.json
+            LemmaScript/tools/package-lock.json
 
       - run: npm ci
         working-directory: LemmaScript/tools
