@@ -63,6 +63,7 @@ function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
     case "binop": return { ...e, left: re(e.left), right: re(e.right) };
     case "unop": return { ...e, expr: re(e.expr) };
     case "call": return { ...e, fn: re(e.fn), args: e.args.map(re) };
+    case "builtin": return { ...e, args: e.args.map(re) };
     case "index": return { ...e, obj: re(e.obj), idx: re(e.idx) };
     case "field": return { ...e, obj: re(e.obj) };
     case "record": return { ...e, spread: e.spread ? re(e.spread) : null,
@@ -597,6 +598,9 @@ function containsMethodCall(e: TExpr): boolean {
       !(e.builtinId !== undefined && builtinSpec(e.builtinId).pure)) {
     return true;
   }
+  if (e.kind === "builtin" && e.callKind === "method") {
+    return true;
+  }
   switch (e.kind) {
     case "var": case "num": case "bigint": case "str": case "bool":
     case "havoc":
@@ -607,6 +611,7 @@ function containsMethodCall(e: TExpr): boolean {
     case "seqDistinct": return containsMethodCall(e.expr);
     case "nullishSentinel": return containsMethodCall(e.expr);
     case "call": return containsMethodCall(e.fn) || e.args.some(containsMethodCall);
+    case "builtin": return e.args.some(containsMethodCall);
     case "index": return containsMethodCall(e.obj) || containsMethodCall(e.idx);
     case "field": return containsMethodCall(e.obj);
     case "record":

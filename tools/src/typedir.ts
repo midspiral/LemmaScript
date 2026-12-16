@@ -144,6 +144,20 @@ export type TChainStep =
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
   | { kind: "index"; idx: TExpr; ty: Ty };
 
+export type TBuiltinOp =
+  | "maxOfSeq" | "minOfSeq"
+  | "mathAbs" | "mathMin" | "mathMax" | "mathCeil" | "mathFloor" | "mathTrunc" | "mathRound"
+  | "arrayIsArray"
+  | "stringFromCharCode"
+  | "numberIsSafeInteger"
+  | "numberConvert" | "bigintConvert"
+  | "mapFromArray"
+  | "setFromSeq"
+  | "perm"
+  | "optionSome"
+  | "nullishValue"
+  | "optNullToNullish" | "optUndefToNullish" | "nullishToOption";
+
 // ── Expressions ──────────────────────────────────────────────
 
 export type TExpr =
@@ -154,6 +168,7 @@ export type TExpr =
   | { kind: "bool"; value: boolean; ty: Ty }
   | { kind: "binop"; op: string; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
+  | { kind: "builtin"; op: TBuiltinOp; args: TExpr[]; ty: Ty; callKind: CallKind; freshClone?: true }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
       /** Owning datatype of a compiler-inserted constructor application. */

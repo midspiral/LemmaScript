@@ -582,6 +582,25 @@ function unsupportedAssignmentExpr(node: Expression): never {
   throw new Error(`Unsupported ${kind} expression at ${source.getFilePath()}:${line}:${column}: ${node.getText().slice(0, 80)}. Use a separate assignment statement.`);
 }
 
+/** True when `node` is an identifier referring to the global/ambient JS
+ *  built-in `name`, not a local variable, parameter, top-level declaration, or
+ *  TypeScript import shadowing it. */
+function isGlobalBuiltin(node: Node, name: string): boolean {
+  if (!Node.isIdentifier(node) || node.getText() !== name) return false;
+  const decls = node.getSymbol()?.getDeclarations() ?? [];
+  return decls.every(d => d.getSourceFile().isDeclarationFile());
+}
+
+const MATH_BUILTIN_OPS: Readonly<Record<string, import("./rawir.js").RawBuiltinOp>> = {
+  abs: "mathAbs",
+  min: "mathMin",
+  max: "mathMax",
+  ceil: "mathCeil",
+  floor: "mathFloor",
+  trunc: "mathTrunc",
+  round: "mathRound",
+};
+
 function extractExpr(node: Expression): RawExpr {
   // Havoc key matching: replace matching calls or new expressions with havoc expression
   if (_havocKey && (Node.isCallExpression(node) || Node.isNewExpression(node))) {
@@ -731,25 +750,47 @@ function extractExpr(node: Expression): RawExpr {
 
   // Call expression: f(a, b), x?.foo() (`?.` on the property), or x?.() (`?.` on call)
   if (Node.isCallExpression(node)) {
-    // Object.fromEntries(map) → identity (Map IS Record in Dafny)
     const callee = node.getExpression();
-    if (Node.isPropertyAccessExpression(callee) &&
-        callee.getExpression().getText() === "Object" &&
-        callee.getName() === "fromEntries" &&
-        node.getArguments().length === 1) {
-      return extractExpr(node.getArguments()[0] as Expression);
-    }
-    // Math.max(...) / Math.min(...) with spread args → MaxOfSeq(seq) / MinOfSeq(seq)
-    // The spread is desugared at extract time; resolve and downstream passes
-    // see an ordinary function call.
-    if (Node.isPropertyAccessExpression(callee) &&
-        callee.getExpression().getText() === "Math" &&
-        (callee.getName() === "max" || callee.getName() === "min")) {
-      const argNodes = node.getArguments();
-      if (argNodes.some(a => Node.isSpreadElement(a))) {
-        const combined = buildSpreadConcat(argNodes);
-        const fnName = callee.getName() === "max" ? "MaxOfSeq" : "MinOfSeq";
-        return { kind: "call", fn: { kind: "var", name: fnName }, args: [combined] };
+    if (!node.hasQuestionDotToken()) {
+      if (Node.isPropertyAccessExpression(callee) && !callee.hasQuestionDotToken()) {
+        const recv = callee.getExpression();
+        const method = callee.getName();
+        const argNodes = node.getArguments();
+        // Object.fromEntries(map) → identity (Map IS Record in Dafny)
+        if (isGlobalBuiltin(recv, "Object") && method === "fromEntries" && argNodes.length === 1) {
+          return extractExpr(argNodes[0] as Expression);
+        }
+        // Math.* global built-ins — spread min/max desugar to maxOfSeq/minOfSeq,
+        // positional supported methods become structured `builtin` nodes so a
+        // shadowed local/imported `Math` is never captured.
+        if (isGlobalBuiltin(recv, "Math")) {
+          if ((method === "max" || method === "min") && argNodes.some(a => Node.isSpreadElement(a))) {
+            const combined = buildSpreadConcat(argNodes);
+            const op = method === "max" ? "maxOfSeq" : "minOfSeq";
+            return { kind: "builtin", op, args: [combined] };
+          }
+          const mathOp = Object.hasOwn(MATH_BUILTIN_OPS, method) ? MATH_BUILTIN_OPS[method] : undefined;
+          if (mathOp) {
+            return { kind: "builtin", op: mathOp, args: argNodes.map(a => extractExpr(a as Expression)) };
+          }
+        }
+        if (isGlobalBuiltin(recv, "Array") && method === "isArray" && argNodes.length === 1) {
+          return { kind: "builtin", op: "arrayIsArray", args: [extractExpr(argNodes[0] as Expression)] };
+        }
+        if (isGlobalBuiltin(recv, "String") && method === "fromCharCode" && argNodes.length === 1) {
+          return { kind: "builtin", op: "stringFromCharCode", args: [extractExpr(argNodes[0] as Expression)] };
+        }
+        if (isGlobalBuiltin(recv, "Number") && method === "isSafeInteger" && argNodes.length === 1) {
+          return { kind: "builtin", op: "numberIsSafeInteger", args: [extractExpr(argNodes[0] as Expression)] };
+        }
+      }
+      if (node.getArguments().length === 1) {
+        if (isGlobalBuiltin(callee, "Number")) {
+          return { kind: "builtin", op: "numberConvert", args: [extractExpr(node.getArguments()[0] as Expression)] };
+        }
+        if (isGlobalBuiltin(callee, "BigInt")) {
+          return { kind: "builtin", op: "bigintConvert", args: [extractExpr(node.getArguments()[0] as Expression)] };
+        }
       }
     }
     // Auto-extern: if the callee resolves (via ts-morph) to a symbol declared
@@ -983,8 +1024,9 @@ function extractExpr(node: Expression): RawExpr {
 
   // new Map<K,V>() / new Set<T>() — with or without initializer
   if (Node.isNewExpression(node)) {
-    const name = node.getExpression().getText();
-    if (name === "Map" || name === "Set") {
+    const ctorExpr = node.getExpression();
+    const name = ctorExpr.getText();
+    if ((name === "Map" || name === "Set") && isGlobalBuiltin(ctorExpr, name)) {
       const typeArgs = node.getTypeArguments();
       const colCtx = currentTypeCtx({ eraseGenerics: true });
       // Use explicit type args if present, otherwise infer from TS type system.
@@ -1018,7 +1060,7 @@ function extractExpr(node: Expression): RawExpr {
           return markFreshClone(extractExpr(args[0] as Expression));
         }
         // new Map(entries) — map-from-array constructor
-        return { kind: "call", fn: { kind: "var", name: "__mapFromArray" }, args: [extractExpr(args[0] as Expression)] };
+        return { kind: "builtin", op: "mapFromArray", args: [extractExpr(args[0] as Expression)] };
       }
       // new Set([a, b, c]) — set with initial elements
       if (name === "Set" && args && args.length === 1) {
@@ -1657,7 +1699,7 @@ function markFreshClone(e: RawExpr): RawExpr {
     return { ...e, expr: markFreshClone(e.expr) };
   }
   if (e.kind === "var" || e.kind === "field" || e.kind === "index" || e.kind === "call" ||
-      e.kind === "spread" || e.kind === "setFromArray" || e.kind === "setClone") {
+      e.kind === "builtin" || e.kind === "spread" || e.kind === "setFromArray" || e.kind === "setClone") {
     return { ...e, freshClone: true };
   }
   return e;
@@ -2107,7 +2149,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       if (Node.isCallExpression(iterableExpr)) {
         const callee = iterableExpr.getExpression();
         if (Node.isPropertyAccessExpression(callee) &&
-            callee.getExpression().getText() === "Object") {
+            !callee.hasQuestionDotToken() &&
+            isGlobalBuiltin(callee.getExpression(), "Object")) {
           const method = callee.getName();
           if ((method === "entries" || method === "values") && iterableExpr.getArguments().length === 1) {
             iterableExpr = iterableExpr.getArguments()[0] as Expression;
@@ -3506,6 +3549,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (e.kind === "binop") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
       if (e.kind === "unop") { collectNamesExpr(e.expr); }
       if (e.kind === "call") { collectNamesExpr(e.fn); e.args.forEach(collectNamesExpr); }
+      if (e.kind === "builtin") { e.args.forEach(collectNamesExpr); }
       if (e.kind === "field") { collectNamesExpr(e.obj); }
       if (e.kind === "index") { collectNamesExpr(e.obj); collectNamesExpr(e.idx); }
       if (e.kind === "record") { if (e.spread) collectNamesExpr(e.spread); e.fields.forEach(f => collectNamesExpr(f.value)); }

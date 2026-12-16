@@ -76,6 +76,7 @@ function forEachChildExpr(e: TExpr, f: (c: TExpr) => void): void {
     case "unop": f(e.expr); return;
     case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": f(e.expr); return;
     case "call": f(e.fn); e.args.forEach(f); return;
+    case "builtin": e.args.forEach(f); return;
     case "index": f(e.obj); f(e.idx); return;
     case "field": f(e.obj); return;
     case "record": if (e.spread) f(e.spread); e.fields.forEach(fl => f(fl.value)); return;
@@ -245,6 +246,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     case "unop": return { ...e, expr: rewriteExpr(e.expr, hoisted) };
     case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": return { ...e, expr: rewriteExpr(e.expr, hoisted) };
     case "call": return { ...e, fn: rewriteExpr(e.fn, hoisted), args: e.args.map(a => rewriteExpr(a, hoisted)) };
+    case "builtin": return { ...e, args: e.args.map(a => rewriteExpr(a, hoisted)) };
     case "index": return { ...e, obj: rewriteExpr(e.obj, hoisted), idx: rewriteExpr(e.idx, hoisted) };
     case "field": return { ...e, obj: rewriteExpr(e.obj, hoisted) };
     case "record": return { ...e, spread: e.spread ? rewriteExpr(e.spread, hoisted) : null,

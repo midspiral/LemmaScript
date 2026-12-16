@@ -172,13 +172,19 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
       const derefs = root ? [root, ...base.derefBases] : base.derefBases;
       return { direct: [...base.direct], shallow: [...base.shallow], derefBases: [...new Set(derefs)] };
     }
+    case "builtin":
+      if (e.args.length === 1 && (
+        e.op === "optionSome" ||
+        e.op === "nullishValue" ||
+        e.op === "optNullToNullish" ||
+        e.op === "optUndefToNullish" ||
+        e.op === "nullishToOption"
+      )) {
+        return aliasSourceInfo(e.args[0]!, typeDecls, true);
+      }
+      return empty;
     case "call":
-      if (e.fn.kind === "var" && e.args.length === 1 && (
-        e.fn.name === "Some" ||
-        e.fn.name === "NullishValue" ||
-        e.fn.name === "__optNullToNullish" ||
-        e.fn.name === "__optUndefToNullish" ||
-        e.fn.name === "__nullishToOption" ||
+      if (e.fn.kind === "var" && e.args.length === 1 && e.ctorOf && (
         e.fn.name === "ArrayBranch" ||
         e.fn.name === "NonArrayBranch"
       )) {
@@ -295,6 +301,9 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
       return;
     case "call":
       collectFreeVarsExpr(e.fn, out);
+      for (const a of e.args) collectFreeVarsExpr(a, out);
+      return;
+    case "builtin":
       for (const a of e.args) collectFreeVarsExpr(a, out);
       return;
     case "index":
@@ -836,6 +845,9 @@ function checkLambdasInExpr(
       return;
     case "call":
       checkLambdasInExpr(e.fn, state, liveAfter, ensuresVars, typeDecls, fnName, out);
+      for (const a of e.args) checkLambdasInExpr(a, state, liveAfter, ensuresVars, typeDecls, fnName, out);
+      return;
+    case "builtin":
       for (const a of e.args) checkLambdasInExpr(a, state, liveAfter, ensuresVars, typeDecls, fnName, out);
       return;
     case "index":

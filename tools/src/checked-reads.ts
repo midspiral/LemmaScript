@@ -297,24 +297,27 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       if (e.op === "-" && isNullable(ty) && !isNullable(expr.ty)) ty = expr.ty;
       return { ...e, expr, ty };
     }
-    case "call": {
-      if (e.fn.kind === "field" && e.fn.field === "isArray" &&
-          e.fn.obj.kind === "var" && e.fn.obj.name === "Array" && e.args.length === 1) {
+    case "builtin": {
+      if (e.op === "arrayIsArray" && e.args.length === 1) {
         return { ...e, args: [rewriteUnionScrutinee(e.args[0]!, scope, mod)] };
       }
-      const fn = rewriteExpr(e.fn, scope, mod);
       const args = e.args.map(a => rewriteExpr(a, scope, mod));
-      if (fn.kind === "var" && args.length === 1 && args[0].kind === "checkedUnwrap") {
-        const inner = args[0].expr;
+      if (args.length === 1 && args[0]!.kind === "checkedUnwrap") {
+        const inner = args[0]!.expr;
         // Re-wrapping a same-storage checkedUnwrap (`Some(x.value)` for Option<T>,
         // `Nullish.Value(x.value)` for Nullish<T>) is a no-op; emit `x` directly.
-        if (fn.name === "Some" && inner.ty.kind === "optional" && !inner.ty.fromNullish) {
+        if (e.op === "optionSome" && inner.ty.kind === "optional" && !inner.ty.fromNullish) {
           return inner;
         }
-        if (fn.name === "NullishValue" && inner.ty.kind === "nullish") {
+        if (e.op === "nullishValue" && inner.ty.kind === "nullish") {
           return inner;
         }
       }
+      return { ...e, args };
+    }
+    case "call": {
+      const fn = rewriteExpr(e.fn, scope, mod);
+      const args = e.args.map(a => rewriteExpr(a, scope, mod));
       if (fn.kind === "var" && args.length === 1 && args[0].kind === "field" &&
           ((fn.name === "ArrayBranch" && args[0].ofVariant === "ArrayBranch") ||
            (fn.name === "NonArrayBranch" && args[0].ofVariant === "NonArrayBranch")) &&

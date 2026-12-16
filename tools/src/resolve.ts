@@ -5,7 +5,7 @@
  * No mutation — each let extends the chain, lookup walks it.
  */
 
-import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
+import type { RawBuiltinOp, RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
 import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
@@ -243,7 +243,7 @@ function coerceStr(expr: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr 
 /** Wrap a resolved expression in Some() for optional coercion. */
 function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
   return {
-    kind: "call", fn: { kind: "var", name: "Some", ty: optionalTy },
+    kind: "builtin", op: "optionSome",
     args: [value], ty: optionalTy, callKind: "pure",
   };
 }
@@ -251,7 +251,7 @@ function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
 /** Wrap a resolved non-nullish value in Nullish.Value(...) for Nullish<T> coercion. */
 function wrapNullishValue(value: TExpr, nullishTy: Ty): TExpr {
   return {
-    kind: "call", fn: { kind: "var", name: "NullishValue", ty: nullishTy },
+    kind: "builtin", op: "nullishValue",
     args: [value], ty: nullishTy, callKind: "pure",
   };
 }
@@ -312,10 +312,10 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
     if (value.ty.kind === "optional") {
       // Partially narrowed fromNullish already lives in Nullish<T> storage.
       if (value.ty.fromNullish) return { ...value, ty: targetTy };
-      const helper = optAbsent(value.ty) === "null" ? "__optNullToNullish" : "__optUndefToNullish";
+      const op = optAbsent(value.ty) === "null" ? "optNullToNullish" : "optUndefToNullish";
       return {
-        kind: "call",
-        fn: { kind: "var", name: helper, ty: targetTy },
+        kind: "builtin",
+        op,
         args: [value],
         ty: targetTy,
         callKind: "pure",
@@ -327,8 +327,8 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
   if (targetTy.kind === "optional") {
     if (value.ty.kind === "nullish" || (value.ty.kind === "optional" && value.ty.fromNullish)) {
       return {
-        kind: "call",
-        fn: { kind: "var", name: "__nullishToOption", ty: targetTy },
+        kind: "builtin",
+        op: "nullishToOption",
         args: [value],
         ty: targetTy,
         callKind: "pure",
@@ -882,10 +882,6 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
 function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
   if (fn.kind === "var" && binding(ctx.env, fn.name))
     return lookup(ctx.env, fn.name)?.kind === "fn" ? "pure" : "method";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Math") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") return "pure";
-  if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Number" && fn.field === "isSafeInteger") return "pure";
   if (fn.kind === "var" && (ctx.inSpec || ctx.inLambda) && ctx.pureFns.has(fn.name)) return "spec-pure";
   // Effectively pure bare-name externs are function calls. Impure externs are
   // lifted to statement-level method binds so repeated invocations remain
@@ -1405,33 +1401,6 @@ function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
 /** Infer return type for collection/string method calls. */
 function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
   if (fn.kind !== "field") return { kind: "unknown" };
-  // `Array.isArray(x)` always returns boolean. narrow.ts recognizes this call as
-  // a discriminator predicate when `x` has type of a synthesized array-union.
-  if (fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") {
-    return { kind: "bool" };
-  }
-  // `String.fromCharCode(n)` is the inverse of `s.charCodeAt(i)`: an int code
-  // point in, a one-character string out.
-  if (fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") {
-    return { kind: "string" };
-  }
-  if (fn.obj.kind === "var" && fn.obj.name === "Number" && fn.field === "isSafeInteger") {
-    return { kind: "bool" };
-  }
-  // Math.* numeric builtins: abs/min/max preserve the operand's numeric type
-  // (real if any operand is real); floor/ceil/round/trunc return an integer.
-  if (fn.obj.kind === "var" && fn.obj.name === "Math") {
-    if (fn.field === "abs" && args.length === 1) return args[0].ty;
-    if (fn.field === "min" || fn.field === "max") {
-      if (args.length === 0)
-        throw new Error(`Math.${fn.field}() with zero arguments returns ${fn.field === "max" ? "-Infinity" : "Infinity"}, which is not supported by the numeric model`);
-      return minMaxNumericTy(args.map(a => a.ty), `Math.${fn.field}`);
-    }
-    // trunc/round are the identity on an integer, so a nat argument stays nat.
-    if ((fn.field === "trunc" || fn.field === "round") && args.length === 1 &&
-        args[0].ty.kind === "nat") return { kind: "nat" };
-    if (["floor", "ceil", "round", "trunc"].includes(fn.field)) return { kind: "int" };
-  }
   const objTy = fn.obj.ty;
   const id = recognizeBuiltin(objTy, fn.field);
   if (id) return builtinSpec(id).ret(objTy, args, { inSpec: ctx.inSpec });
@@ -1632,10 +1601,87 @@ function resolveCoercedElems(rawElems: RawExpr[], elemTy: Ty | null, ctx: Ctx): 
   });
 }
 
+const SPEC_MATH_OPS: Readonly<Record<string, RawBuiltinOp>> = {
+  abs: "mathAbs",
+  min: "mathMin",
+  max: "mathMax",
+  ceil: "mathCeil",
+  floor: "mathFloor",
+  trunc: "mathTrunc",
+  round: "mathRound",
+};
+
+/** Resolve a structured built-in call (from extract's global-symbol check or an
+ *  unshadowed spec-level reference). Never consults user declarations. */
+function resolveBuiltin(op: RawBuiltinOp, rawArgs: RawExpr[], ctx: Ctx): TExpr {
+  switch (op) {
+    case "maxOfSeq":
+    case "minOfSeq": {
+      const name = op === "maxOfSeq" ? "Math.max" : "Math.min";
+      const { expr, types } = resolveMinMaxSequence(rawArgs[0]!, ctx, name);
+      const ty: Ty = minMaxNumericTy(types, name).kind === "real" ? { kind: "real" } : { kind: "int" };
+      // Integral helpers keep their historical call classification (`method` in
+      // bodies, `pure` in specs) so method temporaries in existing proof files
+      // remain byte-identical. Real calls use pure lowering.
+      const callKind: CallKind = ty.kind === "real" || ctx.inSpec ? "pure" : "method";
+      return { kind: "builtin", op, args: [expr], ty, callKind };
+    }
+    case "arrayIsArray": {
+      let args = rawArgs.map(a => resolveExpr(a, ctx));
+      // Keep the underlying synth array-union storage type on `Array.isArray(x)`
+      // arguments even when `x` was already narrowed in flow typing.
+      if (args.length === 1 && args[0]!.kind === "var") {
+        const storage = storageLookup(ctx.env, args[0]!.name);
+        if (storage?.kind === "user" && findSynthArrayUnion(storage.name, ctx.typeDecls)) {
+          args = [{ ...args[0]!, ty: storage }];
+        }
+      }
+      return { kind: "builtin", op, args, ty: { kind: "bool" }, callKind: "pure" };
+    }
+    case "stringFromCharCode":
+      return { kind: "builtin", op, args: rawArgs.map(a => resolveExpr(a, ctx)), ty: { kind: "string" }, callKind: "pure" };
+    case "numberIsSafeInteger":
+      return { kind: "builtin", op, args: rawArgs.map(a => resolveExpr(a, ctx)), ty: { kind: "bool" }, callKind: "pure" };
+    case "mathAbs": {
+      const args = rawArgs.map(a => resolveExpr(a, ctx));
+      const ty: Ty = args.length === 1 ? args[0]!.ty : { kind: "unknown" };
+      return { kind: "builtin", op, args, ty, callKind: "pure" };
+    }
+    case "mathMin":
+    case "mathMax": {
+      const args = rawArgs.map(a => resolveExpr(a, ctx));
+      const method = op === "mathMax" ? "max" : "min";
+      if (args.length === 0)
+        throw new Error(`Math.${method}() with zero arguments returns ${method === "max" ? "-Infinity" : "Infinity"}, which is not supported by the numeric model`);
+      const ty = minMaxNumericTy(args.map(a => a.ty), `Math.${method}`);
+      return { kind: "builtin", op, args, ty, callKind: "pure" };
+    }
+    case "mathCeil":
+    case "mathFloor":
+    case "mathTrunc":
+    case "mathRound": {
+      const args = rawArgs.map(a => resolveExpr(a, ctx));
+      const ty: Ty = (op === "mathTrunc" || op === "mathRound") && args.length === 1 && args[0]!.ty.kind === "nat"
+        ? { kind: "nat" } : { kind: "int" };
+      return { kind: "builtin", op, args, ty, callKind: "pure" };
+    }
+    case "numberConvert":
+    case "bigintConvert": {
+      const args = rawArgs.map(a => resolveExpr(a, ctx));
+      const ty: Ty = args.length === 1 && (args[0]!.ty.kind === "int" || args[0]!.ty.kind === "nat")
+        ? (op === "bigintConvert" ? { kind: "int", big: true } : { kind: "int" })
+        : { kind: "unknown" };
+      return { kind: "builtin", op, args, ty, callKind: "pure" };
+    }
+    case "mapFromArray":
+      return { kind: "builtin", op, args: rawArgs.map(a => resolveExpr(a, ctx)), ty: { kind: "unknown" }, callKind: "pure" };
+  }
+}
+
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
-  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call" || out.kind === "seqDistinct")) {
+  if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call" || out.kind === "builtin" || out.kind === "seqDistinct")) {
     return { ...out, freshClone: true };
   }
   return out;
@@ -1801,31 +1847,44 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return { kind: "unop", op: e.op, expr, ty };
     }
 
+    case "builtin":
+      return resolveBuiltin(e.op, e.args, ctx);
+
     case "call": {
-      // Extract rewrites spread min/max calls to a single sequence argument.
-      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
-        const name = e.fn.name === "MaxOfSeq" ? "Math.max" : "Math.min";
-        const { expr, types } = resolveMinMaxSequence(e.args[0], ctx, name);
-        // Integral spreads retain the existing int helper/result, including
-        // empty literals (whose nonemptiness obligation will fail verification).
-        const ty: Ty = minMaxNumericTy(types, name).kind === "real" ? { kind: "real" } : { kind: "int" };
-        // Integral helpers keep their historical call classification so method
-        // temporaries in existing proof files remain byte-identical. Real calls
-        // use the specialized lowering that promotes their sequence segments.
-        return { kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
-          args: [expr], ty, callKind: ty.kind === "real" ? "pure" : classifyCall(e.fn, ctx) };
-      }
+      const isUnshadowed = (name: string) =>
+        !binding(ctx.env, name) && !ctx.fnReturns.has(name) && !ctx.externs.has(name);
       // perm(a, b): spec-only permutation predicate — true iff `a` and `b` are
-      // reorderings of each other (equal as multisets). Lowers to the `Perm`
-      // preamble (Dafny `multiset(a) == multiset(b)`; Lean `a.toList ~ b.toList`).
-      // It has no runtime counterpart, so it is rejected outside `//@` specs.
-      if (e.fn.kind === "var" && e.fn.name === "perm" && e.args.length === 2) {
+      // reorderings of each other (equal as multisets). Only intercepted when
+      // unshadowed so a user function actually named `perm` keeps its identity.
+      if (e.fn.kind === "var" && e.fn.name === "perm" && e.args.length === 2 && isUnshadowed("perm")) {
         if (!ctx.inSpec) throw new Error("perm(a, b) may only be used in //@ specifications");
         const a = resolveExpr(e.args[0], ctx);
         const b = resolveExpr(e.args[1], ctx);
-        // Let the backend check argument types, including calls to proof helpers.
-        const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
-        return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
+        return { kind: "builtin", op: "perm", args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
+      }
+      // Specs are parsed from comments without ts-morph, so recognize global
+      // built-ins in spec expressions when the head identifier is unshadowed.
+      if (ctx.inSpec) {
+        if (e.fn.kind === "var" && e.args.length === 1 && isUnshadowed(e.fn.name)) {
+          if (e.fn.name === "MaxOfSeq") return resolveBuiltin("maxOfSeq", e.args, ctx);
+          if (e.fn.name === "MinOfSeq") return resolveBuiltin("minOfSeq", e.args, ctx);
+          if (e.fn.name === "Number") return resolveBuiltin("numberConvert", e.args, ctx);
+          if (e.fn.name === "BigInt") return resolveBuiltin("bigintConvert", e.args, ctx);
+        }
+        if (e.fn.kind === "field" && e.fn.obj.kind === "var" && isUnshadowed(e.fn.obj.name)) {
+          if (e.fn.obj.name === "Math" && Object.hasOwn(SPEC_MATH_OPS, e.fn.field)) {
+            return resolveBuiltin(SPEC_MATH_OPS[e.fn.field]!, e.args, ctx);
+          }
+          if (e.fn.obj.name === "Array" && e.fn.field === "isArray" && e.args.length === 1) {
+            return resolveBuiltin("arrayIsArray", e.args, ctx);
+          }
+          if (e.fn.obj.name === "String" && e.fn.field === "fromCharCode" && e.args.length === 1) {
+            return resolveBuiltin("stringFromCharCode", e.args, ctx);
+          }
+          if (e.fn.obj.name === "Number" && e.fn.field === "isSafeInteger" && e.args.length === 1) {
+            return resolveBuiltin("numberIsSafeInteger", e.args, ctx);
+          }
+        }
       }
       // Extern dispatch: `NS.method(args)` where NS.method is declared via
       // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
@@ -1877,24 +1936,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         return resolved;
       }), fn, ctx);
       if (paramTypes) args = projectStructuralCallArgs(args, paramTypes, ctx);
-      // Keep the underlying synth array-union storage type on `Array.isArray(x)`
-      // arguments even when `x` was already narrowed in flow typing.
-      if (fn.kind === "field" && fn.field === "isArray" &&
-          fn.obj.kind === "var" && fn.obj.name === "Array" && args.length === 1 && args[0].kind === "var") {
-        const storage = storageLookup(ctx.env, args[0].name);
-        if (storage?.kind === "user" && findSynthArrayUnion(storage.name, ctx.typeDecls)) {
-          args = [{ ...args[0], ty: storage }];
-        }
-      }
       let ty = inferMethodReturnTy(fn, args, ctx);
       // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
         ty = ctx.fnReturns.get(fn.name)!;
-      }
-      // BigInt(n) / Number(n) between integer types: identity on the model's int.
-      if (ty.kind === "unknown" && fn.kind === "var" && (fn.name === "BigInt" || fn.name === "Number") &&
-          args.length === 1 && (args[0].ty.kind === "int" || args[0].ty.kind === "nat")) {
-        ty = fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" };
       }
       // Call through a function-typed value: its fn type carries the result
       if (ty.kind === "unknown" && fn.ty.kind === "fn") ty = fn.ty.result;
@@ -2487,8 +2532,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const isEmptyLit = arr.kind === "arrayLiteral" && arr.elems.length === 0;
       assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
       const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
-      const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+      return { kind: "builtin", op: "setFromSeq", args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
     }
 
     case "setClone": {
@@ -2594,6 +2638,7 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
     case "field": return rawExprMentionsAny(e.obj, names);
     case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
     case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
+    case "builtin": return e.args.some(a => rawExprMentionsAny(a, names));
     case "record":
       return (e.spread ? rawExprMentionsAny(e.spread, names) : false) ||
         e.fields.some(f => rawExprMentionsAny(f.value, names));
@@ -3215,6 +3260,9 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
     case "call":
       if (e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
       collectCallsExpr(e.fn, fns, out);
+      for (const a of e.args) collectCallsExpr(a, fns, out);
+      return;
+    case "builtin":
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
     case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;

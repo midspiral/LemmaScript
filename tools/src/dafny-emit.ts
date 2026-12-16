@@ -144,15 +144,21 @@ function freshDafnyName(base: string): string {
   return out;
 }
 
-function resetDafnyNameCache(): void {
+function resetDafnyNameCache(reservedHelpers: ReadonlySet<string> = new Set()): void {
   _userDafnyNames = new Map();
   _generatedDafnyNames = new Map();
-  _takenDafnyNames = new Set();
+  // Reserve active Dafny preamble helper names so user locals, parameters,
+  // callbacks, types, and functions are freshened away from them and cannot
+  // capture or collide with compiler-emitted preamble calls.
+  _takenDafnyNames = new Set(reservedHelpers);
   const raws = [...userNames()].sort();
-  // Dafny-safe source names keep their spelling; names that must mangle are then
-  // freshened in the emitted namespace (safe-first, sorted → deterministic).
-  for (const raw of raws) if (dafnyBaseName(raw) === raw) { _userDafnyNames.set(raw, raw); _takenDafnyNames.add(raw); }
-  for (const raw of raws) if (dafnyBaseName(raw) !== raw) {
+  // Dafny-safe source names keep their spelling unless reserved by an active
+  // helper; names that must mangle or collide are freshened in the emitted namespace.
+  for (const raw of raws) if (dafnyBaseName(raw) === raw && !_takenDafnyNames.has(raw)) {
+    _userDafnyNames.set(raw, raw);
+    _takenDafnyNames.add(raw);
+  }
+  for (const raw of raws) if (!_userDafnyNames.has(raw)) {
     const emitted = freshDafnyName(dafnyBaseName(raw));
     _userDafnyNames.set(raw, emitted);
     _takenDafnyNames.add(emitted);
@@ -173,6 +179,9 @@ function escapeName(name: string): string {
   if (name === "\\result") return _resultName;
   const user = _userDafnyNames.get(name);
   if (user !== undefined) return user;
+  // Unbound spec-level references to Dafny preamble helpers (not declared as
+  // TS identifiers) keep their preamble spelling rather than priming away.
+  if (DAFNY_HELPER_NAMES.has(name)) return name;
   return escapeGeneratedName(name);
 }
 
@@ -700,39 +709,60 @@ function emitExpr(e: Expr): string {
       return `(${parts.join(" ==> ")})`;
     }
 
+    case "builtin": {
+      const args = e.args.map(emitExpr);
+      switch (e.op) {
+        case "OptionSome": {
+          needPreamble("OptionType");
+          const head = isEmittedUserName("Some") ? "Option.Some" : "Some";
+          return `${head}(${args.join(", ")})`;
+        }
+        case "OptionNone": {
+          needPreamble("OptionType");
+          return isEmittedUserName("None") ? "Option.None" : "None";
+        }
+        case "SetLiteral": return `{${args.join(", ")}}`;
+        case "SetToSeq": needPreamble("SetToSeq"); return `SetToSeq(${args.join(", ")})`;
+        case "SetFromSeq": needPreamble("SetFromSeq"); return `SetFromSeq(${args.join(", ")})`;
+        case "Perm": needPreamble("Perm"); return `Perm(${args.join(", ")})`;
+        case "NumberConvert":
+        case "BigIntConvert": return args[0]!;
+        case "JSFloorDiv": needPreamble("JSFloorDiv"); return `JSFloorDiv(${args.join(", ")})`;
+        case "JSRem": needPreamble("JSRem"); return `JSRem(${args.join(", ")})`;
+        case "JSTruncDiv": needPreamble("JSTruncDiv"); return `JSTruncDiv(${args.join(", ")})`;
+        case "JSStringLt": needPreamble("JSStringLt"); return `JSStringLt(${args.join(", ")})`;
+        case "CeilReal": needPreamble("CeilReal"); return `CeilReal(${args.join(", ")})`;
+        case "FloorReal": needPreamble("FloorReal"); return `FloorReal(${args.join(", ")})`;
+        case "TruncReal": needPreamble("TruncReal"); return `TruncReal(${args.join(", ")})`;
+        case "StringFromCharCode": needPreamble("StringFromCharCode"); return `StringFromCharCode(${args.join(", ")})`;
+        case "NatToString": needPreamble("NatToString"); return `NatToString(${args.join(", ")})`;
+        case "IntToString": needPreamble("NatToString"); needPreamble("IntToString"); return `IntToString(${args.join(", ")})`;
+        case "MathAbs": needPreamble("MathAbs"); return `MathAbs(${args.join(", ")})`;
+        case "MathMin": needPreamble("MathMin"); return `MathMin(${args.join(", ")})`;
+        case "MathMax": needPreamble("MathMax"); return `MathMax(${args.join(", ")})`;
+        case "IsSafeIntegerReal": needPreamble("IsSafeIntegerReal"); return `IsSafeIntegerReal(${args.join(", ")})`;
+        case "MathAbsReal": needPreamble("MathAbsReal"); return `MathAbsReal(${args.join(", ")})`;
+        case "MathMinReal": needPreamble("MathMinReal"); return `MathMinReal(${args.join(", ")})`;
+        case "MathMaxReal": needPreamble("MathMaxReal"); return `MathMaxReal(${args.join(", ")})`;
+        case "MaxOfSeq": needPreamble("MathMax"); needPreamble("MaxOfSeq"); return `MaxOfSeq(${args.join(", ")})`;
+        case "MinOfSeq": needPreamble("MathMin"); needPreamble("MinOfSeq"); return `MinOfSeq(${args.join(", ")})`;
+        case "MaxOfSeqReal": needPreamble("MathMaxReal"); needPreamble("MaxOfSeqReal"); return `MaxOfSeqReal(${args.join(", ")})`;
+        case "MinOfSeqReal": needPreamble("MathMinReal"); needPreamble("MinOfSeqReal"); return `MinOfSeqReal(${args.join(", ")})`;
+        case "SeqIntToReal": needPreamble("SeqIntToReal"); return `SeqIntToReal(${args.join(", ")})`;
+        case "ToString":
+        case "LeanIntToNat":
+        case "LeanIntFdiv":
+        case "LeanMin":
+        case "LeanMax":
+        case "LeanMaxOfArray":
+        case "LeanMinOfArray":
+        case "LeanArrayMapIntOfNat":
+          throw new Error(`Unsupported Dafny builtin: ${e.op}`);
+      }
+    }
+
     case "app": {
       const args = e.args.map(emitExpr);
-      // Optional coercions also arrive as applications, including locals
-      // whose inferred types never pass through tyToDafny.
-      if (!e.ctorOf && (e.fn === "Some" || e.fn === "None")) needPreamble("OptionType");
-      if (e.fn === "SetToSeq") { needPreamble("SetToSeq"); return `SetToSeq(${args.join(", ")})`; }
-      if (e.fn === "BigInt" || e.fn === "Number") return args[0]; // identity: both map to int
-      // Set literal: {a, b, c}
-      if (e.fn === "SetLiteral") return `{${args.join(", ")}}`;
-      if (e.fn === "JSFloorDiv") needPreamble("JSFloorDiv");
-      if (e.fn === "JSRem") needPreamble("JSRem");
-      if (e.fn === "JSTruncDiv") needPreamble("JSTruncDiv");
-      if (e.fn === "JSStringLt") needPreamble("JSStringLt");
-      if (e.fn === "CeilReal") needPreamble("CeilReal");
-      if (e.fn === "FloorReal") needPreamble("FloorReal");
-      if (e.fn === "TruncReal") needPreamble("TruncReal");
-      if (e.fn === "StringFromCharCode") needPreamble("StringFromCharCode");
-      if (e.fn === "NatToString") needPreamble("NatToString");
-      if (e.fn === "IntToString") { needPreamble("NatToString"); needPreamble("IntToString"); }
-      if (e.fn === "MathAbs") needPreamble("MathAbs");
-      if (e.fn === "MathMin") needPreamble("MathMin");
-      if (e.fn === "MathMax") needPreamble("MathMax");
-      if (e.fn === "IsSafeIntegerReal") needPreamble("IsSafeIntegerReal");
-      if (e.fn === "MathAbsReal") needPreamble("MathAbsReal");
-      if (e.fn === "MathMinReal") needPreamble("MathMinReal");
-      if (e.fn === "MathMaxReal") needPreamble("MathMaxReal");
-      if (e.fn === "MaxOfSeq") { needPreamble("MathMax"); needPreamble("MaxOfSeq"); }
-      if (e.fn === "MinOfSeq") { needPreamble("MathMin"); needPreamble("MinOfSeq"); }
-      if (e.fn === "MaxOfSeqReal") { needPreamble("MathMaxReal"); needPreamble("MaxOfSeqReal"); }
-      if (e.fn === "MinOfSeqReal") { needPreamble("MathMinReal"); needPreamble("MinOfSeqReal"); }
-      if (e.fn === "SeqIntToReal") needPreamble("SeqIntToReal");
-      if (e.fn === "Perm") needPreamble("Perm");
-      if (e.fn === "SetFromSeq") needPreamble("SetFromSeq");
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
       // tags come from source strings ("spec-pure") that escapeName leaves alone.
@@ -744,7 +774,7 @@ function emitExpr(e: Expr): string {
         // Qualify whenever the emitted constructor spelling is already claimed
         // in the user namespace, as well as when two datatypes share it.
         return _ambiguousCtors.has(e.fn) || isEmittedUserName(ctor)
-          ? `${e.ctorOf}.${ctor}(${args.join(", ")})`
+          ? `${escapeName(e.ctorOf)}.${ctor}(${args.join(", ")})`
           : `${ctor}(${args.join(", ")})`;
       }
       return `${escapeName(e.fn)}(${args.join(", ")})`;
@@ -752,11 +782,11 @@ function emitExpr(e: Expr): string {
 
     case "field": {
       const obj = emitExpr(e.obj);
-      // `size`/`length`/`keys` are collection intrinsics unless the transform
-      // proved this is a declared datatype field (then project it).
+      // `size`/`length`/`keys`/`toNat` are collection/numeric intrinsics unless
+      // the transform proved this is a declared datatype field (then project it).
       if (!e.datatypeField && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
       if (!e.datatypeField && e.field === "keys") return `${obj}.Keys`;
-      if (e.field === "toNat") return obj;
+      if (!e.datatypeField && e.field === "toNat") return obj;
       if (e.ctor && e.fromUnion) {
         const renamed = _ctorFieldRenames.get(`${e.fromUnion}.${e.ctor}.${e.field}`);
         if (renamed) return `${obj}.${escapeName(renamed)}`;
@@ -837,10 +867,10 @@ function emitExpr(e: Expr): string {
             if (sf.type.kind === "nullish") { needPreamble("NullishType"); return "Nullish.Undefined"; }
             return `/* missing: ${sf.name} */`;
           });
-          return `${ctorName}(${vals.join(", ")})`;
+          return `${escapeName(ctorName)}(${vals.join(", ")})`;
         }
         const vals = e.fields.map(f => emitExpr(f.value));
-        return `${ctorName}(${vals.join(", ")})`;
+        return `${escapeName(ctorName)}(${vals.join(", ")})`;
       }
       if (e.fields.length === 0) return `map[]`;
       const vals = e.fields.map(f => emitExpr(f.value));
@@ -1226,6 +1256,17 @@ export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
   DAFNY_PREAMBLE_KEYS.flatMap(key => declaredNames(renderPreamble(key, false))),
 );
 
+/** All top-level names introduced by an active preamble entry (functions,
+ *  predicates, lemmas, methods, datatypes/types, and built-in constructors). */
+function preambleDeclaredNames(key: DafnyPreambleKey, text: string): string[] {
+  const names = declaredNames(text);
+  const typeDecl = /^\s*(?:datatype|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+  for (const m of text.matchAll(typeDecl)) names.push(m[1]);
+  if (key === "OptionType") names.push("None", "Some");
+  if (key === "NullishType") names.push("Undefined", "Null", "Value");
+  return names;
+}
+
 // ── Constructor and record helpers ───────────────────────────
 
 let _recordCtors = new Map<string, string>();
@@ -1309,7 +1350,10 @@ function qualifyCtor(name: string, type?: string): string {
   // hasOwn: a ctor literally named "constructor" (the IR's own Expr variant)
   // must not hit Object.prototype.constructor through the bare index.
   const mapped = (Object.hasOwn(CTOR_MAP, rawName) ? CTOR_MAP[rawName] : undefined) ?? dafnyCtorName(rawName);
-  if (type) return `${type}.${mapped}`;
+  if (type) {
+    const emittedType = type === "Option" || type === "Nullish" ? type : escapeName(type);
+    return `${emittedType}.${mapped}`;
+  }
   return mapped;
 }
 
@@ -1357,10 +1401,6 @@ export function emitDafnyFile(
   _havocedTypeNames.clear();
   collectHavocedTypeNames(file.decls, _havocedTypeNames);
 
-  // Track successfully emitted pure defs — method wrappers are only
-  // skipped when the corresponding pure def was actually emitted.
-  const emittedPureDefs = new Set<string>();
-
   // Emit a decl, rolling back any preamble requirements it registered if it
   // throws, so callers that catch an emission error never observe partial
   // emitter state.
@@ -1377,37 +1417,61 @@ export function emitDafnyFile(
     }
   };
 
-  // Emit declarations
-  const declLines: string[] = [];
-  for (const decl of file.decls) {
-    if (decl.kind === "method" && emittedPureDefs.has(decl.name)) continue;
-    if (decl.kind === "namespace") {
-      // Emit each inner declaration separately so failures name the exact
-      // pure declaration that could not be translated.
-      for (const inner of decl.decls) {
-        try {
-          declLines.push("");
-          declLines.push(emitDeclTx(inner));
-          if (inner.kind === "def") emittedPureDefs.add(inner.name);
-        } catch (e) {
-          const name = "name" in inner ? inner.name : "unknown";
-          const reason = e instanceof Error ? e.message : String(e);
-          const source = tsFileName ? ` in ${tsFileName}` : "";
-          throw new Error(`Dafny emission failed for '${name}'${source}: ${reason}`);
+  // Emit declarations; if any user/generated name collides with a preamble
+  // helper that this module actually requires, re-allocate names with those
+  // active helper names reserved and re-emit once. Modules with no collision
+  // (or whose user names only match unused preambles, like `type Perm` without
+  // `perm(...)`) pay a single pass and keep their exact spellings.
+  const emitAllDecls = (): string[] => {
+    const emittedPureDefs = new Set<string>();
+    const out: string[] = [];
+    for (const decl of file.decls) {
+      if (decl.kind === "method" && emittedPureDefs.has(decl.name)) continue;
+      if (decl.kind === "namespace") {
+        // Emit each inner declaration separately so failures name the exact
+        // pure declaration that could not be translated.
+        for (const inner of decl.decls) {
+          try {
+            out.push("");
+            out.push(emitDeclTx(inner));
+            if (inner.kind === "def") emittedPureDefs.add(inner.name);
+          } catch (e) {
+            const name = "name" in inner ? inner.name : "unknown";
+            const reason = e instanceof Error ? e.message : String(e);
+            const source = tsFileName ? ` in ${tsFileName}` : "";
+            throw new Error(`Dafny emission failed for '${name}'${source}: ${reason}`);
+          }
         }
+        continue;
       }
-      continue;
+      try {
+        out.push("");
+        out.push(emitDeclTx(decl));
+        if (decl.kind === "def-by-method") emittedPureDefs.add(decl.name);
+      } catch (e) {
+        const name = "name" in decl ? decl.name : "unknown";
+        const reason = e instanceof Error ? e.message : String(e);
+        const source = tsFileName ? ` in ${tsFileName}` : "";
+        throw new Error(`Dafny emission failed for '${name}'${source}: ${reason}`);
+      }
     }
-    try {
-      declLines.push("");
-      declLines.push(emitDeclTx(decl));
-      if (decl.kind === "def-by-method") emittedPureDefs.add(decl.name);
-    } catch (e) {
-      const name = "name" in decl ? decl.name : "unknown";
-      const reason = e instanceof Error ? e.message : String(e);
-      const source = tsFileName ? ` in ${tsFileName}` : "";
-      throw new Error(`Dafny emission failed for '${name}'${source}: ${reason}`);
-    }
+    return out;
+  };
+
+  let declLines = emitAllDecls();
+  const preambleOverrides = resolvedPreambles ?? options["dafny-preambles"];
+  const activeHelperNames = new Set<string>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    if (!_neededPreambles.has(key)) continue;
+    const text = preambleOverrides[key]?.inline ?? renderPreamble(key, isUtf16());
+    for (const name of preambleDeclaredNames(key, text)) activeHelperNames.add(name);
+  }
+  if ([...activeHelperNames].some(n => _takenDafnyNames.has(n))) {
+    _resultName = "res";
+    resetDafnyNameCache(activeHelperNames);
+    _neededPreambles.clear();
+    _emittedExternAxioms = [];
+    declLines = emitAllDecls();
   }
 
   // Build output with needed preambles
@@ -1416,7 +1480,6 @@ export function emitDafnyFile(
   // Record every UTF-16 selection, including strings introduced by helpers.
   if (isUtf16()) lines.push("// lsc options: string-semantics=javascript-utf16");
 
-  const preambleOverrides = resolvedPreambles ?? options["dafny-preambles"];
   const includes = new Set<string>();
   for (const key of DAFNY_PREAMBLE_KEYS) {
     if (!_neededPreambles.has(key)) continue;

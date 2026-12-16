@@ -9,6 +9,22 @@ import type { Ty } from "./typedir.js";
 
 // ── Expressions ──────────────────────────────────────────────
 
+export type IrBuiltinOp =
+  | "OptionSome" | "OptionNone"
+  | "SetLiteral" | "SetToSeq" | "SetFromSeq"
+  | "Perm"
+  | "ToString" | "NatToString" | "IntToString"
+  | "NumberConvert" | "BigIntConvert"
+  | "JSFloorDiv" | "JSRem" | "JSTruncDiv" | "JSStringLt"
+  | "CeilReal" | "FloorReal" | "TruncReal"
+  | "StringFromCharCode" | "IsSafeIntegerReal"
+  | "MathAbs" | "MathMin" | "MathMax"
+  | "MathAbsReal" | "MathMinReal" | "MathMaxReal"
+  | "MaxOfSeq" | "MinOfSeq" | "MaxOfSeqReal" | "MinOfSeqReal"
+  | "SeqIntToReal"
+  | "LeanIntToNat" | "LeanIntFdiv" | "LeanMin" | "LeanMax"
+  | "LeanMaxOfArray" | "LeanMinOfArray" | "LeanArrayMapIntOfNat";
+
 export type Expr =
   | { kind: "var"; name: string }
   | { kind: "num"; value: number }
@@ -18,7 +34,8 @@ export type Expr =
   | { kind: "constructor"; name: string; type?: string; args: Expr[] }   // .idle / .some x — name is lowercase; emitters capitalize per backend
   | { kind: "binop"; op: string; left: Expr; right: Expr }
   | { kind: "unop"; op: string; expr: Expr }
-  | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`.
+  | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`. Strictly user/extern/closure calls — compiler intrinsics use `builtin`.
+  | { kind: "builtin"; op: IrBuiltinOp; args: Expr[] }          // compiler-emitted helper/intrinsic (distinct from user `app` calls)
   | { kind: "field"; obj: Expr; field: string; fromUnion?: string; ctor?: string; datatypeField?: boolean }   // x.res, arr.size; fromUnion set ⇒ `field` is a destructor of that (base) discriminated-union type. Dafny reads `x.field` directly; Lean must `match` since multi-ctor inductives have no field projections. ctor pins the owning constructor when several variants share the field name. datatypeField set ⇒ `field` is a declared datatype field (proven by the transform), so the Dafny emitter projects it rather than treating `size`/`length`/`keys` as the collection intrinsic (`|obj|`, `.Keys`).
   | { kind: "toNat"; expr: Expr }                               // expr.toNat
   | { kind: "toInt"; expr: Expr }                               // nat → int coercion
@@ -281,7 +298,7 @@ export function anyExpr(e: Expr, pred: ExprPred): boolean {
     case "constructor": return e.args.some(a => anyExpr(a, pred));
     case "binop": return anyExpr(e.left, pred) || anyExpr(e.right, pred);
     case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": case "checkedToNat": case "seqDistinct": return anyExpr(e.expr, pred);
-    case "app": return e.args.some(a => anyExpr(a, pred));
+    case "app": case "builtin": return e.args.some(a => anyExpr(a, pred));
     case "field": return anyExpr(e.obj, pred);
     case "index": return anyExpr(e.arr, pred) || anyExpr(e.idx, pred);
     case "stringIndex": return anyExpr(e.str, pred) || anyExpr(e.idx, pred);

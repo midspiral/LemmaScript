@@ -131,7 +131,7 @@ for (const [text, names] of [
 // whichever is active, which is only safe while both declare the same names.
 for (const [helper, value] of [
   ["StringTrim", { kind: "methodCall", obj: { kind: "str", value: " a " }, objTy: { kind: "string" }, method: "trim", args: [], monadic: false }],
-  ["StringFromCharCode", { kind: "app", fn: "StringFromCharCode", args: [{ kind: "num", value: 65 }] }],
+  ["StringFromCharCode", { kind: "builtin", op: "StringFromCharCode", args: [{ kind: "num", value: 65 }] }],
 ] as const) {
   test(`${helper} declares the same helper names under both string semantics`, () => {
     const file = moduleWith({ kind: "const", name: "value", type: { kind: "string" }, value: value as Expr });

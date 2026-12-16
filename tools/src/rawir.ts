@@ -77,6 +77,15 @@ export type RawChainStep =
   | { kind: "call"; args: RawExpr[] }
   | { kind: "index"; idx: RawExpr };
 
+export type RawBuiltinOp =
+  | "maxOfSeq" | "minOfSeq"
+  | "mathAbs" | "mathMin" | "mathMax" | "mathCeil" | "mathFloor" | "mathTrunc" | "mathRound"
+  | "arrayIsArray"
+  | "stringFromCharCode"
+  | "numberIsSafeInteger"
+  | "numberConvert" | "bigintConvert"
+  | "mapFromArray";
+
 export type RawExpr =
   | { kind: "var"; name: string; freshClone?: true }
   | { kind: "num"; value: number }
@@ -86,6 +95,7 @@ export type RawExpr =
   | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
   | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
+  | { kind: "builtin"; op: RawBuiltinOp; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
   | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }

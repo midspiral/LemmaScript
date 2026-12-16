@@ -251,6 +251,7 @@ function rewriteChildrenExpr(e: Expr): Expr {
     case "unop": return { ...e, expr: r(e.expr) };
     case "implies": return { ...e, premises: e.premises.map(r), conclusion: r(e.conclusion) };
     case "app": return { ...e, args: e.args.map(r) };
+    case "builtin": return { ...e, args: e.args.map(r) };
     case "field": return { ...e, obj: r(e.obj) };
     case "toNat": return { ...e, expr: r(e.expr) };
     case "toInt": return { ...e, expr: r(e.expr) };

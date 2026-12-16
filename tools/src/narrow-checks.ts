@@ -277,6 +277,9 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
     case "seqDistinct": case "nullishSentinel":
       walkExpr(e.expr, scope, ctx);
       return;
+    case "builtin":
+      for (const a of e.args) walkExpr(a, scope, ctx);
+      return;
     case "field": {
       requireUnwrapped(e.obj, "a field receiver", scope, ctx);
       walkExpr(e.obj, scope, ctx);
@@ -452,6 +455,7 @@ export function show(e: TExpr): string {
     case "binop": return `(${show(e.left)} ${e.op} ${show(e.right)})`;
     case "unop": return `${e.op}${show(e.expr)}`;
     case "call": return `${show(e.fn)}(${e.args.map(show).join(", ")})`;
+    case "builtin": return `${e.op}(${e.args.map(show).join(", ")})`;
     case "index": return `${show(e.obj)}[${show(e.idx)}]`;
     case "field": return `${show(e.obj)}.${e.field}`;
     case "conditional": return `(${show(e.cond)} ? ${show(e.then)} : ${show(e.else)})`;

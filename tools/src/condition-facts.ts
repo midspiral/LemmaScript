@@ -476,10 +476,7 @@ export function isNarrowablePath(e: TExpr): boolean {
 /** Detect `Array.isArray(<path>)` where `<path>` is a narrowable path whose
  *  type is a synthesized array-union (discriminant `"__isArray__"`). */
 export function isArrayFact(call: TExpr, ctx: CondCtx): (IsArrayFact & { variant: "ArrayBranch" }) | null {
-  if (call.kind !== "call") return null;
-  if (call.fn.kind !== "field" || call.fn.field !== "isArray") return null;
-  if (call.fn.obj.kind !== "var" || call.fn.obj.name !== "Array") return null;
-  if (call.args.length !== 1) return null;
+  if (call.kind !== "builtin" || call.op !== "arrayIsArray" || call.args.length !== 1) return null;
   const arg = call.args[0];
   if (!isNarrowablePath(arg) || arg.ty.kind !== "user") return null;
   const decl = unionDeclOfTy(ctx.decls, arg.ty);

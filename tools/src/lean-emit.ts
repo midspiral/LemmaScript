@@ -429,7 +429,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a =>
-        (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
+        (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
       );
       return `${head} ${args.join(" ")}`;
     }
@@ -439,7 +439,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
     case "seqDistinct": {
       const s = emitExpr(e.expr);
-      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "builtin" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       return `${arg}.toList.eraseDups.toArray`;
     }
     case "tupleLiteral":
@@ -455,7 +455,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "mapLiteral": {
       const wrapArg = (a: Expr) => {
         const s = emitExpr(a);
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall")
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall")
           ? `(${s})` : s;
       };
       return e.entries.reduce(
@@ -472,7 +472,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       while (unwrapObj.kind === "record" && unwrapObj.spread && unwrapObj.fields.length === 0) {
         unwrapObj = unwrapObj.spread;
       }
-      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
+      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "builtin" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.
@@ -493,7 +493,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         } finally {
           _boolCtx = prevBoolCtx;
         }
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || rendered.startsWith("-"))
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || rendered.startsWith("-"))
           ? `(${rendered})` : rendered;
       });
       return emitMethodCall(e.objTy, e.method, e.monadic, receiver, args);
@@ -532,7 +532,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // native `in`; Lean uses the method form for HashMap/HashSet.
       if (e.op === "in") {
         const recv = emitExpr(e.right);
-        const wrap = e.right.kind === "binop" || e.right.kind === "app" || e.right.kind === "methodCall";
+        const wrap = e.right.kind === "binop" || e.right.kind === "app" || e.right.kind === "builtin" || e.right.kind === "methodCall";
         return `${wrap ? `(${recv})` : recv}.contains ${emitExpr(e.left)}`;
       }
       if (!(e.op in PREC) && e.op !== "==" && e.op !== "!=") {
@@ -597,11 +597,59 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return parentPrec !== undefined ? `(${acc})` : acc;
     }
 
+    case "builtin": {
+      const args = e.args.map(a => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      });
+      switch (e.op) {
+        case "OptionSome": return `some ${args[0]}`;
+        case "OptionNone": return `none`;
+        case "SetToSeq": return `${args[0]}.toArray`;
+        case "SetFromSeq": return `Std.HashSet.ofList ${args[0]}.toList`;
+        case "ToString": return `toString ${args[0]}`;
+        case "JSRem": return `Int.tmod ${args[0]} ${args[1]}`;
+        case "JSTruncDiv": return `Int.tdiv ${args[0]} ${args[1]}`;
+        case "Perm": return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
+        case "LeanIntToNat": return `_root_.Int.toNat ${args[0]}`;
+        case "LeanIntFdiv": return `Int.fdiv ${args[0]} ${args[1]}`;
+        case "LeanMin": return `Min.min ${args[0]} ${args[1]}`;
+        case "LeanMax": return `Max.max ${args[0]} ${args[1]}`;
+        case "LeanMaxOfArray": return `LemmaScript.maxOfArray ${args[0]}`;
+        case "LeanMinOfArray": return `LemmaScript.minOfArray ${args[0]}`;
+        case "LeanArrayMapIntOfNat": return `Array.map Int.ofNat ${args[0]}`;
+        case "MathAbs": return `MathAbs ${args[0]}`;
+        case "NumberConvert": return `Number ${args[0]}`;
+        case "BigIntConvert": return `BigInt ${args[0]}`;
+        case "SetLiteral":
+        case "StringFromCharCode":
+        case "NatToString":
+        case "IntToString":
+        case "JSFloorDiv":
+        case "JSStringLt":
+        case "CeilReal":
+        case "FloorReal":
+        case "TruncReal":
+        case "IsSafeIntegerReal":
+        case "MathMin":
+        case "MathMax":
+        case "MathAbsReal":
+        case "MathMinReal":
+        case "MathMaxReal":
+        case "MaxOfSeq":
+        case "MinOfSeq":
+        case "MaxOfSeqReal":
+        case "MinOfSeqReal":
+        case "SeqIntToReal":
+          return args.length ? `${e.op} ${args.join(" ")}` : e.op;
+      }
+    }
+
     case "app": {
       // A bare negative literal argument (`f -7 2`) parses as subtraction in Lean.
       const args = e.args.map(a => {
         const s = emitExpr(a);
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "builtin" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       });
       // Datatype constructor (tagged by transform): Lean needs the qualified name
       // `BaseType.variant`; a bare `variant` is an unknown identifier. (Dafny keeps
@@ -611,23 +659,6 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const base = escapeName(e.ctorOf);
         return args.length ? `${base}.${ctor} ${args.join(" ")}` : `${base}.${ctor}`;
       }
-      // Option constructors arrive Dafny-spelled from transform (`app "Some"`);
-      // Lean core exports the lowercase forms as top-level names.
-      if (e.fn === "Some" && args.length === 1) return `some ${args[0]}`;
-      if (e.fn === "None" && args.length === 0) return `none`;
-      // SetToSeq → .toArray for Lean (HashSet has native toArray)
-      if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
-      if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
-      if (e.fn === "ToString" && args.length === 1) return `toString ${args[0]}`;
-      // JSRem (JS truncated remainder) → Lean's native truncated `Int.tmod`
-      if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;
-      // JSTruncDiv (JS truncated bigint division) → Lean's native `Int.tdiv`
-      if (e.fn === "JSTruncDiv" && args.length === 2) return `Int.tdiv ${args[0]} ${args[1]}`;
-      // perm(a, b) → `List.Perm` on the underlying lists. Dafny lowers it to
-      // `multiset(a) == multiset(b)`; the Lean image is `a.toList ~ b.toList`,
-      // which mathlib's `List.Perm` provides (reflexivity, symmetry,
-      // `perm_append_comm`, and `Perm.count_eq` for the count-invariance payoff).
-      if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
       const fnName = escapeName(e.fn);
       return args.length ? `${fnName} ${args.join(" ")}` : fnName;
     }
@@ -698,7 +729,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const arr = emitExpr(e.arr);
       // Parenthesize a low-precedence array expr (e.g. a function application)
       // so the index binds to the whole thing, not its last token.
-      const wrap = e.arr.kind === "app" || e.arr.kind === "binop" || e.arr.kind === "methodCall" || e.arr.kind === "if" || e.arr.kind === "let" || e.arr.kind === "unop";
+      const wrap = e.arr.kind === "app" || e.arr.kind === "builtin" || e.arr.kind === "binop" || e.arr.kind === "methodCall" || e.arr.kind === "if" || e.arr.kind === "let" || e.arr.kind === "unop";
       return `${wrap ? `(${arr})` : arr}[${emitExpr(e.idx)}]!`;
     }
 
