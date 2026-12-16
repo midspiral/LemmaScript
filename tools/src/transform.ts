@@ -268,6 +268,16 @@ function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
 
+/** Names of same-file functions safe to call inline inside a `while` condition
+ *  without lifting: on Lean, emitted `Pure.` mirrors with no `requires`
+ *  (emitting `Pure.<fn>` directly would skip checking `requires`); on Dafny,
+ *  all emitted pure `function`s (Dafny checks `requires` on `function` calls
+ *  natively). */
+let _pureInlineInWhileNames: Set<string> = new Set();
+
+/** True while lowering a `while` condition expression (not nested lambdas). */
+let _inWhileCond = false;
+
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
  *  to another union's tag, passed as an argument, …). Each gets a generated
  *  `<Union>_<disc>` discriminator function beside its datatype, returning
@@ -708,6 +718,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // callKind "unknown" and fall through to the regular case below where
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
+    if (_inWhileCond && _pureInlineInWhileNames.has(e.fn.name)) {
+      const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
+      const prefix = _opts.backend === "lean" ? "Pure." : "";
+      return { kind: "app", fn: prefix + e.fn.name, args,
+        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
+    }
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
@@ -862,7 +878,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return {
           kind: "binop",
           op: e.op === "===" ? "=" : "≠",
-          left: transformExpr(e.left.obj),
+          left: lowerExpr(e.left.obj, _inWhileCond ? binds : null),
           right: { kind: "constructor", name: e.right.value, type: objTy, args: [] },
         };
       }
@@ -1302,13 +1318,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       };
     }
 
-    case "field":
+    case "field": {
+      const subBinds = _inWhileCond ? binds : null;
       if (e.field === "length" && isArray(e.obj.ty))
-        return { kind: "field", obj: transformExpr(e.obj), field: "size" };
+        return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: "size" };
       if (e.field === "length" && e.obj.ty.kind === "string")
-        return { kind: "field", obj: transformExpr(e.obj), field: "length" };
+        return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: "length" };
       if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"))
-        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize" };
+        return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: "collectionSize" };
       // Boolean discriminant bare access: `result.ok` where Result has variants
       // {ok: true, ...} | {ok: false, ...}. String discriminants are always used via
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
@@ -1317,7 +1334,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.isDiscriminant && e.obj.ty.kind === "user") {
         const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
         if (decl?.variants?.some(v => v.name === "true")) {
-          return { kind: "field", obj: transformExpr(e.obj), field: "true_?" };
+          return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: "true_?" };
         }
         // Surviving string-discriminant read (`x.kind` used as a value —
         // compared against another union's tag, passed as an argument, …):
@@ -1354,29 +1371,31 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             );
           }
           const ctor = e.ofVariant;
-          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
+          return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isRecordType(e.obj.ty) };
+      return { kind: "field", obj: lowerExpr(e.obj, subBinds), field: e.field, datatypeField: isRecordType(e.obj.ty) };
+    }
 
     case "index": {
       if (e.obj.ty.kind === "string") {
         return { kind: "stringIndex", str: lowerExpr(e.obj, binds), idx: lowerExpr(e.idx, binds) };
       }
-      const idx = transformExpr(e.idx);
+      const subBinds = _inWhileCond ? binds : null;
+      const idx = lowerExpr(e.idx, subBinds);
       if (e.obj.ty.kind === "tuple") {
         // resolve guarantees a numeric-literal index here; project at that slot.
-        return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
+        return { kind: "tupleProj", obj: lowerExpr(e.obj, subBinds), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
         // Mirrors the .get() → .getDirect switch below: when resolve has
         // narrowed the key (via `k in m`), or the result type is already
         // non-optional/non-nullish, emit direct access; otherwise emit `get`.
         const method = (e.narrowedMapKey || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
-        return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
+        return { kind: "methodCall", obj: lowerExpr(e.obj, subBinds), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
-      return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
+      return { kind: "index", arr: lowerExpr(e.obj, subBinds), idx: wrappedIdx };
     }
 
     case "call": {
@@ -1864,7 +1883,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Pass the module typeDecls (not []), so type lookups inside the lambda
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
-      const body = transformStmts(e.body, _typeDecls);
+      const prevInWhileCond = _inWhileCond;
+      _inWhileCond = false;
+      let body: Stmt[];
+      try {
+        body = transformStmts(e.body, _typeDecls);
+      } finally {
+        _inWhileCond = prevInWhileCond;
+      }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
       // it (Dafny lambdas are expression-only; Lean prefers the expression form
@@ -2530,7 +2556,7 @@ function requireDoneWithForBreaks(stmts: Stmt[], fnName: string): void {
       if (!s.doneWith && stmtsContainBreak(s.body)) {
         throw new Error(
           `${fnName}: loop with break needs //@ done_with on the Lean backend ` +
-          `(an early return in a loop also lowers to a break). ` +
+          `(an early return or a lifted call in a while condition also lowers to a break). ` +
           `Use //@ done_with true when the loop invariants carry the exit facts.`);
       }
       requireDoneWithForBreaks(s.body, fnName);
@@ -2880,6 +2906,16 @@ function liftMethodCalls(e: TExpr): { binds: Stmt[]; expr: Expr } {
   return { binds, expr: lowerExpr(e, binds) };
 }
 
+function liftWhileCondition(e: TExpr): { binds: Stmt[]; expr: Expr } {
+  const prev = _inWhileCond;
+  _inWhileCond = true;
+  try {
+    return liftMethodCalls(e);
+  } finally {
+    _inWhileCond = prev;
+  }
+}
+
 // ── Transform statements ─────────────────────────────────────
 
 function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
@@ -3173,15 +3209,32 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [...binds, { kind: "if", cond, then: transformStmts(s.then, typeDecls), else: transformStmts(s.else, typeDecls) }];
     }
 
-    case "while":
+    case "while": {
+      const { binds, expr: cond } = liftWhileCondition(asCondition(s.cond));
+      const body = eliminateTopLevelContinue(transformStmts(s.body, typeDecls));
+      if (binds.length > 0) {
+        return [{
+          kind: "while",
+          cond: { kind: "bool", value: true },
+          invariants: s.invariants.map(transformSpecExpr),
+          decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
+          doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
+          body: [
+            ...binds,
+            { kind: "if", cond: negateExpr(cond), then: [{ kind: "break" }], else: [] },
+            ...body,
+          ],
+        }];
+      }
       return [{
         kind: "while",
-        cond: transformExpr(asCondition(s.cond)),
+        cond,
         invariants: s.invariants.map(transformSpecExpr),
         decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
-        body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
+        body,
       }];
+    }
 
     case "throw":
       return [{ kind: "assert", expr: { kind: "bool", value: false } }];
@@ -3710,12 +3763,14 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _branchCounter = 0;
   _cmpCounter = 0;
   _inSpec = false;
+  _inWhileCond = false;
   _writeBackFrames = [];
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
+  _pureInlineInWhileNames = _opts.backend === "dafny" ? new Set(_pureDefNames) : new Set();
   const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
   // Module-level constants
@@ -3794,6 +3849,10 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       }
     }
   }
+  _pureDefNames = new Set([...pureDefs.map(d => d.name), ...defByMethods.map(d => d.name)]);
+  _pureInlineInWhileNames = _opts.backend === "lean"
+    ? new Set(pureDefs.filter(d => d.requires.length === 0).map(d => d.name))
+    : new Set(_pureDefNames);
 
   const base = mod.file.split("/").pop()?.replace(/\.ts$/, "") ?? "module";
   // Lean module base — overridable via `//@ lean-module` (see lsc.ts). Only the

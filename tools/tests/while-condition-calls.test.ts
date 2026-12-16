@@ -1,0 +1,295 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Project, ScriptTarget } from "ts-morph";
+import { extractModule } from "../src/extract.ts";
+import { resolveModule } from "../src/resolve.ts";
+import { narrowModule } from "../src/narrow.ts";
+import { transformModuleLean, transformModuleDafny } from "../src/transform.ts";
+import { peepholeModule } from "../src/peephole.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
+
+function parseTyped(tsText: string, fileName: string) {
+  const project = new Project({
+    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    useInMemoryFileSystem: true,
+  });
+  const sf = project.createSourceFile(fileName, tsText, { overwrite: true });
+  const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
+  assert.deepEqual(diags, [], `invalid TS in ${fileName}: ${JSON.stringify(diags)}`);
+  return narrowModule(resolveModule(extractModule(sf)));
+}
+
+function compileLean(tsText: string, fileName: string): string {
+  const typed = parseTyped(tsText, fileName);
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(typed);
+  const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+  const optDef = peepholeModule(defFile, "lean");
+  return [optTypes ? emitLeanFile(optTypes) : "", emitLeanFile(optDef)].filter(Boolean).join("\n\n");
+}
+
+function compileDafny(tsText: string, fileName: string): string {
+  const typed = parseTyped(tsText, fileName);
+  let { typesFile, defFile } = transformModuleDafny(typed);
+  if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
+  defFile = peepholeModule(defFile, "dafny");
+  const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
+  return emitDafnyFile(merged, fileName);
+}
+
+test("pure without requires in while condition emits Pure.<fn> directly on Lean (#465)", () => {
+  const src = `
+//@ pure
+export function small(k: number): boolean {
+  return k < 3;
+}
+
+export function count(): number {
+  let k = 0;
+  while (small(k)) {
+    //@ invariant k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop.ts");
+  assert.match(lean, /while Pure\.small k\n/, lean);
+  assert.doesNotMatch(lean, /while true/, lean);
+  assert.doesNotMatch(lean, /while small k/, lean);
+
+  const dafny = compileDafny(src, "wloop.ts");
+  assert.match(dafny, /while small\(k\)/, dafny);
+});
+
+test("pure without requires inside && while condition emits Pure.<fn> inline (#465)", () => {
+  const src = `
+//@ pure
+export function isA(ch: string): boolean {
+  return ch === "a";
+}
+
+export function scan(s: string): number {
+  let e = 0;
+  while (e < s.length && isA(s.slice(e, e + 1))) {
+    //@ invariant 0 <= e && e <= s.length
+    //@ decreases s.length - e
+    e = e + 1;
+  }
+  return e;
+}
+`;
+  const lean = compileLean(src, "wloop_and.ts");
+  assert.match(lean, /while e < s\.length && Pure\.isA \(JSString\.slice s e \(e \+ 1\)\)/, lean);
+  assert.doesNotMatch(lean, /while true/, lean);
+});
+
+test("pure with requires in while condition lifts via method on Lean to preserve precondition check", () => {
+  const src = `
+//@ pure
+export function isSmallNonNeg(k: number): boolean {
+  //@ requires k >= 0
+  //@ ensures \\result === (k < 3)
+  return k < 3;
+}
+
+export function count(): number {
+  //@ ensures \\result === 3
+  let k = 0;
+  while (isSmallNonNeg(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop_pure_req.ts");
+  assert.match(lean, /while true\n/, lean);
+  assert.match(lean, /let _t0 ← isSmallNonNeg k\n\s+if !\(_t0\) then\n\s+break/, lean);
+  assert.doesNotMatch(lean, /while Pure\.isSmallNonNeg/, lean);
+
+  // Dafny checks function requires directly in while conditions.
+  const dafny = compileDafny(src, "wloop_pure_req.ts");
+  assert.match(dafny, /while isSmallNonNeg\(k\)/, dafny);
+  assert.doesNotMatch(dafny, /while true/, dafny);
+});
+
+test("pure with requires in && while condition preserves short-circuiting on Lean", () => {
+  const src = `
+//@ pure
+export function isCharA(ch: string): boolean {
+  //@ requires ch.length === 1
+  //@ ensures \\result === (ch === "a")
+  return ch === "a";
+}
+
+export function scan(s: string): number {
+  let e = 0;
+  while (e < s.length && isCharA(s.slice(e, e + 1))) {
+    //@ invariant 0 <= e && e <= s.length
+    //@ decreases s.length - e
+    //@ done_with true
+    e = e + 1;
+  }
+  return e;
+}
+`;
+  const lean = compileLean(src, "wloop_pure_req_and.ts");
+  assert.match(lean, /while true\n/, lean);
+  assert.match(
+    lean,
+    /let mut _branch0 : Bool := e < s\.length\n\s+if _branch0 then\n\s+let _t0 ← isCharA \(JSString\.slice s e \(e \+ 1\)\)\n\s+_branch0 := _t0\n\s+if !\(_branch0\) then\n\s+break/,
+    lean,
+  );
+});
+
+test("non-pure method in while condition lifts via while true + break on Lean and Dafny", () => {
+  const src = `
+export function stepNeeded(k: number): boolean {
+  //@ requires k >= 0
+  //@ ensures \\result === (k < 3)
+  let remaining = 3 - k;
+  if (remaining < 0) {
+    remaining = 0;
+  }
+  return remaining > 0;
+}
+
+export function count(): number {
+  //@ ensures \\result === 3
+  let k = 0;
+  while (stepNeeded(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with k === 3
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop_impure.ts");
+  assert.match(lean, /while true\n/, lean);
+  assert.match(lean, /let _t0 ← stepNeeded k\n\s+if !\(_t0\) then\n\s+break/, lean);
+
+  const dafny = compileDafny(src, "wloop_impure.ts");
+  assert.match(dafny, /while true\n/, dafny);
+  assert.match(dafny, /var i_t0 := stepNeeded\(k\);\n\s+if !\(i_t0\) \{\n\s+break;\n\s+\}/, dafny);
+});
+
+test("lifted while condition without //@ done_with is rejected clearly on Lean", () => {
+  const srcPureReq = `
+//@ pure
+export function isSmallNonNeg(k: number): boolean {
+  //@ requires k >= 0
+  return k < 3;
+}
+
+export function count(): number {
+  let k = 0;
+  while (isSmallNonNeg(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  assert.throws(
+    () => compileLean(srcPureReq, "wloop_missing_done_with.ts"),
+    /needs \/\/@ done_with on the Lean backend.*lifted call in a while condition/,
+  );
+});
+
+test("pure function whose Pure mirror was stripped (Math.max spread) lifts instead of emitting broken Pure.<fn>", () => {
+  const src = `
+export function hasPositiveMax(xs: number[]): boolean {
+  return Math.max(...xs) > 0;
+}
+
+export function count(xs: number[]): number {
+  //@ requires xs.length > 0
+  let k = 0;
+  while (k < 3 && hasPositiveMax(xs)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with true
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop_max_spread.ts");
+  assert.match(lean, /let _t\d+ ← hasPositiveMax xs/, lean);
+  assert.doesNotMatch(lean, /Pure\.hasPositiveMax/, lean);
+});
+
+test("while condition supports negated lifted calls and calls inside field/index/argument subexpressions", () => {
+  const src = `
+//@ pure
+export function small(k: number): boolean {
+  return k < 3;
+}
+
+//@ pure
+export function makeTag(k: number): string {
+  return k < 3 ? "a" : "";
+}
+
+export function isDone(k: number): boolean {
+  let d = k >= 3;
+  if (d) {
+    d = true;
+  }
+  return d;
+}
+
+export function nextVal(k: number): number {
+  let v = k;
+  v = v + 0;
+  return v;
+}
+
+export function loopNegated(): number {
+  let k = 0;
+  while (!isDone(k)) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with true
+    k = k + 1;
+  }
+  return k;
+}
+
+export function loopPureField(): number {
+  let k = 0;
+  while (makeTag(k).length > 0) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    k = k + 1;
+  }
+  return k;
+}
+
+export function loopPureWithImpureArg(): number {
+  let k = 0;
+  while (small(nextVal(k))) {
+    //@ invariant 0 <= k && k <= 3
+    //@ decreases 3 - k
+    //@ done_with true
+    k = k + 1;
+  }
+  return k;
+}
+`;
+  const lean = compileLean(src, "wloop_subexprs.ts");
+  // `!isDone(k)` negates cleanly to `if _t0 then break` (no double negation)
+  assert.match(lean, /let _t0 ← isDone k\n\s+if _t0 then\n\s+break/, lean);
+  // Pure call inside `.length` receiver emits `Pure.makeTag k` inline without `while true`
+  assert.match(lean, /while \(Pure\.makeTag k\)\.length > 0\n/, lean);
+  // Pure outer call with impure argument lifts the argument and calls `Pure.small _t1`
+  assert.match(lean, /let _t1 ← nextVal k\n\s+if !\(Pure\.small _t1\) then\n\s+break/, lean);
+});
