@@ -1805,7 +1805,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // Extract rewrites spread min/max calls to a single sequence argument
       // tagged with `syntheticBuiltin: true`, keeping them distinct from any
       // user-declared function or extern named `MaxOfSeq` / `MinOfSeq`.
-      if (e.syntheticBuiltin && e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
+      // Unbound `MaxOfSeq(xs)` / `MinOfSeq(xs)` written directly in `//@` specs
+      // also retain type-directed int/real helper selection unless shadowed by
+      // an actual user declaration, extern, or binding.
+      if (e.fn.kind === "var"
+          && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq")
+          && e.args.length === 1
+          && (e.syntheticBuiltin || (ctx.inSpec && !binding(ctx.env, e.fn.name) && !ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name)))) {
         const name = e.fn.name === "MaxOfSeq" ? "Math.max" : "Math.min";
         const { expr, types } = resolveMinMaxSequence(e.args[0], ctx, name);
         // Integral spreads retain the existing int helper/result, including

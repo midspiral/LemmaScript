@@ -443,6 +443,27 @@ export function peakReal(): number {
     const realRes = verifyDafny(realGen);
     assert.equal(realRes.status, 0, realRes.output);
   }
+
+  // Unbound MaxOfSeq/MinOfSeq in a spec retains type-directed real helper selection
+  // even without opting into inline ensures.
+  for (const [fnName, mathMethod] of [
+    ["MaxOfSeq", "max"],
+    ["MinOfSeq", "min"],
+  ] as const) {
+    const specRealGen = compileDafny(String.raw`
+//@ type xs real[]
+//@ type \result real
+//@ requires xs.length > 0
+//@ ensures \result === ${fnName}(xs)
+export function peak(xs: number[]): number {
+  return Math.${mathMethod}(...xs);
+}
+`);
+    assert.match(specRealGen, new RegExp(`function peak\\(xs: seq<real>\\): real\\n  requires \\(\\|xs\\| > 0\\)\\n\\{\\n  ${fnName}Real\\(xs\\)\\n\\}`));
+    assert.match(specRealGen, new RegExp(`lemma peak_ensures\\(xs: seq<real>\\)\\n  requires \\(\\|xs\\| > 0\\)\\n  ensures \\(peak\\(xs\\) == ${fnName}Real\\(xs\\)\\)`));
+    const specRealRes = verifyDafny(specRealGen);
+    assert.equal(specRealRes.status, 0, specRealRes.output);
+  }
 });
 
 test("arrow functions support //@ inline-ensures and //@ lemma-ensures", () => {
