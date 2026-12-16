@@ -1402,6 +1402,326 @@ function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
   return expr;
 }
 
+let spreadBinder = 0;
+
+function isSetSourceRawExpr(raw: RawExpr): boolean {
+  let inner = raw.kind === "nonNull" ? raw.expr : raw;
+  while (inner.kind === "setClone") {
+    inner = inner.expr.kind === "nonNull" ? inner.expr.expr : inner.expr;
+  }
+  return inner.kind === "setFromArray" ||
+    (inner.kind === "emptyCollection" && inner.collectionType === "Set");
+}
+
+function isPureTrivialTExpr(e: TExpr): boolean {
+  return e.kind === "num" || e.kind === "bigint" || e.kind === "str" || e.kind === "bool" || e.kind === "var";
+}
+
+function wrapLetBindings(bindings: { name: string; value: TExpr }[], body: TExpr): TExpr {
+  let out = body;
+  for (let i = bindings.length - 1; i >= 0; i--) {
+    const b = bindings[i]!;
+    out = { kind: "let", name: b.name, value: b.value, body: out, ty: body.ty };
+  }
+  return out;
+}
+
+function describeCallTarget(fn: RawExpr): string {
+  if (fn.kind === "var") return fn.name;
+  if (fn.kind === "field") return fn.obj.kind === "var" ? `${fn.obj.name}.${fn.field}` : `.${fn.field}`;
+  return fn.kind;
+}
+
+function assertArraySpreadElemCompatible(
+  spreadElem: Ty,
+  targetElem: Ty,
+  typeDecls: TypeDeclInfo[],
+  method: "push" | "unshift" | "concat",
+): void {
+  const conflation = arrayConcatConflation(targetElem, spreadElem, typeDecls);
+  if (conflation) {
+    throw new Error(`Cannot spread into array.${method}(...): ${conflation}`);
+  }
+  const expTarget = expandAlias(targetElem, typeDecls);
+  const expSpread = expandAlias(spreadElem, typeDecls);
+  if (expSpread.kind === "unknown" || expTarget.kind === "unknown") return;
+  if ((expTarget.kind === "optional" && expSpread.kind !== "optional") ||
+      (expTarget.kind === "nullish" && expSpread.kind !== "nullish")) {
+    throw new Error(
+      `Cannot spread '${tyToCanonical(spreadElem)}[]' into array.${method}(...) on '${tyToCanonical(targetElem)}[]' without wrapping elements`,
+    );
+  }
+}
+
+function hoistIntoBindings(expr: TExpr, bindings: { name: string; value: TExpr }[]): TExpr {
+  if (isPureTrivialTExpr(expr)) return expr;
+  const name = freshName(`_sp${spreadBinder++}`);
+  bindings.push({ name, value: expr });
+  return { kind: "var", name, ty: expr.ty };
+}
+
+/** Lower variadic `array.push(a, ...xs, b)` / `array.unshift(a, ...xs, b)`
+ *  into a single concatenated sequence expression preserving left-to-right
+ *  evaluation order and single evaluation of every spread operand. */
+function resolveArraySpreadPushArgs(
+  rawArgs: RawExpr[],
+  recvTy: { kind: "array"; elem: Ty },
+  method: "push" | "unshift",
+  ctx: Ctx,
+): TExpr {
+  const bindings: { name: string; value: TExpr }[] = [];
+  const segments: TExpr[] = [];
+  let currentElems: TExpr[] = [];
+  const elemSlot = recvTy.elem;
+  const elemCtx = (elemSlot.kind === "user" || elemSlot.kind === "array" ||
+      elemSlot.kind === "optional" || elemSlot.kind === "nullish")
+    ? { ...ctx, returnTy: elemSlot } : ctx;
+
+  const flushElems = () => {
+    if (currentElems.length > 0) {
+      segments.push({ kind: "arrayLiteral", elems: currentElems, ty: recvTy });
+      currentElems = [];
+    }
+  };
+  const hoistPrior = () => {
+    for (let i = 0; i < segments.length; i++) {
+      segments[i] = hoistIntoBindings(segments[i]!, bindings);
+    }
+    for (let i = 0; i < currentElems.length; i++) {
+      currentElems[i] = hoistIntoBindings(currentElems[i]!, bindings);
+    }
+  };
+
+  for (const a of rawArgs) {
+    if (a.kind !== "spread") {
+      currentElems.push(coerceToTargetTy(resolveExpr(a, elemCtx), elemSlot, ctx.typeDecls));
+      continue;
+    }
+    if (isSetSourceRawExpr(a.expr)) {
+      const arr = resolveSpreadSegment(a.expr, ctx);
+      const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+      if (arrTy.kind === "array") {
+        assertArraySpreadElemCompatible(arrTy.elem, elemSlot, ctx.typeDecls, method);
+      }
+      flushElems();
+      segments.push(arr);
+      continue;
+    }
+    if (a.expr.kind === "arrayLiteral") {
+      for (const el of a.expr.elems) {
+        currentElems.push(coerceToTargetTy(resolveExpr(el, elemCtx), elemSlot, ctx.typeDecls));
+      }
+      continue;
+    }
+    const spread = resolveExpr(a.expr, ctx);
+    const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
+    if (spreadTy.kind === "tuple") {
+      if (spread.kind === "arrayLiteral") {
+        for (const el of spread.elems) {
+          currentElems.push(coerceToTargetTy(el, elemSlot, ctx.typeDecls));
+        }
+      } else {
+        let tupleRef: TExpr = spread;
+        if (spread.kind !== "var") {
+          hoistPrior();
+          const tmp = freshName(`_sp${spreadBinder++}`);
+          bindings.push({ name: tmp, value: spread });
+          tupleRef = { kind: "var", name: tmp, ty: spreadTy };
+        }
+        for (let j = 0; j < spreadTy.elems.length; j++) {
+          const proj: TExpr = {
+            kind: "index",
+            obj: tupleRef,
+            idx: { kind: "num", value: j, ty: { kind: "nat" } },
+            ty: spreadTy.elems[j]!,
+          };
+          currentElems.push(coerceToTargetTy(proj, elemSlot, ctx.typeDecls));
+        }
+      }
+      continue;
+    }
+    if (spreadTy.kind === "array") {
+      assertArraySpreadElemCompatible(spreadTy.elem, elemSlot, ctx.typeDecls, method);
+      flushElems();
+      segments.push(spread);
+      continue;
+    }
+    if (spreadTy.kind === "set") {
+      throw new Error(
+        "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
+      );
+    }
+    throw new Error(
+      `Spread argument in array.${method}(...) requires an array, tuple, or new Set(...) (got ${tyToCanonical(spreadTy)})`,
+    );
+  }
+  flushElems();
+  let combined: TExpr;
+  if (segments.length === 0) {
+    combined = { kind: "arrayLiteral", elems: [], ty: recvTy };
+  } else {
+    combined = segments[0]!;
+    for (let i = 1; i < segments.length; i++) {
+      combined = { kind: "binop", op: "arrayConcat", left: combined, right: segments[i]!, ty: recvTy };
+    }
+  }
+  return wrapLetBindings(bindings, combined);
+}
+
+/** Lower `array.concat(a, ...xs, b)` with spread arguments. Tuple spreads expand
+ *  into positional args (preserving per-element flattening); array spreads are
+ *  allowed only when the spread's element type is definitely non-array (since
+ *  JS `Array.prototype.concat` flattens array arguments by one level). */
+function resolveArrayConcatSpreadArgs(
+  rawArgs: RawExpr[],
+  recvTy: { kind: "array"; elem: Ty },
+  ctx: Ctx,
+): { bindings: { name: string; value: TExpr }[]; args: TExpr[] } {
+  const bindings: { name: string; value: TExpr }[] = [];
+  const outArgs: TExpr[] = [];
+  const hoistPrior = () => {
+    for (let i = 0; i < outArgs.length; i++) {
+      outArgs[i] = hoistIntoBindings(outArgs[i]!, bindings);
+    }
+  };
+  const checkNonArrayElem = (elemTy: Ty) => {
+    const exp = expandAlias(elemTy, ctx.typeDecls);
+    if (exp.kind === "array" || exp.kind === "unknown" ||
+        (exp.kind === "user" && findSynthArrayUnion(exp.name, ctx.typeDecls))) {
+      throw new Error(
+        `Spread argument in array.concat(...) is not supported when element type '${tyToCanonical(elemTy)}' may be an array (Array.prototype.concat flattens array arguments)`,
+      );
+    }
+    assertArraySpreadElemCompatible(elemTy, recvTy.elem, ctx.typeDecls, "concat");
+  };
+
+  for (const a of rawArgs) {
+    if (a.kind !== "spread") {
+      outArgs.push(resolveExpr(a, ctx));
+      continue;
+    }
+    if (isSetSourceRawExpr(a.expr)) {
+      const arr = resolveSpreadSegment(a.expr, ctx);
+      const arrTy = expandAlias(arr.ty, ctx.typeDecls);
+      if (arrTy.kind === "array") checkNonArrayElem(arrTy.elem);
+      outArgs.push(arr);
+      continue;
+    }
+    if (a.expr.kind === "arrayLiteral") {
+      for (const el of a.expr.elems) outArgs.push(resolveExpr(el, ctx));
+      continue;
+    }
+    const spread = resolveExpr(a.expr, ctx);
+    const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
+    if (spreadTy.kind === "tuple") {
+      if (spread.kind === "arrayLiteral") {
+        outArgs.push(...spread.elems);
+      } else {
+        let tupleRef: TExpr = spread;
+        if (spread.kind !== "var") {
+          hoistPrior();
+          const tmp = freshName(`_sp${spreadBinder++}`);
+          bindings.push({ name: tmp, value: spread });
+          tupleRef = { kind: "var", name: tmp, ty: spreadTy };
+        }
+        for (let j = 0; j < spreadTy.elems.length; j++) {
+          outArgs.push({
+            kind: "index",
+            obj: tupleRef,
+            idx: { kind: "num", value: j, ty: { kind: "nat" } },
+            ty: spreadTy.elems[j]!,
+          });
+        }
+      }
+      continue;
+    }
+    if (spreadTy.kind === "array") {
+      checkNonArrayElem(spreadTy.elem);
+      outArgs.push(spread);
+      continue;
+    }
+    if (spreadTy.kind === "set") {
+      throw new Error(
+        "Spreading a Set value into an array is not supported because Set<T> is modeled as unordered; use [...new Set(arr)] to deduplicate an array in insertion order",
+      );
+    }
+    throw new Error(
+      `Spread argument in array.concat(...) requires an array, tuple, or new Set(...) (got ${tyToCanonical(spreadTy)})`,
+    );
+  }
+  return { bindings, args: outArgs };
+}
+
+/** Expand spread arguments in an ordinary call (function, method, extern, or
+ *  callback). Only literal spreads (`...[a, b]`) and fixed-arity tuple spreads
+ *  can be expanded positionally; non-tuple spreads fail closed with a targeted
+ *  diagnostic. Preserves left-to-right evaluation order and evaluates every
+ *  non-trivial tuple spread expression once via `TExpr.let`. */
+function expandTupleSpreadCallArgs(
+  rawArgs: RawExpr[],
+  calleeDesc: string,
+  slotTyFor: (index: number) => Ty | null,
+  ctx: Ctx,
+): { bindings: { name: string; value: TExpr }[]; args: TExpr[] } {
+  const bindings: { name: string; value: TExpr }[] = [];
+  const outArgs: TExpr[] = [];
+  const hoistPrior = () => {
+    for (let i = 0; i < outArgs.length; i++) {
+      outArgs[i] = hoistIntoBindings(outArgs[i]!, bindings);
+    }
+  };
+  const resolvePositional = (a: RawExpr): TExpr => {
+    const slotTy = slotTyFor(outArgs.length);
+    const aCtx = slotTy &&
+        (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")
+      ? { ...ctx, returnTy: slotTy } : ctx;
+    return resolveExpr(a, aCtx);
+  };
+
+  for (const a of rawArgs) {
+    if (a.kind !== "spread") {
+      outArgs.push(resolvePositional(a));
+      continue;
+    }
+    if (a.expr.kind === "arrayLiteral") {
+      for (const el of a.expr.elems) outArgs.push(resolvePositional(el));
+      continue;
+    }
+    const spread = resolveExpr(a.expr, ctx);
+    const spreadTy = expandAlias(spread.ty, ctx.typeDecls);
+    const elemTys: Ty[] | null =
+      spreadTy.kind === "tuple" ? spreadTy.elems
+      : spreadTy.kind === "array" && a.tupleArity !== undefined
+        ? Array.from({ length: a.tupleArity }, () => spreadTy.elem)
+      : null;
+    if (!elemTys) {
+      throw new Error(
+        `Spread argument in call to '${calleeDesc}' requires a tuple type (got '${tyToCanonical(spreadTy)}'); variable-length array spreads are only supported for Math.max/Math.min and array .push/.unshift/.concat`,
+      );
+    }
+    if (spread.kind === "arrayLiteral") {
+      outArgs.push(...spread.elems);
+      continue;
+    }
+    let tupleRef: TExpr = spread;
+    if (spread.kind !== "var") {
+      hoistPrior();
+      const tmp = freshName(`_sp${spreadBinder++}`);
+      bindings.push({ name: tmp, value: spread });
+      tupleRef = { kind: "var", name: tmp, ty: spreadTy };
+    }
+    for (let j = 0; j < elemTys.length; j++) {
+      outArgs.push({
+        kind: "index",
+        obj: tupleRef,
+        idx: { kind: "num", value: j, ty: { kind: "nat" } },
+        ty: elemTys[j]!,
+      });
+    }
+  }
+  return { bindings, args: outArgs };
+}
+
 /** Infer return type for collection/string method calls. */
 function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
   if (fn.kind !== "field") return { kind: "unknown" };
@@ -1839,43 +2159,119 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
           if (ext.impure && ctx.inLambda)
             throw new Error(`impure extern ${qualified} cannot be called from a lambda`);
-          const args = projectStructuralCallArgs(e.args.map(a => resolveExpr(a, ctx)), ext.params, ctx);
+          let bindings: { name: string; value: TExpr }[] = [];
+          let resolvedArgs: TExpr[];
+          if (e.args.some(a => a.kind === "spread")) {
+            const expanded = expandTupleSpreadCallArgs(
+              e.args,
+              qualified,
+              i => i < ext.params.length ? ext.params[i]! : null,
+              ctx,
+            );
+            bindings = expanded.bindings;
+            resolvedArgs = expanded.args;
+          } else {
+            resolvedArgs = e.args.map(a => resolveExpr(a, ctx));
+          }
+          const args = projectStructuralCallArgs(resolvedArgs, ext.params, ctx);
           const fn: TExpr = { kind: "var", name: ext.flat, ty: { kind: "unknown" } };
-          return {
+          return wrapLetBindings(bindings, {
             kind: "call", fn, args, ty: ext.returnTy,
             callKind: ext.impure ? "method" : "pure",
             paramTys: ext.params,
-          };
+          });
         }
       }
       const fn = resolveExpr(e.fn, ctx);
-      const builtinId = fn.kind === "field" ? recognizeBuiltin(fn.obj.ty, fn.field) : null;
+      const recvTy = fn.kind === "field" ? expandAlias(fn.obj.ty, ctx.typeDecls) : null;
+      const builtinId = fn.kind === "field" && recvTy ? recognizeBuiltin(recvTy, fn.field) : null;
       const bSpec = builtinId ? builtinSpec(builtinId) : null;
+      const hasSpreadArg = e.args.some(a => a.kind === "spread");
+      // Variadic array .push(...args) / .unshift(...args) with spread operands:
+      // lower to a single concatenated sequence argument (`spreadConcat: true`).
+      if (hasSpreadArg && (builtinId === "array.push" || builtinId === "array.unshift") &&
+          fn.kind === "field" && recvTy?.kind === "array") {
+        const combined = resolveArraySpreadPushArgs(e.args, recvTy, fn.field as "push" | "unshift", ctx);
+        return {
+          kind: "call", fn, args: [combined], ty: recvTy,
+          callKind: classifyCall(e.fn, ctx), builtinId, spreadConcat: true,
+        };
+      }
+      // Variadic array .concat(...args) with spread operands.
+      if (hasSpreadArg && builtinId === "array.concat" &&
+          fn.kind === "field" && recvTy?.kind === "array") {
+        const { bindings, args } = resolveArrayConcatSpreadArgs(e.args, recvTy, ctx);
+        let concatFn = fn;
+        const allBindings = [...bindings];
+        if (bindings.length > 0 && !isPureTrivialTExpr(fn.obj)) {
+          const recvName = freshName(`_sp${spreadBinder++}`);
+          allBindings.unshift({ name: recvName, value: fn.obj });
+          concatFn = { ...fn, obj: { kind: "var", name: recvName, ty: fn.obj.ty } };
+        }
+        return wrapLetBindings(allBindings, {
+          kind: "call", fn: concatFn, args, ty: recvTy,
+          callKind: classifyCall(e.fn, ctx), builtinId,
+        });
+      }
       const rawArgs = inferLambdaParamTypes(fn, e.args, ctx);
       // Propagate parameter / builtin-slot types to arguments for record literal
       // resolution and collection element/key/value coercion (e.g., narrowed `T`
       // or literals passed into `Set<T | null>.has`, `Map<K | null, V>.set`, etc.).
       const paramTypes = fn.kind === "var" && !binding(ctx.env, fn.name) ? ctx.fnParams.get(fn.name) ?? null : null;
-      const initial = fn.kind === "field" && fn.field === "reduce" && rawArgs.length >= 2
-        ? resolveExpr(rawArgs[1], ctx) : undefined;
-      const callback = callbackContext(fn, initial);
-      let args = coerceCallArgs(rawArgs.map((a, i) => {
-        const slotTy = (paramTypes && i < paramTypes.length ? paramTypes[i] : null)
-          ?? (bSpec?.argSlot && fn.kind === "field" ? bSpec.argSlot(fn.obj.ty, i) : null);
-        let aCtx = ctx;
-        if (slotTy &&
-            (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")) {
-          aCtx = { ...aCtx, returnTy: slotTy };
+      let spreadBindings: { name: string; value: TExpr }[] = [];
+      let callFn = fn;
+      let args: TExpr[];
+      if (hasSpreadArg) {
+        const expanded = expandTupleSpreadCallArgs(
+          rawArgs,
+          describeCallTarget(e.fn),
+          i => (paramTypes && i < paramTypes.length ? paramTypes[i]! : null)
+            ?? (bSpec?.argSlot && fn.kind === "field" ? bSpec.argSlot(fn.obj.ty, i) : null),
+          ctx,
+        );
+        spreadBindings = [...expanded.bindings];
+        // Preserve JS left-to-right order: evaluate a non-trivial receiver or
+        // callee expression before any hoisted spread-argument bindings.
+        if (spreadBindings.length > 0) {
+          if (callFn.kind === "field" && !isPureTrivialTExpr(callFn.obj)) {
+            const recvName = freshName(`_sp${spreadBinder++}`);
+            spreadBindings.unshift({ name: recvName, value: callFn.obj });
+            callFn = { ...callFn, obj: { kind: "var", name: recvName, ty: callFn.obj.ty } };
+          } else if (callFn.kind !== "var" && callFn.kind !== "field") {
+            const calleeName = freshName(`_sp${spreadBinder++}`);
+            spreadBindings.unshift({ name: calleeName, value: callFn });
+            callFn = { kind: "var", name: calleeName, ty: callFn.ty };
+          }
         }
-        if (i === 0 && a.kind === "lambda" && callback)
-          return resolveCallback(a, callback.actual, callback.baseArity, aCtx);
-        const resolved = i === 1 && initial ? initial : resolveExpr(a, aCtx);
-        if (bSpec?.argSlot && fn.kind === "field") {
-          const bSlot = bSpec.argSlot(fn.obj.ty, i);
-          if (bSlot) return coerceToTargetTy(resolved, bSlot, ctx.typeDecls);
-        }
-        return resolved;
-      }), fn, ctx);
+        args = coerceCallArgs(expanded.args.map((resolved, i) => {
+          if (bSpec?.argSlot && fn.kind === "field") {
+            const bSlot = bSpec.argSlot(fn.obj.ty, i);
+            if (bSlot) return coerceToTargetTy(resolved, bSlot, ctx.typeDecls);
+          }
+          return resolved;
+        }), callFn, ctx);
+      } else {
+        const initial = fn.kind === "field" && fn.field === "reduce" && rawArgs.length >= 2
+          ? resolveExpr(rawArgs[1], ctx) : undefined;
+        const callback = callbackContext(fn, initial);
+        args = coerceCallArgs(rawArgs.map((a, i) => {
+          const slotTy = (paramTypes && i < paramTypes.length ? paramTypes[i] : null)
+            ?? (bSpec?.argSlot && fn.kind === "field" ? bSpec.argSlot(fn.obj.ty, i) : null);
+          let aCtx = ctx;
+          if (slotTy &&
+              (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")) {
+            aCtx = { ...aCtx, returnTy: slotTy };
+          }
+          if (i === 0 && a.kind === "lambda" && callback)
+            return resolveCallback(a, callback.actual, callback.baseArity, aCtx);
+          const resolved = i === 1 && initial ? initial : resolveExpr(a, aCtx);
+          if (bSpec?.argSlot && fn.kind === "field") {
+            const bSlot = bSpec.argSlot(fn.obj.ty, i);
+            if (bSlot) return coerceToTargetTy(resolved, bSlot, ctx.typeDecls);
+          }
+          return resolved;
+        }), fn, ctx);
+      }
       if (paramTypes) args = projectStructuralCallArgs(args, paramTypes, ctx);
       // Keep the underlying synth array-union storage type on `Array.isArray(x)`
       // arguments even when `x` was already narrowed in flow typing.
@@ -1912,10 +2308,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      return wrapLetBindings(spreadBindings, { kind: "call", fn: callFn, args, ty, callKind: classifyCall(e.fn, ctx),
         ...(builtinId ? { builtinId } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
-        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) });
     }
 
     case "index": {
@@ -2105,18 +2501,52 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             const fakeFn: TExpr = { kind: "field", obj: fakeObj, field: lastField.name, ty: lastField.ty };
             const builtinId = recognizeBuiltin(priorInTy, lastField.name);
             const bSpec = builtinId ? builtinSpec(builtinId) : null;
+            const hasSpreadArg = rawArgs.some(a => a.kind === "spread");
+            if (hasSpreadArg && (builtinId === "array.push" || builtinId === "array.unshift") &&
+                priorInTy.kind === "array") {
+              const combined = resolveArraySpreadPushArgs(rawArgs, priorInTy, lastField.name as "push" | "unshift", ctx);
+              chain.push({ kind: "call", args: [combined], ty: priorInTy, callKind: "method", builtinId, spreadConcat: true });
+              stepInTy = priorInTy;
+              continue;
+            }
+            if (hasSpreadArg && builtinId === "array.concat" && priorInTy.kind === "array") {
+              const { bindings, args } = resolveArrayConcatSpreadArgs(rawArgs, priorInTy, ctx);
+              if (bindings.length > 0) {
+                throw new Error("Non-variable tuple spread in optional-chaining array.concat(...) is not supported; bind the tuple to a variable first");
+              }
+              chain.push({ kind: "call", args, ty: priorInTy, callKind: "method", builtinId });
+              stepInTy = priorInTy;
+              continue;
+            }
             rawArgs = inferLambdaParamTypes(fakeFn, rawArgs);
-            const initial = lastField.name === "reduce" && rawArgs.length >= 2 ? resolveExpr(rawArgs[1], ctx) : undefined;
-            const callback = callbackContext(fakeFn, initial);
-            const args = rawArgs.map((a, i) => {
-              const slotTy = bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null;
-              const aCtx = slotTy && (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")
-                ? { ...ctx, returnTy: slotTy } : ctx;
-              const resolved = i === 0 && a.kind === "lambda" && callback
-                ? resolveCallback(a, callback.actual, callback.baseArity, aCtx)
-                : i === 1 && initial ? initial : resolveExpr(a, aCtx);
-              return slotTy ? coerceToTargetTy(resolved, slotTy, ctx.typeDecls) : resolved;
-            });
+            let args: TExpr[];
+            if (hasSpreadArg) {
+              const expanded = expandTupleSpreadCallArgs(
+                rawArgs,
+                `.${lastField.name}`,
+                i => bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null,
+                ctx,
+              );
+              if (expanded.bindings.length > 0) {
+                throw new Error(`Non-variable tuple spread in optional-chaining call '.${lastField.name}(...)' is not supported; bind the tuple to a variable first`);
+              }
+              args = expanded.args.map((resolved, i) => {
+                const slotTy = bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null;
+                return slotTy ? coerceToTargetTy(resolved, slotTy, ctx.typeDecls) : resolved;
+              });
+            } else {
+              const initial = lastField.name === "reduce" && rawArgs.length >= 2 ? resolveExpr(rawArgs[1], ctx) : undefined;
+              const callback = callbackContext(fakeFn, initial);
+              args = rawArgs.map((a, i) => {
+                const slotTy = bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null;
+                const aCtx = slotTy && (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")
+                  ? { ...ctx, returnTy: slotTy } : ctx;
+                const resolved = i === 0 && a.kind === "lambda" && callback
+                  ? resolveCallback(a, callback.actual, callback.baseArity, aCtx)
+                  : i === 1 && initial ? initial : resolveExpr(a, aCtx);
+                return slotTy ? coerceToTargetTy(resolved, slotTy, ctx.typeDecls) : resolved;
+              });
+            }
             callTy = inferMethodReturnTy(fakeFn, args, ctx);
             callKind = "method";
             chain.push({ kind: "call", args, ty: callTy, callKind,
@@ -2124,7 +2554,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             stepInTy = callTy;
             continue;
           }
-          const args = rawArgs.map(a => resolveExpr(a, ctx));
+          let args: TExpr[];
+          if (rawArgs.some(a => a.kind === "spread")) {
+            const expanded = expandTupleSpreadCallArgs(rawArgs, "optional-chaining call", () => null, ctx);
+            if (expanded.bindings.length > 0) {
+              throw new Error("Non-variable tuple spread in optional-chaining call is not supported; bind the tuple to a variable first");
+            }
+            args = expanded.args;
+          } else {
+            args = rawArgs.map(a => resolveExpr(a, ctx));
+          }
           chain.push({ kind: "call", args, ty: callTy, callKind });
           stepInTy = callTy;
         }
@@ -3434,6 +3873,7 @@ function precomputeFieldTypesInner(typeDecls: TypeDeclInfo[]) {
 export function resolveModule(raw: RawModule): TModule {
   callbackCounter = 0;
   mergeBinder = 0;
+  spreadBinder = 0;
   _warnedRefEq.clear();
   precomputeFieldTypes(raw.typeDecls);
   const pureFns = computePureFns(raw.functions, raw.externs ?? []);

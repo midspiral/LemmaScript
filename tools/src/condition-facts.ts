@@ -394,7 +394,8 @@ export function applyChain(body: TExpr, chain: OptChain["chain"]): TExpr {
     if (step.kind === "field") body = { kind: "field", obj: body, field: step.name, ty: step.ty };
     else if (step.kind === "index") body = { kind: "index", obj: body, idx: step.idx, ty: step.ty };
     else body = { kind: "call", fn: body, args: step.args, ty: step.ty, callKind: step.callKind,
-      ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
+      ...(step.builtinId ? { builtinId: step.builtinId } : {}),
+      ...(step.spreadConcat ? { spreadConcat: true as const } : {}) };
   }
   return body;
 }

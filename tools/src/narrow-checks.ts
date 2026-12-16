@@ -347,6 +347,10 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
       walkExpr(e.left, scope, ctx);
       walkExpr(e.right, scope, ctx);
       return;
+    case "let":
+      walkExpr(e.value, scope, ctx);
+      walkExpr(e.body, extend(scope, [{ name: e.name, ty: e.value.ty }]), ctx);
+      return;
     case "someMatch":
       walkScrutinee(e.scrutinee, scope, ctx);
       walkExpr(e.someBody, withBinder(scope, e.binder, e.binderTy, e.scrutinee, ctx), ctx);
@@ -456,6 +460,7 @@ export function show(e: TExpr): string {
     case "field": return `${show(e.obj)}.${e.field}`;
     case "conditional": return `(${show(e.cond)} ? ${show(e.then)} : ${show(e.else)})`;
     case "nullish": return `(${show(e.left)} ?? ${show(e.right)})`;
+    case "let": return `(let ${e.name} = ${show(e.value)} in ${show(e.body)})`;
     case "someMatch": return `someMatch ${show(e.scrutinee)} { Some(${e.binder}) => ${show(e.someBody)}, None => ${show(e.noneBody)} }`;
     case "checkedUnwrap": return `(${show(e.expr)}).value`;
     case "seqDistinct": return `SeqDistinct(${show(e.expr)})`;

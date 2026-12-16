@@ -166,6 +166,7 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
         : s.kind === "index" ? { ...s, idx: r(s.idx) }
         : s) };
     case "nullish": return { ...e, left: r(e.left), right: r(e.right) };
+    case "let": return { ...e, value: r(e.value), body: r(e.body) };
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
     case "seqDistinct": return { ...e, expr: r(e.expr) };
@@ -1576,6 +1577,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
           return lowered;
         });
+        // arr.push(...spread) / arr.unshift(...spread): lowered to a single
+        // concatenated sequence arg in resolve; emit as array concatenation.
+        if (e.spreadConcat && e.fn.obj.ty.kind === "array" && args.length === 1) {
+          if (method === "push") {
+            return { kind: "binop", op: "arrayConcat", left: recv, right: args[0] };
+          }
+          if (method === "unshift") {
+            return { kind: "binop", op: "arrayConcat", left: args[0], right: recv };
+          }
+        }
         // arr.concat(...args): each array arg is spread, each value arg appended.
         if (method === "concat" && e.fn.obj.ty.kind === "array") {
           let acc = recv;
@@ -1956,7 +1967,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           if (step.kind === "field") bodyT = { kind: "field", obj: bodyT, field: step.name, ty: step.ty };
           else if (step.kind === "index") bodyT = { kind: "index", obj: bodyT, idx: step.idx, ty: step.ty };
           else bodyT = { kind: "call", fn: bodyT, args: step.args, ty: step.ty, callKind: step.callKind,
-            ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
+            ...(step.builtinId ? { builtinId: step.builtinId } : {}),
+            ...(step.spreadConcat ? { spreadConcat: true as const } : {}) };
         }
         let valBody = lowerExpr(bodyT, binds);
         let absentBody: Expr;
@@ -2031,6 +2043,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return ctorExpr;
       }
       return { kind: "let", name: freshName(`_nullish${_liftCounter++}`), value: lowered, body: ctorExpr };
+    }
+
+    case "let": {
+      const val = lowerExpr(e.value, binds);
+      if (binds) {
+        binds.push({ kind: "let", name: e.name, type: e.value.ty, mutable: false, value: val });
+        return lowerExpr(e.body, binds);
+      }
+      const type = e.value.ty.kind !== "unknown" ? e.value.ty : undefined;
+      return { kind: "let", name: e.name, ...(type ? { type } : {}), value: val, body: lowerExpr(e.body, null) };
     }
 
     case "someMatch": {
@@ -2899,6 +2921,8 @@ function hasPreconditionExpr(e: TExpr): boolean {
       return hasPreconditionExpr(e.cond) || hasPreconditionExpr(e.then) || hasPreconditionExpr(e.else);
     case "nullish":
       return hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
+    case "let":
+      return hasPreconditionExpr(e.value) || hasPreconditionExpr(e.body);
     case "someMatch":
       return hasPreconditionExpr(e.scrutinee) || hasPreconditionExpr(e.someBody) || hasPreconditionExpr(e.noneBody);
     case "tagMatch":
@@ -3181,17 +3205,19 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const mapExpr = s.expr.scrutinee.fn.obj;
         const mapName = mapExpr.kind === "var" ? mapExpr.name : undefined;
         const keyExpr = lowerExpr(s.expr.scrutinee.args[0], null);
-        const pushArg = lowerExpr(s.expr.someBody.args[0], null);
+        const { binds: pushBinds, expr: pushArg } = liftMethodCalls(s.expr.someBody.args[0]);
         if (mapName) {
           const mapVar: Expr = { kind: "var", name: mapName };
           const directGet: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "getDirect", args: [keyExpr], monadic: false };
-          const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: (mapExpr.ty as any).value, method: "push", args: [pushArg], monadic: false };
+          const pushed: Expr = s.expr.someBody.spreadConcat
+            ? { kind: "binop", op: "arrayConcat", left: directGet, right: pushArg }
+            : { kind: "methodCall", obj: directGet, objTy: (mapExpr.ty as any).value, method: "push", args: [pushArg], monadic: false };
           const updated: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "set", args: [keyExpr, pushed], monadic: false };
           const hasCond: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "has", args: [keyExpr], monadic: false };
           return [{
             kind: "if",
             cond: hasCond,
-            then: [{ kind: "assign", target: mapName, value: updated }, ...emitWriteBacksForTarget(mapName, _writeBackFrames)],
+            then: [...pushBinds, { kind: "assign", target: mapName, value: updated }, ...emitWriteBacksForTarget(mapName, _writeBackFrames)],
             else: [],
           }];
         }
