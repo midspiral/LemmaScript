@@ -1013,6 +1013,7 @@ function choosePureResultBinder(d: FnDef | FnDefByMethod, extraTaken: string[] =
   ];
   const taken = (n: string): boolean =>
     extraTaken.includes(n) ||
+    _structureDecls.has(n) ||
     escapeName(d.name) === n ||
     d.typeParams.some(t => t.replace(/\(.*\)/, "") === n) ||
     d.params.some(p => escapeName(p.name) === n) ||

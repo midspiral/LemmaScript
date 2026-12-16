@@ -358,7 +358,7 @@ export function Number(x: number): number {
   assert.notEqual(badRes.status, 0, badRes.output);
 });
 
-test("inline ensures chooses a fresh result binder when res collides with a parameter, quantifier variable, or by-method local", () => {
+test("inline ensures chooses a fresh result binder when res collides with a parameter, quantifier variable, record type, or by-method local", () => {
   const paramCollision = compileDafny(String.raw`
 //@ inline-ensures
 //@ ensures \result === res + 1
@@ -382,6 +382,21 @@ export function lenWithQuantRes(xs: number[]): number {
   );
   const quantVerified = verifyDafny(quantCollision);
   assert.equal(quantVerified.status, 0, quantVerified.output);
+
+  const recordCollision = compileDafny(String.raw`
+interface res {
+  value: number;
+}
+
+//@ inline-ensures
+//@ ensures \result === { value: x }
+export function makeRes(x: number): res {
+  return { value: x };
+}
+`);
+  assert.match(recordCollision, /function makeRes\(x: int\): \(res': res\)\n  ensures \(res' == res\(x\)\)/);
+  const recordVerified = verifyDafny(recordCollision);
+  assert.equal(recordVerified.status, 0, recordVerified.output);
 
   const byMethodLocalCollision = compileDafny(String.raw`
 export function sumPos(xs: number[]): number {
