@@ -144,19 +144,6 @@ export type TChainStep =
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
   | { kind: "index"; idx: TExpr; ty: Ty };
 
-/** Dafny/backend helper ops referenced directly by name in unbound specs. */
-export type TSpecHelperOp =
-  | "OptionSome" | "OptionNone"
-  | "SetToSeq" | "SetFromSeq" | "Perm"
-  | "NatToString" | "IntToString"
-  | "JSFloorDiv" | "JSRem" | "JSTruncDiv" | "JSStringLt"
-  | "CeilReal" | "FloorReal" | "TruncReal"
-  | "StringFromCharCode" | "IsSafeIntegerReal"
-  | "MathAbs" | "MathMin" | "MathMax"
-  | "MathAbsReal" | "MathMinReal" | "MathMaxReal"
-  | "MaxOfSeqReal" | "MinOfSeqReal"
-  | "SeqIntToReal";
-
 export type TBuiltinOp =
   | "maxOfSeq" | "minOfSeq"
   | "mathAbs" | "mathMin" | "mathMax" | "mathCeil" | "mathFloor" | "mathTrunc" | "mathRound"
@@ -165,12 +152,13 @@ export type TBuiltinOp =
   | "numberIsSafeInteger"
   | "numberConvert" | "bigintConvert"
   | "mapFromArray"
-  | "setFromSeq"
+  | "setFromSeq" | "setToSeq"
   | "perm"
-  | "optionSome"
+  | "jsRem" | "jsTruncDiv"
+  | "optionSome" | "optionNone"
   | "nullishValue"
   | "optNullToNullish" | "optUndefToNullish" | "nullishToOption"
-  | TSpecHelperOp;
+  | "dafnyHelper";
 
 // ── Expressions ──────────────────────────────────────────────
 
@@ -182,7 +170,7 @@ export type TExpr =
   | { kind: "bool"; value: boolean; ty: Ty }
   | { kind: "binop"; op: string; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
-  | { kind: "builtin"; op: TBuiltinOp; args: TExpr[]; ty: Ty; callKind: CallKind; freshClone?: true }
+  | { kind: "builtin"; op: TBuiltinOp; helperName?: string; args: TExpr[]; ty: Ty; callKind: CallKind; freshClone?: true }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
       /** Owning datatype of a compiler-inserted constructor application. */

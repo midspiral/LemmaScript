@@ -13,7 +13,7 @@ import {
   type LscOptions,
   type ResolvedDafnyPreambles,
 } from "./config.js";
-import { DAFNY_PREAMBLE_KEYS, renderPreamble, type DafnyPreambleKey } from "./dafny-preambles.js";
+import { DAFNY_PREAMBLE_KEYS, dafnyHelperPreambleKeys, renderPreamble, type DafnyPreambleKey } from "./dafny-preambles.js";
 import {
   BUILTIN_PREAMBLE_AXIOMS,
   findAxiomTokens,
@@ -826,6 +826,11 @@ function emitExpr(e: Expr): string {
         case "MaxOfSeqReal": needPreamble("MathMaxReal"); needPreamble("MaxOfSeqReal"); return `MaxOfSeqReal(${args.join(", ")})`;
         case "MinOfSeqReal": needPreamble("MathMinReal"); needPreamble("MinOfSeqReal"); return `MinOfSeqReal(${args.join(", ")})`;
         case "SeqIntToReal": needPreamble("SeqIntToReal"); return `SeqIntToReal(${args.join(", ")})`;
+        case "DafnyHelper": {
+          const name = e.helperName!;
+          for (const key of dafnyHelperPreambleKeys(name) ?? []) needPreamble(key);
+          return `${name}(${args.join(", ")})`;
+        }
         case "ToString":
         case "LeanIntToNat":
         case "LeanIntFdiv":

@@ -1563,10 +1563,18 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         }
         case "setFromSeq":
           return { kind: "builtin", op: "SetFromSeq", args: [lowerExpr(e.args[0]!, binds)] };
+        case "setToSeq":
+          return { kind: "builtin", op: "SetToSeq", args: [lowerExpr(e.args[0]!, binds)] };
         case "perm":
           return { kind: "builtin", op: "Perm", args: [lowerExpr(e.args[0]!, binds), lowerExpr(e.args[1]!, binds)] };
+        case "jsRem":
+          return { kind: "builtin", op: "JSRem", args: [lowerExpr(e.args[0]!, binds), lowerExpr(e.args[1]!, binds)] };
+        case "jsTruncDiv":
+          return { kind: "builtin", op: "JSTruncDiv", args: [lowerExpr(e.args[0]!, binds), lowerExpr(e.args[1]!, binds)] };
         case "optionSome":
           return { kind: "builtin", op: "OptionSome", args: [lowerExpr(e.args[0]!, binds)] };
+        case "optionNone":
+          return { kind: "builtin", op: "OptionNone", args: [] };
         case "nullishValue":
           return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0]!, binds)] };
         case "optNullToNullish":
@@ -1594,32 +1602,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         }
         case "mapFromArray":
           throw new Error("Unsupported new Map(entries) outside `const m = new Map(arr.map(x => [k, v]))`");
-        case "OptionSome":
-        case "OptionNone":
-        case "SetToSeq":
-        case "SetFromSeq":
-        case "Perm":
-        case "NatToString":
-        case "IntToString":
-        case "JSFloorDiv":
-        case "JSRem":
-        case "JSTruncDiv":
-        case "JSStringLt":
-        case "CeilReal":
-        case "FloorReal":
-        case "TruncReal":
-        case "StringFromCharCode":
-        case "IsSafeIntegerReal":
-        case "MathAbs":
-        case "MathMin":
-        case "MathMax":
-        case "MathAbsReal":
-        case "MathMinReal":
-        case "MathMaxReal":
-        case "MaxOfSeqReal":
-        case "MinOfSeqReal":
-        case "SeqIntToReal":
-          return { kind: "builtin", op: e.op, args: e.args.map(a => lowerExpr(a, binds)) };
+        case "dafnyHelper":
+          return { kind: "builtin", op: "DafnyHelper", helperName: e.helperName, args: e.args.map(a => lowerExpr(a, binds)) };
       }
     }
 

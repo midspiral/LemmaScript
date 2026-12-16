@@ -94,7 +94,7 @@ export type RawExpr =
   | { kind: "bool"; value: boolean }
   | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
-  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
+  | { kind: "call"; fn: RawExpr; args: RawExpr[]; externKey?: string; freshClone?: true }
   | { kind: "builtin"; op: RawBuiltinOp; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
@@ -325,6 +325,10 @@ export interface RawModule {
   constants: RawConst[];
   functions: RawFunction[];
   classes: RawClass[];
+  /** Caller-module extern bindings (source callee spelling → key in `externs`),
+   *  kept separate from nested dependency externs so declaration order never
+   *  leaks a dependency's import into the caller's scope. */
+  callerExterns?: Record<string, string>;
   /** Module-scope value bindings (imports, functions, vars, classes, enums,
    *  namespaces) that shadow ambient JS globals in comment specifications. */
   shadowedGlobals?: string[];

@@ -699,3 +699,54 @@ export function renderPreamble(key: DafnyPreambleKey, utf16 = false): string {
   const entry = PREAMBLE_CODE[key];
   return typeof entry === "function" ? entry(utf16) : entry;
 }
+
+const PREAMBLE_DECL_RE = /^\s*(?:(?:ghost|opaque|static|twostate|least|greatest)\s+)*(?:function|predicate|lemma|method)(?:\s+\{:[^}]*\})*\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+const PREAMBLE_TYPE_RE = /^\s*(?:datatype|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
+
+/** Helper declaration name → ordered transitive preamble key(s) needed to define
+ *  it, computed directly from `PREAMBLE_CODE` so it can never drift out of sync. */
+const DAFNY_HELPER_PREAMBLE_MAP: ReadonlyMap<string, readonly DafnyPreambleKey[]> = (() => {
+  const symbolOwner = new Map<string, DafnyPreambleKey>();
+  const declsByKey = new Map<DafnyPreambleKey, string[]>();
+  const texts = new Map<DafnyPreambleKey, string>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    const text = renderPreamble(key, false);
+    texts.set(key, text);
+    const decls = [...text.matchAll(PREAMBLE_DECL_RE)].map(m => m[1]);
+    declsByKey.set(key, decls);
+    for (const n of decls) symbolOwner.set(n, key);
+    for (const m of text.matchAll(PREAMBLE_TYPE_RE)) symbolOwner.set(m[1], key);
+  }
+  const directDeps = new Map<DafnyPreambleKey, Set<DafnyPreambleKey>>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    const deps = new Set<DafnyPreambleKey>();
+    const noComments = texts.get(key)!.replace(/\/\/[^\n]*/g, "");
+    for (const m of noComments.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
+      const owner = symbolOwner.get(m[0]);
+      if (owner && owner !== key) deps.add(owner);
+    }
+    directDeps.set(key, deps);
+  }
+  const closure = (key: DafnyPreambleKey): readonly DafnyPreambleKey[] => {
+    const seen = new Set<DafnyPreambleKey>();
+    const visit = (k: DafnyPreambleKey) => {
+      if (seen.has(k)) return;
+      seen.add(k);
+      for (const dep of directDeps.get(k) ?? []) visit(dep);
+    };
+    visit(key);
+    return DAFNY_PREAMBLE_KEYS.filter(k => seen.has(k));
+  };
+  const out = new Map<string, readonly DafnyPreambleKey[]>();
+  for (const key of DAFNY_PREAMBLE_KEYS) {
+    const keys = closure(key);
+    for (const name of declsByKey.get(key)!) out.set(name, keys);
+  }
+  return out;
+})();
+
+/** Return the ordered preamble key(s) declaring Dafny proof helper `name`,
+ *  or `undefined` when `name` is not a built-in Dafny preamble helper. */
+export function dafnyHelperPreambleKeys(name: string): readonly DafnyPreambleKey[] | undefined {
+  return DAFNY_HELPER_PREAMBLE_MAP.get(name);
+}

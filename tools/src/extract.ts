@@ -69,8 +69,11 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
 /** Source AST declaration that originated each auto-detected cross-file extern
  *  (absent for explicit caller-side `//@ extern` declarations). */
 const _externSourceDecls = new Map<string, Node>();
-/** Reverse index: source AST declaration → registered non-overloaded extern key. */
-const _externBySourceDecl = new Map<Node, string>();
+/** Per-(sourceFile, calleeSpelling) key into `_externs` for non-overloaded calls. */
+const _externKeyByFileAndName = new Map<string, string>();
+/** Caller-module callee spelling → key in `_externs` (never polluted by nested
+ *  dependency-file imports). */
+let _callerExterns: Record<string, string> = {};
 /** One extern per selected overload and instantiated backend signature. */
 const _overloadNames = new Map<string, string>();
 const _overloadDiagnostics = new Map<SourceFile, import("ts-morph").Diagnostic[]>();
@@ -111,36 +114,34 @@ const sourceName = (node: Node): string => _lexicalNames?.name(node) ?? node.get
 /** Register the call's callee as a cross-file extern if applicable, then
  *  walk the source declaration's body for nested cross-file calls (so the
  *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
- *  via the `_externs` dedup. */
-function registerExternIfCrossFile(
-  call: CallExpression,
-  callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
-  sourceFile: SourceFile,
-): string | undefined {
-  return registerExternWithKey(call, callee, sourceFile)?.renamed;
-}
-
+ *  via `_externs` and `_externKeyByFileAndName`. */
 function registerExternWithKey(
   call: CallExpression,
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
-): { key: string; renamed?: string } | undefined {
+): { key: string } | undefined {
+  const calleeSpelling = Node.isPropertyAccessExpression(callee)
+    ? `${unwrapParens(callee.getExpression()).getText()}.${callee.getName()}`
+    : callee.getText();
   const sigTypes: { type: Type; node: Node }[] = [];
   const typeNodes: TypeNode[] = [];
   const detected = detectCrossFileExtern(call, callee, sourceFile, sigTypes, typeNodes);
   if (!detected) return;
   const { extern: ext, source: sourceDecl } = detected;
-  const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
-  if (_externs.has(ext.qualified)) return { key: ext.qualified, renamed };
+  const isOverload = ext.qualified.includes("_overload");
+  if (!isOverload) {
+    _externKeyByFileAndName.set(`${sourceFile.getFilePath()}::${calleeSpelling}`, ext.qualified);
+    if (sourceFile === _currentSourceFile) {
+      _callerExterns[calleeSpelling] = ext.qualified;
+    }
+  }
+  if (_externs.has(ext.qualified)) return { key: ext.qualified };
   const sourceSF = sourceDecl.getSourceFile();
   ext.sourceFile = sourceSF.getFilePath();
   ext.shadowedGlobals = collectShadowedGlobals(sourceSF);
   ext.scopedExterns = {};
   _externs.set(ext.qualified, ext);
   _externSourceDecls.set(ext.qualified, sourceDecl);
-  if (!ext.qualified.includes("_overload") && !_externBySourceDecl.has(sourceDecl)) {
-    _externBySourceDecl.set(sourceDecl, ext.qualified);
-  }
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
   _externSigTypes.push(...sigTypes);
@@ -148,7 +149,7 @@ function registerExternWithKey(
   // Recurse: scan the source decl's body for nested cross-file calls so any
   // symbol referenced by the copied spec is itself declared in the output.
   const body = (sourceDecl as any).getBody?.();
-  if (!body) return { key: ext.qualified, renamed };
+  if (!body) return { key: ext.qualified };
   for (const inner of body.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     const innerCallee = unwrapParens(inner.getExpression());
     if (Node.isPropertyAccessExpression(innerCallee) || Node.isIdentifier(innerCallee)) {
@@ -159,7 +160,7 @@ function registerExternWithKey(
       if (innerRes) ext.scopedExterns[innerQualified] = innerRes.key;
     }
   }
-  return { key: ext.qualified, renamed };
+  return { key: ext.qualified };
 }
 
 function detectCrossFileExtern(
@@ -211,7 +212,9 @@ function detectCrossFileExtern(
   if (explicit && !_externSourceDecls.has(qualified) && sourceFile === _currentSourceFile) {
     return { extern: explicit, source: externalDecl };
   }
-  let flat = qualified.replace(/\./g, "_");
+  let flat = qualified.includes(".") || sourceFile !== _currentSourceFile
+    ? freshName(qualified.replace(/\./g, "_"))
+    : qualified;
   let signatureSource = externalDecl;
   let callSignature: ImportedCallSignature | undefined;
   if (overloaded) {
@@ -264,20 +267,28 @@ function detectCrossFileExtern(
     callSignature = { signature: sig, declaration, call };
   }
   if (!callSignature) {
-    // Reuse an already-registered extern for the exact same source declaration,
-    // or freshen the key when two distinct declarations share a callee spelling
-    // (e.g. caller and dependency each import a different `Math.abs`).
-    const existingSameDecl = _externBySourceDecl.get(signatureSource);
-    if (existingSameDecl) {
-      return { extern: _externs.get(existingSameDecl)!, source: signatureSource };
+    // Reuse an already-registered extern for this (file, callee) pair or for
+    // the exact same (spelling, sourceDecl), or freshen when two distinct
+    // declarations share a callee spelling across files. Never alias two
+    // distinct local import bindings (e.g. `import { f as g, f as h }`) onto
+    // one another, because one alias could be shadowed by a parameter.
+    const fileKey = `${sourceFile.getFilePath()}::${qualified}`;
+    const existingForFile = _externKeyByFileAndName.get(fileKey);
+    if (existingForFile) {
+      return { extern: _externs.get(existingForFile)!, source: signatureSource };
     }
     if (_externs.has(qualified)) {
+      if (_externSourceDecls.get(qualified) === signatureSource) {
+        return { extern: _externs.get(qualified)!, source: signatureSource };
+      }
       const base = flat;
       let name = freshName(`${base}_2`);
       for (let i = 2; [..._externs.values()].some(e => e.flat === name) || _externs.has(name); i++) {
         name = freshName(`${base}_${i}`);
       }
       qualified = flat = name;
+    } else if (sourceFile !== _currentSourceFile && flat !== qualified.replace(/\./g, "_")) {
+      qualified = flat;
     }
   }
   const impure = externIsImpure(signatureSource, qualified);
@@ -884,12 +895,12 @@ function extractExpr(node: Expression): RawExpr {
     // `Obj.method(...)` and bare `foo(...)` imports. Skipped for stdlib/.d.ts
     // declarations — those are either built-in methods (handled in dafny-emit)
     // or genuinely out of scope.
-    let externName: string | undefined;
+    let externKey: string | undefined;
     if (_currentSourceFile && _inFunctionExtraction &&
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
-      externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
+      externKey = registerExternWithKey(node, callee, _currentSourceFile)?.key;
     }
-    const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
+    const fn: RawExpr = extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
     if (node.hasQuestionDotToken()) {
       return { kind: "optChain", obj: fn, chain: [{ kind: "call", args }] };
@@ -897,7 +908,7 @@ function extractExpr(node: Expression): RawExpr {
     if (fn.kind === "optChain") {
       return { ...fn, chain: [...fn.chain, { kind: "call", args }] };
     }
-    return { kind: "call", fn, args };
+    return externKey ? { kind: "call", fn, args, externKey } : { kind: "call", fn, args };
   }
 
   // Binary expression: a + b, a === b, etc.
@@ -2924,7 +2935,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // here), deduped by qualified name.
   _externs.clear();
   _externSourceDecls.clear();
-  _externBySourceDecl.clear();
+  _externKeyByFileAndName.clear();
+  _callerExterns = {};
   _overloadNames.clear();
   _overloadDiagnostics.clear();
   _externSigTypes.length = 0;
@@ -3320,6 +3332,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         requires: fnSig.requires, ensures: fnSig.ensures,
         impure: externIsImpure(f.node, qualified, f.parentStmt),
       });
+      _callerExterns[qualified] = qualified;
       continue;
     }
     const sig = f.node.getType().getCallSignatures()[0];
@@ -3348,6 +3361,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       qualified, flat, typeParams, params, returnType, returnTy, requires, ensures,
       impure: externIsImpure(f.node, qualified, f.parentStmt),
     });
+    _callerExterns[qualified] = qualified;
   }
 
   // If any function has //@ verify, only extract those (brownfield mode).
@@ -4012,6 +4026,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     file: sourceFile.getFilePath(),
     typeDecls,
     externs: Array.from(_externs.values()),
+    callerExterns: _callerExterns,
     constants,
     functions,
     classes,

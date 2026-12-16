@@ -651,26 +651,10 @@ export function bogus(): number {
   );
 
   // Defining file calls imported Math.abs (0) in external's body AND caller
-  // independently imports a different Math.abs (7): both keep their own bindings.
-  const preserved = compileMulti({
-    "/fake-math-0.ts": fakeMath0,
-    "/fake-math-7.ts": fakeMath7,
-    "/definer.ts": String.raw`
-import * as Math from "./fake-math-0";
-//@ ensures \result === Math.abs(-7)
-export function external(): number {
-  return Math.abs(-7);
-}
-`,
-    "/caller.ts": String.raw`
-import * as Math from "./fake-math-7";
-import { external } from "./definer";
-
-//@ ensures \result === 7
-export function callerMath(): number {
-  return Math.abs(-7);
-}
-
+  // independently imports a different Math.abs (7): both keep their own bindings
+  // in BOTH declaration orders (caller first OR dependency first).
+  for (const order of ["caller-first", "dep-first"] as const) {
+    const depBlock = String.raw`
 //@ ensures \result === 0
 export function honestExternal(): number {
   return external();
@@ -680,12 +664,160 @@ export function honestExternal(): number {
 export function bogusExternal(): number {
   return external();
 }
+`;
+    const callerBlock = String.raw`
+//@ ensures \result === Math.abs(-7)
+export function honestCallerMath(): number {
+  const _ = Math.abs(-7);
+  return 7;
+}
+
+//@ ensures \result === Math.abs(-7)
+export function bogusCallerMath(): number {
+  const _ = Math.abs(-7);
+  return 0;
+}
+`;
+    const callerSrc = `import * as Math from "./fake-math-7";\nimport { external } from "./definer";\n` +
+      (order === "caller-first" ? callerBlock + depBlock : depBlock + callerBlock);
+    const preserved = compileMulti({
+      "/fake-math-0.ts": fakeMath0,
+      "/fake-math-7.ts": fakeMath7,
+      "/definer.ts": String.raw`
+import * as Math from "./fake-math-0";
+//@ ensures \result === Math.abs(-7)
+export function external(): number {
+  return Math.abs(-7);
+}
 `,
-  }, "/caller.ts");
-  assert.doesNotMatch(preserved, /function MathAbs\(/);
-  assert.equal(verifyDafny(preserved, "callerMath_ensures").status, 0);
-  assert.equal(verifyDafny(preserved, "honestExternal_ensures").status, 0);
-  assert.notEqual(verifyDafny(preserved, "bogusExternal_ensures").status, 0);
+      "/caller.ts": callerSrc,
+    }, "/caller.ts");
+    assert.doesNotMatch(preserved, /function MathAbs\(/);
+    assert.equal(verifyDafny(preserved, "honestCallerMath_ensures").status, 0, `${order}: honestCallerMath`);
+    assert.notEqual(verifyDafny(preserved, "bogusCallerMath_ensures").status, 0, `${order}: bogusCallerMath`);
+    assert.equal(verifyDafny(preserved, "honestExternal_ensures").status, 0, `${order}: honestExternal`);
+    assert.notEqual(verifyDafny(preserved, "bogusExternal_ensures").status, 0, `${order}: bogusExternal`);
+  }
+});
+
+test("aliased imports (g and h) never rewrite h onto a parameter named g", () => {
+  const project = new Project({
+    useInMemoryFileSystem: true,
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+    },
+  });
+  project.createSourceFile("/dep.ts", String.raw`
+//@ ensures \result === 0
+export function f(x: number): number {
+  return 0;
+}
+`);
+  const sf = project.createSourceFile("/main.ts", String.raw`
+import { f as g, f as h } from "./dep";
+
+export function touch(): number {
+  return g(5);
+}
+
+//@ ensures \result === g(5)
+export function choose(g: (x: number) => number): number {
+  return h(5);
+}
+
+//@ ensures \result === 0
+export function honestChoose(g: (x: number) => number): number {
+  const _ = g(5);
+  return h(5);
+}
+`);
+  const diagnostics = project.getPreEmitDiagnostics();
+  assert.equal(diagnostics.length, 0, project.formatDiagnosticsWithColorAndContext(diagnostics));
+  const typed = autoHavocModule(narrowModule(resolveModule(extractModule(sf))));
+  const { typesFile, defFile } = transformModuleDafny(typed);
+  const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+  const gen = emitDafnyFile(mod, "main.ts");
+  assert.match(gen, /function {:axiom} h\(x: int\): int/);
+  assert.match(gen, /function choose\(g: \(int\) -> int\): int\n\{\n  h\(5\)\n\}/);
+  assert.notEqual(verifyDafny(gen, "choose_ensures").status, 0);
+  assert.equal(verifyDafny(gen, "honestChoose_ensures").status, 0);
+});
+
+test("nested dependency bare import cannot collide with caller's same-named top-level function", () => {
+  const project = new Project({
+    useInMemoryFileSystem: true,
+    compilerOptions: {
+      strict: true,
+      target: ScriptTarget.ESNext,
+      lib: ["lib.esnext.d.ts"],
+      types: [],
+      skipLibCheck: true,
+    },
+  });
+  project.createSourceFile("/dep1.ts", String.raw`
+//@ ensures \result === 0
+export function f(x: number): number {
+  return 0;
+}
+`);
+  project.createSourceFile("/dep2.ts", String.raw`
+import { f as g } from "./dep1";
+//@ ensures \result === g(5)
+export function ext2(): number {
+  return g(5);
+}
+`);
+  const sf = project.createSourceFile("/main.ts", String.raw`
+import { ext2 } from "./dep2";
+
+//@ ensures \result === 7
+export function g(x: number): number {
+  return 7;
+}
+
+//@ ensures \result === 0
+export function honest(): number {
+  return ext2();
+}
+
+//@ ensures \result === 7
+export function bogus(): number {
+  return ext2();
+}
+`);
+  const diagnostics = project.getPreEmitDiagnostics();
+  assert.equal(diagnostics.length, 0, project.formatDiagnosticsWithColorAndContext(diagnostics));
+  const typed = autoHavocModule(narrowModule(resolveModule(extractModule(sf))));
+  const { typesFile, defFile } = transformModuleDafny(typed);
+  const mod = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+  const gen = emitDafnyFile(mod, "main.ts");
+  assert.match(gen, /function {:axiom} g'\(x: int\): int/);
+  assert.match(gen, /function g\(x: int\): int\n\{\n  7\n\}/);
+  assert.equal(verifyDafny(gen, "honest_ensures").status, 0);
+  assert.equal(verifyDafny(gen, "g_ensures").status, 0);
+  assert.notEqual(verifyDafny(gen, "bogus_ensures").status, 0);
+});
+
+test("unrelated callback named BitAnd does not break BitAnd(3, 5) in another function's contract", () => {
+  const gen = compileDafny(String.raw`
+export function takeCb(BitAnd: (a: number, b: number) => number): number {
+  return BitAnd(3, 5);
+}
+
+//@ ensures \result === BitAnd(3, 5)
+export function mask(): number {
+  return 3 & 5;
+}
+`);
+  assert.match(gen, /function BitAnd\(x: int, y: int\): int/);
+  assert.match(gen, /function takeCb\(BitAnd': \(int, int\) -> int\): int/);
+  assert.match(gen, /ensures \(mask\(\) == BitAnd\(3, 5\)\)/);
+  const res = verifyDafny(gen);
+  assert.equal(res.status, 0, res.output);
 });
 
 test("local receiver parameter takes precedence over same-named namespace import", () => {

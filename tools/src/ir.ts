@@ -23,7 +23,8 @@ export type IrBuiltinOp =
   | "MaxOfSeq" | "MinOfSeq" | "MaxOfSeqReal" | "MinOfSeqReal"
   | "SeqIntToReal"
   | "LeanIntToNat" | "LeanIntFdiv" | "LeanIntAbs" | "LeanMin" | "LeanMax"
-  | "LeanMaxOfArray" | "LeanMinOfArray" | "LeanArrayMapIntOfNat";
+  | "LeanMaxOfArray" | "LeanMinOfArray" | "LeanArrayMapIntOfNat"
+  | "DafnyHelper";
 
 export type Expr =
   | { kind: "var"; name: string }
@@ -35,7 +36,7 @@ export type Expr =
   | { kind: "binop"; op: string; left: Expr; right: Expr }
   | { kind: "unop"; op: string; expr: Expr }
   | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`. Strictly user/extern/closure calls — compiler intrinsics use `builtin`.
-  | { kind: "builtin"; op: IrBuiltinOp; args: Expr[] }          // compiler-emitted helper/intrinsic (distinct from user `app` calls)
+  | { kind: "builtin"; op: IrBuiltinOp; helperName?: string; args: Expr[] }          // compiler-emitted helper/intrinsic (distinct from user `app` calls)
   | { kind: "field"; obj: Expr; field: string; fromUnion?: string; ctor?: string; datatypeField?: boolean }   // x.res, arr.size; fromUnion set ⇒ `field` is a destructor of that (base) discriminated-union type. Dafny reads `x.field` directly; Lean must `match` since multi-ctor inductives have no field projections. ctor pins the owning constructor when several variants share the field name. datatypeField set ⇒ `field` is a declared datatype field (proven by the transform), so the Dafny emitter projects it rather than treating `size`/`length`/`keys` as the collection intrinsic (`|obj|`, `.Keys`).
   | { kind: "toNat"; expr: Expr }                               // expr.toNat
   | { kind: "toInt"; expr: Expr }                               // nat → int coercion

@@ -668,6 +668,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         case "MinOfSeqReal":
         case "SeqIntToReal":
           throw new Error(`Unsupported Lean builtin: ${e.op}`);
+        case "DafnyHelper":
+          throw new Error(`Unsupported Lean builtin: ${e.helperName ?? e.op}`);
       }
     }
 
