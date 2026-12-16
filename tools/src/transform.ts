@@ -1309,8 +1309,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const truthy = valueTruthyCond(left, e.left.ty)!;
         if (binds && rightBinds?.length) {
           const name = freshName(`_branch${_branchCounter++}`);
-          binds.push({ kind: "let", name, type: e.ty, mutable: true,
-            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+          // `int || nat` can evaluate to a negative `int` (when `left != 0`), so
+          // widen a `nat` result type to `int` to accommodate both branches.
+          const branchTy: Ty =
+            unwrapAlias(e.left.ty, resolveAliasInModule).kind === "int" &&
+            unwrapAlias(e.ty, resolveAliasInModule).kind === "nat"
+              ? e.left.ty
+              : e.ty;
+          binds.push({ kind: "let", name, type: branchTy, mutable: true,
+            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: branchTy } });
           binds.push({ kind: "if", cond: truthy,
             then: [{ kind: "assign", target: name, value: left }],
             else: [...rightBinds, { kind: "assign", target: name, value: right }] });
@@ -2194,33 +2201,45 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const pathHint = varName ?? scrutineeHint(e.scrutinee);
       const wrapOpt = e.ty.kind === "optional";
       const wrapNullish = e.ty.kind === "nullish";
-      const lowered = e.cases.map(c => lowerExpr(c.body, binds));
-      const loweredFallthrough = e.fallthrough ? lowerExpr(e.fallthrough, binds) : null;
+      const armBindsRaw: (Stmt[] | null)[] = e.cases.map(() => binds ? [] : null);
+      const lowered = e.cases.map((c, i) => lowerExpr(c.body, armBindsRaw[i]));
+      const fallthroughBindsRaw: Stmt[] | null = e.fallthrough && binds ? [] : null;
+      const loweredFallthrough = e.fallthrough ? lowerExpr(e.fallthrough, fallthroughBindsRaw) : null;
       // The arms may already read a binder minted for an enclosing narrowing
       // with the same hint (`u` and `m.u` both give `_u_arr`). Prime this
       // match's binders past those names so the arm does not capture them.
       const read = new Set<string>();
       for (const b of [...lowered, ...(loweredFallthrough ? [loweredFallthrough] : [])])
         anyExpr(b, x => { if (x.kind === "var") read.add(x.name); return false; });
+      for (const ab of [...armBindsRaw, fallthroughBindsRaw]) {
+        if (ab) anyExprInStmts(ab, x => { if (x.kind === "var") read.add(x.name); return false; });
+      }
       const taken = (n: string) => read.has(n);
+      const armBindsOut: Stmt[][] = [];
       const arms: MatchArm[] = e.cases.map((c, i) => {
         const variant = decl?.variants?.find(v => v.name === c.variant);
         const fields = variant?.fields ?? [];
-        let body = lowered[i];
-        if (varName && fields.length > 0) {
-          body = replaceFieldAccess(body, varName, fields, c.variant, tyBaseName(e.typeName), taken);
-          if (isSynthArrayUnion && fields.length === 1) {
-            body = replaceVarInExpr(body, varName, matchBinder(fields[0].name, varName, taken));
+        const substArmExpr = (expr: Expr): Expr => {
+          let out = expr;
+          if (varName && fields.length > 0) {
+            out = replaceFieldAccess(out, varName, fields, c.variant, tyBaseName(e.typeName), taken);
+            if (isSynthArrayUnion && fields.length === 1) {
+              out = replaceVarInExpr(out, varName, matchBinder(fields[0].name, varName, taken));
+            }
+          } else if (!varName && isSynthArrayUnion && fields.length === 1) {
+            // Path scrutinee (e.g. `m.content`): replace both projected
+            // `m.content.arr` (inserted by checked-reads) and bare `m.content`
+            // with the binder var ref.
+            const binderName = matchBinder(fields[0].name, pathHint, taken);
+            const projectedField: Expr = { kind: "field", obj: scrutinee, field: fields[0].name };
+            out = replaceExprInExpr(out, projectedField, { kind: "var", name: binderName });
+            out = replaceExprInExpr(out, scrutinee, { kind: "var", name: binderName });
           }
-        } else if (!varName && isSynthArrayUnion && fields.length === 1) {
-          // Path scrutinee (e.g. `m.content`): replace both projected
-          // `m.content.arr` (inserted by checked-reads) and bare `m.content`
-          // with the binder var ref.
-          const binderName = matchBinder(fields[0].name, pathHint, taken);
-          const projectedField: Expr = { kind: "field", obj: scrutinee, field: fields[0].name };
-          body = replaceExprInExpr(body, projectedField, { kind: "var", name: binderName });
-          body = replaceExprInExpr(body, scrutinee, { kind: "var", name: binderName });
-        }
+          return out;
+        };
+        let body = substArmExpr(lowered[i]);
+        const armBinds = (armBindsRaw[i] ?? []).map(st => mapStmt(st, substArmExpr));
+        armBindsOut.push(armBinds);
         if (wrapOpt) body = wrapOptionalBranch(body, c.body);
         else if (wrapNullish) body = wrapNullishBranch(body, c.body);
         return { pattern: buildMatchPattern(c.variant, fields, pathHint, taken), body };
@@ -2230,8 +2249,25 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         if (wrapOpt) body = wrapOptionalBranch(body, e.fallthrough);
         else if (wrapNullish) body = wrapNullishBranch(body, e.fallthrough);
         arms.push({ pattern: pWild(), body });
+        armBindsOut.push(fallthroughBindsRaw ?? []);
       }
-      return { kind: "match", scrutinee: varName !== undefined ? varE(varName) : scrutinee, arms };
+      const matchScrutinee = varName !== undefined ? varE(varName) : scrutinee;
+      if (binds && armBindsOut.some(ab => ab.length > 0)) {
+        const name = freshName(`_branch${_branchCounter++}`);
+        binds.push({ kind: "let", name, type: e.ty, mutable: true,
+          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+        binds.push({
+          kind: "match",
+          scrutinee: matchScrutinee,
+          arms: arms.map((arm, idx) => ({
+            pattern: arm.pattern,
+            body: [...armBindsOut[idx], { kind: "assign", target: name, value: arm.body }],
+          })),
+          unionType: e.typeName,
+        });
+        return { kind: "var", name };
+      }
+      return { kind: "match", scrutinee: matchScrutinee, arms };
     }
   }
 }

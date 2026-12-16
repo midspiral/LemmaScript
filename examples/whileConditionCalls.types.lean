@@ -5,6 +5,11 @@ import LemmaScript
 
 abbrev Predicate := Int → Bool
 
+inductive ArrayOf_number_Or_string where
+  | ArrayBranch (arr : Array Int) : ArrayOf_number_Or_string
+  | NonArrayBranch (val : String) : ArrayOf_number_Or_string
+deriving Repr, Inhabited
+
 namespace Pure
 
 def small (k : Int) : Bool :=

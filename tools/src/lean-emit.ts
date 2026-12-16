@@ -158,6 +158,7 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 // clearing it per file.
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
 const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
+const _structureNames = new Set<string>();
 
 // Types that transitively reference an `opaque` type can't derive `Repr` or
 // `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
@@ -188,6 +189,7 @@ function registerInductives(decls: Decl[]): void {
       for (const c of d.constructors) for (const f of c.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
     } else if (d.kind === "structure") {
+      _structureNames.add(d.name);
       const refs = new Set<string>();
       for (const f of d.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
@@ -619,6 +621,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
       if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
       if (e.fn === "ToString" && args.length === 1) return `toString ${args[0]}`;
+      // BigInt(n) / Number(n) between integer types: identity on the model's Int.
+      if ((e.fn === "BigInt" || e.fn === "Number") && args.length === 1) return args[0];
       // JSRem (JS truncated remainder) → Lean's native truncated `Int.tmod`
       if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;
       // JSTruncDiv (JS truncated bigint division) → Lean's native `Int.tdiv`
@@ -809,12 +813,130 @@ function isPropValued(e: Expr): boolean {
 
 // ── Statement emission ──────────────────────────────────────
 
+/** True if `ty` may lack an `Inhabited` instance in Lean (e.g. a generic type
+ *  parameter `T`, an `opaque` type, or a composite containing one). Used to
+ *  avoid emitting `(default : T)` for single-assignment branch temporaries. */
+function mayLackInhabited(ty: Ty, seen = new Set<string>()): boolean {
+  switch (ty.kind) {
+    case "int": case "nat": case "real": case "bool": case "string":
+    case "void": case "null": case "array": case "optional": case "nullish":
+    case "map": case "set":
+      return false;
+    case "tuple":
+      return ty.elems.some(el => mayLackInhabited(el, seen));
+    case "fn":
+      return mayLackInhabited(ty.result, seen);
+    case "unknown":
+      return true;
+    case "user": {
+      const base = ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name;
+      if (seen.has(base)) return false;
+      seen.add(base);
+      const alias = _typeAliases.get(ty.name) ?? _typeAliases.get(base);
+      if (alias) return mayLackInhabited(alias, seen);
+      if (_opaqueNames.has(base)) return true;
+      if (_unionDecls.has(base)) return false;
+      if (_structureNames.has(base)) return _taintedTypes.has(base);
+      return true; // type parameter (e.g. `T`) or undeclared type
+    }
+  }
+}
+
+function stmtsAssignName(stmts: Stmt[], name: string): boolean {
+  for (const s of stmts) {
+    if ((s.kind === "assign" || s.kind === "bind") && s.target === name) return true;
+    if (s.kind === "if" && (stmtsAssignName(s.then, name) || stmtsAssignName(s.else, name))) return true;
+    if (s.kind === "match" && s.arms.some(a => stmtsAssignName(a.body, name))) return true;
+    if ((s.kind === "while" || s.kind === "forin") && stmtsAssignName(s.body, name)) return true;
+  }
+  return false;
+}
+
+function isOptionMatch(s: Stmt): s is Extract<Stmt, { kind: "match" }> {
+  return s.kind === "match" && s.arms.length === 2 &&
+    s.arms.some(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some") &&
+    s.arms.some(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
+}
+
+/** True if every control-flow leaf of `stmts` terminates by assigning `name`
+ *  (without reading `name` beforehand), so the whole block can yield the
+ *  selected value via `pure` instead of initializing `let mut name := default`. */
+function canYieldBranch(stmts: Stmt[], name: string): boolean {
+  if (stmts.length === 0) return false;
+  const init = stmts.slice(0, -1);
+  if (anyExprInStmts(init, e => e.kind === "var" && e.name === name) || stmtsAssignName(init, name)) return false;
+  const last = stmts[stmts.length - 1];
+  if (last.kind === "assign" && last.target === name) {
+    return !anyExpr(last.value, e => e.kind === "var" && e.name === name);
+  }
+  if (last.kind === "if" && last.then.length > 0 && last.else.length > 0) {
+    return !anyExpr(last.cond, e => e.kind === "var" && e.name === name) &&
+      canYieldBranch(last.then, name) && canYieldBranch(last.else, name);
+  }
+  if (isOptionMatch(last)) {
+    return !anyExpr(last.scrutinee, e => e.kind === "var" && e.name === name) &&
+      last.arms.every(a => canYieldBranch(a.body, name));
+  }
+  return false;
+}
+
+function emitYieldingBranch(stmts: Stmt[], name: string, indent: number): string {
+  const pad = "  ".repeat(indent);
+  const init = stmts.slice(0, -1);
+  const last = stmts[stmts.length - 1];
+  const prefix = init.length > 0 ? `${emitStmts(init, indent)}\n` : "";
+  if (last.kind === "assign" && last.target === name) {
+    const val = emitExpr(last.value);
+    const wrapped = (last.value.kind === "var" || last.value.kind === "num" || last.value.kind === "bigint" || last.value.kind === "bool" || last.value.kind === "str")
+      ? val : `(${val})`;
+    return `${prefix}${pad}pure ${wrapped}`;
+  }
+  if (last.kind === "if") {
+    const hasCU = anyExprInStmts(last.then, needsDepProof) || anyExprInStmts(last.else, needsDepProof);
+    const condText = hasCU
+      ? (() => {
+        const c = emitExpr(last.cond);
+        const condProp = isPropValued(last.cond) ? c : `(${c}) = true`;
+        return `${freshName(`_h${_depIfCounter++}`)} : ${condProp}`;
+      })()
+      : emitExpr(last.cond);
+    return `${prefix}${pad}if ${condText} then\n${emitYieldingBranch(last.then, name, indent + 1)}\n${pad}else\n${emitYieldingBranch(last.else, name, indent + 1)}`;
+  }
+  if (isOptionMatch(last)) {
+    const scrut = emitExpr(last.scrutinee);
+    const someArm = last.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some")!;
+    const noneArm = last.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none")!;
+    const boundVar = escapeName(patternBinders(someArm.pattern)[0]);
+    const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
+    return [
+      ...(init.length > 0 ? [emitStmts(init, indent)] : []),
+      `${pad}if ${hName} : (${scrut}).isSome = true then`,
+      `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
+      emitYieldingBranch(someArm.body, name, indent + 1),
+      `${pad}else`,
+      emitYieldingBranch(noneArm.body, name, indent + 1),
+    ].join("\n");
+  }
+  throw new Error(`emitYieldingBranch: unexpected terminal stmt ${last.kind}`);
+}
+
 function emitStmts(stmts: Stmt[], indent: number): string {
   const pad = "  ".repeat(indent);
   const out: string[] = [];
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
+    // Avoid `(default : T)` for potentially uninhabited types (generic `T`,
+    // `opaque` types) when the immediately following branch yields `s.name` on
+    // every path: bind `let s.name ← if ... then ... pure a else ... pure b`.
+    if (s.kind === "let" && s.mutable && s.value.kind === "default" &&
+        mayLackInhabited(s.type) && rest.length > 0 &&
+        canYieldBranch([rest[0]], s.name) && !stmtsAssignName(rest.slice(1), s.name)) {
+      const yielded = emitYieldingBranch([rest[0]], s.name, indent + 1);
+      out.push(`${pad}let ${escapeName(s.name)} ←\n${yielded}`);
+      i += 1;
+      continue;
+    }
     // Early-exit `if` followed by statements containing `checkedUnwrap`:
     // nest the continuation in the `else` branch of a dependent `if _hN : ...`
     // so Lean keeps the negated guard in local proof context for `grind`.
@@ -1178,6 +1300,7 @@ export function resetLeanModule(): void {
   _invariantIndex = 0;
   _rangeIndex = 0;
   _unionDecls.clear();
+  _structureNames.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
   _typeRefs.clear();

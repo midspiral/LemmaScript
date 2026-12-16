@@ -215,3 +215,25 @@ method countMethodLength  returns (res : Int)
         break
       k := k + 1
     return k
+
+method loopArrayOrString (x : ArrayOf_number_Or_string) (start : Int) returns (res : Int)
+  requires require_1: ((match x with | .ArrayBranch _x_arr => 0 ≤ start ∧ start ≤ 3 | _ => true) : Prop)
+  ensures ensures_1: ((match x with | .NonArrayBranch _x_val => res = start | _ => true) : Prop)
+  do
+    let mut n : Int := start
+    while true
+      invariant invariant_1: ((match x with | .ArrayBranch _x_arr => 0 ≤ n ∧ n ≤ 3 | _ => true) : Prop)
+      invariant invariant_2: ((match x with | .NonArrayBranch _x_val => n = start | _ => true) : Prop)
+      decreasing _root_.Int.toNat ((3 : Int) - (n : Int))
+      done_with (true : Prop)
+    do
+      let mut _branch3 : Bool := (default : Bool)
+      if (match x with | .ArrayBranch .. => true | _ => false) then
+        let _t8 ← stepNeeded n
+        _branch3 := _t8
+      else
+        _branch3 := false
+      if !(_branch3) then
+        break
+      n := n + 1
+    return n

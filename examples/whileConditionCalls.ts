@@ -184,3 +184,18 @@ export function countMethodLength(): number {
   }
   return k;
 }
+
+// Narrowed `Array.isArray` ternary in a `while` guard must only lift inside the array branch.
+export function loopArrayOrString(x: number[] | string, start: number): number {
+  //@ requires Array.isArray(x) ==> 0 <= start && start <= 3
+  //@ ensures !Array.isArray(x) ==> \result === start
+  let n = start;
+  while (Array.isArray(x) ? stepNeeded(n) : false) {
+    //@ invariant Array.isArray(x) ==> 0 <= n && n <= 3
+    //@ invariant !Array.isArray(x) ==> n === start
+    //@ decreases 3 - n
+    //@ done_with true
+    n = n + 1;
+  }
+  return n;
+}

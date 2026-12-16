@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Project, ScriptTarget } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
@@ -520,4 +524,129 @@ export function countLetters(): number {
   assert.doesNotMatch(dafny, /while keep\(k\)/, dafny);
   assert.match(dafny, /method countLetters[\s\S]*?while true[\s\S]*?var i_t\d+ := letters\(k\);\n\s+if !\(\(\|i_t\d+\| > 0\)\) \{\n\s+break;/, dafny);
   assert.doesNotMatch(dafny, /while \(\|letters\(k\)\| > 0\)/, dafny);
+});
+
+function verifyDafnyText(dfyText: string, fileName: string): void {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-while-cond-"));
+  try {
+    const file = join(dir, fileName);
+    writeFileSync(file, dfyText);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit", "20", file], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("numeric || with signed int left and nat fallback widens branch temp to int and verifies in Dafny", () => {
+  const src = `
+export function fallbackNat(): number {
+  //@ type \\result nat
+  //@ ensures \\result === 1
+  let r = 0;
+  r = 1;
+  return r;
+}
+
+export function pickIntOrNat(n: number): number {
+  //@ ensures n !== 0 ==> \\result === n
+  //@ ensures n === 0 ==> \\result === 1
+  return n || fallbackNat();
+}
+`;
+  const dafny = compileDafny(src, "numeric_or_widening.ts");
+  assert.match(dafny, /var i_branch0: int := \*;/, dafny);
+  assert.doesNotMatch(dafny, /var i_branch0: nat := \*;/, dafny);
+  verifyDafnyText(dafny, "numeric_or_widening.dfy");
+});
+
+test("pure Number(n) conversion on bigint stays inline in while condition and preserves Dafny termination", () => {
+  const src = `
+export function countToBig(n: bigint): number {
+  //@ requires n >= 0n
+  //@ ensures \\result === Number(n)
+  let i = 0;
+  while (i < Number(n)) {
+    //@ invariant 0 <= i && i <= Number(n)
+    i = i + 1;
+  }
+  return i;
+}
+`;
+  const dafny = compileDafny(src, "while_number_conv.ts");
+  assert.match(dafny, /while \(i < n\)/, dafny);
+  assert.doesNotMatch(dafny, /while true/, dafny);
+  verifyDafnyText(dafny, "while_number_conv.dfy");
+
+  const lean = compileLean(src, "while_number_conv.ts");
+  assert.match(lean, /while i < n\n/, lean);
+  assert.doesNotMatch(lean, /while true/, lean);
+});
+
+test("generic ?? with lifted fallback avoids (default : T) on Lean", () => {
+  const src = `
+export function fallbackGeneric<T>(y: T): T {
+  //@ ensures \\result === y
+  let out = y;
+  out = y;
+  return out;
+}
+
+export function pickGeneric<T>(x: T | null | undefined, y: T): T {
+  return x ?? fallbackGeneric(y);
+}
+`;
+  const lean = compileLean(src, "generic_nullish_fallback.ts");
+  assert.doesNotMatch(lean, /\(default : T\)/, lean);
+  assert.match(
+    lean,
+    /let _branch0 ←\n\s+if _h0 : \(\(x\)\.isValue\) = true then\n\s+let _oc0_val := \(\(x\)\.get \(by grind\)\)\n\s+pure _oc0_val\n\s+else\n\s+let _t\d+ ← fallbackGeneric y\n\s+pure _t\d+/,
+    lean,
+  );
+});
+
+test("narrowed Array.isArray ternary in while condition lifts call only inside the ArrayBranch arm", () => {
+  const src = `
+export function takeChecked(n: number): boolean {
+  //@ requires n >= 0
+  //@ ensures \\result === (n < 3)
+  let r = 3 - n;
+  if (r < 0) {
+    r = 0;
+  }
+  return r > 0;
+}
+
+export function loopArrayOrString(x: number[] | string, start: number): number {
+  //@ requires Array.isArray(x) ==> start >= 0 && start <= 3
+  //@ ensures !Array.isArray(x) ==> \\result === start
+  let n = start;
+  while (Array.isArray(x) ? takeChecked(n) : false) {
+    //@ invariant Array.isArray(x) ==> n >= 0 && n <= 3
+    //@ invariant !Array.isArray(x) ==> n === start
+    //@ decreases 3 - n
+    //@ done_with true
+    n = n + 1;
+  }
+  return n;
+}
+`;
+  const dafny = compileDafny(src, "while_narrowed_ternary.ts");
+  assert.match(
+    dafny,
+    /match x \{\n\s+case ArrayBranch\([^)]+\) =>\n\s+var i_t0 := takeChecked\(n\);\n\s+i_branch0 := i_t0;\n\s+case _ =>\n\s+i_branch0 := false;\n\s+\}/,
+    dafny,
+  );
+  verifyDafnyText(dafny, "while_narrowed_ternary.dfy");
+
+  const lean = compileLean(src, "while_narrowed_ternary.ts");
+  assert.match(
+    lean,
+    /if \(match x with \| \.ArrayBranch \.\. => true \| _ => false\) then\n\s+let _t0 ← takeChecked n\n\s+_branch0 := _t0\n\s+else\n\s+_branch0 := false/,
+    lean,
+  );
 });

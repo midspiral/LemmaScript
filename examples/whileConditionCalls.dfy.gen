@@ -4,6 +4,8 @@ datatype Nullish<T> = Undefined | Null | Value(value: T)
 
 type Predicate = (int) -> bool
 
+datatype ArrayOf_number_Or_string = ArrayBranch(arr: seq<int>) | NonArrayBranch(val: string)
+
 function small(k: int): bool
 {
   (k < 3)
@@ -243,4 +245,30 @@ method countMethodLength() returns (res: int)
     k := (k + 1);
   }
   return k;
+}
+
+method loopArrayOrString(x: ArrayOf_number_Or_string, start: int) returns (res: int)
+  requires (match x { case ArrayBranch(i_x_arr) => ((0 <= start) && (start <= 3)) case _ => true })
+  ensures (match x { case NonArrayBranch(i_x_val) => (res == start) case _ => true })
+{
+  var n := start;
+  while true
+    invariant (match x { case ArrayBranch(i_x_arr) => ((0 <= n) && (n <= 3)) case _ => true })
+    invariant (match x { case NonArrayBranch(i_x_val) => (n == start) case _ => true })
+    decreases (3 - n)
+  {
+    var i_branch2: bool := *;
+    match x {
+      case ArrayBranch(i_x_arr) =>
+        var i_t6 := stepNeeded(n);
+        i_branch2 := i_t6;
+      case _ =>
+        i_branch2 := false;
+    }
+    if !(i_branch2) {
+      break;
+    }
+    n := (n + 1);
+  }
+  return n;
 }

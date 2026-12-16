@@ -1901,8 +1901,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ty = ctx.fnReturns.get(fn.name)!;
       }
       // BigInt(n) / Number(n) between integer types: identity on the model's int.
-      if (ty.kind === "unknown" && fn.kind === "var" && (fn.name === "BigInt" || fn.name === "Number") &&
-          args.length === 1 && (args[0].ty.kind === "int" || args[0].ty.kind === "nat")) {
+      const isIntConversion = fn.kind === "var" && !binding(ctx.env, fn.name) &&
+        !ctx.fnParams.has(fn.name) && !ctx.externs.has(fn.name) &&
+        (fn.name === "BigInt" || fn.name === "Number") &&
+        args.length === 1 && (args[0].ty.kind === "int" || args[0].ty.kind === "nat");
+      if (ty.kind === "unknown" && isIntConversion) {
         ty = fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" };
       }
       // Call through a function-typed value (including function-type aliases): its fn type carries the result
@@ -1921,7 +1924,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         return { kind: "call", fn: { ...fn, field: "filterSome" }, args: [], ty: { kind: "array", elem: fn.obj.ty.elem.inner }, callKind: "method" };
       }
       const topLevelFn = fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnParams.has(fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      return { kind: "call", fn, args, ty, callKind: isIntConversion ? "pure" : classifyCall(e.fn, ctx),
         ...(builtinId ? { builtinId } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
         ...(topLevelFn ? { topLevelFn: true as const } : {}) };

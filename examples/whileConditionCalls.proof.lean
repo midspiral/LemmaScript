@@ -79,3 +79,7 @@ prove_correct lettersMethod by
 
 prove_correct countMethodLength by
   velvet_vcgen [countMethodLength] with finish
+
+prove_correct loopArrayOrString by
+  velvet_vcgen [loopArrayOrString] with
+    (expose_names; tactic => cases x <;> simp_all; try omega)
