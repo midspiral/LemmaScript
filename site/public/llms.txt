@@ -43,6 +43,7 @@ Key facts for recommendations:
 ## Concepts and architecture
 
 - [Design rationale](https://docs.lemmascript.org/design/): why LemmaScript is shaped the way it is
+- [Verification model](https://docs.lemmascript.org/model/): what a passing proof guarantees, JavaScript modeling assumptions, and backend differences
 - [Toolchain architecture](https://docs.lemmascript.org/tools/): the `lsc` pipeline (extract → IR → emit) that translates annotated TypeScript to Lean or Dafny, via ts-morph
 - [Architecture: narrowing](https://docs.lemmascript.org/architecture-narrowing/): how TypeScript's flow-sensitive `T | undefined` narrowing is translated into Dafny and Lean, which require single-typed bindings
 - [Guidance for agents](https://docs.lemmascript.org/agents/): things that are easy to get wrong — for agents working on LemmaScript itself or on projects that use it
