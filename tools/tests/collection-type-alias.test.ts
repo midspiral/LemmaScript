@@ -245,7 +245,35 @@ test("cross-file extern contracts expand collection type aliases on params and \
     },
   );
 
-  assert.match(dfy, /function \{:axiom\} emptyBag\(\): map<string, int>/);
+  assert.match(dfy, /type Multiset = map<string, int>/);
+  assert.match(dfy, /function \{:axiom\} emptyBag\(\): Multiset/);
   assert.match(dfy, /ensures forall k :: \(\(k in emptyBag\(\)\) ==> \(emptyBag\(\)\[k\] > 0\)\)/);
-  assert.match(dfy, /function \{:axiom\} addBag\(m: map<string, int>, x: string\): map<string, int>/);
+  assert.match(dfy, /function \{:axiom\} addBag\(m: Multiset, x: string\): Multiset/);
+});
+
+test("extern signatures preserve user-to-user type alias names (flue-lemmascript regression)", () => {
+  const { dfy } = emitDafnyFromTs(
+    `
+      import { type AgentMessage, type AssistantMessage, isRetryable } from "./msg.ts";
+      //@ declare-type AgentMessage { role: string }
+      //@ declare-type AssistantMessage = AgentMessage
+
+      export function checkMsg(m: AgentMessage): boolean {
+        //@ verify
+        return isRetryable(m);
+      }
+    `,
+    {
+      "msg.ts": `
+        export interface AgentMessage { role: string; }
+        export type AssistantMessage = AgentMessage;
+        export function isRetryable(message: AssistantMessage): boolean {
+          return message.role === "assistant";
+        }
+      `,
+    },
+  );
+
+  assert.match(dfy, /type AssistantMessage = AgentMessage/);
+  assert.match(dfy, /function \{:axiom\} isRetryable\(message: AssistantMessage\): bool/);
 });
