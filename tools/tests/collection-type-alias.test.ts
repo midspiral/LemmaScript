@@ -538,6 +538,62 @@ test("generic collection alias wrappers preserve declared type arguments (paired
   `);
   assert.ifError(indexedFalseRes.error);
   assert.notEqual(indexedFalseRes.status, 0, "Dafny must reject false non-null claim on Dict<Row['val'] | null>");
+
+  // Instantiated generic interface property (`Box<number | null>["value"]`,
+  // aliased `NumBox["value"]`, and nested `Outer<number | null>["inner"]["value"]`)
+  // must preserve `Option<int>` instead of emitting an uninstantiated `T`.
+  for (const strictNullChecks of [true, false]) {
+    const { dfy } = emitDafnyFromTs(
+      `
+        interface Box<T> { value: T; }
+        type NumBox = Box<number | null>;
+
+        export function nonNull(x: Box<number | null>["value"]): boolean {
+          //@ verify
+          //@ ensures \\result === true
+          return x !== null;
+        }
+
+        export function readAliased(x: NumBox["value"]): number {
+          //@ verify
+          return x ?? 0;
+        }
+      `,
+      {},
+      { strictNullChecks },
+    );
+    assert.match(dfy, /function nonNull\(x: Option<int>\): bool/);
+    assert.match(dfy, /function readAliased\(x: Option<int>\): int/);
+    assert.doesNotMatch(dfy, /\bx: T\b/);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "lsc-box-indexed-"));
+    try {
+      const dfyPath = path.join(dir, "main.dfy");
+      writeFileSync(dfyPath, dfy, "utf8");
+      const res = spawnSync("dafny", ["verify", "--verification-time-limit", "15", dfyPath], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.ifError(res.error);
+      assert.notEqual(res.status, 0, `Dafny must reject nonNull(x: Box<number | null>["value"]) (strictNullChecks=${strictNullChecks})`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Nested generic owner falls back to instantiated checker type (never raw `T`).
+  const { dfy: nestedDfy } = emitDafnyFromTs(
+    `
+      interface Outer<T> { inner: { value: T }; }
+      export function readNested(x: Outer<number | null>["inner"]["value"]): number {
+        //@ verify
+        return x ?? 0;
+      }
+    `,
+    {},
+    { strictNullChecks: true },
+  );
+  assert.match(nestedDfy, /function readNested\(x: Option<int>\): int/);
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {

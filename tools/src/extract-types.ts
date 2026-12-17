@@ -106,6 +106,27 @@ function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boo
   return false;
 }
 
+function enclosingTypeParamOwners(node: Node): (
+  | import("ts-morph").InterfaceDeclaration
+  | import("ts-morph").ClassDeclaration
+  | import("ts-morph").TypeAliasDeclaration
+)[] {
+  const owners: (
+    | import("ts-morph").InterfaceDeclaration
+    | import("ts-morph").ClassDeclaration
+    | import("ts-morph").TypeAliasDeclaration
+  )[] = [];
+  let cur = node.getParent();
+  while (cur) {
+    if ((Node.isInterfaceDeclaration(cur) || Node.isClassDeclaration(cur) || Node.isTypeAliasDeclaration(cur))
+        && cur.getTypeParameters().length > 0) {
+      owners.push(cur);
+    }
+    cur = cur.getParent();
+  }
+  return owners;
+}
+
 function lowerIndexedAccessNode(
   tn: TypeNode,
   ctx: ExtractTypeCtx,
@@ -117,19 +138,24 @@ function lowerIndexedAccessNode(
   const idxNode = unwrapParenTypeNode(tn.getIndexTypeNode());
   // Resolve `Obj["prop"]` through the property's declared TypeNode when
   // available so `| null` / `| undefined` on the property survive non-strict
-  // null checks, and so generic `R["prop"]` resolves through `subst`.
+  // null checks, and so generic `R["prop"]` / `Box<T>["prop"]` resolve with
+  // instantiated type arguments rather than uninstantiated type parameters.
   if (Node.isLiteralTypeNode(idxNode) && idxNode.getLiteral().getKind() === SyntaxKind.StringLiteral) {
     const lit = idxNode.getLiteral();
     const key = Node.isStringLiteral(lit) ? lit.getLiteralValue() : lit.getText().slice(1, -1);
     let objType: Type | undefined;
+    let objRefNode: TypeNode = objNode;
+    let objRefSubst: TypeNodeSubst = subst ?? new Map();
     if (Node.isTypeReference(objNode) && objNode.getTypeArguments().length === 0 && subst?.has(objNode.getTypeName().getText())) {
       let curObj = subst.get(objNode.getTypeName().getText())!;
       while (Node.isTypeReference(curObj.node) && curObj.node.getTypeArguments().length === 0
              && curObj.subst.has(curObj.node.getTypeName().getText())) {
         curObj = curObj.subst.get(curObj.node.getTypeName().getText())!;
       }
-      if (!substReferencesAny(curObj.node, curObj.subst)) {
-        objType = curObj.node.getType();
+      objRefNode = unwrapParenTypeNode(curObj.node);
+      objRefSubst = curObj.subst;
+      if (!substReferencesAny(objRefNode, objRefSubst)) {
+        objType = objRefNode.getType();
       }
     } else if (!substReferencesAny(objNode, subst)) {
       objType = objNode.getType();
@@ -141,10 +167,46 @@ function lowerIndexedAccessNode(
       if (propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))) {
         const propNode = propDecl.getTypeNode();
         if (propNode) {
-          const ty = extractTy(propType, propNode, ctx);
-          return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
+          const owners = enclosingTypeParamOwners(propDecl);
+          if (owners.length === 0) {
+            const ty = extractTy(propType, propNode, ctx);
+            return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
+          }
+          // Generic owner (e.g. `interface Box<T> { value: T }` accessed via
+          // `Box<number | null>["value"]` or an alias to it): bind the owner's
+          // type parameters from the resolved object reference so we never
+          // emit an uninstantiated `T`.
+          if (owners.length === 1) {
+            const owner = owners[0];
+            const ownerSym = unwrapAliasSymbol(owner.getSymbol());
+            const resolvedObj = resolveCollectionTypeNode(objRefNode, ctx, objRefSubst);
+            if (ownerSym && resolvedObj && Node.isTypeReference(resolvedObj.node)) {
+              const refSym = unwrapAliasSymbol(resolveTypeRefSymbol(resolvedObj.node, ctx));
+              if (refSym && refSym.compilerSymbol === ownerSym.compilerSymbol) {
+                const tps = owner.getTypeParameters();
+                const refArgs = resolvedObj.node.getTypeArguments();
+                const propSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
+                let ok = true;
+                for (let i = 0; i < tps.length; i++) {
+                  const explicitArg = refArgs[i];
+                  const argNode = explicitArg ?? tps[i].getDefault();
+                  if (!argNode) { ok = false; break; }
+                  propSubst.set(tps[i].getName(), {
+                    node: argNode,
+                    subst: explicitArg ? resolvedObj.subst : new Map(propSubst),
+                  });
+                }
+                if (ok) {
+                  const ty = extractSubstTypeNode(propType, propNode, ctx, propSubst);
+                  return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
+                }
+              }
+            }
+          }
         }
       }
+      // Fallback to the checker's already-instantiated property type (never
+      // the uninstantiated syntactic `T`).
       return extractTy(propType, undefined, ctx);
     }
   }
@@ -203,10 +265,11 @@ function extractSubstTypeNode(
 function resolveCollectionTypeNode(
   tn: TypeNode | undefined,
   ctx: ExtractTypeCtx,
+  initialSubst: TypeNodeSubst = new Map(),
 ): { node: TypeNode; subst: TypeNodeSubst } | undefined {
   if (!tn) return undefined;
   let cur = unwrapParenTypeNode(tn);
-  let subst: TypeNodeSubst = new Map();
+  let subst: TypeNodeSubst = initialSubst;
   const seen = new Set<ts.Symbol>();
   while (Node.isTypeReference(cur)) {
     const args = cur.getTypeArguments();
