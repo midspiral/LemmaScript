@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -377,50 +378,103 @@ test("destructuring { size } on a Map alias reads cardinality while Record alias
   assert.match(dfy, /var rest := \(map k' \| k' in c && k' != k :: c\[k'\]\);/);
 });
 
-test("generic collection alias wrappers fail closed instead of erasing declared type arguments", () => {
-  for (const [label, decls, paramType] of [
-    ["Map wrapper", "type Dict<T> = Map<string, T>; type Wrapped = Dict<number | null>;", "Wrapped"],
-    ["chained Map wrapper", "type Dict<T> = Map<string, T>; type Wrapped = Dict<number | null>; type Alias = Wrapped;", "Alias"],
-    ["Set wrapper", "type Box<T> = Set<T>; type Wrapped = Box<string | null>;", "Wrapped"],
-    ["Record wrapper", "type Rec<T> = Record<string, T>; type Wrapped = Rec<number | null>;", "Wrapped"],
-    ["index-signature wrapper", "type Lit<T> = { [k: string]: T }; type Wrapped = Lit<number | null>;", "Wrapped"],
-  ] as const) {
-    for (const strictNullChecks of [false, true]) {
-      assert.throws(
-        () => emitDafnyFromTs(
-          `
-            ${decls}
-            export function use(x: ${paramType}): boolean {
-              //@ verify
-              return x !== undefined;
-            }
-          `,
-          {},
-          { strictNullChecks },
-        ),
-        /cannot preserve declared (type arguments|index value type)/,
-        `${label} (strictNullChecks=${strictNullChecks}) should fail closed`,
-      );
-    }
+test("generic collection alias wrappers preserve declared type arguments (paired true/false Dafny check)", () => {
+  const optInt = { kind: "optional", inner: { kind: "int" }, absent: "null" };
+  const optStr = { kind: "optional", inner: { kind: "string" }, absent: "null" };
+
+  for (const strictNullChecks of [false, true]) {
+    const { raw, dfy } = emitDafnyFromTs(
+      `
+        type Dict<T> = Map<string, T>;
+        type Wrapped = Dict<number | null>;
+        type Chained<T> = Dict<T | null>;
+        type WrappedChained = Chained<number>;
+        type Box<T> = Set<T>;
+        type WrappedSet = Box<string | null>;
+        type Rec<T> = Record<string, T>;
+        type WrappedRec = Rec<number | null>;
+        type Lit<T> = { [k: string]: T };
+        type WrappedLit = Lit<number | null>;
+
+        export function sizeNonNeg(m: Wrapped): number {
+          //@ verify
+          //@ ensures \\result >= 0
+          return m.size;
+        }
+
+        export function readAll(
+          a: WrappedChained,
+          s: WrappedSet,
+          r: WrappedRec,
+          l: WrappedLit,
+          k: string,
+        ): number {
+          //@ verify
+          const v = (a.get(k) ?? 0) + (r[k] ?? 0) + (l[k] ?? 0);
+          return s.has(null) ? v : v;
+        }
+      `,
+      {},
+      { strictNullChecks },
+    );
+
+    const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+    assert.deepEqual(byName.get("Wrapped")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("WrappedChained")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("WrappedSet")?.aliasOfTy, { kind: "set", elem: optStr });
+    assert.deepEqual(byName.get("WrappedRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("WrappedLit")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.match(dfy, /type Wrapped = map<string, Option<int>>/);
+    assert.match(dfy, /type WrappedChained = map<string, Option<int>>/);
+    assert.match(dfy, /type WrappedSet = set<Option<string>>/);
+    assert.match(dfy, /type WrappedRec = map<string, Option<int>>/);
+    assert.match(dfy, /type WrappedLit = map<string, Option<int>>/);
   }
 
-  // Unreachable generic collection wrapper in brownfield //@ verify mode is
-  // deferred and pruned without blocking unrelated verified functions.
-  const { dfy } = emitDafnyFromTs(
-    `
-      type Dict<T> = Map<string, T>;
-      type UnusedWrapped = Dict<number | null>;
+  // Paired acceptance check on the exact same `Dict<number | null>` under
+  // `strictNullChecks: false`: the true claim (`m.size >= 0`) verifies in
+  // Dafny, while the false claim (`m.get(k) !== null`) reaches Dafny and fails.
+  const runDafny = (code: string) => {
+    const { dfy } = emitDafnyFromTs(code, {}, { strictNullChecks: false });
+    const dir = mkdtempSync(path.join(tmpdir(), "lsc-generic-wrap-"));
+    try {
+      const dfyPath = path.join(dir, "main.dfy");
+      writeFileSync(dfyPath, dfy, "utf8");
+      return spawnSync("dafny", ["verify", "--verification-time-limit", "15", dfyPath], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
 
-      export function ok(x: number): number {
-        //@ verify
-        return x + 1;
-      }
-    `,
-    {},
-    { strictNullChecks: false },
-  );
-  assert.match(dfy, /function ok\(x: int\): int/);
-  assert.doesNotMatch(dfy, /UnusedWrapped/);
+  const trueRes = runDafny(`
+    type Dict<T> = Map<string, T>;
+    type Wrapped = Dict<number | null>;
+
+    export function sizeNonNeg(m: Wrapped): number {
+      //@ verify
+      //@ ensures \\result >= 0
+      return m.size;
+    }
+  `);
+  assert.ifError(trueRes.error);
+  assert.equal(trueRes.status, 0, trueRes.stdout + trueRes.stderr);
+
+  const falseRes = runDafny(`
+    type Dict<T> = Map<string, T>;
+    type Wrapped = Dict<number | null>;
+
+    export function neverNull(m: Wrapped, k: string): boolean {
+      //@ verify
+      //@ requires m.has(k)
+      //@ ensures \\result === true
+      return m.get(k) !== null;
+    }
+  `);
+  assert.ifError(falseRes.error);
+  assert.notEqual(falseRes.status, 0, "Dafny must reject false non-null claim on Dict<number | null>");
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {
