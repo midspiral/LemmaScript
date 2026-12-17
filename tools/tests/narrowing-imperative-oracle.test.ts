@@ -21,6 +21,9 @@ import {
   type ImperativeProgram,
 } from "../fuzz/imperative-oracle.ts";
 
+const FULL_FUZZ = process.env.LSC_FULL_FUZZ === "1";
+const CI_STAGES = FULL_FUZZ ? undefined : (["opt"] as const);
+
 function makeProject() {
   return new Project({
     compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [] },
@@ -53,9 +56,71 @@ test("generator produces 100 valid TypeScript modules across all 7 imperative/mu
   }
 });
 
-test("negated-postcondition refutation oracle verifies #304 and #350 fixed and rejects live-alias mutation (#46, #49, #50, #304)", () => {
+test("negated-postcondition refutation oracle verifies #304 fixed and rejects live-alias mutation (#46, #50, #304)", () => {
   const project = makeProject();
   const workDir = mkdtempSync(path.join(tmpdir(), "lsc-imp-refute-"));
+  const stages = CI_STAGES ? [...CI_STAGES] : undefined;
+  try {
+    // 1. Milestone 5 (#304): null vs undefined stay distinct via Nullish<T> in `number | null | undefined`.
+    const fixed304: ImperativeProgram = {
+      family: "nullish-falsy",
+      label: "issue-304-null-vs-undefined",
+      fnName: "target",
+      returnKind: "boolean",
+      tsText: [
+        "export function target(x: number | null | undefined): boolean {",
+        "  return x === null;",
+        "}",
+      ].join("\n"),
+      inputs: [
+        { args: [{ kind: "nullish-int", value: undefined }] },
+        { args: [{ kind: "nullish-int", value: null }] },
+        { args: [{ kind: "nullish-int", value: 0 }] },
+      ],
+    };
+    const counts304 = createImperativeCounts();
+    const res304 = evaluateImperativeProgram(fixed304, { project, workDir, counts: counts304, timeoutSec: 15, stages });
+    assert.equal(res304.ok, true, `expected #304 to pass after Milestone 5, got ${res304.oracle}: ${res304.detail}`);
+    assert.equal(counts304.soundnessRefuted, 0);
+    assert.equal(counts304.passed, 1);
+
+    // 2. Lossless .semantic.json save & replay verifies fixed #304 and reproduces live-alias rejection without reshrinking.
+    const fixed304Path = path.join(workDir, "fixed304.semantic.json");
+    const saved304 = saveImperativeCase(fixed304Path, fixed304, res304);
+    assert.equal(saved304.schema, IMPERATIVE_SCHEMA);
+    const replayed304 = replaySavedImperativeCase(fixed304Path, { timeoutSec: 15, stages });
+    assert.equal(replayed304.ok, true);
+
+    const liveAliasProg: ImperativeProgram = {
+      family: "aliasing",
+      label: "live-alias-mutation",
+      fnName: "target",
+      returnKind: "number",
+      tsText: [
+        "export function target(a: number[]): number {",
+        "  const b = a;",
+        "  b.push(7);",
+        "  return a.length;",
+        "}",
+      ].join("\n"),
+      inputs: [{ args: [{ kind: "int-array", value: [1, 2] }] }],
+    };
+    const resAlias = evaluateImperativeProgram(liveAliasProg, { project, workDir, counts: createImperativeCounts(), timeoutSec: 15, stages });
+    assert.equal(resAlias.ok, false);
+    assert.equal(resAlias.oracle, "rejected");
+    const aliasPath = path.join(workDir, "live-alias.semantic.json");
+    saveImperativeCase(aliasPath, liveAliasProg, resAlias);
+    const replayedAlias = replaySavedImperativeCase(aliasPath, { timeoutSec: 15, stages });
+    assert.equal(replayedAlias.ok, false);
+    assert.equal(replayedAlias.oracle, "rejected");
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("negated-postcondition refutation oracle covers #350, dead-source-move, Map, and union controls (#46, #49, #50)", { skip: !FULL_FUZZ }, () => {
+  const project = makeProject();
+  const workDir = mkdtempSync(path.join(tmpdir(), "lsc-imp-refute-full-"));
   try {
     // 1. #350 is now fixed by Milestone 3a Place write-back: reading arr.length after
     //    `if (arr !== undefined) { arr.push(9); }` observes the pushed element (3).
@@ -79,30 +144,7 @@ test("negated-postcondition refutation oracle verifies #304 and #350 fixed and r
     assert.equal(res350.ok, true, `expected #350 to pass after Milestone 3a, got ${res350.oracle}: ${res350.detail}`);
     assert.equal(counts350.passed, 1);
 
-    // 2. Milestone 5 (#304): null vs undefined stay distinct via Nullish<T> in `number | null | undefined`.
-    const fixed304: ImperativeProgram = {
-      family: "nullish-falsy",
-      label: "issue-304-null-vs-undefined",
-      fnName: "target",
-      returnKind: "boolean",
-      tsText: [
-        "export function target(x: number | null | undefined): boolean {",
-        "  return x === null;",
-        "}",
-      ].join("\n"),
-      inputs: [
-        { args: [{ kind: "nullish-int", value: undefined }] },
-        { args: [{ kind: "nullish-int", value: null }] },
-        { args: [{ kind: "nullish-int", value: 0 }] },
-      ],
-    };
-    const counts304 = createImperativeCounts();
-    const res304 = evaluateImperativeProgram(fixed304, { project, workDir, counts: counts304, timeoutSec: 15 });
-    assert.equal(res304.ok, true, `expected #304 to pass after Milestone 5, got ${res304.oracle}: ${res304.detail}`);
-    assert.equal(counts304.soundnessRefuted, 0);
-    assert.equal(counts304.passed, 1);
-
-    // 3. Sound function: refutation fails and positive check succeeds.
+    // 2. Sound function: refutation fails and positive check succeeds.
     const soundProg: ImperativeProgram = {
       family: "aliasing",
       label: "dead-source-move",
@@ -122,7 +164,7 @@ test("negated-postcondition refutation oracle verifies #304 and #350 fixed and r
     assert.equal(resSound.ok, true, `${resSound.signature}\n${resSound.detail}`);
     assert.equal(countsSound.passed, 1);
 
-    // 3b. Map parameter (`map<string, int>`) and discriminated union constructors (`a`/`b`) parse and verify cleanly.
+    // 3. Map parameter (`map<string, int>`) and discriminated union constructors (`a`/`b`) parse and verify cleanly.
     const mapProg: ImperativeProgram = {
       family: "mutation",
       label: "map-set-delete-control",
@@ -160,36 +202,6 @@ test("negated-postcondition refutation oracle verifies #304 and #350 fixed and r
     };
     const resUnion = evaluateImperativeProgram(unionProg, { project, workDir, counts: createImperativeCounts(), timeoutSec: 15 });
     assert.equal(resUnion.ok, true, `${resUnion.signature}\n${resUnion.detail}`);
-
-    // 4. Lossless .semantic.json save & replay verifies fixed #304 and reproduces live-alias rejection without reshrinking.
-    const fixed304Path = path.join(workDir, "fixed304.semantic.json");
-    const saved304 = saveImperativeCase(fixed304Path, fixed304, res304);
-    assert.equal(saved304.schema, IMPERATIVE_SCHEMA);
-    const replayed304 = replaySavedImperativeCase(fixed304Path, { timeoutSec: 15 });
-    assert.equal(replayed304.ok, true);
-
-    const liveAliasProg: ImperativeProgram = {
-      family: "aliasing",
-      label: "live-alias-mutation",
-      fnName: "target",
-      returnKind: "number",
-      tsText: [
-        "export function target(a: number[]): number {",
-        "  const b = a;",
-        "  b.push(7);",
-        "  return a.length;",
-        "}",
-      ].join("\n"),
-      inputs: [{ args: [{ kind: "int-array", value: [1, 2] }] }],
-    };
-    const resAlias = evaluateImperativeProgram(liveAliasProg, { project, workDir, counts: createImperativeCounts(), timeoutSec: 15 });
-    assert.equal(resAlias.ok, false);
-    assert.equal(resAlias.oracle, "rejected");
-    const aliasPath = path.join(workDir, "live-alias.semantic.json");
-    saveImperativeCase(aliasPath, liveAliasProg, resAlias);
-    const replayedAlias = replaySavedImperativeCase(aliasPath, { timeoutSec: 15 });
-    assert.equal(replayedAlias.ok, false);
-    assert.equal(replayedAlias.oracle, "rejected");
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -221,8 +233,9 @@ test("precondition-drop oracle verifies #349 fixed (x === guard(false, 1) caught
       ].join("\n"),
       inputs: [{ args: [{ kind: "opt-int", value: undefined }] }],
     };
+    const stages = CI_STAGES ? [...CI_STAGES] : undefined;
     const c1 = createImperativeCounts();
-    const r1 = evaluateImperativeProgram(fixed349, { project, workDir, counts: c1, timeoutSec: 15 });
+    const r1 = evaluateImperativeProgram(fixed349, { project, workDir, counts: c1, timeoutSec: 15, stages });
     assert.equal(r1.ok, true, `expected #349 to pass after Milestone 4, got ${r1.oracle}: ${r1.detail}`);
     assert.equal(c1.preconditionDropped, 0);
 
@@ -253,7 +266,7 @@ test("precondition-drop oracle verifies #349 fixed (x === guard(false, 1) caught
       inputs: [{ args: [{ kind: "bool", value: false }] }],
     };
     const c2 = createImperativeCounts();
-    const r2 = evaluateImperativeProgram(shortCircuitOk, { project, workDir, counts: c2, timeoutSec: 15 });
+    const r2 = evaluateImperativeProgram(shortCircuitOk, { project, workDir, counts: c2, timeoutSec: 15, stages });
     assert.equal(r2.ok, true, `${r2.signature}\n${r2.detail}`);
     assert.equal(c2.passed, 1);
   } finally {
@@ -348,46 +361,51 @@ test("batched dafny run fast screening detects runtime divergence alongside matc
   }
 });
 
-test("imperative campaign exercises --fast-run screening with zero nullish-falsy or aliasing false proofs (#46, #50, #304)", () => {
+test("imperative campaign exercises --fast-run screening and standard verify path (#46, #50, #304)", () => {
   const outFast = mkdtempSync(path.join(tmpdir(), "lsc-imp-fastrun-"));
   const outShrink = mkdtempSync(path.join(tmpdir(), "lsc-imp-shrink-"));
   const outAlias = mkdtempSync(path.join(tmpdir(), "lsc-imp-alias-"));
+  const stages = CI_STAGES ? [...CI_STAGES] : undefined;
   try {
     // 1. fastRun mode on nullish-falsy: after Milestone 5 (#304), all runs match with 0 soundness-refuted.
     const fastSummary = runImperativeCampaign({
       seed: 1,
-      runs: 12,
+      runs: FULL_FUZZ ? 12 : 3,
       families: ["nullish-falsy"],
       out: outFast,
       timeoutSec: 15,
+      stages,
       fastRun: true,
     });
     assert.ok((fastSummary.fastRunScreened ?? 0) >= 1, "expected fastRunScreened >= 1");
     assert.equal(fastSummary.counts.soundnessRefuted, 0, "Milestone 5 must eliminate #304 soundness-refuted");
     assert.equal(fastSummary.counts.dafnyResolve, 0);
 
-    // 2. Standard campaign on loop-shadow exercises stage-locked fc.check shrinking.
+    // 2. Standard campaign on loop-shadow exercises stage-locked fc.check path (1-run smoke on CI, 6 runs offline).
     const shrinkSummary = runImperativeCampaign({
       seed: 1,
-      runs: 6,
+      runs: FULL_FUZZ ? 6 : 1,
       families: ["loop-shadow"],
       out: outShrink,
       timeoutSec: 15,
+      stages,
     });
     assert.equal(shrinkSummary.counts.soundnessRefuted, 0);
     assert.equal(shrinkSummary.counts.dafnyResolve, 0);
 
-    // 3. Aliasing family: live-alias-mutation is explicitly rejected (zero soundness-refuted).
-    const aliasSummary = runImperativeCampaign({
-      seed: 1,
-      runs: 12,
-      families: ["aliasing"],
-      out: outAlias,
-      timeoutSec: 15,
-      fastRun: true,
-    });
-    assert.equal(aliasSummary.counts.soundnessRefuted, 0, "Milestone 3b must eliminate live-alias soundness-refuted");
-    assert.ok(aliasSummary.classes.some(c => c.oracle === "rejected" && c.label === "live-alias-mutation"));
+    // 3. Full offline sweep: aliasing family (12 runs; live-alias-mutation is also unit-tested above on CI).
+    if (FULL_FUZZ) {
+      const aliasSummary = runImperativeCampaign({
+        seed: 1,
+        runs: 12,
+        families: ["aliasing"],
+        out: outAlias,
+        timeoutSec: 15,
+        fastRun: true,
+      });
+      assert.equal(aliasSummary.counts.soundnessRefuted, 0, "Milestone 3b must eliminate live-alias soundness-refuted");
+      assert.ok(aliasSummary.classes.some(c => c.oracle === "rejected" && c.label === "live-alias-mutation"));
+    }
   } finally {
     rmSync(outFast, { recursive: true, force: true });
     rmSync(outShrink, { recursive: true, force: true });

@@ -14,6 +14,8 @@
     "fuzz:imperative": "tsx fuzz/narrowing-fuzz.ts --imperative",
     "fuzz:narrowing": "tsx fuzz/narrowing-fuzz.ts",
     "fuzz:semantic": "tsx fuzz/narrowing-fuzz.ts --semantic",
+    "pretest:fuzz": "npm --prefix .. run build",
+    "test:fuzz": "LSC_FULL_FUZZ=1 tsx --test tests/narrowing-fuzz.test.ts tests/narrowing-semantic.test.ts tests/narrowing-imperative-oracle.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
