@@ -173,9 +173,20 @@
     document.getElementById("subtitle").innerHTML =
       `Generated with <code>cloc</code> at <code>${PAYLOAD.head}</code> across ${PAYLOAD.commitCount} first-parent commits (${DATA.length} active days).`;
 
-    document.getElementById("top-files").innerHTML = PAYLOAD.topCore
-      .map(f => `<tr><td><code>${f.file}</code></td><td>${fmt(f.sloc)}</td><td>${fmt(f.total)}</td></tr>`)
-      .join("");
+    const topFilesEl = document.getElementById("top-files");
+    for (const f of PAYLOAD.topCore) {
+      const tr = document.createElement("tr");
+      const nameTd = document.createElement("td");
+      const code = document.createElement("code");
+      code.textContent = f.file;
+      nameTd.appendChild(code);
+      const slocTd = document.createElement("td");
+      slocTd.textContent = fmt(f.sloc);
+      const totalTd = document.createElement("td");
+      totalTd.textContent = fmt(f.total);
+      tr.append(nameTd, slocTd, totalTd);
+      topFilesEl.appendChild(tr);
+    }
 
     function renderLegend() {
       legendEl.innerHTML = "";
