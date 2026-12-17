@@ -501,10 +501,24 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
       "  return v;",
       "}",
       "",
-      "export function xorSpecHelper(a: number, b: number): number {",
+      "export function xorNegRem(x: number): number {",
       "  //@ verify",
-      "  //@ ensures \\result === BitXor(a, b)",
-      "  return a ^ b;",
+      "  //@ requires x === 1",
+      "  //@ ensures \\result === -2",
+      "  return (x ^ -1) % 3;",
+      "}",
+      "",
+      "export function xorBigIntNotSafe(): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === false",
+      "  return Number.isSafeInteger(1n ^ 0n);",
+      "}",
+      "",
+      "export function xorNotCapturedByLocal(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  const BitXor = (a: number, b: number) => 42;",
+      "  return x ^ 0;",
       "}",
       "",
       "export class BNode {",
@@ -538,7 +552,57 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
     const checkRes = runLsc(["check", "--backend=dafny", xorTs], root);
     assert.equal(checkRes.status, 0, checkRes.stdout + checkRes.stderr);
     const gen = readFileSync(path.join(root, "xor.dfy.gen"), "utf8");
-    assert.match(gen, /function BitXor\(x: int, y: int\): int/);
-    assert.match(gen, /return BitXor\(mid, failXor\);/);
+    assert.match(gen, /function lsc'BitXor\(x: int, y: int\): int/);
+    assert.match(gen, /return lsc'BitXor\(mid, failXor\);/);
+  });
+});
+
+test("bitwise XOR soundness: rejects local BitXor capture, unknown-operand Number.isSafeInteger, and untyped BitXor spec calls", () => {
+  withTempProject((root) => {
+    // 1. A local `BitXor` binding must not capture generated `^` lowering.
+    const captureTs = path.join(root, "capture.ts");
+    writeFileSync(captureTs, [
+      "//@ backend dafny",
+      "export function f(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 42",
+      "  const BitXor = (a: number, b: number) => 42;",
+      "  return x ^ 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const captureRes = runLsc(["check", "--backend=dafny", captureTs], root);
+    assert.notEqual(captureRes.status, 0, "local BitXor must not capture ^ and prove false postcondition");
+    assert.match(captureRes.stdout + captureRes.stderr, /postcondition could not be proved/);
+
+    // 2. Unknown XOR operands (e.g. bigint `&`) must preserve `unknown`, not fabricate `number`.
+    const unknownBigIntTs = path.join(root, "unknown-bigint.ts");
+    writeFileSync(unknownBigIntTs, [
+      "//@ backend dafny",
+      "export function g(): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === true",
+      "  return Number.isSafeInteger((1n & 1n) ^ (0n & 1n));",
+      "}",
+      "",
+    ].join("\n"));
+    const unknownBigIntRes = runLsc(["check", "--backend=dafny", unknownBigIntTs], root);
+    assert.notEqual(unknownBigIntRes.status, 0, "unknown-operand XOR must not verify as safe integer");
+    assert.match(unknownBigIntRes.stdout + unknownBigIntRes.stderr, /isSafeInteger|unresolved identifier/);
+
+    // 3. Private XOR helper is not exposed as an untyped `BitXor(...)` spec function.
+    const specHelperTs = path.join(root, "spec-helper.ts");
+    writeFileSync(specHelperTs, [
+      "//@ backend dafny",
+      "export function h(): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === BitXor(-2, 0) % 3",
+      "  return 1;",
+      "}",
+      "",
+    ].join("\n"));
+    const specHelperRes = runLsc(["check", "--backend=dafny", specHelperTs], root);
+    assert.notEqual(specHelperRes.status, 0, "untyped BitXor(...) in spec must be rejected");
+    assert.match(specHelperRes.stdout + specHelperRes.stderr, /unresolved identifier: BitXor/);
   });
 });

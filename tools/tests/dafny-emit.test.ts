@@ -93,7 +93,7 @@ for (const inNamespace of [false, true]) {
 
 test("the generated helper names include preamble functions, predicates, lemmas and methods", () => {
   for (const name of [
-    "JSFloorDiv", "JSRem", "SeqFilter", "SeqDistinct", "NormalizeSliceIndex", "SafeSlice", "StringTrim", // functions
+    "JSFloorDiv", "JSRem", "lsc'BitXor", "SeqFilter", "SeqDistinct", "NormalizeSliceIndex", "SafeSlice", "StringTrim", // functions
     "SeqSort",                                                                            // function with {:axiom}
     "IsJSWhitespace",                                                                     // predicate
     "MaxOfSeqConcat",                                                                     // lemma
@@ -111,6 +111,7 @@ test("the generated helper names ignore declaration keywords inside preamble com
 
 for (const [text, names] of [
   ["function F(x: int): int", ["F"]],
+  ["function lsc'BitXor(x: int, y: int): int", ["lsc'BitXor"]],
   ["predicate P(x: int)", ["P"]],
   ["lemma L()", ["L"]],
   ["method M() returns (r: int)", ["M"]],
