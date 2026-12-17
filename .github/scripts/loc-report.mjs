@@ -2,7 +2,7 @@
 /**
  * LemmaScript LoC tracker (internal CI & local utility).
  *
- * Delegates all counting to `cloc --git` — zero custom parsers or npm deps.
+ * Delegates all line counting to `cloc` — zero custom parsers or npm deps.
  *
  * Modes:
  *   node .github/scripts/loc-report.mjs                     Current snapshot (Markdown)
@@ -15,9 +15,10 @@
  *   --github-check   Publish a neutral GitHub Check Run (uses GITHUB_TOKEN / LOC_CHECK_SHA)
  */
 
-import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { cpus } from "node:os";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -50,30 +51,90 @@ async function run(cmd, args) {
   return stdout;
 }
 
-/** Run `cloc --git` on a single revision and group results by category & file. */
-async function clocRevision(rev) {
-  let raw;
+async function runCloc(args) {
   try {
-    raw = await run("cloc", [
-      "--git", "--by-file", "--json", "--include-ext=ts,lean", "--skip-uniqueness", rev,
-    ]);
+    return await run("cloc", args);
   } catch (err) {
     if (err?.code === "ENOENT") {
       throw new Error("`cloc` is required on PATH (install via `brew install cloc` or `apt-get install cloc`).");
     }
     throw err;
   }
-  const byCat = Object.fromEntries(CATEGORIES.map(c => [c.key, { files: 0, sloc: 0, total: 0 }]));
-  const perFile = new Map();
-  if (!raw.trim()) return { byCat, perFile };
+}
 
-  const parsed = JSON.parse(raw);
-  for (const [filePath, stats] of Object.entries(parsed)) {
-    if (filePath === "header" || filePath === "SUM") continue;
+/** List tracked files in a git tree revision. Returns Map<path, { cat, oid, key }>. */
+async function readTree(rev) {
+  const out = await run("git", [
+    "-c", "core.quotePath=false", "ls-tree", "-r", rev, "--",
+    "tools", "examples", "LemmaScript", "LemmaScript.lean",
+  ]);
+  const files = new Map();
+  for (const line of out.split("\n")) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    const filePath = line.slice(tab + 1);
     const cat = classifyPath(filePath);
     if (!cat) continue;
-    const sloc = stats.code ?? 0;
-    const total = sloc + (stats.comment ?? 0) + (stats.blank ?? 0);
+    const [mode, type, oid] = line.slice(0, tab).split(" ");
+    if (type !== "blob" || (mode !== "100644" && mode !== "100755")) continue;
+    const ext = filePath.endsWith(".lean") ? "lean" : "ts";
+    files.set(filePath, { cat, oid, key: `${oid}.${ext}` });
+  }
+  return files;
+}
+
+/** Materialize each unique git blob once into temp chunks and count with parallel `cloc`. */
+async function countBlobs(keyToOid) {
+  const counts = new Map();
+  const entries = [...keyToOid.entries()];
+  if (entries.length === 0) return counts;
+
+  const tmp = mkdtempSync(join(tmpdir(), "loc-"));
+  try {
+    const buf = execFileSync("git", ["cat-file", "--batch"], {
+      input: entries.map(([, oid]) => oid).join("\n") + "\n",
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const workers = Math.max(1, Math.min(8, cpus().length, Math.ceil(entries.length / 80)));
+    const dirs = Array.from({ length: workers }, (_, i) => {
+      const d = join(tmp, String(i));
+      mkdirSync(d);
+      return d;
+    });
+
+    let pos = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const [key] = entries[i];
+      const nl = buf.indexOf(10, pos);
+      const size = Number(buf.subarray(pos, nl).toString("utf8").split(" ")[2]);
+      pos = nl + 1;
+      writeFileSync(join(dirs[i % workers], key), buf.subarray(pos, pos + size));
+      pos += size + 1;
+    }
+
+    const outputs = await Promise.all(
+      dirs.map(d => runCloc(["--by-file", "--json", "--skip-uniqueness", d])),
+    );
+    for (const raw of outputs) {
+      if (!raw.trim()) continue;
+      for (const [filePath, stats] of Object.entries(JSON.parse(raw))) {
+        if (filePath === "header" || filePath === "SUM") continue;
+        const sloc = stats.code ?? 0;
+        const total = sloc + (stats.comment ?? 0) + (stats.blank ?? 0);
+        counts.set(basename(filePath), { sloc, total });
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  return counts;
+}
+
+function summarizeTree(files, blobCounts) {
+  const byCat = Object.fromEntries(CATEGORIES.map(c => [c.key, { files: 0, sloc: 0, total: 0 }]));
+  const perFile = new Map();
+  for (const [filePath, { cat, key }] of files) {
+    const { sloc, total } = blobCounts.get(key) ?? { sloc: 0, total: 0 };
     byCat[cat].files += 1;
     byCat[cat].sloc += sloc;
     byCat[cat].total += total;
@@ -208,42 +269,65 @@ function formatDeltaMarkdown(baseShort, headShort, baseSnap, headSnap) {
   return lines.join("\n") + "\n";
 }
 
-/** Run `cloc --git` across the last first-parent commit of each active day. */
+/** Walk first-parent history once, then run `cloc` once on all unique blobs across active days. */
 async function computeHistory(headRev) {
-  const log = await run("git", ["log", "--first-parent", "--reverse", "--format=%H\t%cs", headRev]);
-  const commits = log.trim().split("\n").filter(Boolean);
-  const byDay = new Map();
-  for (const line of commits) {
-    const [sha, date] = line.split("\t");
-    byDay.set(date, sha);
-  }
-  const days = [...byDay.entries()];
-  const results = new Array(days.length);
-  const concurrency = Math.max(2, Math.min(8, cpus().length));
-  let cursor = 0;
-
-  await Promise.all(Array.from({ length: concurrency }, async () => {
-    while (cursor < days.length) {
-      const idx = cursor++;
-      const [date, sha] = days[idx];
-      const snap = await clocRevision(sha);
-      results[idx] = { date, snap };
-    }
-  }));
-
-  const series = results.map(({ date, snap }) => [
-    date,
-    ...CATEGORIES.map(c => snap.byCat[c.key].sloc),
-    ...CATEGORIES.map(c => snap.byCat[c.key].total),
+  const raw = await run("git", [
+    "-c", "core.quotePath=false", "log", "-m", "--first-parent", "--raw", "--reverse",
+    "--no-renames", "--no-abbrev", "--format=COMMIT\t%H\t%cs", headRev,
   ]);
-  const latest = results[results.length - 1].snap;
+
+  let currentDate = null;
+  let commitCount = 0;
+  const state = new Map();
+  const dayTrees = new Map();
+  const flush = () => {
+    if (currentDate) dayTrees.set(currentDate, new Map(state));
+  };
+
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("COMMIT\t")) {
+      flush();
+      currentDate = line.split("\t")[2];
+      commitCount++;
+    } else if (line.startsWith(":")) {
+      const tab = line.indexOf("\t");
+      const filePath = line.slice(tab + 1);
+      const cat = classifyPath(filePath);
+      if (!cat) continue;
+      const [, dstMode, , dstOid, status] = line.slice(1, tab).split(" ");
+      if (status === "D" || (dstMode !== "100644" && dstMode !== "100755")) {
+        state.delete(filePath);
+      } else {
+        const ext = filePath.endsWith(".lean") ? "lean" : "ts";
+        state.set(filePath, { cat, oid: dstOid, key: `${dstOid}.${ext}` });
+      }
+    }
+  }
+  flush();
+
+  const keyToOid = new Map();
+  for (const files of dayTrees.values()) {
+    for (const { oid, key } of files.values()) keyToOid.set(key, oid);
+  }
+  const blobCounts = await countBlobs(keyToOid);
+
+  let latest = null;
+  const series = [];
+  for (const [date, files] of dayTrees) {
+    latest = summarizeTree(files, blobCounts);
+    series.push([
+      date,
+      ...CATEGORIES.map(c => latest.byCat[c.key].sloc),
+      ...CATEGORIES.map(c => latest.byCat[c.key].total),
+    ]);
+  }
   const topCore = [...latest.perFile.entries()]
     .filter(([, v]) => v.cat === "core")
     .map(([p, v]) => ({ file: p.replace(/^tools\/src\//, ""), sloc: v.sloc, total: v.total }))
     .sort((a, b) => b.sloc - a.sloc)
     .slice(0, 15);
 
-  return { series, topCore, commitCount: commits.length };
+  return { series, topCore, commitCount };
 }
 
 async function publishCheckRun(title, summary) {
@@ -322,16 +406,25 @@ async function main() {
 
   let title, markdown, jsonPayload;
   if (opts.base) {
-    const [baseShort, baseSnap, headSnap] = await Promise.all([
+    const [baseShort, baseFiles, headFiles] = await Promise.all([
       run("git", ["rev-parse", "--short", opts.base]).then(s => s.trim()),
-      clocRevision(opts.base),
-      clocRevision(opts.head),
+      readTree(opts.base),
+      readTree(opts.head),
     ]);
+    const keyToOid = new Map();
+    for (const { oid, key } of baseFiles.values()) keyToOid.set(key, oid);
+    for (const { oid, key } of headFiles.values()) keyToOid.set(key, oid);
+    const blobCounts = await countBlobs(keyToOid);
+    const baseSnap = summarizeTree(baseFiles, blobCounts);
+    const headSnap = summarizeTree(headFiles, blobCounts);
     title = formatDeltaTitle(baseSnap, headSnap);
     markdown = formatDeltaMarkdown(baseShort, headShort, baseSnap, headSnap);
     jsonPayload = { base: baseShort, head: headShort, title, before: baseSnap.byCat, after: headSnap.byCat };
   } else {
-    const headSnap = await clocRevision(opts.head);
+    const headFiles = await readTree(opts.head);
+    const keyToOid = new Map();
+    for (const { oid, key } of headFiles.values()) keyToOid.set(key, oid);
+    const headSnap = summarizeTree(headFiles, await countBlobs(keyToOid));
     title = formatSnapshotTitle(headSnap);
     markdown = formatSnapshotMarkdown(headShort, headSnap);
     jsonPayload = { head: headShort, title, categories: headSnap.byCat };
