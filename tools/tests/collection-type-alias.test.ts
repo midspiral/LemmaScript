@@ -422,3 +422,20 @@ test("generic collection alias wrappers fail closed instead of erasing declared 
   assert.match(dfy, /function ok\(x: int\): int/);
   assert.doesNotMatch(dfy, /UnusedWrapped/);
 });
+
+test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    type Success<T> = PromiseFulfilledResult<T>;
+    type Result = Success<number>;
+
+    export function getValue(r: Result): number {
+      //@ verify
+      return r.value;
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.equal(byName.get("Result")?.kind, "record");
+  assert.match(dfy, /datatype Result = Result\(/);
+  assert.match(dfy, /r\.value/);
+});

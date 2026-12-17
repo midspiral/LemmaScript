@@ -158,7 +158,7 @@ export function extractBuiltinCollection(
   if (sym) {
     const symTarget = unwrapAliasSymbol(sym);
     const typeArgs = type.getTypeArguments();
-    if (symTarget && isDefaultLibSymbol(symTarget) && typeArgs.length > 0) {
+    if (symTarget && isDefaultLibCollectionSymbol(symTarget) && typeArgs.length > 0) {
       const visited = new Set<Type>([type]);
       let argNodes: TypeNode[] | undefined;
       if (resolvedNode && Node.isTypeReference(resolvedNode) && resolvedNode.getTypeArguments().length === typeArgs.length) {
