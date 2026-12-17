@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_OPTIONS, OPTION_SPECS, validateOptions } from "../src/config.ts";
-import { dafnyCheckDiff, dafnyVerifyArgs } from "../src/dafny-commands.ts";
+import { dafnyCheckDiff, dafnyVerifyArgs, resolveDafnyVerifierBinary } from "../src/dafny-commands.ts";
 
 function fixture(gen: string, proof: string, check: (g: string, p: string, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "lsc-git-review-"));
@@ -240,4 +240,16 @@ test("time limit and extra flags keep their positions before the char-mode pin",
     dafnyVerifyArgs("method M() {}\n", 30, "--isolate-assertions").args,
     ["verify", "--verification-time-limit", "30", "--isolate-assertions", "--unicode-char:true"],
   );
+});
+
+test("resolveDafnyVerifierBinary honors backend selection and LSC_BAYLEAF_BINARY", () => {
+  assert.equal(resolveDafnyVerifierBinary(), "dafny");
+  assert.equal(resolveDafnyVerifierBinary("dafny"), "dafny");
+  env({ LSC_BAYLEAF_BINARY: "" }, () => {
+    assert.equal(resolveDafnyVerifierBinary("bayleaf"), "bayleaf");
+  });
+  env({ LSC_BAYLEAF_BINARY: "/opt/bin/bayleaf" }, () => {
+    assert.equal(resolveDafnyVerifierBinary("bayleaf"), "/opt/bin/bayleaf");
+    assert.equal(resolveDafnyVerifierBinary("dafny"), "dafny");
+  });
 });

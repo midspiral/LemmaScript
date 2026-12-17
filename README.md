@@ -65,6 +65,12 @@ lsc check --backend=dafny src/myModule.ts
 lsc regen --backend=dafny src/myModule.ts
 ```
 
+To verify the generated Dafny proofs with [bayleaf](https://github.com/yocontra/bayleaf) instead of the .NET `dafny` CLI, pass `--backend=bayleaf` (or set `LSC_BAYLEAF_BINARY` to override the `bayleaf` executable path):
+
+```sh
+lsc check --backend=bayleaf src/myModule.ts
+```
+
 With no file argument, `lsc check` batches over `LemmaScript-files.txt` (one `filepath [timeout] [extra dafny flags…]` per line — the list `tools/check.sh` runs in CI).
 
 From a sibling source checkout, the equivalent of `lsc` is `npx tsx ../LemmaScript/tools/src/lsc.ts` — no build step, toolchain edits apply immediately.

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -184,6 +184,52 @@ test("lsc gen-check removes a leftover base file once the proof matches again", 
     const reverted = run(["gen-check", "--backend=dafny", "t.ts"]);
     assert.equal(reverted.status, 0, reverted.stdout + reverted.stderr);
     assert.equal(existsSync(basePath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--backend=bayleaf accepts //@ backend dafny and skips //@ backend lean", () => {
+  const skipped = runCli({ "lean-only.ts": "//@ backend lean\n" + source }, ["gen", "--backend=bayleaf", "lean-only.ts"]);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(skipped.stdout, /^Skipped: lean-only\.ts /);
+
+  const generated = runCli({ "dafny-only.ts": "//@ backend dafny\n" + source }, ["gen", "--backend=bayleaf", "dafny-only.ts"]);
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.ok(generated.files.includes("dafny-only.dfy"), generated.files.join(", "));
+});
+
+test("--backend=bayleaf invokes LSC_BAYLEAF_BINARY on check and reports missing binary clearly", { skip: process.platform === "win32" }, () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "lsc-commands-bayleaf-")));
+  try {
+    const tsPath = join(dir, "t.ts");
+    const argsLog = join(dir, "bayleaf-args.txt");
+    const fakeBayleaf = join(dir, "fake-bayleaf.sh");
+    writeFileSync(tsPath, "//@ backend dafny\n" + source);
+    writeFileSync(fakeBayleaf, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsLog}"\nexit 0\n`);
+    chmodSync(fakeBayleaf, 0o755);
+
+    const ok = spawnSync(process.execPath, [cli, "check", "--backend=bayleaf", "t.ts"], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false", LSC_BAYLEAF_BINARY: fakeBayleaf },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /Running bayleaf verify\.\.\./);
+    const recorded = readFileSync(argsLog, "utf8").trim().split("\n");
+    assert.equal(recorded[0], "verify");
+    assert.ok(recorded.includes("--unicode-char:true"));
+    assert.ok(recorded.some(arg => arg.endsWith("t.dfy")));
+
+    const missing = spawnSync(process.execPath, [cli, "check", "--backend=bayleaf", "t.ts"], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false", LSC_BAYLEAF_BINARY: join(dir, "no-such-bayleaf") },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+    assert.match(missing.stderr, /not found on PATH — verification never ran\. Install bayleaf or set LSC_BAYLEAF_BINARY\./);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

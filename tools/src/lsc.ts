@@ -33,6 +33,7 @@ import {
   dafnyVerify,
   dafnyVerifyArgs,
   dafnyRegen,
+  type DafnyVerifierBackend,
   readDafnyPreambleIncludes,
   readDafnyProofFiles,
 } from "./dafny-commands.js";
@@ -122,11 +123,11 @@ async function main(): Promise<void> {
   }
 
   const backendIdx = args.findIndex(a => a.startsWith("--backend="));
-  let backend: "lean" | "dafny" = "dafny";
+  let backend: Backend = "dafny";
   if (backendIdx >= 0) {
     const val = args[backendIdx].split("=")[1];
-    if (val !== "lean" && val !== "dafny") {
-      console.error(`Unknown backend: ${val}. Use --backend=lean or --backend=dafny`);
+    if (val !== "lean" && val !== "dafny" && val !== "bayleaf") {
+      console.error(`Unknown backend: ${val}. Use --backend=lean, --backend=dafny, or --backend=bayleaf`);
       process.exit(1);
     }
     backend = val;
@@ -229,9 +230,9 @@ async function main(): Promise<void> {
 
   const [cmd, ...files] = args;
   if (!cmd) {
-    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
-    console.error("       lsc <extract|gen> --jsonl [--backend=lean|dafny] [--config=path] <file1.ts> [file2.ts…]");
-    console.error("       lsc gen [--backend=lean|dafny] [--config=path] <file1.ts> <file2.ts…>");
+    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny|bayleaf] [--config=path] <file.ts>");
+    console.error("       lsc <extract|gen> --jsonl [--backend=lean|dafny|bayleaf] [--config=path] <file1.ts> [file2.ts…]");
+    console.error("       lsc gen [--backend=lean|dafny|bayleaf] [--config=path] <file1.ts> <file2.ts…>");
     console.error("       lsc config [--config=path] [<file.ts>]");
     console.error("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
     console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
@@ -402,10 +403,20 @@ async function writeStdoutLine(line: string): Promise<void> {
 // Multi-file JSONL mode for `extract`, `info --typed`, and `gen`: shares one
 // SourceProjects across all input files, keeps each file's result/error
 // isolated as one JSON line on stdout, and continues past per-file failures.
+type Backend = "lean" | DafnyVerifierBackend;
+
+function isDafnyBackend(backend: Backend): backend is DafnyVerifierBackend {
+  return backend === "dafny" || backend === "bayleaf";
+}
+
+function backendMatchesDirective(backend: Backend, directive: string): boolean {
+  return directive === backend || (backend === "bayleaf" && directive === "dafny");
+}
+
 async function runMultiFileJsonl(
   cmd: "extract" | "info" | "gen",
   files: string[],
-  backend: "lean" | "dafny",
+  backend: Backend,
   configPath: string | undefined,
   includeBodies: boolean,
   includeAxioms: boolean,
@@ -434,7 +445,7 @@ async function runMultiFileJsonl(
 // and continues past per-file failures.
 function runMultiFileGen(
   files: string[],
-  backend: "lean" | "dafny",
+  backend: Backend,
   configPath?: string,
 ): void {
   const projects = new SourceProjects();
@@ -455,7 +466,7 @@ function runMultiFileGen(
 // Fail-fast: the first failing entry exits.
 function runBatch(
   cmd: string,
-  backend: "lean" | "dafny",
+  backend: Backend,
   slow: boolean,
   timeLimit?: number,
   extraFlags?: string,
@@ -470,7 +481,7 @@ function runBatch(
   for (const e of readEntries()) {
     const timeout = timeLimit ?? e.timeout;
     const flags = extraFlags ?? e.flags;
-    if (cmd === "check" && backend === "dafny" && !verifySlow && timeout !== undefined && timeout > 60) {
+    if (cmd === "check" && isDafnyBackend(backend) && !verifySlow && timeout !== undefined && timeout > 60) {
       console.log(`=== ${path.basename(e.file)} (timeout ${timeout}s > 60s, gen-check only) ===`);
       runFile("gen-check", e.file, backend, undefined, undefined, false, false, configPath, projects);
     } else {
@@ -548,7 +559,7 @@ function guardRelocatedDafnyProof(
 function runFile(
   cmd: string,
   filePath: string,
-  backend: "lean" | "dafny",
+  backend: Backend,
   timeLimit: number | undefined,
   extraFlags: string | undefined,
   noVerify = false,
@@ -574,7 +585,7 @@ function runFile(
   // Check //@ backend directive — skip if backend doesn't match.
   // `extract` and `info` are backend-neutral and always run.
   const backendDirective = fullText.match(/\/\/@ backend (\w+)/);
-  if (cmd !== "extract" && cmd !== "info" && backendDirective && backendDirective[1] !== backend) {
+  if (cmd !== "extract" && cmd !== "info" && backendDirective && !backendMatchesDirective(backend, backendDirective[1])) {
     if (capture) {
       return { skipped: true, backendDirective: backendDirective[1], generated: [], created: [] };
     }
@@ -681,7 +692,7 @@ function runFile(
   const base = path.basename(filePath, ".ts");
 
   // ── Dafny backend ─────────────────────────────────────────
-  if (backend === "dafny") {
+  if (isDafnyBackend(backend)) {
     const { artifactDir, genPath, dfyPath, basePath, text, preambleIncludes } = prepareDafnyModule(
       typed, absPath, filePath, configFile, options,
     );
@@ -714,10 +725,10 @@ function runFile(
     if (cmd === "check") {
       dafnyGen(genPath, dfyPath, text, basePath);
       if (!dafnyCheckDiff(genPath, dfyPath, log, basePath)) process.exit(1);
-      if (!dafnyVerify(dfyPath, artifactDir, timeLimit, extraFlags, log, proofs, preambleIncludes)) process.exit(1);
+      if (!dafnyVerify(dfyPath, artifactDir, timeLimit, extraFlags, log, proofs, preambleIncludes, backend)) process.exit(1);
       return;
     }
-    if (cmd === "regen") { dafnyRegen(genPath, dfyPath, basePath, text, artifactDir, timeLimit, extraFlags, noVerify, log, proofs, preambleIncludes); return; }
+    if (cmd === "regen") { dafnyRegen(genPath, dfyPath, basePath, text, artifactDir, timeLimit, extraFlags, noVerify, log, proofs, preambleIncludes, backend); return; }
     console.error(`Unknown command: ${cmd}`);
     process.exit(1);
   }

@@ -316,6 +316,16 @@ export function readDafnyProofFiles(files: string[], dfyPath: string, log?: RunL
   }
 }
 
+export type DafnyVerifierBackend = "dafny" | "bayleaf";
+
+export function resolveDafnyVerifierBinary(backend: DafnyVerifierBackend = "dafny"): string {
+  if (backend === "bayleaf") {
+    const override = process.env.LSC_BAYLEAF_BINARY?.trim();
+    return override && override.length > 0 ? override : "bayleaf";
+  }
+  return "dafny";
+}
+
 export function dafnyVerify(
   dfyPath: string,
   dir: string,
@@ -324,8 +334,10 @@ export function dafnyVerify(
   log?: RunLog,
   proofs: ProofFiles = [],
   preambleIncludes: ProofFiles = [],
+  verifierBackend: DafnyVerifierBackend = "dafny",
 ): boolean {
-  console.log("Running dafny verify...");
+  const verifier = resolveDafnyVerifierBinary(verifierBackend);
+  console.log(`Running ${verifierBackend} verify...`);
   try {
     const content = [
       readFileSync(dfyPath, "utf8"),
@@ -340,12 +352,16 @@ export function dafnyVerify(
     }
     if (log) args.push(...log.dafnyArgs());
     args.push(dfyPath, ...proofs.map(p => p.file));
-    execFileSync("dafny", args, { cwd: dir, stdio: "inherit" });
+    execFileSync(verifier, args, { cwd: dir, stdio: "inherit" });
     log?.finish({ stage: "ok", exit: 0, dfyPath, results: log.readResults() });
     return true;
   } catch (e: any) {
     if (e?.code === "ENOENT") {
-      console.error("ERROR: `dafny` not found on PATH — verification never ran. Install Dafny 4.x: https://dafny.org/");
+      if (verifierBackend === "bayleaf") {
+        console.error(`ERROR: \`${verifier}\` not found on PATH — verification never ran. Install bayleaf or set LSC_BAYLEAF_BINARY.`);
+      } else {
+        console.error("ERROR: `dafny` not found on PATH — verification never ran. Install Dafny 4.x: https://dafny.org/");
+      }
       log?.discard();
       return false;
     }
@@ -368,6 +384,7 @@ export function dafnyRegen(
   log?: RunLog,
   proofs: ProofFiles = [],
   preambleIncludes: ProofFiles = [],
+  verifierBackend: DafnyVerifierBackend = "dafny",
 ) {
   // 1. Read old gen before overwriting (needed for base seeding)
   const oldGen = existsSync(genPath) ? readFileSync(genPath, "utf-8") : "";
@@ -379,7 +396,7 @@ export function dafnyRegen(
   if (!existsSync(dfyPath)) {
     writeFileSync(dfyPath, text);
     console.log(`Created: ${path.basename(dfyPath)}`);
-    if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes)) {
+    if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes, verifierBackend)) {
       console.error(`FAILED: ${path.basename(dfyPath)} verification failed on first run.`);
       process.exit(1);
     }
@@ -445,7 +462,7 @@ export function dafnyRegen(
   }
 
   // 7. Verify (skipped under --no-verify: caller verifies separately)
-  if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes)) {
+  if (!noVerify && !dafnyVerify(dfyPath, dir, timeLimit, extraFlags, log, proofs, preambleIncludes, verifierBackend)) {
     // The clean merge already incorporated this generation into the proof
     // file. Keep that generation as the next merge anchor even though the
     // verifier rejected the current proof state; otherwise the next regen
