@@ -232,8 +232,9 @@ let _opts: TransformOptions = DAFNY_OPTIONS;
 /** Type declarations — set once per module transform for discriminated union handling. */
 let _typeDecls: TypeDeclInfo[] = [];
 
-/** Class names declared in the current module (instances are always objects, hence truthy). */
+/** Class names and declared fields in the current module (instances are always objects, hence truthy). */
 let _classNames: Set<string> = new Set();
+let _classFields: Map<string, readonly { name: string; ty: Ty }[]> = new Map();
 
 function isKnownAlwaysTruthy(ty: Ty): boolean {
   return isAlwaysTruthyTy(ty, _typeDecls, _classNames);
@@ -363,7 +364,18 @@ function asLeanInt(e: Expr): Expr {
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
 function isRecordType(ty: Ty): boolean {
-  return declOfTy(_typeDecls, ty)?.kind === "record";
+  return declOfTy(_typeDecls, unwrapAlias(ty, resolveAliasInModule))?.kind === "record";
+}
+function isClassType(ty: Ty): boolean {
+  const resolved = unwrapAlias(ty, resolveAliasInModule);
+  return resolved.kind === "user" && _classNames.has(tyBaseName(resolved.name));
+}
+function classFieldsOfTy(ty: Ty): readonly { name: string; ty: Ty }[] | undefined {
+  const resolved = unwrapAlias(ty, resolveAliasInModule);
+  return resolved.kind === "user" ? _classFields.get(tyBaseName(resolved.name)) : undefined;
+}
+function isDeclaredFieldOwner(ty: Ty): boolean {
+  return isRecordType(ty) || isClassType(ty);
 }
 
 /** Truthiness test for a *lowered* value of source type `ty`, used by `||`
@@ -1353,7 +1365,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isRecordType(e.obj.ty) };
+      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isDeclaredFieldOwner(e.obj.ty) };
 
     case "index": {
       if (e.obj.ty.kind === "string") {
@@ -2905,7 +2917,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
               { kind: "binop", op: "≥", left: kVar, right: { kind: "num", value: 0 } },
               { kind: "binop", op: "<", left: kVar, right: idx },
             ],
-            conclusion: { kind: "methodCall", obj: { kind: "var", name: s.name }, objTy: s.ty, method: "has", args: [keyIR.kind === "field" ? { kind: "field", obj: { kind: "index", arr: arrIR, idx: kVar }, field: (keyIR as any).field } : keyIR], monadic: false },
+            conclusion: { kind: "methodCall", obj: { kind: "var", name: s.name }, objTy: s.ty, method: "has", args: [keyIR.kind === "field" ? { ...keyIR, obj: { kind: "index", arr: arrIR, idx: kVar } } : keyIR], monadic: false },
           };
           const autoInv: Expr = { kind: "forall", var: kiName, type: { kind: "int" }, body: mapHasKey };
           const stmts: Stmt[] = [
@@ -3311,11 +3323,13 @@ function emitMatchStmt(
  *  their usual way. Shared by emitSwitchStmt and transformPureSwitch. */
 function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): { scrutinee: Expr; fieldTy: Ty | undefined } | null {
   if (!s.discriminant) return null;
-  const objDecl = declOfTy(typeDecls, s.expr.ty);
+  const objDecl = declOfTy(typeDecls, unwrapAlias(s.expr.ty, resolveAliasInModule));
   if (objDecl?.kind === "discriminated-union" && objDecl.discriminant === s.discriminant) return null;
-  const fieldTy = objDecl?.kind === "record" ? objDecl.fields?.find(f => f.name === s.discriminant)?.type : undefined;
+  const fieldTy = objDecl?.kind === "record"
+    ? objDecl.fields?.find(f => f.name === s.discriminant)?.type
+    : classFieldsOfTy(s.expr.ty)?.find(f => f.name === s.discriminant)?.ty;
   return {
-    scrutinee: { kind: "field", obj: transformExpr(s.expr), field: s.discriminant },
+    scrutinee: { kind: "field", obj: transformExpr(s.expr), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
     fieldTy,
   };
 }
@@ -3677,6 +3691,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
+  _classFields = new Map(mod.classes.map(c => [c.name, c.fields]));
   _neededKindHelpers = new Map();
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   _leanWhilePureMirrors = new Set();
