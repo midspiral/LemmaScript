@@ -95,40 +95,90 @@ export function isBuiltinArrayType(type: Type): boolean {
 
 type TypeNodeSubst = ReadonlyMap<string, { node: TypeNode; subst: TypeNodeSubst }>;
 
-function substHasIndexedAccess(tn: TypeNode, subst: TypeNodeSubst): boolean {
-  if (hasIndexedAccessType(tn)) return true;
-  if (subst.size === 0) return false;
+function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boolean {
+  if (!subst || subst.size === 0) return false;
   if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 0) {
-    const bound = subst.get(tn.getTypeName().getText());
-    if (bound) return substHasIndexedAccess(bound.node, bound.subst);
+    if (subst.has(tn.getTypeName().getText())) return true;
   }
   for (const child of tn.getChildren()) {
-    if (Node.isTypeNode(child) && substHasIndexedAccess(child, subst)) return true;
+    if (Node.isTypeNode(child) && substReferencesAny(child, subst)) return true;
   }
   return false;
+}
+
+function lowerIndexedAccessNode(
+  tn: TypeNode,
+  ctx: ExtractTypeCtx,
+  subst?: TypeNodeSubst,
+  resolvedType?: Type,
+): Ty {
+  if (!Node.isIndexedAccessTypeNode(tn)) return extractTy(resolvedType ?? tn.getType(), undefined, ctx);
+  const objNode = unwrapParenTypeNode(tn.getObjectTypeNode());
+  const idxNode = unwrapParenTypeNode(tn.getIndexTypeNode());
+  // Resolve `Obj["prop"]` through the property's declared TypeNode when
+  // available so `| null` / `| undefined` on the property survive non-strict
+  // null checks, and so generic `R["prop"]` resolves through `subst`.
+  if (Node.isLiteralTypeNode(idxNode) && idxNode.getLiteral().getKind() === SyntaxKind.StringLiteral) {
+    const lit = idxNode.getLiteral();
+    const key = Node.isStringLiteral(lit) ? lit.getLiteralValue() : lit.getText().slice(1, -1);
+    let objType: Type | undefined;
+    if (Node.isTypeReference(objNode) && objNode.getTypeArguments().length === 0 && subst?.has(objNode.getTypeName().getText())) {
+      let curObj = subst.get(objNode.getTypeName().getText())!;
+      while (Node.isTypeReference(curObj.node) && curObj.node.getTypeArguments().length === 0
+             && curObj.subst.has(curObj.node.getTypeName().getText())) {
+        curObj = curObj.subst.get(curObj.node.getTypeName().getText())!;
+      }
+      if (!substReferencesAny(curObj.node, curObj.subst)) {
+        objType = curObj.node.getType();
+      }
+    } else if (!substReferencesAny(objNode, subst)) {
+      objType = objNode.getType();
+    }
+    const prop = objType?.getProperty(key);
+    if (prop) {
+      const propDecl = prop.getDeclarations()[0];
+      const propType = prop.getTypeAtLocation(tn);
+      if (propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))) {
+        const propNode = propDecl.getTypeNode();
+        if (propNode) {
+          const ty = extractTy(propType, propNode, ctx);
+          return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
+        }
+      }
+      return extractTy(propType, undefined, ctx);
+    }
+  }
+  if (!substReferencesAny(tn, subst)) {
+    return extractTy(resolvedType ?? tn.getType(), undefined, ctx);
+  }
+  throw new Error(`Indexed access type '${tn.getText()}' inside generic alias cannot be resolved syntactically`);
 }
 
 function formatSubstTypeNode(
   tn: TypeNode,
   subst: TypeNodeSubst,
-  typeParamMap?: ReadonlyMap<string, ErasedTypeParam>,
+  ctx: ExtractTypeCtx,
 ): string {
-  if (subst.size === 0) return eraseTypeText(tn.getText(), typeParamMap);
-  if (Node.isParenthesizedTypeNode(tn)) return `(${formatSubstTypeNode(tn.getTypeNode(), subst, typeParamMap)})`;
+  const typeParamMap = ctx.typeParamMap;
+  if (Node.isIndexedAccessTypeNode(tn) && !substReferencesAny(tn, subst)) {
+    return typeToTsString(tn.getType(), ctx);
+  }
+  if (subst.size === 0 && !hasIndexedAccessType(tn)) return eraseTypeText(tn.getText(), typeParamMap);
+  if (Node.isParenthesizedTypeNode(tn)) return `(${formatSubstTypeNode(tn.getTypeNode(), subst, ctx)})`;
   if (Node.isUnionTypeNode(tn)) {
-    return tn.getTypeNodes().map(a => formatSubstTypeNode(a, subst, typeParamMap)).join(" | ");
+    return tn.getTypeNodes().map(a => formatSubstTypeNode(a, subst, ctx)).join(" | ");
   }
   if (Node.isArrayTypeNode(tn)) {
-    return `${formatSubstTypeNode(tn.getElementTypeNode(), subst, typeParamMap)}[]`;
+    return `${formatSubstTypeNode(tn.getElementTypeNode(), subst, ctx)}[]`;
   }
   if (Node.isTypeReference(tn)) {
     const args = tn.getTypeArguments();
     if (args.length === 0) {
       const bound = subst.get(tn.getTypeName().getText());
-      if (bound) return formatSubstTypeNode(bound.node, bound.subst, typeParamMap);
+      if (bound) return formatSubstTypeNode(bound.node, bound.subst, ctx);
       return eraseTypeText(tn.getText(), typeParamMap);
     }
-    return `${tn.getTypeName().getText()}<${args.map(a => formatSubstTypeNode(a, subst, typeParamMap)).join(", ")}>`;
+    return `${tn.getTypeName().getText()}<${args.map(a => formatSubstTypeNode(a, subst, ctx)).join(", ")}>`;
   }
   return eraseTypeText(tn.getText(), typeParamMap);
 }
@@ -140,7 +190,6 @@ function extractSubstTypeNode(
   subst: TypeNodeSubst,
 ): Ty {
   if (subst.size === 0) return extractTy(checkerType, tn, ctx);
-  if (substHasIndexedAccess(tn, subst)) return extractTy(checkerType, undefined, ctx);
   const ty = lowerTypeNode(tn, ctx, subst);
   return ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(ty, ctx.typeParamMap)
@@ -234,7 +283,7 @@ export function extractBuiltinCollection(
       : lowerCheckerType(elem, ctx, new Set([type]));
     const ty: Ty = { kind: "array", elem: elemTy };
     const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-    const elemText = elemNode ? formatSubstTypeNode(elemNode, resolvedSubst, ctx.typeParamMap) : typeToTsString(elem, ctx);
+    const elemText = elemNode ? formatSubstTypeNode(elemNode, resolvedSubst, ctx) : typeToTsString(elem, ctx);
     return { ty: finalTy, tsType: `${elemText}[]` };
   }
   const sym = type.getSymbol();
@@ -266,7 +315,7 @@ export function extractBuiltinCollection(
           ? eraseGenericTy(builtin, ctx.typeParamMap)
           : builtin;
         const argTexts = argNodes
-          ? argNodes.map(a => formatSubstTypeNode(a, resolvedSubst, ctx.typeParamMap))
+          ? argNodes.map(a => formatSubstTypeNode(a, resolvedSubst, ctx))
           : typeArgs.map(t => typeToTsString(t, ctx));
         return {
           ty: finalTy,
@@ -305,7 +354,7 @@ export function extractBuiltinCollection(
       const valTy = valNode ? extractSubstTypeNode(stringIndex, valNode, ctx, resolvedSubst) : lowerCheckerType(stringIndex, ctx, visited);
       const ty: Ty = { kind: "map", key: { kind: "string" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-      const valText = valNode ? formatSubstTypeNode(valNode, resolvedSubst, ctx.typeParamMap) : typeToTsString(stringIndex, ctx);
+      const valText = valNode ? formatSubstTypeNode(valNode, resolvedSubst, ctx) : typeToTsString(stringIndex, ctx);
       return { ty: finalTy, tsType: `Record<string, ${valText}>` };
     }
     const numberIndex = type.getNumberIndexType();
@@ -318,7 +367,7 @@ export function extractBuiltinCollection(
       const valTy = valNode ? extractSubstTypeNode(numberIndex, valNode, ctx, resolvedSubst) : lowerCheckerType(numberIndex, ctx, visited);
       const ty: Ty = { kind: "map", key: { kind: "int" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-      const valText = valNode ? formatSubstTypeNode(valNode, resolvedSubst, ctx.typeParamMap) : typeToTsString(numberIndex, ctx);
+      const valText = valNode ? formatSubstTypeNode(valNode, resolvedSubst, ctx) : typeToTsString(numberIndex, ctx);
       return { ty: finalTy, tsType: `Record<number, ${valText}>` };
     }
   }
@@ -836,8 +885,8 @@ export function extractTyFromNode(
   resolvedType?: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
 ): Ty {
-  if (hasIndexedAccessType(tn)) {
-    return extractTy(resolvedType ?? tn.getType(), undefined, ctx);
+  if (Node.isIndexedAccessTypeNode(tn)) {
+    return lowerIndexedAccessNode(tn, ctx, undefined, resolvedType);
   }
   const ty = lowerTypeNode(tn, ctx);
   return ctx.typeParamMap && ctx.typeParamMap.size > 0
@@ -863,6 +912,7 @@ function unwrapParenTypeNode(tn: TypeNode): TypeNode {
 
 function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst): Ty {
   if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx, subst);
+  if (Node.isIndexedAccessTypeNode(tn)) return lowerIndexedAccessNode(tn, ctx, subst);
   // `readonly T[]`, `readonly [A, B]` — Readonly TypeOperator wrapping the inner type.
   if (Node.isTypeOperatorTypeNode(tn) && tn.getOperator() === SyntaxKind.ReadonlyKeyword) {
     return lowerTypeNode(tn.getTypeNode(), ctx, subst);

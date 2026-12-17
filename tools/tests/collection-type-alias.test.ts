@@ -504,6 +504,40 @@ test("generic collection alias wrappers preserve declared type arguments (paired
   `);
   assert.ifError(defaultFalseRes.error);
   assert.notEqual(defaultFalseRes.status, 0, "Dafny must reject false non-null claim on Dict<T, V = T>");
+
+  // Indexed access inside generic wrapper (`Dict<Row["val"] | null>`) must
+  // preserve the explicit `| null` under `strictNullChecks: false`, and
+  // `Groups<Row["id"]>` must emit valid Dafny.
+  const indexedTrueRes = runDafny(`
+    interface Row { id: number; val: number; }
+    type Dict<T> = Map<string, T>;
+    type Wrapped = Dict<Row["val"] | null>;
+    type Groups<T> = Map<string, Set<T>>;
+    type WrappedGroups = Groups<Row["id"]>;
+
+    export function sizeNonNeg(m: Wrapped, g: WrappedGroups): number {
+      //@ verify
+      //@ ensures \\result >= 0
+      return m.size + g.size;
+    }
+  `);
+  assert.ifError(indexedTrueRes.error);
+  assert.equal(indexedTrueRes.status, 0, indexedTrueRes.stdout + indexedTrueRes.stderr);
+
+  const indexedFalseRes = runDafny(`
+    interface Row { id: number; val: number; }
+    type Dict<T> = Map<string, T>;
+    type Wrapped = Dict<Row["val"] | null>;
+
+    export function neverNull(m: Wrapped, k: string): boolean {
+      //@ verify
+      //@ requires m.has(k)
+      //@ ensures \\result === true
+      return m.get(k) !== null;
+    }
+  `);
+  assert.ifError(indexedFalseRes.error);
+  assert.notEqual(indexedFalseRes.status, 0, "Dafny must reject false non-null claim on Dict<Row['val'] | null>");
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {
