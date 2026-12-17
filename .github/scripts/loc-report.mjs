@@ -689,7 +689,7 @@ async function publishCheckRun(title, summary) {
       name: "LoC",
       head_sha: headSha,
       status: "completed",
-      conclusion: "success",
+      conclusion: "neutral",
       output: { title, summary },
     }),
   });
