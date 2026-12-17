@@ -1266,6 +1266,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "/" && e.ty.kind === "int") {
         return { kind: "app", fn: "JSTruncDiv", args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)] };
       }
+      // Bitwise `^` only lowers when resolve established a definite integer or
+      // bigint result type; fail closed on unresolved operand types so downstream
+      // operators (`%`, `Number.isSafeInteger`, …) never observe an untyped XOR.
+      if (e.op === "^" && e.ty.kind !== "int") {
+        throw new Error(
+          `Unsupported bitwise XOR (^): operands must have known integer or bigint types (got ${e.left.ty.kind} and ${e.right.ty.kind})`,
+        );
+      }
       // JS string ordering is lexicographic vs Dafny's seq prefix order, so route
       // through JSStringLt. Dafny-only: Lean's native `<` is already lexicographic.
       if (_opts.backend === "dafny" && ["<", "<=", ">", ">="].includes(e.op) && e.left.ty.kind === "string") {
