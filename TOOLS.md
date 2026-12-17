@@ -61,7 +61,7 @@ Type names: `Expr`, `Stmt`, `Module`, `MatchArm`, `StmtMatchArm`, and `Decl` = `
 
 For array callbacks, transform invokes `lowerIndexedCallback` from `callback-lowering.ts` after lowering the receiver and arguments. This shared adapter constructs ordinary IR inside transform; it does not run as a separate module-wide phase.
 
-**Differential fuzzing** (`tools/fuzz/narrowing-fuzz.ts`, `semantic-oracle.ts`, `imperative-oracle.ts`): `npm --prefix tools run fuzz:semantic` and `npm --prefix tools run fuzz:imperative` run property-based differential tests comparing Node execution against Dafny verification (including false-proof refutation and dropped-precondition checks). See [formal/narrowing-shootout.md](formal/narrowing-shootout.md).
+**Differential fuzzing** (`tools/fuzz/narrowing-fuzz.ts`, `semantic-oracle.ts`, `imperative-oracle.ts`): `npm --prefix tools run fuzz:semantic` and `npm --prefix tools run fuzz:imperative` run property-based differential tests comparing Node execution against Dafny verification (including false-proof refutation and dropped-precondition checks). Unit tests in CI run a minimal smoke budget of each fuzzer so they don't atrophy; run `npm --prefix tools run test:fuzz` (sets `LSC_FULL_FUZZ=1`) offline for the full multi-run shrinking and refutation suites. See [formal/narrowing-shootout.md](formal/narrowing-shootout.md).
 
 **Peephole** (`peephole.ts`): IR → IR. Local rewrite rules applied bottom-up to fixed point. Eliminates wrap-then-unwrap ceremony around partial-access expressions like `m.get(k)` (which is internally lowered to `methodCall(map, "get", [k])` and emits as `(if k in m then Some(m[k]) else None)`). See [Peephole rules](#peephole-rules) below.
 

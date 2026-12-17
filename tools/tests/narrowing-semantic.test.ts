@@ -26,6 +26,8 @@ import {
   type SavedSemanticCase,
 } from "../fuzz/semantic-oracle.ts";
 
+const FULL_FUZZ = process.env.LSC_FULL_FUZZ === "1";
+
 function makeProject() {
   return new Project({
     compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [] },
@@ -239,7 +241,27 @@ test("historical bug control: detects midspiral/LemmaScript#230 wrong-value bind
   }
 });
 
-test("shrinking preserves semantic-opt stage and saved/seed-path replay reproduce without reshrinking (#13)", () => {
+test("semantic campaign smoke runs end-to-end without failures (#13)", () => {
+  const outDir = mkdtempSync(path.join(tmpdir(), "lsc-sem13-smoke-"));
+  try {
+    const summary = runSemanticCampaign({
+      seed: 1,
+      runs: 1,
+      classes: 1,
+      inputsPerFn: 1,
+      positions: ["ifThen"],
+      minutes: 1,
+      out: outDir,
+    });
+    assert.equal(summary.failureClasses, 0);
+    assert.equal(summary.counts.modules, 1);
+    assert.ok(summary.counts.comparisonsCompleted >= 1);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test("shrinking preserves semantic-opt stage and saved/seed-path replay reproduce without reshrinking (#13)", { skip: !FULL_FUZZ }, () => {
   const outDir = mkdtempSync(path.join(tmpdir(), "lsc-sem13-shrink-"));
   // Controlled optimization-only semantic defect: perturb the fallback `0` return
   // in optimized `ifThen` output only (`case None => 0` / `else 0` -> `99`).

@@ -19,6 +19,8 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const compiledCli = path.join(repoRoot, "tools/dist/lsc.js");
 const fuzzCli = path.join(repoRoot, "tools/fuzz/narrowing-fuzz.ts");
 
+const FULL_FUZZ = process.env.LSC_FULL_FUZZ === "1";
+
 function makeProject() {
   return new Project({
     compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [] },
@@ -94,7 +96,7 @@ test("shrinking preserves dafny-opt stage, saves both variants, and supports sav
   try {
     const summary = runCampaign({
       seed: 1,
-      runs: 15,
+      runs: FULL_FUZZ ? 15 : 4,
       classes: 1,
       positions: ["ifThen", "ifValue"],
       minutes: 2,
