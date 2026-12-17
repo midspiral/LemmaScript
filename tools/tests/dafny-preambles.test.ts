@@ -460,7 +460,85 @@ test("end-to-end: active-only missing include check fails before writing artifac
 });
 
 test("DAFNY_PREAMBLE_KEYS contains expected built-in identifiers", () => {
-  for (const key of ["OptionType", "StringSplit", "StringToUpper", "SeqSort", "Perm"] as const) {
+  for (const key of ["OptionType", "BitXor", "StringSplit", "StringToUpper", "SeqSort", "Perm"] as const) {
     assert.ok(DAFNY_PREAMBLE_KEYS.includes(key));
   }
+});
+
+test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Dafny", () => {
+  withTempProject((root) => {
+    const xorTs = path.join(root, "xor.ts");
+    writeFileSync(xorTs, [
+      "//@ backend dafny",
+      "export function xorIdentity(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  return x ^ 0;",
+      "}",
+      "",
+      "export function xorInvert(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === -x - 1",
+      "  return x ^ -1;",
+      "}",
+      "",
+      "export function xorConcrete(): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 8",
+      "  let a = 6 ^ 3;",
+      "  let b = -2 ^ -3;",
+      "  let c = 5 ^ -2;",
+      "  let d = -5 ^ -2;",
+      "  return a + b + c + d;",
+      "}",
+      "",
+      "export function xorCompoundRoundTrip(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  let v = x;",
+      "  v ^= -1;",
+      "  v ^= -1;",
+      "  return v;",
+      "}",
+      "",
+      "export function xorSpecHelper(a: number, b: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === BitXor(a, b)",
+      "  return a ^ b;",
+      "}",
+      "",
+      "export class BNode {",
+      "  keys!: number[];",
+      "  indexOf(key: number, failXor: number): number {",
+      "    //@ verify",
+      "    //@ requires failXor === 0 || failXor === -1",
+      "    //@ ensures failXor === 0 ==> 0 <= \\result && \\result <= this.keys.length",
+      "    //@ ensures (\\result >= 0 && \\result < this.keys.length && failXor === -1) ==> this.keys[\\result] === key",
+      "    //@ ensures \\result < 0 ==> failXor === -1 && 0 <= -\\result - 1 && -\\result - 1 <= this.keys.length",
+      "    const keys = this.keys;",
+      "    let lo = 0;",
+      "    let hi = keys.length;",
+      "    let mid = hi >> 1;",
+      "    while (lo < hi) {",
+      "      //@ invariant 0 <= lo && lo <= hi && hi <= keys.length",
+      "      //@ invariant lo <= mid && mid <= hi",
+      "      //@ invariant lo < hi ==> mid < hi",
+      "      //@ decreases hi - lo",
+      "      if (keys[mid] < key) lo = mid + 1;",
+      "      else if (keys[mid] > key) hi = mid;",
+      "      else return mid;",
+      "      mid = (lo + hi) >> 1;",
+      "    }",
+      "    return mid ^ failXor;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"));
+
+    const checkRes = runLsc(["check", "--backend=dafny", xorTs], root);
+    assert.equal(checkRes.status, 0, checkRes.stdout + checkRes.stderr);
+    const gen = readFileSync(path.join(root, "xor.dfy.gen"), "utf8");
+    assert.match(gen, /function BitXor\(x: int, y: int\): int/);
+    assert.match(gen, /return BitXor\(mid, failXor\);/);
+  });
 });

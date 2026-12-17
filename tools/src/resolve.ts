@@ -1784,6 +1784,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = left.ty;
         }
       }
+      else if (e.op === "^") {
+        ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+      }
       else if (e.op === "arrayConcat") {
         const leftTy = expandAlias(left.ty, ctx.typeDecls);
         const rightTy = expandAlias(right.ty, ctx.typeDecls);
