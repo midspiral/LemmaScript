@@ -581,19 +581,71 @@ test("generic collection alias wrappers preserve declared type arguments (paired
     }
   }
 
-  // Nested generic owner falls back to instantiated checker type (never raw `T`).
-  const { dfy: nestedDfy } = emitDafnyFromTs(
-    `
-      interface Outer<T> { inner: { value: T }; }
-      export function readNested(x: Outer<number | null>["inner"]["value"]): number {
+  // Nested generic owner preserves `Option<int>` under both strict and
+  // non-strict null checks (never raw `T` or erased `int`).
+  for (const strictNullChecks of [true, false]) {
+    const { dfy: nestedDfy } = emitDafnyFromTs(
+      `
+        interface Outer<T> { inner: { value: T }; }
+        export function readNested(x: Outer<number | null>["inner"]["value"]): number {
+          //@ verify
+          return x ?? 0;
+        }
+      `,
+      {},
+      { strictNullChecks },
+    );
+    assert.match(nestedDfy, /function readNested\(x: Option<int>\): int/);
+  }
+
+  // Inherited fields from generic base interfaces (both non-dependent
+  // `val: number | null` and generic-dependent `data: T` / multi-level
+  // `Mid<U> extends Base<U | null>`) must preserve `Option<int>` under
+  // `strictNullChecks: false`.
+  const inheritedTrueRes = runDafny(`
+    interface Base<T> { val: number | null; data: T; }
+    interface Child extends Base<string> {}
+    interface NullableChild extends Base<number | null> {}
+    interface Mid<U> extends Base<U | null> {}
+    interface Leaf extends Mid<number> {}
+    type Dict<T> = Map<string, T>;
+    type WrappedVal = Dict<Child["val"]>;
+    type WrappedData = Dict<NullableChild["data"]>;
+    type WrappedLeaf = Dict<Leaf["data"]>;
+
+    export function sizesNonNeg(a: WrappedVal, b: WrappedData, c: WrappedLeaf): number {
+      //@ verify
+      //@ ensures \\result >= 0
+      return a.size + b.size + c.size;
+    }
+  `);
+  assert.ifError(inheritedTrueRes.error);
+  assert.equal(inheritedTrueRes.status, 0, inheritedTrueRes.stdout + inheritedTrueRes.stderr);
+
+  for (const [label, wrappedDef] of [
+    ["Child['val']", 'type Wrapped = Dict<Child["val"]>;'],
+    ["NullableChild['data']", 'type Wrapped = Dict<NullableChild["data"]>;'],
+    ["Leaf['data']", 'type Wrapped = Dict<Leaf["data"]>;'],
+  ] as const) {
+    const inheritedFalseRes = runDafny(`
+      interface Base<T> { val: number | null; data: T; }
+      interface Child extends Base<string> {}
+      interface NullableChild extends Base<number | null> {}
+      interface Mid<U> extends Base<U | null> {}
+      interface Leaf extends Mid<number> {}
+      type Dict<T> = Map<string, T>;
+      ${wrappedDef}
+
+      export function neverNull(m: Wrapped, k: string): boolean {
         //@ verify
-        return x ?? 0;
+        //@ requires m.has(k)
+        //@ ensures \\result === true
+        return m.get(k) !== null;
       }
-    `,
-    {},
-    { strictNullChecks: true },
-  );
-  assert.match(nestedDfy, /function readNested\(x: Option<int>\): int/);
+    `);
+    assert.ifError(inheritedFalseRes.error);
+    assert.notEqual(inheritedFalseRes.status, 0, `Dafny must reject false non-null claim on Dict<${label}>`);
+  }
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {

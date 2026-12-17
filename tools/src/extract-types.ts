@@ -4,7 +4,22 @@
 // canonical `Ty` representation without round-tripping through string
 // serialization or re-parsing with a scratch ts-morph SourceFile.
 
-import { Node, SyntaxKind, ts, type Signature, type SourceFile, type Symbol as MorphSymbol, type Type, type TypeNode, type TypeReferenceNode } from "ts-morph";
+import {
+  Node,
+  SyntaxKind,
+  ts,
+  type ClassDeclaration,
+  type IndexedAccessTypeNode,
+  type InterfaceDeclaration,
+  type Signature,
+  type SourceFile,
+  type Symbol as MorphSymbol,
+  type Type,
+  type TypeAliasDeclaration,
+  type TypeNode,
+  type TypeParameterDeclaration,
+  type TypeReferenceNode,
+} from "ts-morph";
 import { optAbsent, type Ty, tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 
@@ -95,27 +110,28 @@ export function isBuiltinArrayType(type: Type): boolean {
 
 type TypeNodeSubst = ReadonlyMap<string, { node: TypeNode; subst: TypeNodeSubst }>;
 
-function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boolean {
-  if (!subst || subst.size === 0) return false;
+function typeNodeMentionsAnyName(tn: TypeNode, names: ReadonlySet<string>): boolean {
+  if (names.size === 0) return false;
   if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 0) {
-    if (subst.has(tn.getTypeName().getText())) return true;
+    if (names.has(tn.getTypeName().getText())) return true;
   }
-  for (const child of tn.getChildren()) {
-    if (Node.isTypeNode(child) && substReferencesAny(child, subst)) return true;
+  for (const ref of tn.getDescendantsOfKind(SyntaxKind.TypeReference)) {
+    if (ref.getTypeArguments().length === 0 && names.has(ref.getTypeName().getText())) {
+      return true;
+    }
   }
   return false;
 }
 
-function enclosingTypeParamOwners(node: Node): (
-  | import("ts-morph").InterfaceDeclaration
-  | import("ts-morph").ClassDeclaration
-  | import("ts-morph").TypeAliasDeclaration
-)[] {
-  const owners: (
-    | import("ts-morph").InterfaceDeclaration
-    | import("ts-morph").ClassDeclaration
-    | import("ts-morph").TypeAliasDeclaration
-  )[] = [];
+function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boolean {
+  if (!subst || subst.size === 0) return false;
+  return typeNodeMentionsAnyName(tn, new Set(subst.keys()));
+}
+
+function enclosingTypeParamOwners(
+  node: Node,
+): (InterfaceDeclaration | ClassDeclaration | TypeAliasDeclaration)[] {
+  const owners: (InterfaceDeclaration | ClassDeclaration | TypeAliasDeclaration)[] = [];
   let cur = node.getParent();
   while (cur) {
     if ((Node.isInterfaceDeclaration(cur) || Node.isClassDeclaration(cur) || Node.isTypeAliasDeclaration(cur))
@@ -127,6 +143,203 @@ function enclosingTypeParamOwners(node: Node): (
   return owners;
 }
 
+function bindTypeParams(
+  tps: readonly TypeParameterDeclaration[],
+  argNodes: readonly TypeNode[],
+  argSubst: TypeNodeSubst,
+): TypeNodeSubst | undefined {
+  const nextSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
+  for (let i = 0; i < tps.length; i++) {
+    const explicitArg = argNodes[i];
+    const argNode = explicitArg ?? tps[i].getDefault();
+    if (!argNode) return undefined;
+    nextSubst.set(tps[i].getName(), {
+      node: argNode,
+      subst: explicitArg ? argSubst : new Map(nextSubst),
+    });
+  }
+  return nextSubst;
+}
+
+function getStaticPropertyName(nameNode: Node): string | undefined {
+  if (Node.isIdentifier(nameNode)) return nameNode.getText();
+  if (Node.isStringLiteral(nameNode)) return nameNode.getLiteralValue();
+  if (Node.isNumericLiteral(nameNode)) return String(nameNode.getLiteralValue());
+  return undefined;
+}
+
+function resolveHeritageSymbol(expr: Node, ctx: ExtractTypeCtx): MorphSymbol | undefined {
+  let sym = expr.getSymbol();
+  if (
+    Node.isIdentifier(expr) &&
+    ctx.localTypeSymbols &&
+    ctx.localSourceFile &&
+    expr.getSourceFile() === ctx.localSourceFile
+  ) {
+    const localSym = ctx.localTypeSymbols.get(expr.getText());
+    if (localSym) {
+      const hasLocalDecl = sym?.getDeclarations().some(d => d.getSourceFile() === ctx.localSourceFile) ?? false;
+      if (!hasLocalDecl) sym = localSym;
+    }
+  }
+  return unwrapAliasSymbol(sym);
+}
+
+function lookupOwnMemberOnDecl(
+  decl: InterfaceDeclaration | ClassDeclaration,
+  key: string,
+): { found: false } | { found: true; node?: TypeNode; optional: boolean } {
+  for (const prop of decl.getProperties()) {
+    if (getStaticPropertyName(prop.getNameNode()) === key) {
+      return { found: true, node: prop.getTypeNode(), optional: prop.hasQuestionToken() };
+    }
+  }
+  if (Node.isClassDeclaration(decl)) {
+    for (const ctor of decl.getConstructors()) {
+      for (const param of ctor.getParameters()) {
+        if (param.isParameterProperty() && param.getName() === key) {
+          return { found: true, node: param.getTypeNode(), optional: param.hasQuestionToken() };
+        }
+      }
+    }
+    for (const getter of decl.getGetAccessors()) {
+      if (getStaticPropertyName(getter.getNameNode()) === key) {
+        return { found: true, node: getter.getReturnTypeNode(), optional: false };
+      }
+    }
+  }
+  return { found: false };
+}
+
+function lookupMemberOnNominalSymbol(
+  sym: MorphSymbol,
+  argNodes: readonly TypeNode[],
+  argSubst: TypeNodeSubst,
+  key: string,
+  ctx: ExtractTypeCtx,
+  seen: Set<ts.Symbol>,
+  depth: number,
+): { node: TypeNode; subst: TypeNodeSubst; optional: boolean } | undefined {
+  if (depth > 16) return undefined;
+  const target = unwrapAliasSymbol(sym);
+  if (!target || seen.has(target.compilerSymbol)) return undefined;
+  seen.add(target.compilerSymbol);
+
+  const decls = target.getDeclarations();
+  // Check own members across all merged declarations first so overrides on a
+  // subtype take precedence over inherited members.
+  for (const decl of decls) {
+    if (Node.isInterfaceDeclaration(decl) || Node.isClassDeclaration(decl)) {
+      const own = lookupOwnMemberOnDecl(decl, key);
+      if (own.found) {
+        if (!own.node) return undefined;
+        const declSubst = bindTypeParams(decl.getTypeParameters(), argNodes, argSubst);
+        if (!declSubst) return undefined;
+        return { node: own.node, subst: declSubst, optional: own.optional };
+      }
+    }
+  }
+
+  for (const decl of decls) {
+    if (Node.isTypeAliasDeclaration(decl)) {
+      const rhs = decl.getTypeNode();
+      if (!rhs) continue;
+      const aliasSubst = bindTypeParams(decl.getTypeParameters(), argNodes, argSubst);
+      if (!aliasSubst) continue;
+      const hit = lookupMemberOnTypeNode(rhs, aliasSubst, key, ctx, depth + 1);
+      if (hit) return hit;
+    } else if (Node.isInterfaceDeclaration(decl)) {
+      const declSubst = bindTypeParams(decl.getTypeParameters(), argNodes, argSubst);
+      if (!declSubst) continue;
+      for (const ext of decl.getExtends()) {
+        const baseSym = resolveHeritageSymbol(ext.getExpression(), ctx);
+        if (!baseSym) continue;
+        const hit = lookupMemberOnNominalSymbol(baseSym, ext.getTypeArguments(), declSubst, key, ctx, seen, depth + 1);
+        if (hit) return hit;
+      }
+    } else if (Node.isClassDeclaration(decl)) {
+      const declSubst = bindTypeParams(decl.getTypeParameters(), argNodes, argSubst);
+      if (!declSubst) continue;
+      const ext = decl.getExtends();
+      if (ext) {
+        const baseSym = resolveHeritageSymbol(ext.getExpression(), ctx);
+        if (baseSym) {
+          const hit = lookupMemberOnNominalSymbol(baseSym, ext.getTypeArguments(), declSubst, key, ctx, seen, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function lookupMemberOnTypeNode(
+  tn: TypeNode,
+  subst: TypeNodeSubst,
+  key: string,
+  ctx: ExtractTypeCtx,
+  depth: number,
+): { node: TypeNode; subst: TypeNodeSubst; optional: boolean } | undefined {
+  if (depth > 16) return undefined;
+  const resolved = resolveCollectionTypeNode(tn, ctx, subst);
+  if (!resolved) return undefined;
+  const cur = resolved.node;
+  const curSubst = resolved.subst;
+
+  if (Node.isIndexedAccessTypeNode(cur)) {
+    const inner = resolveIndexedAccessPropNode(cur, ctx, curSubst, depth + 1);
+    if (!inner || inner.optional) return undefined;
+    return lookupMemberOnTypeNode(inner.node, inner.subst, key, ctx, depth + 1);
+  }
+
+  if (Node.isTypeLiteral(cur)) {
+    for (const prop of cur.getProperties()) {
+      if (getStaticPropertyName(prop.getNameNode()) === key) {
+        const propNode = prop.getTypeNode();
+        if (!propNode) return undefined;
+        return { node: propNode, subst: curSubst, optional: prop.hasQuestionToken() };
+      }
+    }
+    return undefined;
+  }
+
+  if (Node.isTypeReference(cur)) {
+    const refSym = resolveTypeRefSymbol(cur, ctx);
+    if (!refSym) return undefined;
+    return lookupMemberOnNominalSymbol(refSym, cur.getTypeArguments(), curSubst, key, ctx, new Set(), depth + 1);
+  }
+
+  if (Node.isIntersectionTypeNode(cur)) {
+    let match: { node: TypeNode; subst: TypeNodeSubst; optional: boolean } | undefined;
+    for (const arm of cur.getTypeNodes()) {
+      const hit = lookupMemberOnTypeNode(arm, curSubst, key, ctx, depth + 1);
+      if (hit) {
+        if (match) return undefined;
+        match = hit;
+      }
+    }
+    return match;
+  }
+
+  return undefined;
+}
+
+function resolveIndexedAccessPropNode(
+  tn: IndexedAccessTypeNode,
+  ctx: ExtractTypeCtx,
+  subst: TypeNodeSubst,
+  depth: number,
+): { node: TypeNode; subst: TypeNodeSubst; optional: boolean } | undefined {
+  const idxNode = unwrapParenTypeNode(tn.getIndexTypeNode());
+  if (!Node.isLiteralTypeNode(idxNode) || idxNode.getLiteral().getKind() !== SyntaxKind.StringLiteral) {
+    return undefined;
+  }
+  const lit = idxNode.getLiteral();
+  const key = Node.isStringLiteral(lit) ? lit.getLiteralValue() : lit.getText().slice(1, -1);
+  return lookupMemberOnTypeNode(tn.getObjectTypeNode(), subst, key, ctx, depth);
+}
+
 function lowerIndexedAccessNode(
   tn: TypeNode,
   ctx: ExtractTypeCtx,
@@ -134,83 +347,48 @@ function lowerIndexedAccessNode(
   resolvedType?: Type,
 ): Ty {
   if (!Node.isIndexedAccessTypeNode(tn)) return extractTy(resolvedType ?? tn.getType(), undefined, ctx);
-  const objNode = unwrapParenTypeNode(tn.getObjectTypeNode());
-  const idxNode = unwrapParenTypeNode(tn.getIndexTypeNode());
-  // Resolve `Obj["prop"]` through the property's declared TypeNode when
-  // available so `| null` / `| undefined` on the property survive non-strict
-  // null checks, and so generic `R["prop"]` / `Box<T>["prop"]` resolve with
-  // instantiated type arguments rather than uninstantiated type parameters.
-  if (Node.isLiteralTypeNode(idxNode) && idxNode.getLiteral().getKind() === SyntaxKind.StringLiteral) {
-    const lit = idxNode.getLiteral();
-    const key = Node.isStringLiteral(lit) ? lit.getLiteralValue() : lit.getText().slice(1, -1);
-    let objType: Type | undefined;
-    let objRefNode: TypeNode = objNode;
-    let objRefSubst: TypeNodeSubst = subst ?? new Map();
-    if (Node.isTypeReference(objNode) && objNode.getTypeArguments().length === 0 && subst?.has(objNode.getTypeName().getText())) {
-      let curObj = subst.get(objNode.getTypeName().getText())!;
-      while (Node.isTypeReference(curObj.node) && curObj.node.getTypeArguments().length === 0
-             && curObj.subst.has(curObj.node.getTypeName().getText())) {
-        curObj = curObj.subst.get(curObj.node.getTypeName().getText())!;
-      }
-      objRefNode = unwrapParenTypeNode(curObj.node);
-      objRefSubst = curObj.subst;
-      if (!substReferencesAny(objRefNode, objRefSubst)) {
-        objType = objRefNode.getType();
-      }
-    } else if (!substReferencesAny(objNode, subst)) {
-      objType = objNode.getType();
+  const curSubst: TypeNodeSubst = subst ?? new Map();
+  // Resolve `Obj["prop"]` syntactically (walking aliases, generics, extends
+  // clauses, and chained indexed accesses) so `| null` / `| undefined` survive
+  // non-strict null checks and generic properties use instantiated type args.
+  const resolved = resolveIndexedAccessPropNode(tn, ctx, curSubst, 0);
+  if (resolved) {
+    let ty: Ty;
+    if (!substReferencesAny(resolved.node, resolved.subst)) {
+      ty = extractTy(resolved.node.getType(), resolved.node, ctx);
+    } else {
+      const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
+      ty = ctx.typeParamMap && ctx.typeParamMap.size > 0
+        ? eraseGenericTy(lowered, ctx.typeParamMap)
+        : lowered;
     }
-    const prop = objType?.getProperty(key);
-    if (prop) {
-      const propDecl = prop.getDeclarations()[0];
-      const propType = prop.getTypeAtLocation(tn);
-      if (propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))) {
-        const propNode = propDecl.getTypeNode();
-        if (propNode) {
-          const owners = enclosingTypeParamOwners(propDecl);
-          if (owners.length === 0) {
-            const ty = extractTy(propType, propNode, ctx);
-            return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
-          }
-          // Generic owner (e.g. `interface Box<T> { value: T }` accessed via
-          // `Box<number | null>["value"]` or an alias to it): bind the owner's
-          // type parameters from the resolved object reference so we never
-          // emit an uninstantiated `T`.
-          if (owners.length === 1) {
-            const owner = owners[0];
-            const ownerSym = unwrapAliasSymbol(owner.getSymbol());
-            const resolvedObj = resolveCollectionTypeNode(objRefNode, ctx, objRefSubst);
-            if (ownerSym && resolvedObj && Node.isTypeReference(resolvedObj.node)) {
-              const refSym = unwrapAliasSymbol(resolveTypeRefSymbol(resolvedObj.node, ctx));
-              if (refSym && refSym.compilerSymbol === ownerSym.compilerSymbol) {
-                const tps = owner.getTypeParameters();
-                const refArgs = resolvedObj.node.getTypeArguments();
-                const propSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
-                let ok = true;
-                for (let i = 0; i < tps.length; i++) {
-                  const explicitArg = refArgs[i];
-                  const argNode = explicitArg ?? tps[i].getDefault();
-                  if (!argNode) { ok = false; break; }
-                  propSubst.set(tps[i].getName(), {
-                    node: argNode,
-                    subst: explicitArg ? resolvedObj.subst : new Map(propSubst),
-                  });
-                }
-                if (ok) {
-                  const ty = extractSubstTypeNode(propType, propNode, ctx, propSubst);
-                  return propDecl.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
-                }
-              }
+    return resolved.optional ? wrapNullability(ty, false, true) : ty;
+  }
+  if (!substReferencesAny(tn, curSubst)) {
+    const objNode = unwrapParenTypeNode(tn.getObjectTypeNode());
+    const idxNode = unwrapParenTypeNode(tn.getIndexTypeNode());
+    if (Node.isLiteralTypeNode(idxNode) && idxNode.getLiteral().getKind() === SyntaxKind.StringLiteral) {
+      const lit = idxNode.getLiteral();
+      const key = Node.isStringLiteral(lit) ? lit.getLiteralValue() : lit.getText().slice(1, -1);
+      const prop = objNode.getType().getProperty(key);
+      if (prop) {
+        const propDecl = prop.getDeclarations()[0];
+        const propType = prop.getTypeAtLocation(tn);
+        if (propDecl && (Node.isPropertySignature(propDecl) || Node.isPropertyDeclaration(propDecl))) {
+          const propNode = propDecl.getTypeNode();
+          if (propNode && prop.isOptional() === propDecl.hasQuestionToken()) {
+            const ownerParamNames = new Set(
+              enclosingTypeParamOwners(propDecl).flatMap(o => o.getTypeParameters().map(tp => tp.getName())),
+            );
+            if (!typeNodeMentionsAnyName(propNode, ownerParamNames)) {
+              const ty = extractTy(propType, propNode, ctx);
+              return prop.isOptional() ? wrapNullability(ty, false, true) : ty;
             }
           }
         }
+        return extractTy(propType, undefined, ctx);
       }
-      // Fallback to the checker's already-instantiated property type (never
-      // the uninstantiated syntactic `T`).
-      return extractTy(propType, undefined, ctx);
     }
-  }
-  if (!substReferencesAny(tn, subst)) {
     return extractTy(resolvedType ?? tn.getType(), undefined, ctx);
   }
   throw new Error(`Indexed access type '${tn.getText()}' inside generic alias cannot be resolved syntactically`);
@@ -222,8 +400,15 @@ function formatSubstTypeNode(
   ctx: ExtractTypeCtx,
 ): string {
   const typeParamMap = ctx.typeParamMap;
-  if (Node.isIndexedAccessTypeNode(tn) && !substReferencesAny(tn, subst)) {
-    return typeToTsString(tn.getType(), ctx);
+  if (Node.isIndexedAccessTypeNode(tn)) {
+    const resolved = resolveIndexedAccessPropNode(tn, ctx, subst, 0);
+    if (resolved) {
+      const formatted = formatSubstTypeNode(resolved.node, resolved.subst, ctx);
+      return resolved.optional ? `${formatted} | undefined` : formatted;
+    }
+    if (!substReferencesAny(tn, subst)) {
+      return typeToTsString(tn.getType(), ctx);
+    }
   }
   if (subst.size === 0 && !hasIndexedAccessType(tn)) return eraseTypeText(tn.getText(), typeParamMap);
   if (Node.isParenthesizedTypeNode(tn)) return `(${formatSubstTypeNode(tn.getTypeNode(), subst, ctx)})`;
