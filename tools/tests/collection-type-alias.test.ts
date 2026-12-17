@@ -475,6 +475,35 @@ test("generic collection alias wrappers preserve declared type arguments (paired
   `);
   assert.ifError(falseRes.error);
   assert.notEqual(falseRes.status, 0, "Dafny must reject false non-null claim on Dict<number | null>");
+
+  // Default type parameter referencing an earlier parameter (`V = T`) must
+  // resolve in the callee's parameter scope, not the caller's.
+  const defaultTrueRes = runDafny(`
+    type Dict<T, V = T> = Map<string, V>;
+    type Counts = Dict<number | null>;
+
+    export function sizeNonNeg(m: Counts): number {
+      //@ verify
+      //@ ensures \\result >= 0
+      return m.size;
+    }
+  `);
+  assert.ifError(defaultTrueRes.error);
+  assert.equal(defaultTrueRes.status, 0, defaultTrueRes.stdout + defaultTrueRes.stderr);
+
+  const defaultFalseRes = runDafny(`
+    type Dict<T, V = T> = Map<string, V>;
+    type Counts = Dict<number | null>;
+
+    export function neverNull(m: Counts, k: string): boolean {
+      //@ verify
+      //@ requires m.has(k)
+      //@ ensures \\result === true
+      return m.get(k) !== null;
+    }
+  `);
+  assert.ifError(defaultFalseRes.error);
+  assert.notEqual(defaultFalseRes.status, 0, "Dafny must reject false non-null claim on Dict<T, V = T>");
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {

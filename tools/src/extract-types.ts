@@ -181,9 +181,13 @@ function resolveCollectionTypeNode(
     const nextSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
     let missingRequiredArg = false;
     for (let i = 0; i < tps.length; i++) {
-      const argNode = args[i] ?? tps[i].getDefault();
+      const explicitArg = args[i];
+      const argNode = explicitArg ?? tps[i].getDefault();
       if (!argNode) { missingRequiredArg = true; break; }
-      nextSubst.set(tps[i].getName(), { node: argNode, subst });
+      nextSubst.set(tps[i].getName(), {
+        node: argNode,
+        subst: explicitArg ? subst : new Map(nextSubst),
+      });
     }
     if (missingRequiredArg) break;
     seen.add(target.compilerSymbol);
