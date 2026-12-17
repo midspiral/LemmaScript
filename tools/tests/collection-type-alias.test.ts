@@ -376,3 +376,49 @@ test("destructuring { size } on a Map alias reads cardinality while Record alias
   assert.doesNotMatch(dfy, /"size" in m/);
   assert.match(dfy, /var rest := \(map k' \| k' in c && k' != k :: c\[k'\]\);/);
 });
+
+test("generic collection alias wrappers fail closed instead of erasing declared type arguments", () => {
+  for (const [label, decls, paramType] of [
+    ["Map wrapper", "type Dict<T> = Map<string, T>; type Wrapped = Dict<number | null>;", "Wrapped"],
+    ["chained Map wrapper", "type Dict<T> = Map<string, T>; type Wrapped = Dict<number | null>; type Alias = Wrapped;", "Alias"],
+    ["Set wrapper", "type Box<T> = Set<T>; type Wrapped = Box<string | null>;", "Wrapped"],
+    ["Record wrapper", "type Rec<T> = Record<string, T>; type Wrapped = Rec<number | null>;", "Wrapped"],
+    ["index-signature wrapper", "type Lit<T> = { [k: string]: T }; type Wrapped = Lit<number | null>;", "Wrapped"],
+  ] as const) {
+    for (const strictNullChecks of [false, true]) {
+      assert.throws(
+        () => emitDafnyFromTs(
+          `
+            ${decls}
+            export function use(x: ${paramType}): boolean {
+              //@ verify
+              return x !== undefined;
+            }
+          `,
+          {},
+          { strictNullChecks },
+        ),
+        /cannot preserve declared (type arguments|index value type)/,
+        `${label} (strictNullChecks=${strictNullChecks}) should fail closed`,
+      );
+    }
+  }
+
+  // Unreachable generic collection wrapper in brownfield //@ verify mode is
+  // deferred and pruned without blocking unrelated verified functions.
+  const { dfy } = emitDafnyFromTs(
+    `
+      type Dict<T> = Map<string, T>;
+      type UnusedWrapped = Dict<number | null>;
+
+      export function ok(x: number): number {
+        //@ verify
+        return x + 1;
+      }
+    `,
+    {},
+    { strictNullChecks: false },
+  );
+  assert.match(dfy, /function ok\(x: int\): int/);
+  assert.doesNotMatch(dfy, /UnusedWrapped/);
+});

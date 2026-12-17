@@ -169,6 +169,11 @@ export function extractBuiltinCollection(
           argNodes = resolvedNode.getTypeArguments();
         }
       }
+      if (resolvedNode && !argNodes) {
+        throw new Error(
+          `Collection type alias '${resolvedNode.getText()}' cannot preserve declared type arguments; spell the underlying ${symTarget.getName()}<...> directly`,
+        );
+      }
       const loweredArgs = typeArgs.map((t, i) =>
         argNodes ? extractTy(t, argNodes[i], ctx) : lowerCheckerType(t, ctx, visited),
       );
@@ -209,6 +214,11 @@ export function extractBuiltinCollection(
     }
     const stringIndex = type.getStringIndexType();
     if (stringIndex) {
+      if (resolvedNode && !valNode) {
+        throw new Error(
+          `Collection type alias '${resolvedNode.getText()}' cannot preserve declared index value type; spell Record<..., ...> or an index signature directly`,
+        );
+      }
       const valTy = valNode ? extractTy(stringIndex, valNode, ctx) : lowerCheckerType(stringIndex, ctx, visited);
       const ty: Ty = { kind: "map", key: { kind: "string" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
@@ -217,6 +227,11 @@ export function extractBuiltinCollection(
     }
     const numberIndex = type.getNumberIndexType();
     if (numberIndex) {
+      if (resolvedNode && !valNode) {
+        throw new Error(
+          `Collection type alias '${resolvedNode.getText()}' cannot preserve declared index value type; spell Record<..., ...> or an index signature directly`,
+        );
+      }
       const valTy = valNode ? extractTy(numberIndex, valNode, ctx) : lowerCheckerType(numberIndex, ctx, visited);
       const ty: Ty = { kind: "map", key: { kind: "int" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
