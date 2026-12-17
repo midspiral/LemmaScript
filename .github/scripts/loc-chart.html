@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LemmaScript LoC Over Time</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --card: #f8fafc;
+      --fg: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-fg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #111827;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #1e293b;
+        --accent: #3b82f6;
+        --accent-fg: #ffffff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    h1 { margin: 0 0 4px; font-size: 20px; }
+    .sub { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+    .group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      background: var(--card);
+    }
+    .group button, .pill {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: 12px/1.4 inherit;
+      padding: 4px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .group button.active {
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 600;
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--card);
+      color: var(--fg);
+    }
+    .pill.off { opacity: 0.45; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    #chart-wrap { width: 100%; }
+    svg { display: block; width: 100%; overflow: visible; }
+    .readout {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px 18px;
+      padding-top: 10px;
+      margin-top: 8px;
+      border-top: 1px solid var(--border);
+      font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--muted);
+    }
+    .readout strong { color: var(--fg); }
+    table { width: 100%; border-collapse: collapse; margin-top: 24px; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+    th:not(:first-child), td:not(:first-child) {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    th { color: var(--muted); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>LemmaScript LoC Over Time</h1>
+    <p id="subtitle" class="sub"></p>
+
+    <div class="bar">
+      <div class="controls">
+        <div class="group">
+          <button id="btn-sloc" class="active">SLOC</button>
+          <button id="btn-tot">Total</button>
+        </div>
+        <div class="group">
+          <button id="btn-line" class="active">Lines</button>
+          <button id="btn-stack">Stacked</button>
+        </div>
+      </div>
+      <div id="legend" class="legend"></div>
+    </div>
+
+    <div id="chart-wrap"><svg id="chart" height="320"></svg></div>
+    <div id="readout" class="readout"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Largest files in <code>tools/src/*.ts</code></th>
+          <th>SLOC</th>
+          <th>Total lines</th>
+        </tr>
+      </thead>
+      <tbody id="top-files"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const PAYLOAD = /*__LOC_DATA__*/;
+    const SERIES = PAYLOAD.series;
+    const DATA = PAYLOAD.rows.map(r => {
+      const n = SERIES.length;
+      const sloc = {};
+      const tot = {};
+      SERIES.forEach((s, i) => {
+        sloc[s.key] = r[1 + i];
+        tot[s.key] = r[1 + n + i];
+      });
+      return { date: r[0], t: Date.parse(r[0] + "T00:00:00Z"), sloc, tot };
+    });
+
+    const state = { metric: "sloc", mode: "line", hoverIdx: DATA.length - 1, hovering: false };
+    const svg = document.getElementById("chart");
+    const wrap = document.getElementById("chart-wrap");
+    const legendEl = document.getElementById("legend");
+    const readoutEl = document.getElementById("readout");
+    const SVG_NS = "http://www.w3.org/2000/svg";
+
+    const fmt = n => n.toLocaleString("en-US");
+    const fmtK = n => (n === 0 ? "0" : n >= 1000 ? (n % 1000 === 0 ? n / 1000 : (n / 1000).toFixed(1)) + "k" : String(n));
+
+    function svgEl(tag, attrs, text) {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    document.title = `LemmaScript LoC Over Time (${PAYLOAD.head})`;
+    document.getElementById("subtitle").innerHTML =
+      `Generated with <code>cloc</code> at <code>${PAYLOAD.head}</code> across ${PAYLOAD.commitCount} first-parent commits (${DATA.length} active days).`;
+
+    document.getElementById("top-files").innerHTML = PAYLOAD.topCore
+      .map(f => `<tr><td><code>${f.file}</code></td><td>${fmt(f.sloc)}</td><td>${fmt(f.total)}</td></tr>`)
+      .join("");
+
+    function renderLegend() {
+      legendEl.innerHTML = "";
+      for (const s of SERIES) {
+        const btn = document.createElement("button");
+        btn.className = s.on ? "pill" : "pill off";
+        btn.innerHTML = `<span class="dot" style="background:${s.color}"></span>${s.label}`;
+        btn.addEventListener("click", () => {
+          if (s.on && SERIES.filter(x => x.on).length === 1) return;
+          s.on = !s.on;
+          renderLegend();
+          renderChart();
+        });
+        legendEl.appendChild(btn);
+      }
+    }
+
+    function renderReadout(idx) {
+      const d = DATA[idx];
+      const vals = d[state.metric];
+      const active = SERIES.filter(s => s.on);
+      const sum = active.reduce((acc, s) => acc + vals[s.key], 0);
+      const ratio = vals.core > 0 ? `${((vals.tests + vals.fuzz) / vals.core).toFixed(2)}×` : "—";
+      const items = active
+        .map(s => `<span style="margin-right:10px"><span class="dot" style="background:${s.color};margin-right:4px"></span><strong>${s.label}: ${fmt(vals[s.key])}</strong></span>`)
+        .join("");
+      readoutEl.innerHTML =
+        `<div><strong>${d.date}</strong> &nbsp; ${items}</div>` +
+        `<div>Shown: <strong>${fmt(sum)}</strong> | (Tests+Fuzz)/Core: <strong>${ratio}</strong></div>`;
+    }
+
+    let layout = null;
+
+    function renderChart() {
+      const width = Math.max(320, Math.floor(wrap.clientWidth));
+      const height = 320;
+      const pad = { top: 16, right: 16, bottom: 28, left: 46 };
+      const plotW = width - pad.left - pad.right;
+      const plotH = height - pad.top - pad.bottom;
+
+      svg.setAttribute("width", String(width));
+      svg.setAttribute("height", String(height));
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.innerHTML = "";
+
+      const active = SERIES.filter(s => s.on);
+      const minT = DATA[0].t;
+      const maxT = Math.max(minT + 86400000, DATA[DATA.length - 1].t);
+      const xOf = t => pad.left + ((t - minT) / (maxT - minT)) * plotW;
+
+      let rawMax = 0;
+      for (const d of DATA) {
+        if (state.mode === "stack") {
+          rawMax = Math.max(rawMax, active.reduce((a, s) => a + d[state.metric][s.key], 0));
+        } else {
+          for (const s of active) rawMax = Math.max(rawMax, d[state.metric][s.key]);
+        }
+      }
+      const step = rawMax <= 15000 ? 5000 : 10000;
+      const yMax = Math.max(1000, Math.ceil(rawMax / step) * step);
+      const yOf = v => pad.top + plotH - (v / yMax) * plotH;
+
+      // Y gridlines
+      for (let i = 0; i <= 4; i++) {
+        const v = (yMax / 4) * i;
+        const y = Math.round(yOf(v)) + 0.5;
+        svg.appendChild(svgEl("line", {
+          x1: pad.left, x2: width - pad.right, y1: y, y2: y,
+          stroke: "var(--border)", "stroke-dasharray": i ? "3 3" : "",
+        }));
+        svg.appendChild(svgEl("text", {
+          x: pad.left - 8, y: y + 4, "text-anchor": "end", "font-size": 12, fill: "var(--muted)",
+        }, fmtK(v)));
+      }
+
+      // Monthly X ticks
+      const startD = new Date(minT);
+      const endD = new Date(maxT);
+      const cur = new Date(Date.UTC(startD.getUTCFullYear(), startD.getUTCMonth() + 1, 1));
+      const ticks = [];
+      while (cur.getTime() <= endD.getTime()) {
+        const label = cur.toLocaleString("en-US", { month: "short", timeZone: "UTC" }) +
+          (cur.getUTCMonth() === 0 ? ` ${cur.getUTCFullYear()}` : "");
+        ticks.push([cur.getTime(), label]);
+        cur.setUTCMonth(cur.getUTCMonth() + 1);
+      }
+      const stride = Math.max(1, Math.ceil(ticks.length / Math.max(4, Math.floor(plotW / 60))));
+      ticks.forEach(([t, label], i) => {
+        if (i % stride !== 0) return;
+        const x = xOf(t);
+        svg.appendChild(svgEl("line", { x1: x, x2: x, y1: pad.top + plotH, y2: pad.top + plotH + 4, stroke: "var(--border)" }));
+        svg.appendChild(svgEl("text", { x, y: pad.top + plotH + 18, "text-anchor": "middle", "font-size": 12, fill: "var(--muted)" }, label));
+      });
+
+      // Series paths
+      const points = {};
+      if (state.mode === "stack") {
+        const base = new Array(DATA.length).fill(0);
+        for (const s of active) {
+          const top = DATA.map((d, i) => base[i] + d[state.metric][s.key]);
+          points[s.key] = top;
+          const topPath = DATA.map((d, i) => `${i ? "L" : "M"}${xOf(d.t).toFixed(1)},${yOf(top[i]).toFixed(1)}`).join(" ");
+          const botPath = DATA.map((_, i) => {
+            const j = DATA.length - 1 - i;
+            return `L${xOf(DATA[j].t).toFixed(1)},${yOf(base[j]).toFixed(1)}`;
+          }).join(" ");
+          svg.appendChild(svgEl("path", { d: `${topPath} ${botPath} Z`, fill: s.color, "fill-opacity": 0.22 }));
+          svg.appendChild(svgEl("path", { d: topPath, fill: "none", stroke: s.color, "stroke-width": 2 }));
+          for (let i = 0; i < DATA.length; i++) base[i] = top[i];
+        }
+      } else {
+        for (const s of active) {
+          const vals = DATA.map(d => d[state.metric][s.key]);
+          points[s.key] = vals;
+          const path = DATA.map((d, i) => `${i ? "L" : "M"}${xOf(d.t).toFixed(1)},${yOf(vals[i]).toFixed(1)}`).join(" ");
+          svg.appendChild(svgEl("path", { d: path, fill: "none", stroke: s.color, "stroke-width": 2.2, "stroke-linejoin": "round" }));
+        }
+      }
+
+      const hoverGroup = svgEl("g");
+      svg.appendChild(hoverGroup);
+      const hitRect = svgEl("rect", { x: pad.left, y: pad.top, width: plotW, height: plotH, fill: "transparent", cursor: "crosshair" });
+      svg.appendChild(hitRect);
+
+      layout = { pad, plotH, xOf, yOf, active, points, hoverGroup };
+      drawHover();
+
+      const onPointer = clientX => {
+        const px = clientX - svg.getBoundingClientRect().left;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < DATA.length; i++) {
+          const dist = Math.abs(xOf(DATA[i].t) - px);
+          if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+        }
+        state.hovering = true;
+        state.hoverIdx = bestIdx;
+        drawHover();
+      };
+      hitRect.addEventListener("pointermove", e => onPointer(e.clientX));
+      hitRect.addEventListener("pointerdown", e => onPointer(e.clientX));
+      hitRect.addEventListener("pointerleave", () => {
+        state.hovering = false;
+        state.hoverIdx = DATA.length - 1;
+        drawHover();
+      });
+    }
+
+    function drawHover() {
+      if (!layout) return;
+      const { pad, plotH, xOf, yOf, active, points, hoverGroup } = layout;
+      hoverGroup.innerHTML = "";
+      const idx = state.hoverIdx;
+      const x = xOf(DATA[idx].t);
+      if (state.hovering) {
+        hoverGroup.appendChild(svgEl("line", {
+          x1: x, x2: x, y1: pad.top, y2: pad.top + plotH, stroke: "var(--muted)", "stroke-opacity": 0.6,
+        }));
+      }
+      for (const s of active) {
+        hoverGroup.appendChild(svgEl("circle", {
+          cx: x, cy: yOf(points[s.key][idx]), r: state.hovering ? 4 : 3,
+          fill: s.color, stroke: "var(--bg)", "stroke-width": 1.5,
+        }));
+      }
+      renderReadout(idx);
+    }
+
+    function bindToggle(idA, idB, field, valA, valB) {
+      const a = document.getElementById(idA);
+      const b = document.getElementById(idB);
+      a.addEventListener("click", () => { state[field] = valA; a.classList.add("active"); b.classList.remove("active"); renderChart(); });
+      b.addEventListener("click", () => { state[field] = valB; b.classList.add("active"); a.classList.remove("active"); renderChart(); });
+    }
+
+    bindToggle("btn-sloc", "btn-tot", "metric", "sloc", "tot");
+    bindToggle("btn-line", "btn-stack", "mode", "line", "stack");
+    renderLegend();
+    renderChart();
+    new ResizeObserver(renderChart).observe(wrap);
+  </script>
+</body>
+</html>

@@ -17,6 +17,9 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Install cloc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cloc
+
       - name: LoC summary
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
