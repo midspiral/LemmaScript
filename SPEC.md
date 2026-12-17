@@ -7,6 +7,8 @@ Backend-specific details:
 - [SPEC_LEAN.md](SPEC_LEAN.md) — Lean backend (Velvet 2, four-file scheme, proof workflow)
 - [SPEC_DAFNY.md](SPEC_DAFNY.md) — Dafny backend (two-file scheme, regen workflow)
 
+For modeling assumptions and trust boundaries, see [MODEL.md](MODEL.md).
+
 ---
 
 ## 1. Overview

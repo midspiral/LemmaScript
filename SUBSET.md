@@ -147,5 +147,6 @@ The spec expressions support quantifiers (`forall(k, P)`, `exists(k, P)`), impli
 
 - [GETTING_STARTED.md](GETTING_STARTED.md) — clone a working example and run the edit loop.
 - [SPEC.md](SPEC.md) — the precise annotation language and translation rules.
+- [MODEL.md](MODEL.md) — verification model, assumptions, and trust boundaries.
 - [examples/](examples) — small, complete, verified LemmaScript files.
 - [CASE_STUDIES.md](CASE_STUDIES.md) — the case studies, from string helpers to full verified apps.

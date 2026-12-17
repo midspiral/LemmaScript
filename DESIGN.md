@@ -102,7 +102,7 @@ Inline callbacks bind JavaScript's actual arguments during resolve, with all par
 
 **Shared pipeline, separate emitters.** Extract, resolve, and narrow are backend-agnostic. Transform and peephole take a `backend` parameter (some steps are backend-specific — see [TOOLS.md](TOOLS.md#peephole-rules)). The IR retains raw method-name strings (e.g., `push`, `slice`) with their `Ty` objects — each emitter maps those to its own syntax and type system.
 
-**The trust question.** Does the generated embedding faithfully model the TypeScript code? This is a one-directional question (TS → prover). The generator's lowerings, including callback argument binding and adaptation, are part of the trusted translation and must preserve source behavior. Verification checks the generated program; correspondence with TypeScript is assessed through code review and regression tests comparing runtime behavior, generated output, and proof outcomes.
+**The trust question.** Does the generated embedding faithfully model the TypeScript code? This is a one-directional question (TS → prover). The generator's lowerings, including callback argument binding and adaptation, are part of the trusted translation and must preserve source behavior. Verification checks the generated program; correspondence with TypeScript is assessed through code review and regression tests comparing runtime behavior, generated output, and proof outcomes. See [MODEL.md](MODEL.md) for the modeling assumptions and trust boundaries.
 
 ### Lean backend file separation
 
