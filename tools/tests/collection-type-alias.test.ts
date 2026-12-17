@@ -1,0 +1,251 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Project, ScriptTarget } from "ts-morph";
+import { extractModule } from "../src/extract.ts";
+import { resolveModule } from "../src/resolve.ts";
+import { narrowModule } from "../src/narrow.ts";
+import { transformModuleDafny } from "../src/transform.ts";
+import { peepholeModule } from "../src/peephole.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
+
+function emitDafnyFromTs(code: string, extraFiles: Record<string, string> = {}): {
+  raw: ReturnType<typeof extractModule>;
+  dfy: string;
+} {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-col-alias-"));
+  try {
+    const project = new Project({
+      compilerOptions: {
+        target: ScriptTarget.ES2022,
+        strict: true,
+        allowImportingTsExtensions: true,
+        noEmit: true,
+      },
+    });
+    for (const [rel, contents] of Object.entries(extraFiles)) {
+      const p = path.join(dir, rel);
+      writeFileSync(p, contents, "utf8");
+      project.addSourceFileAtPath(p);
+    }
+    const filePath = path.join(dir, "main.ts");
+    writeFileSync(filePath, code, "utf8");
+    const sf = project.addSourceFileAtPath(filePath);
+    const raw = extractModule(sf);
+    const resolved = resolveModule(raw);
+    const narrowed = narrowModule(resolved);
+    let { typesFile, defFile } = transformModuleDafny(narrowed);
+    if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
+    defFile = peepholeModule(defFile, "dafny");
+    const merged = {
+      ...defFile,
+      decls: [...(typesFile?.decls ?? []), ...defFile.decls],
+    };
+    const dfy = emitDafnyFile(merged, "main.ts");
+    return { raw, dfy };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("Map / ReadonlyMap / chained aliases extract as map aliases, not Map.prototype records", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    export type Multiset = Map<string, number>;
+    export type Bag = Multiset;
+    export type ReadonlyBag = ReadonlyMap<string, number>;
+
+    export function cloneAndAdd(m: Bag, x: string): Multiset {
+      //@ verify
+      const r = new Map<string, number>(m);
+      r.set(x, (r.get(x) ?? 0) + 1);
+      return r;
+    }
+
+    export function minSum(a: ReadonlyBag, b: Multiset): number {
+      //@ verify
+      let total = 0;
+      for (const [k, va] of a) {
+        const vb = b.get(k) ?? 0;
+        total = total + Math.min(va, vb);
+      }
+      return total;
+    }
+
+    export function emptyUninitialized(): Multiset {
+      //@ verify
+      let m: Multiset;
+      return m;
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.equal(byName.get("Multiset")?.kind, "alias");
+  assert.deepEqual(byName.get("Multiset")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.equal(byName.get("Bag")?.kind, "alias");
+  assert.deepEqual(byName.get("Bag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.equal(byName.get("ReadonlyBag")?.kind, "alias");
+  assert.deepEqual(byName.get("ReadonlyBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+
+  // Must not fall through to __mapFromArray or emit Map.prototype as datatype fields.
+  assert.doesNotMatch(dfy, /i__mapFromArray/);
+  assert.doesNotMatch(dfy, /datatype Multiset/);
+  assert.match(dfy, /var r := m;/);
+  assert.match(dfy, /MathMin\(va, vb\)/);
+  assert.match(dfy, /var m: map<string, int> := map\[\];/);
+});
+
+test("Set / ReadonlySet aliases extract as set aliases and clone cleanly via new Set(alias)", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    export type Tags = Set<string>;
+    export type ReadonlyTags = ReadonlySet<string>;
+
+    export function withTag(s: ReadonlyTags, t: string): Tags {
+      //@ verify
+      const r = new Set<string>(s);
+      r.add(t);
+      return r;
+    }
+
+    export function emptyTags(): Tags {
+      //@ verify
+      let s: Tags;
+      return s;
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.equal(byName.get("Tags")?.kind, "alias");
+  assert.deepEqual(byName.get("Tags")?.aliasOfTy, { kind: "set", elem: { kind: "string" } });
+  assert.equal(byName.get("ReadonlyTags")?.kind, "alias");
+  assert.deepEqual(byName.get("ReadonlyTags")?.aliasOfTy, { kind: "set", elem: { kind: "string" } });
+
+  assert.doesNotMatch(dfy, /datatype Tags/);
+  assert.doesNotMatch(dfy, /SetFromSeq/);
+  assert.match(dfy, /var r := s;/);
+  assert.match(dfy, /var s: set<string> := \{\};/);
+});
+
+test("Record<string, V> / Record<number, V> aliases lower to map, while finite-key Record stays a record", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    export type Counts = Record<string, number>;
+    export type IdMap = Record<number, string>;
+    export type StatusCounts = Record<"open" | "closed", number>;
+
+    export function getCount(c: Counts, k: string): number {
+      //@ verify
+      return c[k] ?? 0;
+    }
+
+    export function getLabel(m: IdMap, id: number): string {
+      //@ verify
+      return m[id] ?? "";
+    }
+
+    export function totalStatus(sc: StatusCounts): number {
+      //@ verify
+      return sc.open + sc.closed;
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.equal(byName.get("Counts")?.kind, "alias");
+  assert.deepEqual(byName.get("Counts")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.equal(byName.get("IdMap")?.kind, "alias");
+  assert.deepEqual(byName.get("IdMap")?.aliasOfTy, { kind: "map", key: { kind: "int" }, value: { kind: "string" } });
+  assert.equal(byName.get("StatusCounts")?.kind, "record");
+  assert.match(dfy, /datatype StatusCounts = StatusCounts\(open: int, closed: int\)/);
+});
+
+test("brownfield //@ verify mode retains element/value types nested inside collection aliases", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    interface Item {
+      id: string;
+      qty: number;
+    }
+    type Inventory = Map<string, Item>;
+
+    export function getQty(inv: Inventory, k: string): number {
+      //@ verify
+      const it = inv.get(k);
+      return it ? it.qty : 0;
+    }
+  `);
+
+  const names = new Set(raw.typeDecls.map(d => d.name));
+  assert.ok(names.has("Inventory"));
+  assert.ok(names.has("Item"));
+  assert.match(dfy, /datatype Item = Item\(id: string, qty: int\)/);
+});
+
+test("cross-file Map and Record type aliases extract as aliases and resolve nested value types", () => {
+  const { raw, dfy } = emitDafnyFromTs(
+    `
+      import type { Multiset, Inventory } from "./types.ts";
+
+      export function getCount(m: Multiset, k: string): number {
+        //@ verify
+        return m.get(k) ?? 0;
+      }
+
+      export function getItemQty(inv: Inventory, k: string): number {
+        //@ verify
+        const it = inv[k];
+        return it ? it.qty : 0;
+      }
+    `,
+    {
+      "types.ts": `
+        export interface Item { id: string; qty: number; }
+        export type Multiset = Map<string, number>;
+        export type Inventory = Record<string, Item>;
+      `,
+    },
+  );
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.equal(byName.get("Multiset")?.kind, "alias");
+  assert.equal(byName.get("Inventory")?.kind, "alias");
+  assert.equal(byName.get("Item")?.kind, "record");
+  assert.match(dfy, /datatype Item = Item\(id: string, qty: int\)/);
+});
+
+test("cross-file extern contracts expand collection type aliases on params and \\result", () => {
+  const { dfy } = emitDafnyFromTs(
+    `
+      import { type Multiset, emptyBag, addBag } from "./bag.ts";
+
+      export function oneItem(x: string): Multiset {
+        //@ verify
+        const m: Multiset = emptyBag();
+        return addBag(m, x);
+      }
+    `,
+    {
+      "bag.ts": `
+        export type Multiset = Map<string, number>;
+
+        export function emptyBag(): Multiset {
+          //@ verify
+          //@ ensures forall(k: string, \\result.has(k) ==> \\result.get(k) > 0)
+          //@ ensures \\result.size === 0
+          return new Map<string, number>();
+        }
+
+        export function addBag(m: Multiset, x: string): Multiset {
+          //@ verify
+          //@ requires forall(k: string, m.has(k) ==> m.get(k) > 0)
+          //@ ensures forall(k: string, \\result.has(k) ==> \\result.get(k) > 0)
+          const r = new Map<string, number>(m);
+          r.set(x, (r.get(x) ?? 0) + 1);
+          return r;
+        }
+      `,
+    },
+  );
+
+  assert.match(dfy, /function \{:axiom\} emptyBag\(\): map<string, int>/);
+  assert.match(dfy, /ensures forall k :: \(\(k in emptyBag\(\)\) ==> \(emptyBag\(\)\[k\] > 0\)\)/);
+  assert.match(dfy, /function \{:axiom\} addBag\(m: map<string, int>, x: string\): map<string, int>/);
+});

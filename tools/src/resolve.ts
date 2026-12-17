@@ -3387,8 +3387,8 @@ export function resolveModule(raw: RawModule): TModule {
   // them — including the extern referring to itself, or specs that mention
   // sibling externs.
   for (const ext of raw.externs ?? []) {
-    const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
-    const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
+    const params = ext.params.map(p => expandAlias(p.type ?? parseSpecType(p.tsType), raw.typeDecls));
+    const returnTy = expandAlias(ext.returnTy ?? parseSpecType(ext.returnType), raw.typeDecls);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) {
       fnReturns.set(ext.qualified, returnTy);

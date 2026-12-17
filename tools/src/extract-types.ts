@@ -93,6 +93,62 @@ export function isBuiltinArrayType(type: Type): boolean {
   return isDefaultLibSymbol(target);
 }
 
+/** Extract a builtin collection `Ty` (`array`, `set`, or `map`) and a
+ *  non-self-referential TypeScript spelling from the underlying checker `Type`,
+ *  ignoring any outer user type-alias wrapper (e.g. `type Multiset = Map<string, number>`,
+ *  `type Tags = Set<string>`, `type Counts = Record<string, number>`, or chained
+ *  aliases thereof). Returns `null` when `type` is not a default-library collection. */
+export function extractBuiltinCollection(
+  type: Type,
+  ctx: ExtractTypeCtx = EMPTY_CTX,
+): { ty: Ty; tsType: string } | null {
+  if (isBuiltinArrayType(type)) {
+    const elem = type.getArrayElementTypeOrThrow();
+    const ty: Ty = { kind: "array", elem: lowerCheckerType(elem, ctx, new Set([type])) };
+    const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
+    return { ty: finalTy, tsType: `${typeToTsString(elem, ctx)}[]` };
+  }
+  const sym = type.getSymbol();
+  if (sym) {
+    const symTarget = unwrapAliasSymbol(sym);
+    const typeArgs = type.getTypeArguments();
+    if (symTarget && isDefaultLibSymbol(symTarget) && typeArgs.length > 0) {
+      const visited = new Set<Type>([type]);
+      const loweredArgs = typeArgs.map(t => lowerCheckerType(t, ctx, visited));
+      const builtin = lowerBuiltinCollection(symTarget.getName(), loweredArgs);
+      if (builtin) {
+        const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
+          ? eraseGenericTy(builtin, ctx.typeParamMap)
+          : builtin;
+        return {
+          ty: finalTy,
+          tsType: `${symTarget.getName()}<${typeArgs.map(t => typeToTsString(t, ctx)).join(", ")}>`,
+        };
+      }
+    }
+  }
+  // Pure index-signature map aliases such as `type Counts = Record<string, number>`
+  // or `type Dict = { [k: string]: number }` (excluding finite-key Records like
+  // `Record<"a" | "b", number>`, which carry named properties and lower as records).
+  if (type.isObject() && !type.isIntersection()
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
+    const visited = new Set<Type>([type]);
+    const stringIndex = type.getStringIndexType();
+    if (stringIndex) {
+      const ty: Ty = { kind: "map", key: { kind: "string" }, value: lowerCheckerType(stringIndex, ctx, visited) };
+      const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
+      return { ty: finalTy, tsType: `Record<string, ${typeToTsString(stringIndex, ctx)}>` };
+    }
+    const numberIndex = type.getNumberIndexType();
+    if (numberIndex) {
+      const ty: Ty = { kind: "map", key: { kind: "int" }, value: lowerCheckerType(numberIndex, ctx, visited) };
+      const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
+      return { ty: finalTy, tsType: `Record<number, ${typeToTsString(numberIndex, ctx)}>` };
+    }
+  }
+  return null;
+}
+
 /** Property names present on JS Array instances (own `length` plus
  *  `Array.prototype` / `Object.prototype`). Used to detect structural object
  *  types that can admit runtime arrays (`Array.isArray(v) === true`). */
