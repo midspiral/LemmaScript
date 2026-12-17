@@ -646,6 +646,52 @@ test("generic collection alias wrappers preserve declared type arguments (paired
     assert.ifError(inheritedFalseRes.error);
     assert.notEqual(inheritedFalseRes.status, 0, `Dafny must reject false non-null claim on Dict<${label}>`);
   }
+
+  // Class indexed access (`Entry["value"]`, `GetterEntry["value"]`) must pick
+  // the instance member and skip static fields/getters sharing the same name.
+  for (const strictNullChecks of [true, false]) {
+    const { dfy } = emitDafnyFromTs(
+      `
+        class Entry {
+          static value: number = 0;
+          value: number | null = null;
+        }
+        class GetterEntry {
+          static get value(): number { return 0; }
+          get value(): number | null { return null; }
+        }
+
+        export function nonNull(x: Entry["value"]): boolean {
+          //@ verify
+          //@ ensures \\result === true
+          return x !== null;
+        }
+
+        export function readGetter(x: GetterEntry["value"]): number {
+          //@ verify
+          return x ?? 0;
+        }
+      `,
+      {},
+      { strictNullChecks },
+    );
+    assert.match(dfy, /function nonNull\(x: Option<int>\): bool/);
+    assert.match(dfy, /function readGetter\(x: Option<int>\): int/);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "lsc-class-static-indexed-"));
+    try {
+      const dfyPath = path.join(dir, "main.dfy");
+      writeFileSync(dfyPath, dfy, "utf8");
+      const res = spawnSync("dafny", ["verify", "--verification-time-limit", "15", dfyPath], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.ifError(res.error);
+      assert.notEqual(res.status, 0, `Dafny must reject nonNull(x: Entry["value"]) (strictNullChecks=${strictNullChecks})`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) are not rejected as collection aliases", () => {

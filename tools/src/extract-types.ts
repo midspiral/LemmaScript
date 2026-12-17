@@ -190,6 +190,7 @@ function lookupOwnMemberOnDecl(
   key: string,
 ): { found: false } | { found: true; node?: TypeNode; optional: boolean } {
   for (const prop of decl.getProperties()) {
+    if (Node.isPropertyDeclaration(prop) && prop.isStatic()) continue;
     if (getStaticPropertyName(prop.getNameNode()) === key) {
       return { found: true, node: prop.getTypeNode(), optional: prop.hasQuestionToken() };
     }
@@ -203,6 +204,7 @@ function lookupOwnMemberOnDecl(
       }
     }
     for (const getter of decl.getGetAccessors()) {
+      if (getter.isStatic()) continue;
       if (getStaticPropertyName(getter.getNameNode()) === key) {
         return { found: true, node: getter.getReturnTypeNode(), optional: false };
       }
