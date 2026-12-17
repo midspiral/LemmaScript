@@ -9,6 +9,9 @@ on:
 jobs:
   loc:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -16,15 +19,17 @@ jobs:
 
       - name: LoC summary
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOC_CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$PR_BASE" ]; then
             git fetch --no-tags --depth=1 origin "$PR_BASE"
-            node .github/scripts/loc-report.mjs --base "$PR_BASE" >> "$GITHUB_STEP_SUMMARY"
+            node .github/scripts/loc-report.mjs --base "$PR_BASE" --github-check | tee -a "$GITHUB_STEP_SUMMARY"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            node .github/scripts/loc-report.mjs --base HEAD~1 >> "$GITHUB_STEP_SUMMARY"
+            node .github/scripts/loc-report.mjs --base HEAD~1 --github-check | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            node .github/scripts/loc-report.mjs >> "$GITHUB_STEP_SUMMARY"
+            node .github/scripts/loc-report.mjs --github-check | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
   # The former single `tools` job, split so its four slow parts run in

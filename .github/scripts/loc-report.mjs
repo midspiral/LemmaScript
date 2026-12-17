@@ -638,8 +638,69 @@ new ResizeObserver(renderChart).observe(wrap);
 `;
 }
 
+function formatDeltaTitle(baseSnap, headSnap) {
+  const parts = [];
+  const dCore = headSnap.byCat.core.sloc - baseSnap.byCat.core.sloc;
+  const dTests = headSnap.byCat.tests.sloc - baseSnap.byCat.tests.sloc;
+  const dFuzz = headSnap.byCat.fuzz.sloc - baseSnap.byCat.fuzz.sloc;
+  const dLean = headSnap.byCat.lean.sloc - baseSnap.byCat.lean.sloc;
+  const dEx = headSnap.byCat.examples.sloc - baseSnap.byCat.examples.sloc;
+
+  const anyChange = dCore !== 0 || dTests !== 0 || dFuzz !== 0 || dLean !== 0 || dEx !== 0;
+  const beforeRatio = ratioStr(baseSnap.byCat);
+  const afterRatio = ratioStr(headSnap.byCat);
+  const ratioPart = beforeRatio === afterRatio ? `Ratio ${afterRatio}` : `Ratio ${beforeRatio} → ${afterRatio}`;
+
+  if (!anyChange) {
+    const tf = headSnap.byCat.tests.sloc + headSnap.byCat.fuzz.sloc;
+    return `No tracked LoC change · Core TS ${fmtNum(headSnap.byCat.core.sloc)} · Tests+Fuzz ${fmtNum(tf)} (${afterRatio})`;
+  }
+
+  parts.push(`Core TS ${fmtDelta(dCore)} (${fmtNum(headSnap.byCat.core.sloc)})`);
+  if (dTests !== 0) parts.push(`Tests ${fmtDelta(dTests)} (${fmtNum(headSnap.byCat.tests.sloc)})`);
+  if (dFuzz !== 0) parts.push(`Fuzz ${fmtDelta(dFuzz)}`);
+  if (dLean !== 0) parts.push(`Lean ${fmtDelta(dLean)}`);
+  if (dEx !== 0) parts.push(`Examples ${fmtDelta(dEx)}`);
+  parts.push(ratioPart);
+  return parts.join(" · ");
+}
+
+function formatSnapshotTitle(snap) {
+  const tf = snap.byCat.tests.sloc + snap.byCat.fuzz.sloc;
+  return `Core TS ${fmtNum(snap.byCat.core.sloc)} SLOC · Tests+Fuzz ${fmtNum(tf)} (${ratioStr(snap.byCat)})`;
+}
+
+async function publishCheckRun(title, summary) {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  const headSha = process.env.LOC_CHECK_SHA || process.env.GITHUB_SHA;
+  if (!token || !repo || !headSha) return;
+
+  const url = `${process.env.GITHUB_API_URL || "https://api.github.com"}/repos/${repo}/check-runs`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      name: "LoC",
+      head_sha: headSha,
+      status: "completed",
+      conclusion: "neutral",
+      output: { title, summary },
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    console.warn(`Note: skipped publishing LoC check run (${res.status}): ${body.slice(0, 200)}`);
+  }
+}
+
 function parseArgs(argv) {
-  const opts = { base: null, head: "HEAD", chart: null, json: false };
+  const opts = { base: null, head: "HEAD", chart: null, json: false, githubCheck: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--base") opts.base = argv[++i];
@@ -649,8 +710,9 @@ function parseArgs(argv) {
     else if (a === "--chart") opts.chart = argv[++i];
     else if (a.startsWith("--chart=")) opts.chart = a.slice("--chart=".length);
     else if (a === "--json") opts.json = true;
+    else if (a === "--github-check") opts.githubCheck = true;
     else if (a === "-h" || a === "--help") {
-      console.log("Usage: node .github/scripts/loc-report.mjs [--base <rev>] [--head <rev>] [--chart <out.html>] [--json]");
+      console.log("Usage: node .github/scripts/loc-report.mjs [--base <rev>] [--head <rev>] [--chart <out.html>] [--json] [--github-check]");
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${a}`);
@@ -659,7 +721,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const headShort = git(["rev-parse", "--short", opts.head]).trim();
 
@@ -675,6 +737,10 @@ function main() {
   const oidKinds = new Map();
   for (const info of headFiles.values()) oidKinds.set(info.oid, info.lang);
 
+  let title;
+  let markdown;
+  let jsonPayload;
+
   if (opts.base) {
     const baseShort = git(["rev-parse", "--short", opts.base]).trim();
     const baseFiles = snapshotTree(opts.base);
@@ -682,21 +748,26 @@ function main() {
     const blobCounts = countBlobs(oidKinds);
     const baseSnap = summarizeSnapshot(baseFiles, blobCounts);
     const headSnap = summarizeSnapshot(headFiles, blobCounts);
-    if (opts.json) {
-      console.log(JSON.stringify({ base: baseShort, head: headShort, before: baseSnap.byCat, after: headSnap.byCat }, null, 2));
-    } else {
-      process.stdout.write(formatDeltaMarkdown(baseShort, headShort, baseSnap, headSnap));
-    }
-    return;
+    title = formatDeltaTitle(baseSnap, headSnap);
+    markdown = formatDeltaMarkdown(baseShort, headShort, baseSnap, headSnap);
+    jsonPayload = { base: baseShort, head: headShort, title, before: baseSnap.byCat, after: headSnap.byCat };
+  } else {
+    const blobCounts = countBlobs(oidKinds);
+    const headSnap = summarizeSnapshot(headFiles, blobCounts);
+    title = formatSnapshotTitle(headSnap);
+    markdown = formatSnapshotMarkdown(opts.head, headShort, headSnap);
+    jsonPayload = { head: headShort, title, categories: headSnap.byCat };
   }
 
-  const blobCounts = countBlobs(oidKinds);
-  const headSnap = summarizeSnapshot(headFiles, blobCounts);
+  if (opts.githubCheck) {
+    await publishCheckRun(title, markdown);
+  }
+
   if (opts.json) {
-    console.log(JSON.stringify({ head: headShort, categories: headSnap.byCat }, null, 2));
+    console.log(JSON.stringify(jsonPayload, null, 2));
   } else {
-    process.stdout.write(formatSnapshotMarkdown(opts.head, headShort, headSnap));
+    process.stdout.write(markdown);
   }
 }
 
-main();
+await main();
