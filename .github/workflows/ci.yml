@@ -17,8 +17,20 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Cache cloc
+        id: cache-cloc
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cloc
+          key: cloc-2.12
+
       - name: Install cloc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cloc
+        if: steps.cache-cloc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/cloc"
+          curl -fsSL https://github.com/AlDanial/cloc/releases/download/v2.12/cloc-2.12.pl -o "${{ runner.temp }}/cloc/cloc"
+          echo "621592d34f835ef178115a1643f15ebc8e73ec1d47b5484c46376fc15b78f03e  ${{ runner.temp }}/cloc/cloc" | sha256sum -c -
+          chmod +x "${{ runner.temp }}/cloc/cloc"
 
       - name: LoC summary
         env:
@@ -26,6 +38,7 @@ jobs:
           LOC_CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          export PATH="${{ runner.temp }}/cloc:$PATH"
           if [ -n "$PR_BASE" ]; then
             git fetch --no-tags --depth=1 origin "$PR_BASE"
             node .github/scripts/loc-report.mjs --base "$PR_BASE" --github-check | tee -a "$GITHUB_STEP_SUMMARY"
