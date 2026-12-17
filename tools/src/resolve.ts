@@ -1792,6 +1792,28 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = { kind: "int", big: true };
         } else if (isNumInt(leftTy) && isNumInt(rightTy)) {
           ty = { kind: "int" };
+        } else if (
+          e.checkedTy &&
+          (leftTy.kind === "unknown" || rightTy.kind === "unknown")
+        ) {
+          if (
+            isBigInt(e.checkedTy) &&
+            (leftTy.kind === "unknown" || isBigInt(leftTy)) &&
+            (rightTy.kind === "unknown" || isBigInt(rightTy))
+          ) {
+            ty = { kind: "int", big: true };
+          } else if (
+            isNumInt(e.checkedTy) &&
+            (leftTy.kind === "unknown" || isNumInt(leftTy)) &&
+            (rightTy.kind === "unknown" || isNumInt(rightTy))
+          ) {
+            ty = { kind: "int" };
+          }
+        }
+        if (ty.kind !== "int") {
+          throw new Error(
+            `Bitwise XOR (^) requires operands with definite integer or bigint types (got ${tyToCanonical(leftTy)} and ${tyToCanonical(rightTy)})`,
+          );
         }
       }
       else if (e.op === "arrayConcat") {

@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
+import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type BinaryExpression, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
@@ -784,7 +784,8 @@ function extractExpr(node: Expression): RawExpr {
     if (op === "??") {
       return { kind: "nullish", left: extractExpr(node.getLeft()), right: extractExpr(node.getRight()) };
     }
-    return { kind: "binop", op, left: extractExpr(node.getLeft()), right: extractExpr(node.getRight()) };
+    const checkedTy = op === "^" ? extractXorCheckedType(node) : undefined;
+    return { kind: "binop", op, left: extractExpr(node.getLeft()), right: extractExpr(node.getRight()), ...(checkedTy ? { checkedTy } : {}) };
   }
 
   // Updates are supported only where desugarStmtExpr can preserve the write.
@@ -1336,6 +1337,83 @@ function isNumberType(type: Type): boolean {
   return members.every(m => (m.isNumber() || m.isNumberLiteral()) && !m.isEnumLiteral());
 }
 
+const XOR_NUMERIC_BINOPS = new Set(["&", "|", "^", "<<", ">>", ">>>", "+", "-", "*", "/", "%", "**"]);
+
+function isDefiniteTsBigInt(t: Type): boolean {
+  if (t.isAny() || t.isUnknown() || t.isNever()) return false;
+  const members = t.isUnion() ? t.getUnionTypes() : [t];
+  return members.length > 0 && members.every(m => m.isBigInt() || m.isBigIntLiteral());
+}
+
+function isDefiniteTsNumber(t: Type): boolean {
+  if (t.isAny() || t.isUnknown() || t.isNever()) return false;
+  const members = t.isUnion() ? t.getUnionTypes() : [t];
+  return members.length > 0 && members.every(m => {
+    if (m.isEnumLiteral()) return Boolean(constEnumInfo(m));
+    if (m.isNumberLiteral()) {
+      const v = m.getLiteralValue();
+      return typeof v === "number" && Number.isInteger(v);
+    }
+    return m.isNumber();
+  });
+}
+
+function isReliableTsXorOperand(expr: Expression, kind: "number" | "bigint"): boolean {
+  const matches = (t: Type) => kind === "bigint" ? isDefiniteTsBigInt(t) : isDefiniteTsNumber(t);
+  let cur: Expression = expr;
+  while (
+    Node.isParenthesizedExpression(cur) ||
+    Node.isNonNullExpression(cur) ||
+    Node.isAsExpression(cur) ||
+    Node.isTypeAssertion(cur) ||
+    Node.isSatisfiesExpression(cur)
+  ) {
+    if (!matches(cur.getType())) return false;
+    cur = cur.getExpression();
+  }
+  if (!matches(cur.getType())) return false;
+  if (Node.isBinaryExpression(cur)) {
+    const op = cur.getOperatorToken().getText();
+    if (XOR_NUMERIC_BINOPS.has(op)) {
+      return isReliableTsXorOperand(cur.getLeft(), kind) && isReliableTsXorOperand(cur.getRight(), kind);
+    }
+  }
+  if (Node.isPrefixUnaryExpression(cur)) {
+    const tok = cur.getOperatorToken();
+    if (tok === SyntaxKind.MinusToken || tok === SyntaxKind.PlusToken || tok === SyntaxKind.TildeToken) {
+      return isReliableTsXorOperand(cur.getOperand(), kind);
+    }
+  }
+  if (Node.isConditionalExpression(cur)) {
+    return isReliableTsXorOperand(cur.getWhenTrue(), kind) && isReliableTsXorOperand(cur.getWhenFalse(), kind);
+  }
+  return true;
+}
+
+/** Recover a definite `number` (`int`) or `bigint` (`int`, `big: true`) result
+ *  type for `^` / `^=` from TypeScript's checker. Requires both operands (and
+ *  any nested numeric/bitwise subexpressions) as well as the XOR expression
+ *  itself to agree on the exact kind, so `any`, `unknown`, `never`, and
+ *  ill-typed operands where TS falls back to `number` are not trusted. */
+function extractXorCheckedType(node: BinaryExpression): Ty | undefined {
+  const res = node.getType();
+  if (
+    isDefiniteTsBigInt(res) &&
+    isReliableTsXorOperand(node.getLeft(), "bigint") &&
+    isReliableTsXorOperand(node.getRight(), "bigint")
+  ) {
+    return { kind: "int", big: true };
+  }
+  if (
+    isDefiniteTsNumber(res) &&
+    isReliableTsXorOperand(node.getLeft(), "number") &&
+    isReliableTsXorOperand(node.getRight(), "number")
+  ) {
+    return { kind: "int" };
+  }
+  return undefined;
+}
+
 /** Collect string-literal union members in syntactic source order (following
  *  direct alias references) so constructor ordering does not depend on the TS
  *  checker's cross-file literal interning order in shared-Project batch runs. */
@@ -1708,9 +1786,10 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
     const compound = COMPOUND_OPS[opText];
     if (compound) {
       const target = sourceName(left);
+      const checkedTy = compound === "^" ? extractXorCheckedType(expr) : undefined;
       return {
         kind: "assign", target,
-        value: { kind: "binop", op: compound, left: extractExpr(left), right: extractExpr(expr.getRight()) },
+        value: { kind: "binop", op: compound, left: extractExpr(left), right: extractExpr(expr.getRight()), ...(checkedTy ? { checkedTy } : {}) },
         line,
       };
     }
