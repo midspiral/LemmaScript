@@ -1535,7 +1535,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // `type Tags = Set<string>`, `type Counts = Record<string, number>`) also
   // report as object types and must precede `extractRecord`, which would
   // otherwise enumerate `Map.prototype` / `Set.prototype` methods as fields.
-  const builtinCol = extractBuiltinCollection(type, ctx);
+  const builtinCol = extractBuiltinCollection(type, ctx, decl.getTypeNode());
   if (builtinCol && (builtinCol.ty.kind === "map" || builtinCol.ty.kind === "set")) {
     return {
       name,
@@ -1909,10 +1909,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
               const stmtCtx = currentTypeCtx({ eraseGenerics: true });
               const sourceType = initializer.getType();
               const sourceTy = extractTy(sourceType, undefined, stmtCtx);
-              const isMap = sourceTy.kind === "map"
-                || extractBuiltinCollection(sourceType, stmtCtx)?.ty.kind === "map"
-                || !!sourceType.getStringIndexType()
-                || !!sourceType.getNumberIndexType();
+              const isMap = sourceTy.kind === "map" || !!sourceType.getStringIndexType() || !!sourceType.getNumberIndexType();
               let initExpr: RawExpr = extractExpr(initializer);
               let initVar: RawExpr = initExpr;
               // Preserve the existing delete-only output when no selected value
@@ -2050,7 +2047,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
               ?? annotationNode?.getText() ?? typeToString(declType));
             const varTy = extractTy(declType, annotationNode, stmtCtx);
             const effectiveVarTy = varTy.kind === "user"
-              ? (extractBuiltinCollection(declType, stmtCtx)?.ty ?? varTy)
+              ? (extractBuiltinCollection(declType, stmtCtx, annotationNode)?.ty ?? varTy)
               : varTy;
             if (effectiveVarTy.kind === "optional" || effectiveVarTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
             else if (effectiveVarTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
@@ -3763,6 +3760,13 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
     // Unwrap arrays and generics to find user-defined types
     if (isBuiltinArrayType(t)) { resolveType(t.getArrayElementTypeOrThrow(), locationNode); return; }
+    // Honor `//@ declare-type` shadowing on named interfaces/types before
+    // walking their index signatures (mirrors the alias check above).
+    const rawSym = preferLocalScriptSymbol(t.getSymbol(), activeTypeCtx);
+    const rawCanonSym = rawSym ? (unwrapAliasSymbol(rawSym) ?? rawSym) : undefined;
+    if (rawSym && !(rawCanonSym && isDefaultLibSymbol(rawCanonSym)) && declaredNames.has(resolveImportAliasName(rawSym))) {
+      return;
+    }
     if (t.isObject() && !t.isIntersection() && t.getProperties().length === 0 && t.getCallSignatures().length === 0) {
       const stringIndex = t.getStringIndexType();
       if (stringIndex) resolveType(stringIndex, locationNode);

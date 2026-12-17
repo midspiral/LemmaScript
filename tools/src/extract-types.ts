@@ -93,20 +93,66 @@ export function isBuiltinArrayType(type: Type): boolean {
   return isDefaultLibSymbol(target);
 }
 
+/** Follow outer parens and non-generic user type-alias references to the
+ *  underlying syntactic collection `TypeNode` (`Map<...>`, `Set<...>`,
+ *  `Record<...>`, `{ [k: string]: ... }`, `T[]`), cycle-safe. */
+function resolveCollectionTypeNode(
+  tn: TypeNode | undefined,
+  ctx: ExtractTypeCtx,
+): TypeNode | undefined {
+  let cur = tn ? unwrapParenTypeNode(tn) : undefined;
+  const seen = new Set<ts.Symbol>();
+  while (cur && Node.isTypeReference(cur) && cur.getTypeArguments().length === 0) {
+    const sym = resolveTypeRefSymbol(cur, ctx);
+    const target = unwrapAliasSymbol(sym);
+    if (!target || isDefaultLibSymbol(target)) break;
+    if (seen.has(target.compilerSymbol)) break;
+    seen.add(target.compilerSymbol);
+    const decl = target.getDeclarations().find(Node.isTypeAliasDeclaration);
+    if (!decl) break;
+    const rhs = decl.getTypeNode();
+    if (!rhs) break;
+    cur = unwrapParenTypeNode(rhs);
+  }
+  return cur;
+}
+
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`) and a
  *  non-self-referential TypeScript spelling from the underlying checker `Type`,
  *  ignoring any outer user type-alias wrapper (e.g. `type Multiset = Map<string, number>`,
  *  `type Tags = Set<string>`, `type Counts = Record<string, number>`, or chained
- *  aliases thereof). Returns `null` when `type` is not a default-library collection. */
+ *  aliases thereof). When `typeNode` is provided, preserves the user's declared
+ *  syntactic type arguments (e.g. `| null` / `| undefined` under non-strict
+ *  null checks). Returns `null` when `type` is not a default-library collection. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
+  typeNode?: TypeNode,
 ): { ty: Ty; tsType: string } | null {
+  const resolvedNode = resolveCollectionTypeNode(typeNode, ctx);
   if (isBuiltinArrayType(type)) {
     const elem = type.getArrayElementTypeOrThrow();
-    const ty: Ty = { kind: "array", elem: lowerCheckerType(elem, ctx, new Set([type])) };
+    let elemNode: TypeNode | undefined;
+    if (resolvedNode) {
+      const unwrapped = Node.isTypeOperatorTypeNode(resolvedNode) && resolvedNode.getOperator() === SyntaxKind.ReadonlyKeyword
+        ? unwrapParenTypeNode(resolvedNode.getTypeNode())
+        : resolvedNode;
+      if (Node.isArrayTypeNode(unwrapped)) elemNode = unwrapped.getElementTypeNode();
+      else if (Node.isTypeReference(unwrapped) && unwrapped.getTypeArguments().length === 1) {
+        const refSym = resolveTypeRefSymbol(unwrapped, ctx);
+        const refTarget = unwrapAliasSymbol(refSym);
+        if (!refTarget || refTarget.getDeclarations().length === 0 || isDefaultLibCollectionSymbol(refTarget)) {
+          elemNode = unwrapped.getTypeArguments()[0];
+        }
+      }
+    }
+    const elemTy = elemNode
+      ? extractTy(elem, elemNode, ctx)
+      : lowerCheckerType(elem, ctx, new Set([type]));
+    const ty: Ty = { kind: "array", elem: elemTy };
     const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-    return { ty: finalTy, tsType: `${typeToTsString(elem, ctx)}[]` };
+    const elemText = elemNode ? eraseTypeText(elemNode.getText(), ctx.typeParamMap) : typeToTsString(elem, ctx);
+    return { ty: finalTy, tsType: `${elemText}[]` };
   }
   const sym = type.getSymbol();
   if (sym) {
@@ -114,15 +160,29 @@ export function extractBuiltinCollection(
     const typeArgs = type.getTypeArguments();
     if (symTarget && isDefaultLibSymbol(symTarget) && typeArgs.length > 0) {
       const visited = new Set<Type>([type]);
-      const loweredArgs = typeArgs.map(t => lowerCheckerType(t, ctx, visited));
+      let argNodes: TypeNode[] | undefined;
+      if (resolvedNode && Node.isTypeReference(resolvedNode) && resolvedNode.getTypeArguments().length === typeArgs.length) {
+        const refSym = resolveTypeRefSymbol(resolvedNode, ctx);
+        const refTarget = unwrapAliasSymbol(refSym);
+        if (!refTarget || refTarget.getDeclarations().length === 0
+            || (isDefaultLibSymbol(refTarget) && refTarget.getName() === symTarget.getName())) {
+          argNodes = resolvedNode.getTypeArguments();
+        }
+      }
+      const loweredArgs = typeArgs.map((t, i) =>
+        argNodes ? extractTy(t, argNodes[i], ctx) : lowerCheckerType(t, ctx, visited),
+      );
       const builtin = lowerBuiltinCollection(symTarget.getName(), loweredArgs);
       if (builtin) {
         const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
           ? eraseGenericTy(builtin, ctx.typeParamMap)
           : builtin;
+        const argTexts = argNodes
+          ? argNodes.map(a => eraseTypeText(a.getText(), ctx.typeParamMap))
+          : typeArgs.map(t => typeToTsString(t, ctx));
         return {
           ty: finalTy,
-          tsType: `${symTarget.getName()}<${typeArgs.map(t => typeToTsString(t, ctx)).join(", ")}>`,
+          tsType: `${symTarget.getName()}<${argTexts.join(", ")}>`,
         };
       }
     }
@@ -133,17 +193,35 @@ export function extractBuiltinCollection(
   if (type.isObject() && !type.isIntersection()
       && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
     const visited = new Set<Type>([type]);
+    let valNode: TypeNode | undefined;
+    if (resolvedNode && Node.isTypeReference(resolvedNode) && resolvedNode.getTypeArguments().length === 2) {
+      const refSym = resolveTypeRefSymbol(resolvedNode, ctx);
+      const refTarget = unwrapAliasSymbol(refSym);
+      if (!refTarget || refTarget.getDeclarations().length === 0
+          || (isDefaultLibSymbol(refTarget) && refTarget.getName() === "Record")) {
+        valNode = resolvedNode.getTypeArguments()[1];
+      }
+    } else if (resolvedNode && Node.isTypeLiteral(resolvedNode)) {
+      const members = resolvedNode.getMembers();
+      if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
+        valNode = members[0].getReturnTypeNode();
+      }
+    }
     const stringIndex = type.getStringIndexType();
     if (stringIndex) {
-      const ty: Ty = { kind: "map", key: { kind: "string" }, value: lowerCheckerType(stringIndex, ctx, visited) };
+      const valTy = valNode ? extractTy(stringIndex, valNode, ctx) : lowerCheckerType(stringIndex, ctx, visited);
+      const ty: Ty = { kind: "map", key: { kind: "string" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-      return { ty: finalTy, tsType: `Record<string, ${typeToTsString(stringIndex, ctx)}>` };
+      const valText = valNode ? eraseTypeText(valNode.getText(), ctx.typeParamMap) : typeToTsString(stringIndex, ctx);
+      return { ty: finalTy, tsType: `Record<string, ${valText}>` };
     }
     const numberIndex = type.getNumberIndexType();
     if (numberIndex) {
-      const ty: Ty = { kind: "map", key: { kind: "int" }, value: lowerCheckerType(numberIndex, ctx, visited) };
+      const valTy = valNode ? extractTy(numberIndex, valNode, ctx) : lowerCheckerType(numberIndex, ctx, visited);
+      const ty: Ty = { kind: "map", key: { kind: "int" }, value: valTy };
       const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-      return { ty: finalTy, tsType: `Record<number, ${typeToTsString(numberIndex, ctx)}>` };
+      const valText = valNode ? eraseTypeText(valNode.getText(), ctx.typeParamMap) : typeToTsString(numberIndex, ctx);
+      return { ty: finalTy, tsType: `Record<number, ${valText}>` };
     }
   }
   return null;

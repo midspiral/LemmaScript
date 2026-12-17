@@ -11,16 +11,22 @@ import { transformModuleDafny } from "../src/transform.ts";
 import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 
-function emitDafnyFromTs(code: string, extraFiles: Record<string, string> = {}): {
+function emitDafnyFromTs(
+  code: string,
+  extraFiles: Record<string, string> = {},
+  opts: { strictNullChecks?: boolean } = {},
+): {
   raw: ReturnType<typeof extractModule>;
   dfy: string;
 } {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-col-alias-"));
   try {
+    const strictNullChecks = opts.strictNullChecks ?? true;
     const project = new Project({
       compilerOptions: {
         target: ScriptTarget.ES2022,
-        strict: true,
+        strict: strictNullChecks,
+        strictNullChecks,
         allowImportingTsExtensions: true,
         noEmit: true,
       },
@@ -276,4 +282,97 @@ test("extern signatures preserve user-to-user type alias names (flue-lemmascript
 
   assert.match(dfy, /type AssistantMessage = AgentMessage/);
   assert.match(dfy, /function \{:axiom\} isRetryable\(message: AssistantMessage\): bool/);
+});
+
+test("collection aliases preserve declared nullable value/element types even under strictNullChecks: false", () => {
+  for (const strictNullChecks of [false, true]) {
+    const { raw, dfy } = emitDafnyFromTs(
+      `
+        export type NullableBag = Map<string, number | null>;
+        export type ChainedBag = NullableBag;
+        export type NullableSet = Set<string | null>;
+        export type NullableRec = Record<string, number | null>;
+        export type NullableDict = { [k: string]: number | null };
+
+        export function readBag(m: ChainedBag, k: string): number {
+          //@ verify
+          const v = m.get(k);
+          return v ?? 0;
+        }
+
+        export function hasNull(s: NullableSet): boolean {
+          //@ verify
+          return s.has(null);
+        }
+
+        export function readRec(r: NullableRec, d: NullableDict, k: string): number {
+          //@ verify
+          return (r[k] ?? 0) + (d[k] ?? 0);
+        }
+      `,
+      {},
+      { strictNullChecks },
+    );
+
+    const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+    const optInt = { kind: "optional", inner: { kind: "int" }, absent: "null" };
+    const optStr = { kind: "optional", inner: { kind: "string" }, absent: "null" };
+    assert.deepEqual(byName.get("NullableBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("ChainedBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("NullableSet")?.aliasOfTy, { kind: "set", elem: optStr });
+    assert.deepEqual(byName.get("NullableRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("NullableDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.match(dfy, /type NullableBag = map<string, Option<int>>/);
+    assert.match(dfy, /type NullableSet = set<Option<string>>/);
+    assert.match(dfy, /type NullableRec = map<string, Option<int>>/);
+    assert.match(dfy, /type NullableDict = map<string, Option<int>>/);
+  }
+});
+
+test("//@ declare-type on an imported index-signature interface skips walking its hidden value type", () => {
+  const { dfy } = emitDafnyFromTs(
+    `
+      import type { Dict } from "./dict.ts";
+      //@ declare-type Dict = Record<string, number>
+
+      export function lookup(d: Dict, k: string): number {
+        //@ verify
+        return d[k] ?? 0;
+      }
+    `,
+    {
+      "dict.ts": `
+        export type Unsupported = [number, ...string[]];
+        export interface Dict {
+          [k: string]: Unsupported;
+        }
+      `,
+    },
+  );
+
+  assert.match(dfy, /type Dict = map<string, int>/);
+  assert.doesNotMatch(dfy, /Unsupported/);
+});
+
+test("destructuring { size } on a Map alias reads cardinality while Record alias keeps key deletion", () => {
+  const { dfy } = emitDafnyFromTs(`
+    export type Multiset = Map<string, number>;
+    export type Counts = Record<string, number>;
+
+    export function bagKeys(m: Multiset): number {
+      //@ verify
+      const { size } = m;
+      return size;
+    }
+
+    export function dropKey(c: Counts, k: string): Counts {
+      //@ verify
+      const { [k]: _, ...rest } = c;
+      return rest;
+    }
+  `);
+
+  assert.match(dfy, /var size := \|m\|;/);
+  assert.doesNotMatch(dfy, /"size" in m/);
+  assert.match(dfy, /var rest := \(map k' \| k' in c && k' != k :: c\[k'\]\);/);
 });
