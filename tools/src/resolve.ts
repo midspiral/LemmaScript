@@ -1792,9 +1792,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = { kind: "int", big: true };
         } else if (isNumInt(leftTy) && isNumInt(rightTy)) {
           ty = { kind: "int" };
-        } else if (e.op === "^") {
+        } else {
           throw new Error(
-            `Bitwise XOR (^) requires operands with definite integer or bigint types (got ${tyToCanonical(leftTy)} and ${tyToCanonical(rightTy)})`,
+            `Bitwise '${e.op}' requires operands with definite integer or bigint types (got ${tyToCanonical(leftTy)} and ${tyToCanonical(rightTy)})`,
           );
         }
       }

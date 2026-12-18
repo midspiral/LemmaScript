@@ -628,7 +628,7 @@ test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR
       writeFileSync(tsPath, `//@ backend dafny\n${body}\n`);
       const res = runLsc(["check", "--backend=dafny", tsPath], root);
       assert.notEqual(res.status, 0, `${name} must be rejected in resolve`);
-      assert.match(res.stdout + res.stderr, /Bitwise XOR \(\^\) requires operands with definite integer or bigint types/);
+      assert.match(res.stdout + res.stderr, /Bitwise '[&|^<>]+' requires operands with definite integer or bigint types/);
     }
   });
 });
