@@ -286,3 +286,27 @@ export interface TModule {
   functions: TFunction[];
   classes: TClass[];
 }
+
+export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean {
+  if (pred(e)) return true;
+  const rec = (x: TExpr) => anyTExpr(x, pred, enterQuantifiers);
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool":
+    case "havoc": case "lambda": return false;
+    case "forall": case "exists": return enterQuantifiers && rec(e.body);
+    case "binop": case "nullish": return rec(e.left) || rec(e.right);
+    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": return rec(e.expr);
+    case "field": return rec(e.obj);
+    case "index": return rec(e.obj) || rec(e.idx);
+    case "call": return rec(e.fn) || e.args.some(rec);
+    case "record": return (e.spread !== null && rec(e.spread)) || e.fields.some(f => rec(f.value));
+    case "arrayLiteral": return e.elems.some(rec);
+    case "conditional": return rec(e.cond) || rec(e.then) || rec(e.else);
+    case "optChain":
+      return rec(e.obj) || e.chain.some(c =>
+        c.kind === "call" ? c.args.some(rec) : c.kind === "index" ? rec(c.idx) : false);
+    case "someMatch": return rec(e.scrutinee) || rec(e.someBody) || rec(e.noneBody);
+    case "tagMatch":
+      return rec(e.scrutinee) || e.cases.some(c => rec(c.body)) || (e.fallthrough !== null && rec(e.fallthrough));
+  }
+}

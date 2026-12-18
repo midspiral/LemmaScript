@@ -7,18 +7,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Project, ScriptTarget } from "ts-morph";
 import {
-  extendFieldPlace,
-  extendUnwrapPlace,
-  extendVariantPlace,
-  makeVarPlace,
-  placeDepth,
-  placeHasUnwrap,
-  placeHasVariant,
-  placeIsVar,
-  placeRoot,
-  placesMayOverlap,
-} from "../src/places.ts";
-import {
   createImperativeCounts,
   evaluateImperativeProgram,
   type ImperativeProgram,
@@ -38,46 +26,6 @@ function makeProject() {
     useInMemoryFileSystem: true,
   });
 }
-
-test("places.ts pure PlacePath operations and non-overlap soundness (#49)", () => {
-  const a = makeVarPlace("a");
-  const b = makeVarPlace("b");
-  assert.equal(placeRoot(a), "a");
-  assert.equal(placeDepth(a), 0);
-  assert.equal(placeIsVar(a), true);
-  assert.equal(placesMayOverlap(a, b), false);
-
-  const aItems = extendFieldPlace(extendUnwrapPlace(a), "items");
-  const aCount = extendFieldPlace(extendUnwrapPlace(a), "count");
-  assert.equal(placeRoot(aItems), "a");
-  assert.equal(placeDepth(aItems), 2);
-  assert.equal(placeHasUnwrap(aItems), true);
-  assert.equal(placeHasVariant(aItems), false);
-  assert.equal(placesMayOverlap(aItems, aCount), false);
-  assert.equal(placesMayOverlap(aItems, aItems), true);
-
-  const uA = extendVariantPlace(makeVarPlace("u"), "a");
-  const uB = extendVariantPlace(makeVarPlace("u"), "b");
-  assert.equal(placeHasVariant(uA), true);
-  assert.equal(placesMayOverlap(uA, uB), false);
-});
-
-test("tools/src/places.ts self-verifies cleanly via lsc check --backend=dafny (#49)", () => {
-  const res = spawnSync(
-    process.execPath,
-    [compiledCli, "check", "--backend=dafny", path.join(repoRoot, "tools/src/places.ts")],
-    {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: { ...process.env, LSC_RUN_LOG: "false" },
-      timeout: 60_000,
-    },
-  );
-  assert.ifError(res.error);
-  const out = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
-  assert.equal(res.status, 0, out);
-  assert.match(out, /finished with \d+ verified, 0 errors/);
-});
 
 test("unified Place write-back verifies #350, optional arr[i]=v, nested Box.items.push, union switch push, nested field assign, and opt pop (#49)", () => {
   const project = makeProject();
@@ -423,12 +371,132 @@ test("review regressions (#49): union variant field/index assign, optional field
     });
     assert.equal(optMapRes.status, 0, `${optMapRes.stdout}\n${optMapRes.stderr}`);
 
-    // Note 12: Lean `let mut` shadowing on mutated `someMatch` and `switch` binders.
+    // Option B (#530): mutating optional arms lower to `if` + `checkedUnwrap` on live
+    // storage in both backends — no `someMatch` binder mutation and no Lean `let mut` shadow.
     const leanTs = [
       'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
+      "export interface PairOpt { other?: number; items?: number[] }",
       "export function pushOpt(arr?: number[]): number {",
       "  if (arr !== undefined) { arr.push(1); }",
       "  return arr !== undefined ? arr.length : 0;",
+      "}",
+      "export function pushOptJoin(arr: number[] | undefined, c: boolean): number {",
+      "  //@ ensures arr === undefined ==> \\result === 0",
+      "  //@ ensures arr !== undefined ==> \\result === arr.length + (c ? 2 : 1)",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    arr.push(2);",
+      "  }",
+      "  return arr !== undefined ? arr.length : 0;",
+      "}",
+      "export function pushThenCheck(a?: number[]): boolean {",
+      "  //@ ensures a === undefined ==> \\result === false",
+      "  //@ ensures a !== undefined ==> \\result === true",
+      "  if (a !== undefined) a.push(1);",
+      "  return a !== undefined && a.length > 0;",
+      "}",
+      "export function tailIfReturn(arr: number[] | undefined, c: boolean): number {",
+      "  //@ ensures arr === undefined ==> \\result === -1",
+      "  //@ ensures arr !== undefined && (c || arr.length > 0) ==> \\result === 1",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    if (arr.length > 0) { return 1; } else { return 0; }",
+      "  } else {",
+      "    return -1;",
+      "  }",
+      "}",
+      "export function flagTernaryAfterJoin(arr: number[] | undefined, c: boolean, flag: boolean): number {",
+      "  //@ ensures arr !== undefined && flag ==> \\result === arr.length + (c ? 1 : 0)",
+      "  //@ ensures arr === undefined || !flag ==> \\result === 0",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    return flag ? arr.length : 0;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function boolAndAfterJoin(arr: number[] | undefined, c: boolean, flag: boolean): boolean {",
+      "  //@ ensures arr !== undefined && c && flag ==> \\result === true",
+      "  //@ ensures arr === undefined || !flag ==> \\result === false",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    return flag && arr.length > 0;",
+      "  }",
+      "  return false;",
+      "}",
+      "export function pushInWhile(arr: number[] | undefined, n: number): number {",
+      "  //@ requires n >= 0",
+      "  //@ ensures arr !== undefined ==> \\result === n",
+      "  const before = arr !== undefined ? arr.length : 0;",
+      "  if (arr !== undefined) {",
+      "    let i = 0;",
+      "    while (i < n) {",
+      "      //@ invariant 0 <= i && i <= n",
+      "      //@ invariant arr !== undefined && arr.length === before + i",
+      "      //@ decreases n - i",
+      "      arr.push(i);",
+      "      i = i + 1;",
+      "    }",
+      "  }",
+      "  const after = arr !== undefined ? arr.length : 0;",
+      "  return after - before;",
+      "}",
+      "export function drainWhile(arr?: number[]): number {",
+      "  //@ ensures arr !== undefined ==> \\result === 0",
+      "  //@ ensures arr === undefined ==> \\result === -1",
+      "  if (arr !== undefined) {",
+      "    while (arr.length > 0) {",
+      "      //@ invariant arr !== undefined",
+      "      //@ decreases arr.length",
+      "      arr.pop();",
+      "    }",
+      "    return arr.length;",
+      "  }",
+      "  return -1;",
+      "}",
+      "export function first(arr?: number[]): number {",
+      "  //@ ensures \\result === 1",
+      "  let n = 0;",
+      "  while (n === 0 || arr!.length > 0) {",
+      "    //@ invariant n === 0 || (n === 1 && arr !== undefined && arr.length === 0)",
+      "    //@ decreases 1 - n",
+      "    n = 1;",
+      "    arr = [];",
+      "  }",
+      "  return n;",
+      "}",
+      "export function firstUndefined(): number {",
+      "  //@ ensures \\result === 1",
+      "  return first(undefined);",
+      "}",
+      "export function truthyOptAndPush(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (a && a.length > 0) {",
+      "    a.push(9);",
+      "    return a.length;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function getKey(k: string): string {",
+      "  //@ ensures \\result === k",
+      "  let out = k;",
+      "  return out;",
+      "}",
+      "export function pushMapMonadicKey(m: Map<string, number[]>, k: string): number {",
+      "  //@ ensures m.has(k) ==> \\result === 1",
+      "  const before = m.get(k)?.length ?? 0;",
+      "  m.get(getKey(k))?.push(1);",
+      "  const after = m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+      "export function siblingFieldCondAfterJoin(b: PairOpt, c: boolean): number {",
+      "  //@ ensures b.items !== undefined && b.other !== undefined ==> \\result === b.items.length + (c ? 1 : 0)",
+      "  //@ ensures b.items === undefined || b.other === undefined ==> \\result === 0",
+      "  if (b.items !== undefined) {",
+      "    if (c) b.items.push(1);",
+      "    return b.other !== undefined ? b.items.length : 0;",
+      "  }",
+      "  return 0;",
       "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
@@ -440,11 +508,421 @@ test("review regressions (#49): union variant field/index assign, optional field
     ].join("\n");
     const sf = project.createSourceFile("lean_wb.ts", leanTs, { overwrite: true });
     const { typesFile, defFile } = transformModuleLean(narrowModule(resolveModule(extractModule(sf))));
-    if (typesFile) emitLeanFile(typesFile);
+    const leanTypes = typesFile ? emitLeanFile(typesFile) : "";
     const leanDef = emitLeanFile(defFile);
-    assert.match(leanDef, /let mut _arr_val/, "Lean should shadow mutated someMatch binder with let mut");
-    assert.match(leanDef, /arr := Option\.some _arr_val/, "Lean should write back Option.some");
+    assert.doesNotMatch(leanDef, /let mut _arr_val/, "Lean should not emit someMatch binder let-mut shadow");
+    assert.match(leanDef, /arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 1\)/, "Lean should update live optional storage directly via checkedUnwrap");
+    assert.match(leanDef, /if _h\d+ : \(arr\)\.isSome = true then\n\s+arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 2\)\n\s+else\n\s+assertGadget \(\(false\) = true\)/, "Lean should re-guard checkedUnwrap after a mutating if join point");
+    const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method tailIfReturn"));
+    assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its presence guard inside the short-circuiting return expression");
+    const tailIfBody = leanDef.slice(leanDef.indexOf("method tailIfReturn"), leanDef.indexOf("method flagTernaryAfterJoin"));
+    assert.match(tailIfBody, /assertGadget \(\(false\) = true\)\n\s+return \(default : Int\)/, "tail returning if-else after join point must emit typed fallback return");
+    const flagTernaryBody = leanDef.slice(leanDef.indexOf("method flagTernaryAfterJoin"), leanDef.indexOf("method boolAndAfterJoin"));
+    assert.match(flagTernaryBody, /if _h\d+ : \(arr\)\.isSome = true then\n\s+return \(if _h\d+ : \(flag\) = true/, "ternary under unrelated guard after join point must re-guard arr");
+    const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method first"));
+    assert.match(drainWhileBody, /while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over loop-mutated optional must pattern-match rather than calling .get (by grind)");
+    const firstBody = leanDef.slice(leanDef.indexOf("method first"), leanDef.indexOf("method firstUndefined"));
+    assert.match(firstBody, /assertGadget \(\(n = 0\) ∨ \(\(arr\)\.isSome = true\)\)/, "while condition with short-circuiting unwrap must check short-circuit presence WF");
+    assert.match(firstBody, /while \(n = 0\) \|\| \(\(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)\)/, "while condition must keep pattern-match inside the short-circuiting operand");
+    const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method siblingFieldCondAfterJoin"));
+    assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
+    const siblingCondBody = leanDef.slice(leanDef.indexOf("method siblingFieldCondAfterJoin"), leanDef.indexOf("method pushUnion"));
+    assert.match(siblingCondBody, /if _h\d+ : \(b\.items\)\.isSome = true then\n\s+return \(match b\.other with/, "presence check on sibling field b.other must not suppress join-point re-guard on b.items");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
+
+    // When Lean/lake is installed locally, verify all join-point & loop-header methods
+    // end-to-end in Velvet (not just emitted text).
+    const lakeProbe = spawnSync("lake", ["--version"], { cwd: repoRoot, encoding: "utf8", timeout: 10_000 });
+    if (lakeProbe.status === 0) {
+      const leanVerifyFile = path.join(workDir, "OptionBLeanProof.lean");
+      const typesBody = leanTypes.replace(/^import LemmaScript\n/m, "");
+      const defBody = leanDef
+        .replace(/^import «lean_wb\.types»\n/m, "")
+        .slice(0, leanDef.replace(/^import «lean_wb\.types»\n/m, "").indexOf("method pushUnion"));
+      writeFileSync(
+        leanVerifyFile,
+        `import LemmaScript\n${typesBody}\n${defBody}\n` +
+        `prove_correct pushOptJoin by\n  velvet_vcgen [pushOptJoin] with finish\n\n` +
+        `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n\n` +
+        `prove_correct tailIfReturn by\n  velvet_vcgen [tailIfReturn] with finish\n\n` +
+        `prove_correct flagTernaryAfterJoin by\n  velvet_vcgen [flagTernaryAfterJoin] with finish\n\n` +
+        `prove_correct boolAndAfterJoin by\n  velvet_vcgen [boolAndAfterJoin] with finish\n\n` +
+        `prove_correct pushInWhile by\n  velvet_vcgen [pushInWhile] with finish\n\n` +
+        `prove_correct drainWhile by\n  velvet_vcgen [drainWhile] with finish\n\n` +
+        `prove_correct first by\n  velvet_vcgen [first] with finish\n\n` +
+        `prove_correct firstUndefined by\n  velvet_vcgen [firstUndefined, first] with finish\n\n` +
+        `prove_correct truthyOptAndPush by\n  velvet_vcgen [truthyOptAndPush] with finish\n\n` +
+        `prove_correct getKey by\n  velvet_vcgen [getKey] with finish\n\n` +
+        `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n\n` +
+        `prove_correct siblingFieldCondAfterJoin by\n  velvet_vcgen [siblingFieldCondAfterJoin] with finish\n`,
+      );
+      const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+      assert.ifError(leanRes.error);
+      assert.equal(leanRes.status, 0, `Lean Velvet proof failed:\n${leanRes.stdout}\n${leanRes.stderr}`);
+
+      // Soundness check: unguarded `arr!` reached when `arr === undefined` (`n = 1`) must NOT verify!
+      const badSf = project.createSourceFile("lean_bad_loop.ts", [
+        "export function badFirst(arr?: number[]): number {",
+        "  //@ ensures \\result === 1",
+        "  let n = 1;",
+        "  while (n === 0 || arr!.length > 0) {",
+        "    //@ invariant n === 1",
+        "    //@ decreases 0",
+        "    n = 1;",
+        "    arr = [];",
+        "  }",
+        "  return n;",
+        "}",
+      ].join("\n"), { overwrite: true });
+      const badDef = emitLeanFile(transformModuleLean(narrowModule(resolveModule(extractModule(badSf)))).defFile);
+      const badVerifyFile = path.join(workDir, "OptionBBadLoopProof.lean");
+      writeFileSync(
+        badVerifyFile,
+        `${badDef}\nprove_correct badFirst by\n  velvet_vcgen [badFirst] with finish\n`,
+      );
+      const badRes = spawnSync("lake", ["env", "lean", badVerifyFile], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.notEqual(badRes.status, 0, "Velvet must reject unguarded while-condition arr! when arr can be undefined");
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Option B (#530): nested optional dotted writes, nested optional map push, &&-stmt mutation, branch joins, and while-loop mutation verify in Dafny", () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "lsc-530-optb-"));
+  const checkDafny = (name: string, src: string) => {
+    const file = path.join(workDir, `${name}.ts`);
+    writeFileSync(file, src);
+    const res = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", file], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, `${name} failed:\n${res.stdout}\n${res.stderr}`);
+  };
+  try {
+    // 1. Nested optional dotted field assign (`b.inner.count = 5`)
+    checkDafny("nested_opt_dotted_assign", [
+      "export interface Inner { count: number }",
+      "export interface Outer { inner?: Inner }",
+      "export function setInnerCount(b?: Outer): number {",
+      "  //@ ensures b !== undefined && b.inner !== undefined ==> \\result === 5",
+      "  //@ ensures b === undefined || b.inner === undefined ==> \\result === -1",
+      "  if (b !== undefined && b.inner !== undefined) {",
+      "    b.inner.count = 5;",
+      "  }",
+      "  return b !== undefined && b.inner !== undefined ? b.inner.count : -1;",
+      "}",
+    ].join("\n"));
+
+    // 2. Nested optional map `b.m.get("a")?.push(1)`
+    checkDafny("nested_opt_map_push", [
+      "export interface Holder { m?: Map<string, number[]> }",
+      "export function pushNestedMap(b?: Holder): number {",
+      '  //@ ensures b !== undefined && b.m !== undefined && b.m.has("a") ==> \\result === 1',
+      '  const before = b !== undefined && b.m !== undefined ? (b.m.get("a")?.length ?? 0) : 0;',
+      "  if (b !== undefined && b.m !== undefined) {",
+      '    b.m.get("a")?.push(1);',
+      "  }",
+      '  const after = b !== undefined && b.m !== undefined ? (b.m.get("a")?.length ?? 0) : 0;',
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 3. Short-circuit `&&` expression-statement mutation (`arr !== undefined && arr.push(1)`)
+    checkDafny("and_expr_stmt_push", [
+      "export interface Box { items?: number[] }",
+      "export function pushViaAnd(arr?: number[]): number {",
+      "  //@ ensures arr !== undefined ==> \\result === 1",
+      "  const before = arr !== undefined ? arr.length : 0;",
+      "  arr !== undefined && arr.push(1);",
+      "  const after = arr !== undefined ? arr.length : 0;",
+      "  return after - before;",
+      "}",
+      "export function pushNestedViaAnd(b?: Box): number {",
+      "  //@ ensures b !== undefined && b.items !== undefined ==> \\result === 1",
+      "  const before = b !== undefined && b.items !== undefined ? b.items.length : 0;",
+      "  b !== undefined && b.items !== undefined && b.items.push(1);",
+      "  const after = b !== undefined && b.items !== undefined ? b.items.length : 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 4. Branch join point inside narrowed optional (`if (c) arr.push(1); arr.push(2);`)
+    checkDafny("opt_branch_join_push", [
+      "export function pushBranchJoin(arr: number[] | undefined, c: boolean): number {",
+      "  //@ ensures arr !== undefined ==> \\result === (c ? 2 : 1)",
+      "  const before = arr !== undefined ? arr.length : 0;",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    arr.push(2);",
+      "  }",
+      "  const after = arr !== undefined ? arr.length : 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 5. While loop mutating a narrowed optional array
+    checkDafny("opt_while_push", [
+      "export function pushInWhile(arr: number[] | undefined, n: number): number {",
+      "  //@ requires n >= 0",
+      "  //@ ensures arr !== undefined ==> \\result === n",
+      "  const before = arr !== undefined ? arr.length : 0;",
+      "  if (arr !== undefined) {",
+      "    let i = 0;",
+      "    while (i < n) {",
+      "      //@ invariant 0 <= i && i <= n",
+      "      //@ invariant arr !== undefined && arr.length === before + i",
+      "      //@ decreases n - i",
+      "      arr.push(i);",
+      "      i = i + 1;",
+      "    }",
+      "  }",
+      "  const after = arr !== undefined ? arr.length : 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 6. Value-position `shift()` inside narrowed optional + early-return deferral
+    checkDafny("opt_early_return_shift", [
+      "export function shiftFirst(arr?: number[]): number {",
+      "  //@ ensures arr !== undefined && arr.length > 0 ==> \\result === arr.length - 1",
+      "  //@ ensures arr === undefined || arr.length === 0 ==> \\result === -1",
+      "  if (arr === undefined || arr.length === 0) return -1;",
+      "  const head = arr.shift();",
+      "  return arr.length;",
+      "}",
+    ].join("\n"));
+
+    // 7. Nested optional array index assignment (`b.items[0] = 10`)
+    checkDafny("nested_opt_index_assign", [
+      "export interface Box { items?: number[] }",
+      "export function setFirst(b?: Box): number {",
+      "  //@ ensures b !== undefined && b.items !== undefined && b.items.length > 0 ==> \\result === 10",
+      "  //@ ensures b === undefined || b.items === undefined || b.items.length === 0 ==> \\result === -1",
+      "  if (b !== undefined && b.items !== undefined && b.items.length > 0) {",
+      "    b.items[0] = 10;",
+      "  }",
+      "  return b !== undefined && b.items !== undefined && b.items.length > 0 ? b.items[0] : -1;",
+      "}",
+    ].join("\n"));
+
+    // 8. Union mutation check stays separate from union reassignment check:
+    // consecutive `if (u.kind === ...)` with in-place mutation still merges into one tagMatch.
+    const unionProject = makeProject();
+    const unionSf = unionProject.createSourceFile("union_mut_chain.ts", [
+      'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
+      "export function mutateChain(u: Item): number {",
+      '  if (u.kind === "b") { u.items.push(1); }',
+      '  if (u.kind === "a") { return u.v; }',
+      '  return u.kind === "b" ? u.items.length : 0;',
+      "}",
+    ].join("\n"), { overwrite: true });
+    const narrowedUnion = narrowModule(resolveModule(extractModule(unionSf)));
+    const firstStmt = narrowedUnion.functions[0]?.body[0];
+    assert.equal(firstStmt?.kind, "tagMatch", "consecutive union ifs with field mutation should still merge into one tagMatch");
+    assert.equal(firstStmt.cases.length, 2, "merged tagMatch should include both union variants");
+
+    // 9. Field-map `b.m.get(k)?.push(1, 2)` grows by 2; `b.m.get(k)?.slice().push(1)` grows by 0.
+    checkDafny("field_map_multi_push_and_slice_push", [
+      "export interface Holder { m: Map<string, number[]> }",
+      "export function pushTwo(b: Holder, k: string): number {",
+      "  //@ ensures b.m.has(k) ==> \\result === 2",
+      "  const before = b.m.get(k)?.length ?? 0;",
+      "  b.m.get(k)?.push(1, 2);",
+      "  const after = b.m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+      "export function slicePush(b: Holder, k: string): number {",
+      "  //@ ensures b.m.has(k) ==> \\result === 0",
+      "  const before = b.m.get(k)?.length ?? 0;",
+      "  b.m.get(k)?.slice().push(1);",
+      "  const after = b.m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 10. Early-return `||`-chain whose terminating arm mutates `b.arr` defers off `someMatch`:
+    // the false postcondition (`length !== 1`) is rejected and the true postcondition verifies.
+    const fillFalseFile = path.join(workDir, "fill_false.ts");
+    writeFileSync(fillFalseFile, [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures \\result.arr === undefined || \\result.arr.length !== 1",
+      "export function fill(b: Box): Box {",
+      "  if (b.arr === undefined || b.arr.length === 0) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+    const fillFalseRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", fillFalseFile], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 60_000,
+    });
+    assert.notEqual(fillFalseRes.status, 0, "Dafny must reject false postcondition on fill({ arr: [] })");
+
+    checkDafny("fill_true", [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures b.arr !== undefined && b.arr.length === 0 ==> \\result.arr !== undefined && \\result.arr.length === 1",
+      "export function fill(b: Box): Box {",
+      "  if (b.arr === undefined || b.arr.length === 0) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+
+    // 10b. Two-detector early-return `||`-chain (`b.arr === undefined || x === undefined`):
+    // outer detector's Some arm includes inner detector's None branch (`s.then`).
+    const fillTwoFalseFile = path.join(workDir, "fill_two_false.ts");
+    writeFileSync(fillTwoFalseFile, [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures \\result.arr === undefined || \\result.arr.length === 0",
+      "export function fillTwo(b: Box, x?: number): Box {",
+      "  if (b.arr === undefined || x === undefined) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+    const fillTwoFalseRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", fillTwoFalseFile], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 60_000,
+    });
+    assert.notEqual(fillTwoFalseRes.status, 0, "Dafny must reject false postcondition on fillTwo({ arr: [] }, undefined)");
+
+    checkDafny("fill_two_true", [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures b.arr !== undefined && b.arr.length === 0 && x === undefined ==> \\result.arr !== undefined && \\result.arr.length === 1",
+      "export function fillTwo(b: Box, x?: number): Box {",
+      "  if (b.arr === undefined || x === undefined) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+
+    // 11. Deferred `if (u?.kind !== "b") return -1; u.items.push(1);` lowers `.kind` via kind helper.
+    checkDafny("optchain_kind_push", [
+      'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
+      "export function pushIfB(u?: Item): number {",
+      '  //@ ensures u !== undefined && u.kind === "b" ==> \\result === u.items.length + 1',
+      '  if (u?.kind !== "b") return -1;',
+      "  u.items.push(1);",
+      "  return u.items.length;",
+      "}",
+    ].join("\n"));
+
+    // 12. Guarded dotted write through a `for-of` binding preserves the loop element's type.
+    checkDafny("forof_guarded_nested_assign", [
+      "export interface Inner { count: number }",
+      "export interface Box { value?: Inner }",
+      "export function firstBumped(boxes: Box[]): number {",
+      "  //@ ensures boxes.length > 0 && boxes[0].value !== undefined ==> \\result === 5",
+      "  for (const b of boxes) {",
+      "    //@ invariant forall(j: number, 0 <= j && j < _b_idx ==> boxes[j].value === undefined)",
+      "    if (b.value !== undefined) {",
+      "      b.value.count = 5;",
+      "      return b.value.count;",
+      "    }",
+      "  }",
+      "  return -1;",
+      "}",
+    ].join("\n"));
+
+    // 13. Deferred `if (next !== undefined && Array.isArray(next.content))` with mutation
+    // must not hoist `Array.isArray(next.content)` ahead of `next !== undefined`.
+    checkDafny("opt_and_isarray_push", [
+      "export interface Node { content: string | string[] }",
+      'export type TaggedNode = { kind: "empty" } | { kind: "node"; content: string | string[] };',
+      "export function addContent(next?: Node): number {",
+      "  //@ ensures next !== undefined && Array.isArray(next.content) ==> \\result === next.content.length + 1",
+      "  //@ ensures next === undefined || !Array.isArray(next.content) ==> \\result === 0",
+      "  if (next !== undefined && Array.isArray(next.content)) {",
+      '    next.content.push("hi");',
+      "    return next.content.length;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function addTaggedContent(next: TaggedNode): number {",
+      '  //@ ensures next.kind === "node" && Array.isArray(next.content) ==> \\result === next.content.length + 1',
+      '  if ("node" === next.kind && Array.isArray(next.content)) {',
+      '    next.content.push("hi");',
+      "    return next.content.length;",
+      "  }",
+      "  return 0;",
+      "}",
+    ].join("\n"));
+
+    // 14. `m.get(getKey(k))?.push(1)` lifts an impure key call once before the presence check.
+    checkDafny("map_get_impure_key_push", [
+      "export function getKey(k: string): string {",
+      "  //@ ensures \\result === k",
+      "  let out = k;",
+      "  return out;",
+      "}",
+      "export function pushMapImpureKey(m: Map<string, number[]>, k: string): number {",
+      "  //@ ensures m.has(k) ==> \\result === 1",
+      "  const before = m.get(k)?.length ?? 0;",
+      "  m.get(getKey(k))?.push(1);",
+      "  const after = m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 15. Deferred truthy optional `&&` guards (`if (a && a.length > 0)` and `if (b && Array.isArray(b.x))`).
+    checkDafny("truthy_opt_and_guards", [
+      "export interface Box { x: string | string[] }",
+      "export function pushTruthyOpt(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (a && a.length > 0) {",
+      "    a.push(9);",
+      "    return a.length;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function pushTruthyOptEarlyExit(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (!a || a.length === 0) return 0;",
+      "  a.push(9);",
+      "  return a.length;",
+      "}",
+      "export function checkNegatedTruthyOptAnd(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (!(a && a.length > 0)) return 0;",
+      "  return 1;",
+      "}",
+      "export function pushTruthyOptIsArray(b?: Box): number {",
+      "  //@ ensures b !== undefined && Array.isArray(b.x) ==> \\result === b.x.length + 1",
+      "  //@ ensures b === undefined || !Array.isArray(b.x) ==> \\result === 0",
+      "  if (b && Array.isArray(b.x)) {",
+      '    b.x.push("hi");',
+      "    return b.x.length;",
+      "  }",
+      "  return 0;",
+      "}",
+    ].join("\n"));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

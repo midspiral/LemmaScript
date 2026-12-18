@@ -16,15 +16,9 @@ import { lowerIndexedCallback } from "./callback-lowering.js";
 import { applyChain, excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
 import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
-  buildNestedFieldExpr,
   collectAssignedIrTargets,
   describeReceiver,
-  emitWriteBacksForTarget,
-  findActiveUnwrapFrame,
   isMutatingCollectionMethod,
-  makeUnwrapFrame,
-  resolveWriteTargetThroughFrames,
-  type WriteBackFrame,
 } from "./place-lowering.js";
 
 // ── Generic IR walkers ──────────────────────────────────────
@@ -502,12 +496,16 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  operand (resolve), so coercing the whole expression by its type would emit
  *  `((i >= 0) && carry) != 0`, which is not well-typed.
  *
- *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
+ *  Deferred optional/nullish guards (e.g. `if (a && a.length > 0) a.push(9)`)
+ *  have overall type `bool` from their RHS while their LHS is still `Option<T>` /
+ *  `Nullish<T>`, so distribute over `&&`/`||` (and negated `&&`/`||`) first. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
-  if (e.ty.kind === "bool") return e;
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
     return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
+  if (e.kind === "unop" && e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "&&" || e.expr.op === "||"))
+    return { ...e, expr: asCondition(e.expr) };
+  if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
   if (e.ty.kind === "string")
@@ -754,12 +752,26 @@ function promoteAssignedLets(stmts: Stmt[]): Stmt[] {
 }
 
 /** Lower an in-place write assigning `newVal` to any writable Place receiver
- *  (`var`, `field` chain, or `checkedUnwrap` around either). */
+ *  (`var`, arbitrary `field` chains, and arbitrary `checkedUnwrap` hops along
+ *  the path). Each `field` step emits a record/union update and recurses on
+ *  `recv.obj`; each `checkedUnwrap` step re-wraps in `Option.Some` /
+ *  `Nullish.Value` and recurses on `recv.expr`. */
 function buildPlaceWrite(recv: TExpr, newVal: Expr): { target: string; value: Expr } | null {
   if (recv.kind === "var") return { target: recv.name, value: newVal };
   if (recv.kind === "field") {
-    const upd = buildNestedFieldUpdate(recv, newVal);
-    return upd ? { target: upd.root, value: upd.value } : null;
+    const objTy = recv.obj.ty.kind === "optional" || recv.obj.ty.kind === "nullish"
+      ? recv.obj.ty.inner
+      : recv.obj.ty;
+    const unionBase = objTy.kind === "user" && declOfKind(_typeDecls, tyBaseName(objTy.name), "discriminated-union")
+      ? tyBaseName(objTy.name)
+      : undefined;
+    const upd: Expr = {
+      kind: "record",
+      spread: lowerExpr(recv.obj, null),
+      fields: [{ name: recv.field, value: newVal }],
+      ...(unionBase ? { ctor: recv.ofVariant, ctorOf: unionBase } : {}),
+    };
+    return buildPlaceWrite(recv.obj, upd);
   }
   if (recv.kind === "checkedUnwrap") {
     const wrapped = wrapCheckedUnwrapValue(newVal, recv.expr.ty);
@@ -773,33 +785,6 @@ function placeRootVar(recv: TExpr): string | null {
   if (recv.kind === "var") return recv.name;
   if (recv.kind === "field") return placeRootVar(recv.obj);
   if (recv.kind === "checkedUnwrap") return placeRootVar(recv.expr);
-  return null;
-}
-
-/** Build a nested record-update assigning `newVal` to a field-path receiver
- *  rooted at a var: `b.a.items` → `b := b.(a := b.a.(items := newVal))`.
- *  Handles `checkedUnwrap` hops along the path by wrapping the updated record
- *  in `Some(...)`. Returns null if the path isn't a chain of field accesses
- *  (with optional checked unwraps) ending at a var. */
-function buildNestedFieldUpdate(recv: TExpr, newVal: Expr): { root: string; value: Expr } | null {
-  if (recv.kind !== "field") return null;
-  const objTy = recv.obj.ty.kind === "optional" || recv.obj.ty.kind === "nullish" ? recv.obj.ty.inner : recv.obj.ty;
-  const unionBase = objTy.kind === "user" && declOfKind(_typeDecls, tyBaseName(objTy.name), "discriminated-union")
-    ? tyBaseName(objTy.name)
-    : undefined;
-  const upd: Expr = {
-    kind: "record",
-    spread: lowerExpr(recv.obj, null),
-    fields: [{ name: recv.field, value: newVal }],
-    ...(unionBase ? { ctor: recv.ofVariant, ctorOf: unionBase } : {}),
-  };
-  if (recv.obj.kind === "var") return { root: recv.obj.name, value: upd };
-  if (recv.obj.kind === "field") return buildNestedFieldUpdate(recv.obj, upd);
-  if (recv.obj.kind === "checkedUnwrap") {
-    const wrapped: Expr = wrapCheckedUnwrapValue(upd, recv.obj.expr.ty);
-    if (recv.obj.expr.kind === "var") return { root: recv.obj.expr.name, value: wrapped };
-    if (recv.obj.expr.kind === "field") return buildNestedFieldUpdate(recv.obj.expr, wrapped);
-  }
   return null;
 }
 
@@ -1966,7 +1951,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "havoc", type: e.ty };
 
     case "checkedUnwrap":
-      return { kind: "checkedUnwrap", expr: lowerExpr(e.expr, binds) };
+      return { kind: "checkedUnwrap", expr: lowerExpr(e.expr, binds), ...(e.expr.ty.kind === "nullish" ? { isNullish: true } : {}) };
 
     case "seqDistinct":
       return { kind: "seqDistinct", expr: lowerExpr(e.expr, binds) };
@@ -2290,10 +2275,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   return {
     method,
     result,
-    writeStmts: [
-      { kind: "assign", target: write.target, value: write.value },
-      ...emitWriteBacksForTarget(write.target, _writeBackFrames),
-    ],
+    writeStmts: [{ kind: "assign", target: write.target, value: write.value }],
   };
 }
 /**
@@ -2649,6 +2631,9 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
       }
 
+      for (const st of perIter) {
+        if (st.kind === "let") _varTypes.set(st.name, st.type);
+      }
       const arrSize: Expr = { kind: "field", obj: seq, field: "size" };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
@@ -2767,8 +2752,6 @@ function transformDecreasesExpr(e: TExpr): Expr {
   }
   return transformSpecExpr(e);
 }
-// Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
-let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
 // Type parameters in scope for the currently lowered function/method/extern (#435).
@@ -2776,41 +2759,60 @@ let _typeParams: ReadonlySet<string> = new Set();
 const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
   new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
 
-/** Look up the declared field type and union-owner tags reached by walking
- *  `fields` from `rootTy`. */
-function lookupFieldPathInfo(
-  rootTy: Ty | undefined,
+/** Build a `TExpr` Place targeting `rootVar.<fields>` from `rootTy`, inserting
+ *  `checkedUnwrap` at every intermediate optional/nullish step (including
+ *  nested optional containers like `b.inner.count = 5`) and tagging union
+ *  owners with `ofVariant` so `buildPlaceWrite` handles arbitrary nesting. */
+function buildDottedTargetPlace(
+  rootVar: string,
   fields: string[],
+  rootTy: Ty | undefined,
   typeDecls: TypeDeclInfo[],
   ownerVariants?: (string | undefined)[],
-): { fieldTy: Ty | null; unionsByDepth: ({ ctor?: string; ctorOf: string } | undefined)[] } {
-  let cur: Ty | undefined = rootTy;
-  const unionsByDepth: ({ ctor?: string; ctorOf: string } | undefined)[] = [];
+): { targetPlace: TExpr; fieldTy: Ty | null } {
+  let curTy: Ty | undefined = rootTy;
+  let curExpr: TExpr = { kind: "var", name: rootVar, ty: curTy ?? { kind: "unknown" } };
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i]!;
-    if (!cur) return { fieldTy: null, unionsByDepth };
-    if (cur.kind === "optional" || cur.kind === "nullish") cur = cur.inner;
-    if (cur.kind !== "user") return { fieldTy: null, unionsByDepth };
-    const decl = declOfTy(typeDecls, cur);
-    if (!decl) return { fieldTy: null, unionsByDepth };
-    if (decl.kind === "record" && decl.fields) {
-      unionsByDepth.push(undefined);
-      const f = decl.fields.find(fi => fi.name === field);
-      if (!f?.type) return { fieldTy: null, unionsByDepth };
-      cur = f.type;
-    } else if (decl.kind === "discriminated-union" && decl.variants) {
-      const ov = ownerVariants?.[i];
-      unionsByDepth.push({ ctor: ov, ctorOf: decl.name });
-      const variant = (ov ? decl.variants.find(v => v.name === ov) : undefined)
-        ?? decl.variants.find(v => v.fields.some(fi => fi.name === field));
-      const f = variant?.fields.find(fi => fi.name === field);
-      if (!f?.type) return { fieldTy: null, unionsByDepth };
-      cur = f.type;
-    } else {
-      return { fieldTy: null, unionsByDepth };
+    if (curTy && (curTy.kind === "optional" || curTy.kind === "nullish")) {
+      curExpr = { kind: "checkedUnwrap", expr: curExpr, ty: curTy.inner };
+      curTy = curTy.inner;
     }
+    let nextTy: Ty | undefined;
+    let ofVariant: string | undefined;
+    const resolvedCur = curTy ? unwrapAlias(curTy, resolveAliasInModule) : undefined;
+    if (resolvedCur && resolvedCur.kind === "user") {
+      const decl = declOfTy(typeDecls, resolvedCur);
+      if (decl?.kind === "record" && decl.fields) {
+        const fi = decl.fields.find(f => f.name === field);
+        if (fi?.type) {
+          nextTy = fi.optionalKey && fi.type.kind !== "optional" && fi.type.kind !== "nullish"
+            ? { kind: "optional", inner: fi.type }
+            : fi.type;
+        }
+      } else if (decl?.kind === "discriminated-union" && decl.variants) {
+        const ov = ownerVariants?.[i];
+        ofVariant = ov;
+        const variant = (ov ? decl.variants.find(v => v.name === ov) : undefined)
+          ?? decl.variants.find(v => v.fields.some(f => f.name === field));
+        const fi = variant?.fields.find(f => f.name === field);
+        if (fi?.type) {
+          nextTy = fi.optionalKey && fi.type.kind !== "optional" && fi.type.kind !== "nullish"
+            ? { kind: "optional", inner: fi.type }
+            : fi.type;
+        }
+      }
+    }
+    curExpr = {
+      kind: "field",
+      obj: curExpr,
+      field,
+      ty: nextTy ?? { kind: "unknown" },
+      ...(ofVariant ? { ofVariant } : {}),
+    };
+    curTy = nextTy;
   }
-  return { fieldTy: cur ?? null, unionsByDepth };
+  return { targetPlace: curExpr, fieldTy: curTy ?? null };
 }
 
 /** True if `e` contains any subexpression that can carry a backend precondition
@@ -2952,90 +2954,26 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         ];
       }
       // Non-`this.` dotted field assignment on a record, union variant, or narrowed
-      // optional/nullish record (e.g. `b.count = 5`, `u.v = 99`, `u.items[0] = 10`, `u.box.count = 42`):
-      // lower through active `unwrap` & `variant` frames with cascading write-back.
+      // optional/nullish record (e.g. `b.count = 5`, `b.inner.count = 5`, `u.v = 99`,
+      // `u.items[0] = 10`, `u.box.count = 42`): route through `buildPlaceWrite` so
+      // intermediate optional/nullish unwraps and union constructors update live
+      // storage directly (#530).
       if (s.target.includes(".") && !s.target.startsWith("this.")) {
         const parts = s.target.split(".");
         const rootVar = parts[0]!;
         const fields = parts.slice(1);
         const { binds, expr } = liftMethodCalls(s.value);
-        const isUndefRhs = s.value.kind === "var" && (s.value.name === "undefined" || s.value.name === "null");
-        const isOptRhs = s.value.ty.kind === "optional" || isUndefRhs;
-        const resolved = resolveWriteTargetThroughFrames(rootVar, fields, _writeBackFrames);
-        if (resolved.leafUnwrapFrame) {
-          const frame = resolved.leafUnwrapFrame;
-          if (!isOptRhs) {
-            return [
-              ...binds,
-              { kind: "assign", target: frame.binder, value: expr },
-              ...emitWriteBacksForTarget(frame.binder, _writeBackFrames),
-            ];
-          }
-          // Assigning `undefined`/`null` or an `Option<T>` value to a narrowed optional field:
-          // write directly to the enclosing record field without double-wrapping in `Some`.
-          const optExpr: Expr = isUndefRhs
-            ? { kind: "constructor", name: "none", type: "Option", args: [] }
+        const { targetPlace, fieldTy } = buildDottedTargetPlace(
+          rootVar, fields, _varTypes.get(rootVar), typeDecls, s.ownerVariants,
+        );
+        const rhsExpr = fieldTy?.kind === "nullish"
+          ? wrapNullishBranch(expr, s.value)
+          : fieldTy?.kind === "optional"
+            ? wrapOptionalBranch(expr, s.value)
             : expr;
-          if (frame.fields.length > 0) {
-            return [
-              ...binds,
-              { kind: "assign", target: frame.rootVar, value: buildNestedFieldExpr({ kind: "var", name: frame.rootVar }, frame.fields, optExpr) },
-              ...emitWriteBacksForTarget(frame.rootVar, _writeBackFrames),
-            ];
-          }
-          return [
-            ...binds,
-            { kind: "assign", target: frame.rootVar, value: optExpr },
-            ...emitWriteBacksForTarget(frame.rootVar, _writeBackFrames),
-          ];
-        }
-        if (resolved.remainingFields.length > 0) {
-          const rootTy = _varTypes.get(resolved.currentRoot);
-          const skippedDepth = fields.length - resolved.remainingFields.length;
-          const remOwnerVariants = s.ownerVariants?.slice(skippedDepth);
-          const { fieldTy, unionsByDepth } = lookupFieldPathInfo(rootTy, resolved.remainingFields, typeDecls, remOwnerVariants);
-          const rhsExpr = fieldTy?.kind === "nullish"
-            ? wrapNullishBranch(expr, s.value)
-            : fieldTy?.kind === "optional"
-              ? wrapOptionalBranch(expr, s.value)
-              : expr;
-          const rootExpr: Expr = { kind: "var", name: resolved.currentRoot };
-          const isOptRoot = rootTy?.kind === "nullish" || rootTy?.kind === "optional";
-          const baseExpr: Expr = isOptRoot ? { kind: "checkedUnwrap", expr: rootExpr } : rootExpr;
-          const hasAnyUnion = unionsByDepth.some(u => u !== undefined);
-          const updated = buildNestedFieldExpr(baseExpr, resolved.remainingFields, rhsExpr, hasAnyUnion ? unionsByDepth : undefined);
-          return [
-            ...binds,
-            { kind: "assign", target: resolved.currentRoot, value: isOptRoot ? wrapCheckedUnwrapValue(updated, rootTy) : updated },
-            ...emitWriteBacksForTarget(resolved.currentRoot, _writeBackFrames),
-          ];
-        }
-      }
-      // Assignment to a narrowed optional variable (e.g., `arr[0] = v` desugared to
-      // `arr = arr.with(0, v)` or `a = 10` coerced to `Some(10)` by resolve):
-      // update the match binder and write back `arr := Option.Some(binder)` so
-      // storage and binder stay in sync (#342).
-      const activeUnwrap = !s.target.includes(".")
-        ? findActiveUnwrapFrame(s.target, [], _writeBackFrames)
-        : null;
-      if (activeUnwrap) {
-        if (s.value.kind === "call" && s.value.fn.kind === "var" &&
-            s.value.fn.name === "Some" && s.value.args.length === 1) {
-          const { binds, expr } = liftMethodCalls(s.value.args[0]!);
-          return [
-            ...binds,
-            { kind: "assign", target: activeUnwrap.binder, value: expr },
-            ...emitWriteBacksForTarget(activeUnwrap.binder, _writeBackFrames),
-          ];
-        }
-        if (s.value.ty.kind !== "optional" &&
-            !(s.value.kind === "var" && s.value.name === "undefined")) {
-          const { binds, expr } = liftMethodCalls(s.value);
-          return [
-            ...binds,
-            { kind: "assign", target: activeUnwrap.binder, value: expr },
-            ...emitWriteBacksForTarget(activeUnwrap.binder, _writeBackFrames),
-          ];
+        const write = buildPlaceWrite(targetPlace, rhsExpr);
+        if (write) {
+          return [...binds, { kind: "assign", target: write.target, value: write.value }];
         }
       }
       // Reuse ordinary call/builtin lowering (`liftMethodCalls`), then fold a
@@ -3050,10 +2988,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         return [
           ...binds.slice(0, -1),
           { kind: "bind", target: s.target, value: last.value },
-          ...emitWriteBacksForTarget(s.target, _writeBackFrames),
         ];
       }
-      return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      return [...binds, { kind: "assign", target: s.target, value: expr }];
     }
 
     case "return": {
@@ -3065,8 +3002,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     case "expr": {
       // Mutating collection call: m.set(k, v) → m := m.set(k, v) (same for set
       // .add/.delete and array .push/.unshift/.sort). The receiver may be a bare
-      // var or a field path rooted at a var, with Place write-back through any
-      // enclosing narrowing frames (`someMatch` unwrap or union variant arm).
+      // var, a field path, or arbitrarily nested `checkedUnwrap` hops around them.
       // Non-Place receivers (e.g. `getArr().push(1)`) fail closed instead of
       // silently discarding the updated collection.
       const popOrShiftExpr = lowerArrayPopOrShift(s.expr, "discard");
@@ -3075,45 +3011,10 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const recv = s.expr.fn.obj;
         const f = s.expr.fn.field;
         if (isMutatingCollectionMethod(recv.ty, f)) {
-          if (recv.kind === "var") {
-            const { binds, expr } = liftMethodCalls(s.expr);
-            return [
-              ...binds,
-              { kind: "assign", target: recv.name, value: expr },
-              ...emitWriteBacksForTarget(recv.name, _writeBackFrames),
-            ];
-          }
-          if (recv.kind === "field") {
-            const { binds, expr } = liftMethodCalls(s.expr);
-            const upd = buildNestedFieldUpdate(recv, expr);
-            if (upd) {
-              return [
-                ...binds,
-                { kind: "assign", target: upd.root, value: upd.value },
-                ...emitWriteBacksForTarget(upd.root, _writeBackFrames),
-              ];
-            }
-          }
-          if (recv.kind === "checkedUnwrap") {
-            const { binds, expr } = liftMethodCalls(s.expr);
-            const wrapped: Expr = wrapCheckedUnwrapValue(expr, recv.expr.ty);
-            if (recv.expr.kind === "var") {
-              return [
-                ...binds,
-                { kind: "assign", target: recv.expr.name, value: wrapped },
-                ...emitWriteBacksForTarget(recv.expr.name, _writeBackFrames),
-              ];
-            }
-            if (recv.expr.kind === "field") {
-              const upd = buildNestedFieldUpdate(recv.expr, wrapped);
-              if (upd) {
-                return [
-                  ...binds,
-                  { kind: "assign", target: upd.root, value: upd.value },
-                  ...emitWriteBacksForTarget(upd.root, _writeBackFrames),
-                ];
-              }
-            }
+          const { binds, expr } = liftMethodCalls(s.expr);
+          const write = buildPlaceWrite(recv, expr);
+          if (write) {
+            return [...binds, { kind: "assign", target: write.target, value: write.value }];
           }
           throw new Error(
             `Unsupported in-place mutation \`${describeReceiver(recv)}.${f}(...)\`: ` +
@@ -3121,31 +3022,39 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           );
         }
       }
-      // Optional chaining on map.get at statement level: m.get(k)?.push(v)
-      // → if k in m { m[k] := m[k] + [v] } (actual mutation, not value-discard).
-      // Narrow rewrote this to a someMatch — destructure to find the underlying
-      // m.get(k) scrutinee and the .push(v) body call.
+      // Optional chaining on map.get at statement level: m.get(k)?.push(v1, ...)
+      // → if k in m { m[k] := m[k] + [v1, ...] } (actual mutation, not value-discard).
+      // Only rewrite when `.push(...)` is called directly on the value bound by
+      // `get` (so e.g. `m.get(k)?.slice().push(1)` does not mutate `m[k]`),
+      // routing the map write through `buildPlaceWrite`.
       if (s.expr.kind === "someMatch" &&
           s.expr.scrutinee.kind === "call" && s.expr.scrutinee.fn.kind === "field" &&
           s.expr.scrutinee.fn.field === "get" && s.expr.scrutinee.fn.obj.ty.kind === "map" &&
           s.expr.someBody.kind === "call" && s.expr.someBody.fn.kind === "field" &&
-          s.expr.someBody.fn.field === "push") {
+          s.expr.someBody.fn.field === "push" &&
+          s.expr.someBody.fn.obj.kind === "var" && s.expr.someBody.fn.obj.name === s.expr.binder &&
+          s.expr.someBody.fn.obj.ty.kind === "array") {
         const mapExpr = s.expr.scrutinee.fn.obj;
-        const mapName = mapExpr.kind === "var" ? mapExpr.name : undefined;
-        const keyExpr = lowerExpr(s.expr.scrutinee.args[0], null);
-        const pushArg = lowerExpr(s.expr.someBody.args[0], null);
-        if (mapName) {
-          const mapVar: Expr = { kind: "var", name: mapName };
-          const directGet: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "getDirect", args: [keyExpr], monadic: false };
-          const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: (mapExpr.ty as any).value, method: "push", args: [pushArg], monadic: false };
-          const updated: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "set", args: [keyExpr, pushed], monadic: false };
-          const hasCond: Expr = { kind: "methodCall", obj: mapVar, objTy: mapExpr.ty, method: "has", args: [keyExpr], monadic: false };
-          return [{
-            kind: "if",
-            cond: hasCond,
-            then: [{ kind: "assign", target: mapName, value: updated }, ...emitWriteBacksForTarget(mapName, _writeBackFrames)],
-            else: [],
-          }];
+        const preBinds: Stmt[] = [];
+        const mapIr = lowerExpr(mapExpr, preBinds);
+        const keyExpr = lowerExpr(s.expr.scrutinee.args[0], preBinds);
+        const directGet: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "getDirect", args: [keyExpr], monadic: false };
+        const pushBinds: Stmt[] = [];
+        const pushArgs = s.expr.someBody.args.map(a => lowerExpr(a, pushBinds));
+        const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: s.expr.someBody.fn.obj.ty, method: "push", args: pushArgs, monadic: false };
+        const updated: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "set", args: [keyExpr, pushed], monadic: false };
+        const write = buildPlaceWrite(mapExpr, updated);
+        if (write) {
+          const hasCond: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "has", args: [keyExpr], monadic: false };
+          return [
+            ...preBinds,
+            {
+              kind: "if",
+              cond: hasCond,
+              then: [...pushBinds, { kind: "assign", target: write.target, value: write.value }],
+              else: [],
+            },
+          ];
         }
       }
       const { binds, expr } = liftMethodCalls(s.expr);
@@ -3201,19 +3110,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (path) {
         const replaced = replacePathInTStmts(s.someBody, path, s.binder, s.binderTy);
         _varTypes.set(s.binder, s.binderTy);
-        _writeBackFrames.push(makeUnwrapFrame(s.binder, path.rootVar, path.fields));
-        let someBody: Stmt[];
-        try {
-          someBody = transformStmts(replaced, typeDecls);
-        } finally {
-          _writeBackFrames.pop();
-        }
-        if (_opts.backend === "lean" && collectAssignedIrTargets(someBody).has(s.binder)) {
-          someBody = [
-            { kind: "let", name: s.binder, type: s.binderTy, mutable: true, value: varE(s.binder) },
-            ...someBody,
-          ];
-        }
+        const someBody = transformStmts(replaced, typeDecls);
         const noneBody = transformStmts(s.noneBody, typeDecls);
         const scrutinee: Expr = path.fields.length === 0 ? varE(path.rootVar) : transformExpr(s.scrutinee);
         return [{
@@ -3687,7 +3584,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _cmpCounter = 0;
   _inSpec = false;
   _inWhileCond = false;
-  _writeBackFrames = [];
   _typeParams = new Set();
   _typeDecls = mod.typeDecls;
   _classNames = new Set(mod.classes.map(c => c.name));
@@ -3734,7 +3630,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     } else if (fn.forcePure) {
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
-      _writeBackFrames = [];
+      _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in
       // inline mode or substitute `fn(args)` in companion-lemma mode.
@@ -3857,7 +3753,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
 
     _forofCounters.clear();
-    _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
@@ -3910,7 +3805,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _typeParams = typeParamSet(fn.typeParams);
       const ensures: Expr[] = fn.ensures.map(transformSpecExpr);
       _forofCounters.clear();
-      _writeBackFrames = [];
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));

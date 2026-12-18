@@ -21,7 +21,7 @@
  */
 
 import type { TExpr, TStmt, Ty } from "./typedir.js";
-import { isNullishStorageTy, optAbsent } from "./typedir.js";
+import { anyTExpr, isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
 import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
@@ -286,19 +286,27 @@ export const bound = (f: PresentFact): TExpr =>
  *  whose root an earlier check unwraps, so the left subtree must be searched
  *  before the right operand. Keep the remaining conjuncts in their original
  *  relative order. */
-export function extractConjunct<C>(cond: TExpr, parse: (e: TExpr) => C | null): { check: C; restCond: TExpr } | null {
+export function extractConjunct<C>(
+  cond: TExpr,
+  parse: (e: TExpr) => C | null,
+  canSkipPast?: (earlier: TExpr, candidate: C) => boolean,
+): { check: C; restCond: TExpr } | null {
   if (cond.kind !== "binop" || cond.op !== "&&") return null;
   const left = parse(cond.left);
   if (left) return { check: left, restCond: cond.right };
   if (cond.left.kind === "binop" && cond.left.op === "&&") {
-    const inner = extractConjunct(cond.left, parse);
+    const inner = extractConjunct(cond.left, parse, canSkipPast);
     if (inner) return { check: inner.check, restCond: { ...cond, left: inner.restCond } as TExpr };
   }
   const right = parse(cond.right);
-  if (right) return { check: right, restCond: cond.left };
+  if (right && (!canSkipPast || canSkipPast(cond.left, right))) {
+    return { check: right, restCond: cond.left };
+  }
   if (cond.right.kind === "binop" && cond.right.op === "&&") {
-    const inner = extractConjunct(cond.right, parse);
-    if (inner) return { check: inner.check, restCond: { ...cond, right: inner.restCond } as TExpr };
+    const inner = extractConjunct(cond.right, parse, canSkipPast);
+    if (inner && (!canSkipPast || canSkipPast(cond.left, inner.check))) {
+      return { check: inner.check, restCond: { ...cond, right: inner.restCond } as TExpr };
+    }
   }
   return null;
 }
@@ -506,11 +514,33 @@ export function typeofStringFact(e: TExpr, ctx: CondCtx): (IsArrayFact & { varia
   return { scrutinee: tof, typeName: tof.ty.name, variant: "NonArrayBranch" };
 }
 
+function guardsPrefixOfPath(guard: TExpr, scrutinee: TExpr): boolean {
+  const parts = pathParts(scrutinee);
+  if (!parts || parts.length < 2) return false;
+  const isPrefix = (x: TExpr): boolean => {
+    const p = pathParts(x);
+    return !!p && p.length < parts.length && p.every((s, i) => s === parts[i]);
+  };
+  return anyTExpr(guard, e =>
+    ((e.ty.kind === "optional" || e.ty.kind === "nullish") && isPrefix(e)) ||
+    (e.kind === "field" && !!e.isDiscriminant && isPrefix(e.obj)) ||
+    (e.kind === "unop" && e.op === "typeof" && isPrefix(e.expr)) ||
+    (e.kind === "binop" && e.op === "in" && e.left.kind === "str" && isPrefix(e.right)) ||
+    (e.kind === "call" && e.fn.kind === "field" && e.fn.field === "isArray" &&
+      e.fn.obj.kind === "var" && e.fn.obj.name === "Array" && e.args.length === 1 && isPrefix(e.args[0])) ||
+    ((e.kind === "someMatch" || e.kind === "tagMatch") && isPrefix(e.scrutinee)));
+}
+
 /** Leading `Array.isArray(path)` fact of an `&&` chain (positive form only — a
  *  negated `!Array.isArray(...)` would narrow to the wrong variant for then-body
- *  consumers, so those are left to the untouched-conditional path). */
+ *  consumers, so those are left to the untouched-conditional path). Never skips
+ *  past an earlier conjunct that guards an optional/nullish/union prefix of `path`. */
 export function leadingIsArray(cond: TExpr, ctx: CondCtx) {
-  return extractConjunct(cond, e => isArrayFact(e, ctx));
+  return extractConjunct(
+    cond,
+    e => isArrayFact(e, ctx),
+    (earlier, candidate) => !guardsPrefixOfPath(earlier, candidate.scrutinee),
+  );
 }
 
 /** Detect `x.kind === "variant"`, `'key' in x`, or `Array.isArray(x)` (synth

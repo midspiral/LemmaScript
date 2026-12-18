@@ -23,7 +23,7 @@ export type Expr =
   | { kind: "toNat"; expr: Expr }                               // expr.toNat
   | { kind: "toInt"; expr: Expr }                               // nat → int coercion
   | { kind: "toReal"; expr: Expr }                             // int/nat → real coercion
-  | { kind: "checkedUnwrap"; expr: Expr }                      // checked Option unwrap (.value / Option.get)
+  | { kind: "checkedUnwrap"; expr: Expr; isNullish?: boolean }  // checked Option/Nullish unwrap (.value / Option.get / Nullish.get)
   | { kind: "checkedToNat"; expr: Expr }                       // checked Int → Nat narrowing (requires 0 ≤ expr)
   | { kind: "index"; arr: Expr; idx: Expr }                // arr[idx]!
   | { kind: "stringIndex"; str: Expr; idx: Expr }          // one-element string at idx (in bounds)

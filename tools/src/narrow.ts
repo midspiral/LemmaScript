@@ -35,8 +35,9 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
-import { isTerminatorKind } from "./typedir.js";
+import { anyTExpr, isTerminatorKind } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
+import { isMutatingCollectionMethod } from "./place-lowering.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
   optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
@@ -180,35 +181,85 @@ function exprPathStr(e: TExpr): string | null {
   return null;
 }
 
-/** True if `stmts` contains an assignment to `pathStr` (or any prefix of
- *  `pathStr`, e.g. `box = ...` when narrowing `box.val`). Direct reassignment
- *  of a `someMatch` scrutinee (`x = 5`, `x = undefined`, `box = newBox`) would
- *  either assign to an immutable Dafny match binder or leave the binder stale;
- *  deferring to `if` + `checkedUnwrap` keeps all reads and writes on live storage. */
-function stmtsMayReassignPath(stmts: readonly TStmt[], pathStr: string): boolean {
-  for (const s of stmts) {
-    if (s.kind === "assign") {
-      if (s.target === pathStr || pathStr.startsWith(`${s.target}.`)) {
-        return true;
-      }
-    } else if (s.kind === "if") {
-      if (stmtsMayReassignPath(s.then, pathStr) || stmtsMayReassignPath(s.else, pathStr)) return true;
-    } else if (s.kind === "while" || s.kind === "forof") {
-      if (stmtsMayReassignPath(s.body, pathStr)) return true;
-    } else if (s.kind === "switch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.defaultBody, pathStr)) return true;
-    } else if (s.kind === "someMatch") {
-      if (stmtsMayReassignPath(s.someBody, pathStr) || stmtsMayReassignPath(s.noneBody, pathStr)) return true;
-    } else if (s.kind === "tagMatch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.fallthrough, pathStr)) return true;
+function anyTStmt(stmts: readonly TStmt[], onStmt: (s: TStmt) => boolean, onExpr?: (e: TExpr) => boolean): boolean {
+  const ex = (e: TExpr) => onExpr !== undefined && onExpr(e);
+  const rec = (ss: readonly TStmt[]) => anyTStmt(ss, onStmt, onExpr);
+  return stmts.some(s => {
+    if (onStmt(s)) return true;
+    switch (s.kind) {
+      case "assign": case "ghostAssign": return ex(s.value);
+      case "let": case "ghostLet": return ex(s.init);
+      case "return": return ex(s.value);
+      case "expr": case "assert": return ex(s.expr);
+      case "if": return ex(s.cond) || rec(s.then) || rec(s.else);
+      case "while": return ex(s.cond) || rec(s.body);
+      case "forof": return ex(s.iterable) || rec(s.body);
+      case "switch": return ex(s.expr) || s.cases.some(c => rec(c.body)) || rec(s.defaultBody);
+      case "someMatch": return ex(s.scrutinee) || rec(s.someBody) || rec(s.noneBody);
+      case "tagMatch": return ex(s.scrutinee) || s.cases.some(c => rec(c.body)) || rec(s.fallthrough);
+      case "break": case "continue": case "throw": return false;
     }
-  }
-  return false;
+  });
+}
+
+/** True if `stmts` contains an assignment to `pathStr` (or any prefix of
+ *  `pathStr`, e.g. `box = ...` when narrowing `box.val`). */
+function stmtsMayReassignPath(stmts: readonly TStmt[], pathStr: string): boolean {
+  return anyTStmt(stmts, s => s.kind === "assign" && (s.target === pathStr || pathStr.startsWith(`${s.target}.`)));
 }
 
 function scrutineeMayBeReassigned(scrutinee: TExpr, stmts: readonly TStmt[]): boolean {
   const pathStr = exprPathStr(scrutinee);
   return pathStr !== null && stmtsMayReassignPath(stmts, pathStr);
+}
+
+/** True when a write/mutation targeting `targetPath` touches `pathStr`, a
+ *  prefix of `pathStr`, or a descendant under `pathStr`. */
+function pathMatchesMutation(targetPath: string, pathStr: string): boolean {
+  return targetPath === pathStr ||
+    pathStr.startsWith(`${targetPath}.`) ||
+    targetPath.startsWith(`${pathStr}.`);
+}
+
+function exprMayMutatePath(e: TExpr, pathStr: string): boolean {
+  return anyTExpr(e, x => {
+    if (x.kind === "call" && x.fn.kind === "field") {
+      const recv = x.fn.obj, f = x.fn.field;
+      if (isMutatingCollectionMethod(recv.ty, f) || (recv.ty.kind === "array" && (f === "pop" || f === "shift"))) {
+        const p = exprPathStr(recv);
+        if (p !== null && pathMatchesMutation(p, pathStr)) return true;
+      }
+    } else if (x.kind === "optChain" && x.obj.kind === "call" && x.obj.fn.kind === "field" &&
+        x.obj.fn.field === "get" && x.obj.fn.obj.ty.kind === "map" && x.chain.length === 2 &&
+        x.chain[0].kind === "field" && x.chain[0].name === "push" && x.chain[1].kind === "call") {
+      const p = exprPathStr(x.obj.fn.obj);
+      if (p !== null && pathMatchesMutation(p, pathStr)) return true;
+    } else if (x.kind === "someMatch" && x.scrutinee.kind === "call" && x.scrutinee.fn.kind === "field" &&
+        x.scrutinee.fn.field === "get" && x.scrutinee.fn.obj.ty.kind === "map" &&
+        x.someBody.kind === "call" && x.someBody.fn.kind === "field" && x.someBody.fn.field === "push" &&
+        x.someBody.fn.obj.kind === "var" && x.someBody.fn.obj.name === x.binder) {
+      const p = exprPathStr(x.scrutinee.fn.obj);
+      if (p !== null && pathMatchesMutation(p, pathStr)) return true;
+    }
+    return false;
+  });
+}
+
+/** True if `stmts` mutates `pathStr`, any prefix of `pathStr`, or any
+ *  descendant under `pathStr` (#530). */
+function stmtsMayMutatePath(stmts: readonly TStmt[], pathStr: string): boolean {
+  return anyTStmt(
+    stmts,
+    s => s.kind === "assign" && pathMatchesMutation(s.target, pathStr),
+    e => exprMayMutatePath(e, pathStr),
+  );
+}
+
+function scrutineeMayBeMutated(scrutinee: TExpr, stmts: readonly TStmt[], extraExpr?: TExpr): boolean {
+  const pathStr = exprPathStr(scrutinee);
+  if (pathStr === null) return false;
+  return stmtsMayMutatePath(stmts, pathStr) ||
+    (extraExpr !== undefined && exprMayMutatePath(extraExpr, pathStr));
 }
 
 /** Driver: `if (e !== undefined) then else` — presence fact in if position.
@@ -222,7 +273,7 @@ function ruleIfOptionalSimple(s: TStmt, ctx: CondCtx): TStmt | null {
   const someBody = check.negated ? s.else : s.then;
   const noneBody = check.negated ? s.then : s.else;
   if (someBody.length === 0) return null;
-  if (scrutineeMayBeReassigned(check.scrutinee, someBody)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, someBody)) return null;
   return presentMatchStmts(check, someBody, noneBody, ctx);
 }
 
@@ -238,7 +289,7 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   const noneBranch = check.negated ? s.then : s.else;
   if (someBranch.length !== 0) return null;
   if (!isTerminating(noneBranch)) return null;
-  if (scrutineeMayBeReassigned(check.scrutinee, rest)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, rest)) return null;
   return presentMatchStmts(check, rest, noneBranch, ctx);
 }
 
@@ -269,13 +320,15 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
     if (d.residual) residualLeaves.push(d.residual);
   }
   if (detectors.length === 0) return null;
-  if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
 
   let inner: TStmt[] = residualLeaves.length === 0
     ? rest
     : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
+  // Check the exact `inner` becoming each `someMatch`'s `Some` arm (including
+  // `s.then` moved in via `residualLeaves` or an inner detector's `noneBody`).
   for (let i = detectors.length - 1; i >= 0; i--) {
     const d = detectors[i]!;
+    if (scrutineeMayBeMutated(d.scrutinee, inner)) return null;
     inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
   }
   return inner[0];
@@ -297,7 +350,7 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   if (c.kind !== "binop" || c.op !== "!==") return null;
   const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
   if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
-  if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
+  if (scrutineeMayBeMutated(oc.obj, [...s.then, ...rest])) return null;
   const lit = c.left === oc ? c.right : c.left;
   if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
   const innerTy = oc.obj.ty.inner;
@@ -474,11 +527,14 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
       return { kind: "var", name: "undefined", ty: { kind: "void" } };
     }
     if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) return null;
-    return applyChain(e.obj, e.chain);
+    const body = applyChain(e.obj, e.chain);
+    restoreDiscriminantFlag(body, ctx.decls);
+    return body;
   }
   const innerTy = e.obj.ty.inner;
   const binder = freshOcBinder(ctx);
   const body = applyChain({ kind: "var", name: binder, ty: innerTy }, e.chain);
+  restoreDiscriminantFlag(body, ctx.decls);
   const noneBody: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return {
     kind: "someMatch",
@@ -529,18 +585,16 @@ function ruleIfAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   const extracted = leadingPresent(s.cond);
   if (!extracted) return null;
   const { check, restCond } = extracted;
-  if (scrutineeMayBeReassigned(check.scrutinee, s.then)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, s.then, restCond)) return null;
   const innerIf: TStmt = { kind: "if", cond: restCond, then: s.then, else: [] };
   return presentMatchStmts(check, [walkStmt(innerIf, ctx)], [], ctx);
 }
 
 /** Driver: a bare expression statement `x !== undefined && rest` (the
  *  `if`-less guard idiom, TS-equivalent to `if (x !== undefined) rest;`).
- *  → `someMatch x { Some(_x_val) => rest;, None => {} }`.
- *  Runs `rest` for effect inside the narrowed scope. Unlike the ternary
- *  driver (`ruleConditionalAndOptional`), a method call in `rest` is fine
- *  here: a statement-level someMatch arm keeps it in statement position, so
- *  transform never ANF-lifts it out of the arm. */
+ *  → `someMatch x { Some(_x_val) => rest;, None => {} }` for read-only bodies,
+ *  or `if (left) { right; }` when `rest` mutates `x` so `checkedUnwrap` lowers
+ *  the write directly on live storage (#530). */
 function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   if (s.kind !== "expr") return null;
   if (s.expr.kind !== "binop" || s.expr.op !== "&&") return null;
@@ -548,6 +602,9 @@ function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   if (!extracted) return null;
   const { check, restCond } = extracted;
   const innerStmt: TStmt = { kind: "expr", expr: restCond };
+  if (scrutineeMayBeMutated(check.scrutinee, [innerStmt])) {
+    return walkStmt({ kind: "if", cond: s.expr.left, then: [{ kind: "expr", expr: s.expr.right }], else: [] }, ctx);
+  }
   return presentMatchStmts(check, [walkStmt(innerStmt, ctx)], [], ctx);
 }
 
@@ -564,6 +621,12 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
   const { check, restCond } = extracted;
   const assignIf: TStmt = { kind: "if", cond: restCond,
     then: [{ kind: "assign", target: s.name, value: s.init.then }], else: [] };
+  if (scrutineeMayBeMutated(check.scrutinee, [assignIf], restCond)) {
+    return [
+      { kind: "let", name: s.name, ty: s.ty, mutable: true, init: s.init.else },
+      { kind: "if", cond: s.init.cond, then: [{ kind: "assign", target: s.name, value: s.init.then }], else: [] },
+    ];
+  }
   return [
     { kind: "let", name: s.name, ty: s.ty, mutable: true, init: s.init.else },
     presentMatchStmts(check, [assignIf], [], ctx),
@@ -577,38 +640,8 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
  *  (they lower to pure Dafny expressions: `x in arr`, `x in m`, `s.Keys`,
  *  …) are exempt even though they carry `callKind: "method"`. */
 function containsMethodCall(e: TExpr): boolean {
-  if (e.kind === "call" && e.callKind === "method" &&
-      !(e.builtinId !== undefined && builtinSpec(e.builtinId).pure)) {
-    return true;
-  }
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-    case "havoc":
-      return false;
-    case "binop": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "unop": return containsMethodCall(e.expr);
-    case "checkedUnwrap": return containsMethodCall(e.expr);
-    case "seqDistinct": return containsMethodCall(e.expr);
-    case "nullishSentinel": return containsMethodCall(e.expr);
-    case "call": return containsMethodCall(e.fn) || e.args.some(containsMethodCall);
-    case "index": return containsMethodCall(e.obj) || containsMethodCall(e.idx);
-    case "field": return containsMethodCall(e.obj);
-    case "record":
-      return (e.spread ? containsMethodCall(e.spread) : false) ||
-        e.fields.some(f => containsMethodCall(f.value));
-    case "arrayLiteral": return e.elems.some(containsMethodCall);
-    case "lambda": return false;  // body is its own scope
-    case "conditional":
-      return containsMethodCall(e.cond) || containsMethodCall(e.then) || containsMethodCall(e.else);
-    case "optChain": return containsMethodCall(e.obj);
-    case "nullish": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "forall": case "exists": return containsMethodCall(e.body);
-    case "someMatch": return containsMethodCall(e.scrutinee) ||
-      containsMethodCall(e.someBody) || containsMethodCall(e.noneBody);
-    case "tagMatch": return containsMethodCall(e.scrutinee) ||
-      e.cases.some(c => containsMethodCall(c.body)) ||
-      (e.fallthrough ? containsMethodCall(e.fallthrough) : false);
-  }
+  return anyTExpr(e, x => x.kind === "call" && x.callKind === "method" &&
+    !(x.builtinId !== undefined && builtinSpec(x.builtinId).pure), true);
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
