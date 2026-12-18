@@ -940,7 +940,7 @@ const isBoolCtxProp = (e: Expr) =>
   isPropValued(e) && !(_boolCtx && ((e.kind === "unop" && e.op === "¬") || (e.kind === "binop" && (e.op === "∧" || e.op === "∨"))));
 
 function emitDecidableCondProp(cond: Expr): string {
-  if (!_boolCtx && needsBoolConnectives(cond)) {
+  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) {
     _boolCtx = true;
     try { return `(${emitExpr(cond)}) = true`; } finally { _boolCtx = false; }
   }
