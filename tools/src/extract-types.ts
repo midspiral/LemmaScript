@@ -247,7 +247,10 @@ export function extractBuiltinCollection(
   const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(ty, ctx.typeParamMap)
     : ty;
-  return { ty: finalTy, tsType: tyToTsString(finalTy) };
+  const tsType = info.indexKeyTy && finalTy.kind === "map"
+    ? `Record<${tyToTsString(finalTy.key)}, ${tyToTsString(finalTy.value)}>`
+    : tyToTsString(finalTy);
+  return { ty: finalTy, tsType };
 }
 
 /** Property names present on JS Array instances (own `length` plus
