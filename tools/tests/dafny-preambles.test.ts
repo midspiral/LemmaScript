@@ -460,7 +460,173 @@ test("end-to-end: active-only missing include check fails before writing artifac
 });
 
 test("DAFNY_PREAMBLE_KEYS contains expected built-in identifiers", () => {
-  for (const key of ["OptionType", "StringSplit", "StringToUpper", "SeqSort", "Perm"] as const) {
+  for (const key of ["OptionType", "BitXor", "StringSplit", "StringToUpper", "SeqSort", "Perm"] as const) {
     assert.ok(DAFNY_PREAMBLE_KEYS.includes(key));
   }
+});
+
+test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Dafny", () => {
+  withTempProject((root) => {
+    const xorTs = path.join(root, "xor.ts");
+    writeFileSync(xorTs, [
+      "//@ backend dafny",
+      "export function xorIdentity(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  return x ^ 0;",
+      "}",
+      "",
+      "export function xorInvert(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === -x - 1",
+      "  return x ^ -1;",
+      "}",
+      "",
+      "export function xorConcrete(): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 8",
+      "  let a = 6 ^ 3;",
+      "  let b = -2 ^ -3;",
+      "  let c = 5 ^ -2;",
+      "  let d = -5 ^ -2;",
+      "  return a + b + c + d;",
+      "}",
+      "",
+      "export function xorCompoundRoundTrip(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  let v = x;",
+      "  v ^= -1;",
+      "  v ^= -1;",
+      "  return v;",
+      "}",
+      "",
+      "export function xorNegRem(x: number): number {",
+      "  //@ verify",
+      "  //@ requires x === 1",
+      "  //@ ensures \\result === -2",
+      "  return (x ^ -1) % 3;",
+      "}",
+      "",
+      "export function xorBigIntNotSafe(): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === false",
+      "  return Number.isSafeInteger(1n ^ 0n);",
+      "}",
+      "",
+      "export function xorBigIntNegRem(): bigint {",
+      "  //@ verify",
+      "  //@ ensures \\result === -2n",
+      "  return (-1n ^ (1n & 1n)) % 3n;",
+      "}",
+      "",
+      "export function xorBigIntBitAndNotSafe(): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === false",
+      "  return Number.isSafeInteger((1n & 1n) ^ (0n & 1n));",
+      "}",
+      "",
+      "export function xorBigIntCompoundBitAndRem(): bigint {",
+      "  //@ verify",
+      "  //@ ensures \\result === -2n",
+      "  let v = -1n;",
+      "  v ^= (1n & 1n);",
+      "  return v % 3n;",
+      "}",
+      "",
+      "function id<T>(x: T): T {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  return x;",
+      "}",
+      "",
+      "export function bitAndThroughGenericId(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 0 || \\result === 1",
+      "  return id(x) & 1;",
+      "}",
+      "",
+      "export class BNode {",
+      "  keys!: number[];",
+      "  indexOf(key: number, failXor: number): number {",
+      "    //@ verify",
+      "    //@ requires failXor === 0 || failXor === -1",
+      "    //@ ensures failXor === 0 ==> 0 <= \\result && \\result <= this.keys.length",
+      "    //@ ensures (\\result >= 0 && \\result < this.keys.length && failXor === -1) ==> this.keys[\\result] === key",
+      "    //@ ensures \\result < 0 ==> failXor === -1 && 0 <= -\\result - 1 && -\\result - 1 <= this.keys.length",
+      "    const keys = this.keys;",
+      "    let lo = 0;",
+      "    let hi = keys.length;",
+      "    let mid = hi >> 1;",
+      "    while (lo < hi) {",
+      "      //@ invariant 0 <= lo && lo <= hi && hi <= keys.length",
+      "      //@ invariant lo <= mid && mid <= hi",
+      "      //@ invariant lo < hi ==> mid < hi",
+      "      //@ decreases hi - lo",
+      "      if (keys[mid] < key) lo = mid + 1;",
+      "      else if (keys[mid] > key) hi = mid;",
+      "      else return mid;",
+      "      mid = (lo + hi) >> 1;",
+      "    }",
+      "    return mid ^ failXor;",
+      "  }",
+      "}",
+      "",
+    ].join("\n"));
+
+    const checkRes = runLsc(["check", "--backend=dafny", xorTs], root);
+    assert.equal(checkRes.status, 0, checkRes.stdout + checkRes.stderr);
+    const gen = readFileSync(path.join(root, "xor.dfy.gen"), "utf8");
+    assert.match(gen, /function BitXor\(x: int, y: int\): int/);
+    assert.match(gen, /return BitXor\(mid, failXor\);/);
+  });
+});
+
+test("bitwise XOR soundness: refutes false bigint proofs and rejects untyped BitXor spec calls", () => {
+  withTempProject((root) => {
+    // 1. Recovered bigint XOR in Number.isSafeInteger must refute `true`.
+    const bigIntSafeFalseTs = path.join(root, "bigint-safe-false.ts");
+    writeFileSync(bigIntSafeFalseTs, [
+      "//@ backend dafny",
+      "export function g(): boolean {",
+      "  //@ verify",
+      "  //@ ensures \\result === true",
+      "  return Number.isSafeInteger((1n & 1n) ^ (0n & 1n));",
+      "}",
+      "",
+    ].join("\n"));
+    const bigIntSafeFalseRes = runLsc(["check", "--backend=dafny", bigIntSafeFalseTs], root);
+    assert.notEqual(bigIntSafeFalseRes.status, 0, "bigint XOR must not verify as safe integer");
+    assert.match(bigIntSafeFalseRes.stdout + bigIntSafeFalseRes.stderr, /postcondition could not be proved/);
+
+    // 2. Recovered bigint XOR before `%` uses JSRem (-2n) and must refute Euclidean 1n.
+    const bigIntRemFalseTs = path.join(root, "bigint-rem-false.ts");
+    writeFileSync(bigIntRemFalseTs, [
+      "//@ backend dafny",
+      "export function rem(): bigint {",
+      "  //@ verify",
+      "  //@ ensures \\result === 1n",
+      "  return (-1n ^ (1n & 1n)) % 3n;",
+      "}",
+      "",
+    ].join("\n"));
+    const bigIntRemFalseRes = runLsc(["check", "--backend=dafny", bigIntRemFalseTs], root);
+    assert.notEqual(bigIntRemFalseRes.status, 0, "(-1n ^ (1n & 1n)) % 3n must refute Euclidean 1n");
+    assert.match(bigIntRemFalseRes.stdout + bigIntRemFalseRes.stderr, /postcondition could not be proved/);
+
+    // 3. BitXor helper is not exposed as an untyped `BitXor(...)` spec function.
+    const specHelperTs = path.join(root, "spec-helper.ts");
+    writeFileSync(specHelperTs, [
+      "//@ backend dafny",
+      "export function h(): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === BitXor(-2, 0) % 3",
+      "  return 1;",
+      "}",
+      "",
+    ].join("\n"));
+    const specHelperRes = runLsc(["check", "--backend=dafny", specHelperTs], root);
+    assert.notEqual(specHelperRes.status, 0, "untyped BitXor(...) in spec must be rejected");
+    assert.match(specHelperRes.stdout + specHelperRes.stderr, /unresolved identifier: BitXor/);
+  });
 });
