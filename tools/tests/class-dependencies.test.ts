@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Project, ScriptTarget, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
@@ -216,4 +219,142 @@ export class Kept {
 }`);
   assert.deepEqual(raw.classes.map(c => c.name), ["Kept"]);
   assert.deepEqual(raw.classes[0].methods.map(m => m.name), ["read"]);
+});
+
+test("class fields named keys, size, and length project as fields instead of collection intrinsics", () => {
+  const dafny = emit(`
+export class Node {
+  keys!: number[];
+  size: number = 0;
+  length: number = 0;
+  entries!: Map<string, number>;
+
+  maxKey(): number {
+    //@ verify
+    //@ requires this.keys.length > 0
+    //@ ensures \\result === this.keys[this.keys.length - 1]
+    return this.keys[this.keys.length - 1];
+  }
+
+  metrics(other: Node): number {
+    //@ verify
+    //@ requires this.size >= 0
+    //@ requires this.length >= 0
+    //@ ensures \\result === this.size + this.length + other.size + other.length + this.keys.length + other.keys.length + this.entries.size
+    return this.size + this.length + other.size + other.length + this.keys.length + other.keys.length + this.entries.size;
+  }
+
+  sumEntries(): number {
+    //@ verify
+    let total = 0;
+    for (const [k, v] of this.entries) {
+      //@ invariant total >= 0 || total < 0
+      total += v;
+    }
+    return total;
+  }
+
+  indexBySize(nodes: Node[]): Map<number, Node> {
+    //@ verify
+    const bySize = new Map(nodes.map(n => [n.size, n]));
+    return bySize;
+  }
+}
+
+export class SizedTag {
+  size!: string;
+  classifySize(): number {
+    //@ verify
+    //@ ensures this.size === "empty" ==> \\result === 0
+    switch (this.size) {
+      case "empty": return 0;
+      default: return 1;
+    }
+  }
+}`);
+
+  assert.doesNotMatch(dafny, /this\.Keys|other\.Keys|\|this\||\|other\||\|nodes\[/);
+  assert.match(dafny, /return this\.keys\[\(\|this\.keys\| - 1\)\]/);
+  assert.match(dafny, /ensures \(res == this\.keys\[\(\|this\.keys\| - 1\)\]\)/);
+  assert.match(dafny, /this\.size/);
+  assert.match(dafny, /this\.length/);
+  assert.match(dafny, /other\.size/);
+  assert.match(dafny, /other\.length/);
+  assert.match(dafny, /\|other\.keys\|/);
+  assert.match(dafny, /\|this\.entries\|/);
+  assert.match(dafny, /match this\.size/);
+  assert.match(dafny, /SetToSeq\(this\.entries\.Keys\)/);
+  assert.match(dafny, /nodes\[ki\]\.size in bySize/);
+
+  // Verify the emitted Dafny resolves and verifies cleanly end-to-end.
+  const dir = mkdtempSync(join(tmpdir(), "lsc-class-fields-"));
+  try {
+    const dfyPath = join(dir, "node.dfy");
+    writeFileSync(dfyPath, dafny);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", "--unicode-char:true", dfyPath], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, `dafny verify failed:\n${res.stdout}\n${res.stderr}\n---\n${dafny}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("generic class fields named keys, size, and length project as fields", () => {
+  const dafny = emit(`
+export class BNode<K, V> {
+  keys!: K[];
+  values!: V[];
+  size: number = 0;
+
+  maxKey(): K {
+    //@ verify
+    //@ requires this.keys.length > 0
+    //@ ensures \\result === this.keys[this.keys.length - 1]
+    return this.keys[this.keys.length - 1];
+  }
+
+  otherSize(other: BNode<K, V>): number {
+    //@ verify
+    //@ ensures \\result === other.size + other.keys.length
+    return other.size + other.keys.length;
+  }
+}`);
+  assert.doesNotMatch(dafny, /this\.Keys|other\.Keys|\|this\||\|other\|/);
+  assert.match(dafny, /return this\.keys\[\(\|this\.keys\| - 1\)\]/);
+  assert.match(dafny, /other\.size/);
+  assert.match(dafny, /\|other\.keys\|/);
+});
+
+test("aliased record and class fields named keys, size, and length project as fields", () => {
+  const dafny = emit(`
+interface Bucket {
+  keys: number[];
+  size: number;
+  length: number;
+}
+type BucketAlias = Bucket;
+export class Box {
+  keys!: number[];
+  size: number = 0;
+  count(): number {
+    //@ verify
+    //@ ensures \\result === this.keys.length + this.size
+    return this.keys.length + this.size;
+  }
+}
+type BoxAlias = Box;
+
+export function readAliases(b: BucketAlias, box: BoxAlias): number {
+  //@ verify
+  //@ ensures \\result === b.keys.length + b.size + b.length + box.size
+  return b.keys.length + b.size + b.length + box.size;
+}`);
+  assert.doesNotMatch(dafny, /b\.Keys|box\.Keys|\|b\||\|box\|/);
+  assert.match(dafny, /\|b\.keys\|/);
+  assert.match(dafny, /b\.size/);
+  assert.match(dafny, /b\.length/);
+  assert.match(dafny, /box\.size/);
 });

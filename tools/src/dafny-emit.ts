@@ -746,6 +746,12 @@ function emitExpr(e: Expr): string {
         needPreamble("BitOr");
         return `BitOr(${emitExpr(e.left)}, ${emitExpr(e.right)})`;
       }
+      // x ^ y → BitXor(x, y) (two's-complement recursive XOR on all int,
+      // supporting signed idioms like `i ^ -1 == -(i + 1)`). Dafny has no `^` on int.
+      if (e.op === "^") {
+        needPreamble("BitXor");
+        return `BitXor(${emitExpr(e.left)}, ${emitExpr(e.right)})`;
+      }
       // int→real coercion is now injected upstream in transform (toReal nodes),
       // which has full type information — including real-typed variables, not
       // just literals — so no literal-based coercion is needed here.
@@ -800,7 +806,7 @@ function emitExpr(e: Expr): string {
     case "field": {
       const obj = emitExpr(e.obj);
       // `size`/`length`/`keys` are collection intrinsics unless the transform
-      // proved this is a declared datatype field (then project it).
+      // proved this is a declared record, union, or class field (then project it).
       if (!e.datatypeField && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
       if (!e.datatypeField && e.field === "keys") return `${obj}.Keys`;
       if (e.field === "toNat") return obj;
