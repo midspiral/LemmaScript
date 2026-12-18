@@ -318,12 +318,34 @@ export function registerSynthArrayUnion(
 export function registerSynthOpaque(
   memberNames: string[],
   synthDecls: TypeDeclInfo[] | null | undefined,
+  isReserved: (name: string) => boolean = () => false,
 ): string {
-  const name = `Opaque_${memberNames.map(sanitizeSynthFragment).join("_or_")}`;
+  const canonical = [...new Set(memberNames)].sort().map(sanitizeSynthFragment).filter(Boolean);
+  const base = canonical.length > 0 ? `Opaque_${canonical.join("_or_")}` : "Opaque_union";
+  let name = base;
+  for (let suffix = 2; isReserved(name) || synthDecls?.some(d => d.name === name && d.kind !== "opaque"); suffix++) {
+    name = `${base}_${suffix}`;
+  }
   if (synthDecls && !synthDecls.some(d => d.name === name)) {
     synthDecls.push({ name, kind: "opaque" });
   }
   return name;
+}
+
+function tyToOpaqueMemberName(ty: Ty, fallbackText: string): string {
+  switch (ty.kind) {
+    case "int": return ty.big ? "bigint" : "number";
+    case "nat":
+    case "real": return "number";
+    case "bool": return "boolean";
+    case "string": return "string";
+    case "user": return ty.name;
+    case "array": return `${tyToOpaqueMemberName(ty.elem, "unknown")}[]`;
+    case "tuple": return `[${ty.elems.map(e => tyToOpaqueMemberName(e, "unknown")).join(", ")}]`;
+    case "map": return `Map<${tyToOpaqueMemberName(ty.key, "unknown")}, ${tyToOpaqueMemberName(ty.value, "unknown")}>`;
+    case "set": return `Set<${tyToOpaqueMemberName(ty.elem, "unknown")}>`;
+    default: return fallbackText;
+  }
 }
 
 /** Merge null / undefined optionality flags with an inner Ty, flattening nested
@@ -557,7 +579,7 @@ export function typeToTsString(type: Type, ctx: ExtractTypeCtx = EMPTY_CTX): str
     const parts = [...new Set(unionTypes.map(t => typeToTsString(t, ctx)))];
     const real = parts.filter(p => p !== "undefined" && p !== "null");
     if (real.length <= 1) return parts.join(" | ");
-    const opaque = registerSynthOpaque(real, ctx.synthArrayUnions);
+    const opaque = registerSynthOpaque(real, ctx.synthArrayUnions, ctx.isSynthNameReserved);
     const hasNull = parts.includes("null");
     const hasUndef = parts.includes("undefined");
     if (hasNull && hasUndef) return `${opaque} | null | undefined`;
@@ -643,10 +665,16 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
   }
 
   if (Node.isUnionTypeNode(tn)) {
-    const arms = tn.getTypeNodes();
+    const rawArms = tn.getTypeNodes();
     // `T[] | U` synthesis on syntactic unions (preserving alias spellings like `Part[] | string`).
-    const synthName = trySynthArrayUnionFromNodes(arms, ctx);
+    const synthName = trySynthArrayUnionFromNodes(rawArms, ctx);
     if (synthName) return { kind: "user", name: synthName };
+
+    const collectUnionArms = (node: TypeNode): TypeNode[] => {
+      const u = unwrapParenTypeNode(node);
+      return Node.isUnionTypeNode(u) ? u.getTypeNodes().flatMap(collectUnionArms) : [node];
+    };
+    const arms = rawArms.flatMap(collectUnionArms);
 
     const isBoolLit = (a: TypeNode) => {
       const u = unwrapParenTypeNode(a);
@@ -684,15 +712,20 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     // `rec[k]` can lower to an equality chain.
     const isStrLit = (a: { node: TypeNode } | { syntheticBool: true }) =>
       !("syntheticBool" in a)
-      && Node.isLiteralTypeNode(a.node)
-      && a.node.getLiteral().getKind() === SyntaxKind.StringLiteral;
+      && Node.isLiteralTypeNode(unwrapParenTypeNode(a.node))
+      && (unwrapParenTypeNode(a.node) as import("ts-morph").LiteralTypeNode).getLiteral().getKind() === SyntaxKind.StringLiteral;
     if (nonNullish.length >= 2 && nonNullish.every(isStrLit)) {
       const values = nonNullish.map(a => {
-        const lit = (a as { node: TypeNode }).node;
+        const lit = unwrapParenTypeNode((a as { node: TypeNode }).node);
         const inner = Node.isLiteralTypeNode(lit) ? lit.getLiteral() : lit;
         return Node.isStringLiteral(inner) ? inner.getLiteralValue() : inner.getText();
       });
       return wrapNullability({ kind: "string", values }, hasNull, hasUndef);
+    }
+
+    // Mixed string + string literals (`string | "a"` -> `string`).
+    if (nonNullish.length >= 2 && nonNullish.every(a => !("syntheticBool" in a) && lowerTypeNode(a.node, ctx).kind === "string")) {
+      return wrapNullability({ kind: "string" }, hasNull, hasUndef);
     }
 
     // Numeric literal unions (`0 | 1 | 2`, `-1 | 0 | 1`) lower to `int`.
@@ -713,30 +746,27 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
       return wrapNullability({ kind: "int", big: true }, hasNull, hasUndef);
     }
 
-    // Deduplicate erased arms (e.g. `T | B` where `T extends B` erases to `B`).
-    if (ctx.typeParamMap && ctx.typeParamMap.size > 0 && nonNullish.length >= 2) {
-      const lowered = nonNullish.map(a =>
-        "syntheticBool" in a ? ({ kind: "bool" } as Ty) : eraseGenericTy(lowerTypeNode(a.node, ctx), ctx.typeParamMap!),
-      );
-      if (lowered.every(t => tyEqual(t, lowered[0]))) {
-        return wrapNullability(lowered[0], hasNull, hasUndef);
-      }
+    // Lower all non-nullish arms once (applying generic bounds erasure when active)
+    // and collapse when all arms lower to the same Ty (including single-arm unions).
+    const loweredNonNullish = nonNullish.map(a => {
+      const ty: Ty = "syntheticBool" in a ? { kind: "bool" } : lowerTypeNode(a.node, ctx);
+      return ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
+    });
+    if (loweredNonNullish.every(t => tyEqual(t, loweredNonNullish[0]))) {
+      return wrapNullability(loweredNonNullish[0], hasNull, hasUndef);
     }
 
-    if (nonNullish.length === 1) {
-      const sole = nonNullish[0];
-      const inner: Ty = "syntheticBool" in sole ? { kind: "bool" } : lowerTypeNode(sole.node, ctx);
-      return wrapNullability(inner, hasNull, hasUndef);
-    }
-
-    // Multi-member union with a nullish arm (`A | B | undefined`).
-    if (hasNull || hasUndef) {
-      const restText = nonNullish
-        .map(a => ("syntheticBool" in a ? "boolean" : eraseTypeText(a.node.getText(), ctx.typeParamMap)))
-        .join(" | ");
-      return wrapNullability({ kind: "user", name: restText }, hasNull, hasUndef);
-    }
-    return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
+    // Multi-member unmodelable union -> opaque type, preserving outer null/undefined
+    // (matching lowerCheckerType so syntactic and checker paths produce identical names).
+    const memberNames = loweredNonNullish.map((ty, i) => {
+      const arm = nonNullish[i];
+      const fallback = "syntheticBool" in arm
+        ? "boolean"
+        : eraseTypeText(unwrapParenTypeNode(arm.node).getText(), ctx.typeParamMap);
+      return tyToOpaqueMemberName(ty, fallback);
+    });
+    const opaqueName = registerSynthOpaque(memberNames, ctx.synthArrayUnions, ctx.isSynthNameReserved);
+    return wrapNullability({ kind: "user", name: opaqueName }, hasNull, hasUndef);
   }
 
   if (Node.isArrayTypeNode(tn)) {
@@ -778,6 +808,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     const lk = lit.getKind();
     if (lk === SyntaxKind.NullKeyword) return { kind: "null" };
     if (lk === SyntaxKind.TrueKeyword || lk === SyntaxKind.FalseKeyword) return { kind: "bool" };
+    if (lk === SyntaxKind.StringLiteral) return { kind: "string" };
     if (lk === SyntaxKind.NumericLiteral) return { kind: "int" };
     if (lk === SyntaxKind.BigIntLiteral) return { kind: "int", big: true };
     if (Node.isPrefixUnaryExpression(lit) && lit.getOperand().getKind() === SyntaxKind.NumericLiteral) {
@@ -1011,7 +1042,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
     // Multi-member unmodelable union -> opaque type, preserving outer null/undefined.
     const realNames = [...new Set(nonNullish.map(t => typeToTsString(t, ctx)))]
       .filter(p => p !== "undefined" && p !== "null");
-    const opaqueName = registerSynthOpaque(realNames, ctx.synthArrayUnions);
+    const opaqueName = registerSynthOpaque(realNames, ctx.synthArrayUnions, ctx.isSynthNameReserved);
     return wrapNullability({ kind: "user", name: opaqueName }, hasNull, hasUndef);
   }
 

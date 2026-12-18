@@ -3632,6 +3632,48 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     for (const cls of classes) for (const field of cls.fields) {
       for (const m of field.tsType.matchAll(/\b([A-Za-z_]\w*)\b/g)) markType(m[1]);
     }
+    // Synthesized `Opaque_*` union decls appear in `Ty` trees even when `tsType`
+    // retains the original union spelling (`string | number`), so retain any
+    // opaque decl referenced by the selected surface.
+    const synthOpaqueNames = new Set(typeDecls.filter(d => d.kind === "opaque").map(d => d.name));
+    if (synthOpaqueNames.size > 0) {
+      const markOpaqueInTy = (ty: Ty | undefined): void => {
+        if (!ty) return;
+        switch (ty.kind) {
+          case "user": if (synthOpaqueNames.has(ty.name)) markType(ty.name); return;
+          case "optional": case "nullish": markOpaqueInTy(ty.inner); return;
+          case "array": case "set": markOpaqueInTy(ty.elem); return;
+          case "map": markOpaqueInTy(ty.key); markOpaqueInTy(ty.value); return;
+          case "tuple": ty.elems.forEach(markOpaqueInTy); return;
+          case "fn": ty.params.forEach(markOpaqueInTy); markOpaqueInTy(ty.result); return;
+        }
+      };
+      const markOpaqueInStmts = (stmts: RawStmt[]): void => {
+        for (const s of stmts) {
+          if (s.kind === "let") markOpaqueInTy(s.type);
+          else if (s.kind === "if") { markOpaqueInStmts(s.then); markOpaqueInStmts(s.else); }
+          else if (s.kind === "while" || s.kind === "forof") markOpaqueInStmts(s.body);
+          else if (s.kind === "switch") { s.cases.forEach(c => markOpaqueInStmts(c.body)); markOpaqueInStmts(s.defaultBody); }
+        }
+      };
+      for (const { fn } of selected) {
+        fn.params.forEach(p => markOpaqueInTy(p.type));
+        markOpaqueInTy(fn.returnTy);
+        markOpaqueInStmts(fn.body);
+      }
+      for (const cls of classes) {
+        cls.fields.forEach(f => markOpaqueInTy(f.type));
+        for (const m of cls.methods) {
+          m.params.forEach(p => markOpaqueInTy(p.type));
+          markOpaqueInTy(m.returnTy);
+          markOpaqueInStmts(m.body);
+        }
+      }
+      for (const ext of _externs.values()) {
+        ext.params.forEach(p => markOpaqueInTy(p.type));
+        markOpaqueInTy(ext.returnTy);
+      }
+    }
     typeDecls.splice(0, typeDecls.length, ...typeDecls.filter(d => {
       if (!neededTypes.has(d.name) && !declaredNames.has(d.name)) return false;
       const sym = localTypeDeclSymbols.get(d);

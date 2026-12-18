@@ -256,14 +256,16 @@ test("synthesized T[] | U array union and Opaque_* multi-member union", () => {
     assert.deepEqual(synthDecls[0].variants?.[1].fields[0].type, { kind: "string" });
   }
 
-  const opaqueDecls: TypeDeclInfo[] = [];
-  const opaque = getVarType(
-    "interface A { a: number } interface B { b: string } declare const x: A | B | undefined;",
-    "x",
-    { useTypeNode: false, ctx: { synthArrayUnions: opaqueDecls } },
-  );
-  assert.deepEqual(opaque.ty, { kind: "optional", inner: { kind: "user", name: "Opaque_A_or_B" } });
-  assert.deepEqual(opaqueDecls, [{ name: "Opaque_A_or_B", kind: "opaque" }]);
+  for (const useTypeNode of [false, true]) {
+    const opaqueDecls: TypeDeclInfo[] = [];
+    const opaque = getVarType(
+      "interface A { a: number } interface B { b: string } declare const x: A | B | undefined;",
+      "x",
+      { useTypeNode, ctx: { synthArrayUnions: opaqueDecls } },
+    );
+    assert.deepEqual(opaque.ty, { kind: "optional", inner: { kind: "user", name: "Opaque_A_or_B" } });
+    assert.deepEqual(opaqueDecls, [{ name: "Opaque_A_or_B", kind: "opaque" }]);
+  }
 });
 
 test("collapsed single-variant union recovery via collapsedUnionMap", () => {
@@ -2179,6 +2181,100 @@ export function fb(x: B): B { return x; }
       `batch gen-check must match single-file enum order (stdout=${batchCheck.stdout}, stderr=${batchCheck.stderr})`,
     );
     assert.equal(readFileSync(path.join(dir, "b.dfy.gen"), "utf8"), singleGen);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("syntactic multi-member unions synthesize canonical Opaque_* types matching checker path", () => {
+  for (const useTypeNode of [false, true]) {
+    const d1: TypeDeclInfo[] = [];
+    const r1 = getVarType("declare const x: string | number;", "x", { useTypeNode, ctx: { synthArrayUnions: d1 } });
+    assert.deepEqual(r1.ty, { kind: "user", name: "Opaque_number_or_string" });
+    assert.deepEqual(d1, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+
+    const d2: TypeDeclInfo[] = [];
+    const r2 = getVarType("declare const x: number | string;", "x", { useTypeNode, ctx: { synthArrayUnions: d2 } });
+    assert.deepEqual(r2.ty, { kind: "user", name: "Opaque_number_or_string" });
+    assert.deepEqual(d2, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+
+    const d3: TypeDeclInfo[] = [];
+    const r3 = getVarType("declare const x: ReadonlyArray<string | number>;", "x", { useTypeNode, ctx: { synthArrayUnions: d3 } });
+    assert.deepEqual(r3.ty, { kind: "array", elem: { kind: "user", name: "Opaque_number_or_string" } });
+    assert.deepEqual(d3, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+
+    const d4: TypeDeclInfo[] = [];
+    const r4 = getVarType("declare const x: (string | null) | number;", "x", { useTypeNode, ctx: { synthArrayUnions: d4 } });
+    assert.deepEqual(r4.ty, { kind: "optional", inner: { kind: "user", name: "Opaque_number_or_string" }, absent: "null" });
+    assert.deepEqual(d4, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+
+    const r5 = getVarType('declare const x: string | "a";', "x", { useTypeNode });
+    assert.deepEqual(r5.ty, { kind: "string" });
+  }
+
+  // Collision avoidance: user type named Opaque_number_or_string must not capture `string | number`.
+  const reserved = new Set(["Opaque_number_or_string"]);
+  const collisionDecls: TypeDeclInfo[] = [{ name: "Opaque_number_or_string", kind: "record", fields: [{ name: "x", tsType: "number", type: { kind: "int" } }] }];
+  const rCol = getVarType(
+    "interface Opaque_number_or_string { x: number } declare const y: string | number;",
+    "y",
+    { useTypeNode: true, ctx: { synthArrayUnions: collisionDecls, isSynthNameReserved: n => reserved.has(n) } },
+  );
+  assert.deepEqual(rCol.ty, { kind: "user", name: "Opaque_number_or_string_2" });
+  assert.ok(collisionDecls.some(d => d.name === "Opaque_number_or_string_2" && d.kind === "opaque"));
+
+  // End-to-end Dafny verification: syntactic `number | string`, inferred local,
+  // `ReadonlyArray<string | number>`, and imported extern `compareKeys(a: string | number, b: string | number)`
+  // all emit valid Dafny with canonical `Opaque_number_or_string` (never raw `type string | number(==)`).
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-opaque-union-"));
+  const lscBin = path.resolve(import.meta.dirname, "../dist/lsc.js");
+  try {
+    writeFileSync(
+      path.join(dir, "cmp.ts"),
+      `export function compareKeys(a: string | number, b: string | number): number {
+  return a === b ? 0 : -1;
+}
+`,
+      "utf8",
+    );
+    const samplePath = path.join(dir, "sample.ts");
+    writeFileSync(
+      samplePath,
+      `import { compareKeys } from "./cmp.js";
+
+export function id(x: number | string): string | number {
+  //@ verify
+  //@ ensures \\result === x
+  const y = x;
+  return y;
+}
+
+export function firstKey(xs: ReadonlyArray<string | number>): (string | number) | undefined {
+  //@ verify
+  //@ ensures xs.length > 0 ==> \\result === xs[0]
+  //@ ensures xs.length === 0 ==> \\result === undefined
+  if (xs.length === 0) return undefined;
+  return xs[0];
+}
+
+export function compareFirst(xs: ReadonlyArray<string | number>, k: string | number): number {
+  //@ verify
+  //@ requires xs.length > 0
+  return compareKeys(xs[0], k);
+}
+`,
+      "utf8",
+    );
+
+    const res = spawnSync("node", [lscBin, "check", "--backend=dafny", samplePath], {
+      cwd: dir,
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `sample.ts should verify in Dafny (stdout=${res.stdout}, stderr=${res.stderr})`);
+    const gen = readFileSync(path.join(dir, "sample.dfy.gen"), "utf8");
+    assert.doesNotMatch(gen, /string \| number/);
+    assert.match(gen, /type Opaque_number_or_string\(==\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
