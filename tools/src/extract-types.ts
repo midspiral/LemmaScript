@@ -174,46 +174,75 @@ function resolveCollectionTypeNode(
   return { node: cur, subst };
 }
 
-function builtinCollectionKind(type: Type): "array" | "set" | "map" | null {
-  if (isBuiltinArrayType(type)) return "array";
+function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; indexKeyTy?: Ty } | null {
+  if (isBuiltinArrayType(type)) return { kind: "array" };
   const symTarget = unwrapAliasSymbol(type.getSymbol());
   if (symTarget && isDefaultLibCollectionSymbol(symTarget) && type.getTypeArguments().length > 0) {
     const n = symTarget.getName();
-    if (n === "Set" || n === "ReadonlySet") return "set";
-    if (n === "Map" || n === "ReadonlyMap") return "map";
+    if (n === "Set" || n === "ReadonlySet") return { kind: "set" };
+    if (n === "Map" || n === "ReadonlyMap") return { kind: "map" };
   }
   if (type.isObject() && !type.isIntersection()
-      && type.getProperties().length === 0 && type.getCallSignatures().length === 0
-      && (type.getStringIndexType() || type.getNumberIndexType())) {
-    return "map";
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
+    if (type.getStringIndexType()) return { kind: "map", indexKeyTy: { kind: "string" } };
+    if (type.getNumberIndexType()) return { kind: "map", indexKeyTy: { kind: "int" } };
   }
   return null;
+}
+
+function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {
+  if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 2) {
+    const target = unwrapAliasSymbol(resolveTypeRefSymbol(tn, ctx));
+    if (!target || target.getDeclarations().length === 0
+        || (isDefaultLibSymbol(target) && target.getName() === "Record")) {
+      return tn.getTypeArguments()[1];
+    }
+  }
+  if (Node.isTypeLiteral(tn)) {
+    const members = tn.getMembers();
+    if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
+      return members[0].getReturnTypeNode();
+    }
+  }
+  return undefined;
 }
 
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`) and a
  *  non-self-referential TypeScript spelling, ignoring any outer user type-alias
  *  wrapper. When `typeNode` is provided, unwraps aliases syntactically and
  *  reuses `lowerTypeNode` so declared type arguments (such as `| null` under
- *  non-strict null checks) are preserved. Returns `null` for non-collections. */
+ *  non-strict null checks) are preserved. For pure index-signature dictionaries,
+ *  uses TypeScript's resolved index key domain while lowering the value from
+ *  its declared syntax. Returns `null` for non-collections. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
   typeNode?: TypeNode,
 ): { ty: Ty; tsType: string } | null {
-  const kind = builtinCollectionKind(type);
-  if (!kind) return null;
+  const info = builtinCollectionInfo(type);
+  if (!info) return null;
   let ty: Ty;
   if (typeNode) {
     const resolved = resolveCollectionTypeNode(typeNode, ctx);
-    ty = lowerTypeNode(resolved.node, ctx, resolved.subst);
-    if (ty.kind !== kind) {
-      throw new Error(
-        `Collection type alias '${resolved.node.getText()}' cannot preserve declared type arguments; spell the underlying collection directly`,
-      );
+    if (info.indexKeyTy) {
+      const valNode = extractIndexValueNode(resolved.node, ctx);
+      if (!valNode) {
+        throw new Error(
+          `Collection type alias '${resolved.node.getText()}' cannot preserve declared index value type; spell Record<..., ...> or an index signature directly`,
+        );
+      }
+      ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
+    } else {
+      ty = lowerTypeNode(resolved.node, ctx, resolved.subst);
+      if (ty.kind !== info.kind) {
+        throw new Error(
+          `Collection type alias '${resolved.node.getText()}' cannot preserve declared type arguments; spell the underlying collection directly`,
+        );
+      }
     }
   } else {
     ty = lowerCheckerType(type, ctx, new Set(), true);
-    if (ty.kind !== kind) return null;
+    if (ty.kind !== info.kind) return null;
   }
   const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(ty, ctx.typeParamMap)
@@ -931,20 +960,6 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst)
     case SyntaxKind.UndefinedKeyword: return { kind: "void" };
     case SyntaxKind.UnknownKeyword:
     case SyntaxKind.AnyKeyword: return { kind: "unknown" };
-  }
-  if (Node.isTypeLiteral(tn)) {
-    const members = tn.getMembers();
-    if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
-      const keyNode = members[0].getKeyTypeNode();
-      const valNode = members[0].getReturnTypeNode();
-      if (keyNode && valNode && (keyNode.getKind() === SyntaxKind.StringKeyword || keyNode.getKind() === SyntaxKind.NumberKeyword)) {
-        return {
-          kind: "map",
-          key: keyNode.getKind() === SyntaxKind.StringKeyword ? { kind: "string" } : { kind: "int" },
-          value: lowerTypeNode(valNode, ctx, subst),
-        };
-      }
-    }
   }
   if (Node.isTypeReference(tn)) {
     const typeName = tn.getTypeName();

@@ -138,6 +138,9 @@ test("Record<string, V> / Record<number, V> aliases lower to map, while finite-k
   const { raw, dfy } = emitDafnyFromTs(`
     export type Counts = Record<string, number>;
     export type IdMap = Record<number, string>;
+    export type UnionKeyMap = Record<string | number, number>;
+    export type Key = string;
+    export type AliasedKeyDict = { [k: Key]: number };
     export type StatusCounts = Record<"open" | "closed", number>;
 
     export function getCount(c: Counts, k: string): number {
@@ -148,6 +151,16 @@ test("Record<string, V> / Record<number, V> aliases lower to map, while finite-k
     export function getLabel(m: IdMap, id: number): string {
       //@ verify
       return m[id] ?? "";
+    }
+
+    export function getUnionKey(m: UnionKeyMap, k: string): number {
+      //@ verify
+      return m[k] ?? 0;
+    }
+
+    export function getAliasedKey(m: AliasedKeyDict, k: string): number {
+      //@ verify
+      return m[k] ?? 0;
     }
 
     export function totalStatus(sc: StatusCounts): number {
@@ -161,8 +174,27 @@ test("Record<string, V> / Record<number, V> aliases lower to map, while finite-k
   assert.deepEqual(byName.get("Counts")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("IdMap")?.kind, "alias");
   assert.deepEqual(byName.get("IdMap")?.aliasOfTy, { kind: "map", key: { kind: "int" }, value: { kind: "string" } });
+  assert.equal(byName.get("UnionKeyMap")?.kind, "alias");
+  assert.deepEqual(byName.get("UnionKeyMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.equal(byName.get("AliasedKeyDict")?.kind, "alias");
+  assert.deepEqual(byName.get("AliasedKeyDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("StatusCounts")?.kind, "record");
   assert.match(dfy, /datatype StatusCounts = StatusCounts\(open: int, closed: int\)/);
+  assert.doesNotMatch(dfy, /Opaque_string_or_number/);
+
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-dict-keys-"));
+  try {
+    const dfyPath = path.join(dir, "main.dfy");
+    writeFileSync(dfyPath, dfy, "utf8");
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit", "15", dfyPath], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("brownfield //@ verify mode retains element/value types nested inside collection aliases", () => {
