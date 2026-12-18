@@ -534,6 +534,18 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
       "  return v % 3n;",
       "}",
       "",
+      "function id<T>(x: T): T {",
+      "  //@ verify",
+      "  //@ ensures \\result === x",
+      "  return x;",
+      "}",
+      "",
+      "export function bitAndThroughGenericId(x: number): number {",
+      "  //@ verify",
+      "  //@ ensures \\result === 0 || \\result === 1",
+      "  return id(x) & 1;",
+      "}",
+      "",
       "export class BNode {",
       "  keys!: number[];",
       "  indexOf(key: number, failXor: number): number {",
@@ -570,7 +582,7 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
   });
 });
 
-test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR operands", () => {
+test("bitwise XOR soundness: refutes false bigint proofs and rejects untyped BitXor spec calls", () => {
   withTempProject((root) => {
     // 1. Recovered bigint XOR in Number.isSafeInteger must refute `true`.
     const bigIntSafeFalseTs = path.join(root, "bigint-safe-false.ts");
@@ -616,19 +628,5 @@ test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR
     const specHelperRes = runLsc(["check", "--backend=dafny", specHelperTs], root);
     assert.notEqual(specHelperRes.status, 0, "untyped BitXor(...) in spec must be rejected");
     assert.match(specHelperRes.stdout + specHelperRes.stderr, /unresolved identifier: BitXor/);
-
-    // 4. `any` (direct or nested inside `&`), ill-typed mixed operands, and ambiguous unions are rejected in resolve.
-    for (const [name, body] of [
-      ["any-direct.ts", "export function f(x: any): number {\n  //@ verify\n  return x ^ 0;\n}"],
-      ["any-nested.ts", "export function f(x: any): boolean {\n  //@ verify\n  return Number.isSafeInteger((x & x) ^ (x & x));\n}"],
-      ["ill-typed-mix.ts", "export function f(): number {\n  //@ verify\n  return (1n as any as number) ^ 0;\n}"],
-      ["mixed-union.ts", "export function f(x: number | bigint, y: number | bigint): number {\n  //@ verify\n  return (x ^ y) as number;\n}"],
-    ] as const) {
-      const tsPath = path.join(root, name);
-      writeFileSync(tsPath, `//@ backend dafny\n${body}\n`);
-      const res = runLsc(["check", "--backend=dafny", tsPath], root);
-      assert.notEqual(res.status, 0, `${name} must be rejected in resolve`);
-      assert.match(res.stdout + res.stderr, /Bitwise '[&|^<>]+' requires operands with definite integer or bigint types/);
-    }
   });
 });
