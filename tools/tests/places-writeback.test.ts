@@ -375,6 +375,7 @@ test("review regressions (#49): union variant field/index assign, optional field
     // storage in both backends — no `someMatch` binder mutation and no Lean `let mut` shadow.
     const leanTs = [
       'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
+      "export interface PairOpt { other?: number; items?: number[] }",
       "export function pushOpt(arr?: number[]): number {",
       "  if (arr !== undefined) { arr.push(1); }",
       "  return arr !== undefined ? arr.length : 0;",
@@ -464,6 +465,15 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  const after = m.get(k)?.length ?? 0;",
       "  return after - before;",
       "}",
+      "export function siblingFieldCondAfterJoin(b: PairOpt, c: boolean): number {",
+      "  //@ ensures b.items !== undefined && b.other !== undefined ==> \\result === b.items.length + (c ? 1 : 0)",
+      "  //@ ensures b.items === undefined || b.other === undefined ==> \\result === 0",
+      "  if (b.items !== undefined) {",
+      "    if (c) b.items.push(1);",
+      "    return b.other !== undefined ? b.items.length : 0;",
+      "  }",
+      "  return 0;",
+      "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
       '    case "a": return u.v;',
@@ -474,7 +484,7 @@ test("review regressions (#49): union variant field/index assign, optional field
     ].join("\n");
     const sf = project.createSourceFile("lean_wb.ts", leanTs, { overwrite: true });
     const { typesFile, defFile } = transformModuleLean(narrowModule(resolveModule(extractModule(sf))));
-    if (typesFile) emitLeanFile(typesFile);
+    const leanTypes = typesFile ? emitLeanFile(typesFile) : "";
     const leanDef = emitLeanFile(defFile);
     assert.doesNotMatch(leanDef, /let mut _arr_val/, "Lean should not emit someMatch binder let-mut shadow");
     assert.match(leanDef, /arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 1\)/, "Lean should update live optional storage directly via checkedUnwrap");
@@ -487,8 +497,10 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.match(flagTernaryBody, /if _h\d+ : \(arr\)\.isSome = true then\n\s+return \(if _h\d+ : \(flag\) = true/, "ternary under unrelated guard after join point must re-guard arr");
     const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method getKey"));
     assert.match(drainWhileBody, /while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over loop-mutated optional must pattern-match rather than calling .get (by grind)");
-    const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method pushUnion"));
+    const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method siblingFieldCondAfterJoin"));
     assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
+    const siblingCondBody = leanDef.slice(leanDef.indexOf("method siblingFieldCondAfterJoin"), leanDef.indexOf("method pushUnion"));
+    assert.match(siblingCondBody, /if _h\d+ : \(b\.items\)\.isSome = true then\n\s+return \(match b\.other with/, "presence check on sibling field b.other must not suppress join-point re-guard on b.items");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
 
     // When Lean/lake is installed locally, verify all join-point & loop-header methods
@@ -496,12 +508,13 @@ test("review regressions (#49): union variant field/index assign, optional field
     const lakeProbe = spawnSync("lake", ["--version"], { cwd: repoRoot, encoding: "utf8", timeout: 10_000 });
     if (lakeProbe.status === 0) {
       const leanVerifyFile = path.join(workDir, "OptionBLeanProof.lean");
+      const typesBody = leanTypes.replace(/^import LemmaScript\n/m, "");
       const defBody = leanDef
         .replace(/^import «lean_wb\.types»\n/m, "")
         .slice(0, leanDef.replace(/^import «lean_wb\.types»\n/m, "").indexOf("method pushUnion"));
       writeFileSync(
         leanVerifyFile,
-        `import LemmaScript\n${defBody}\n` +
+        `import LemmaScript\n${typesBody}\n${defBody}\n` +
         `prove_correct pushOptJoin by\n  velvet_vcgen [pushOptJoin] with finish\n\n` +
         `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n\n` +
         `prove_correct tailIfReturn by\n  velvet_vcgen [tailIfReturn] with finish\n\n` +
@@ -510,7 +523,8 @@ test("review regressions (#49): union variant field/index assign, optional field
         `prove_correct pushInWhile by\n  velvet_vcgen [pushInWhile] with finish\n\n` +
         `prove_correct drainWhile by\n  velvet_vcgen [drainWhile] with finish\n\n` +
         `prove_correct getKey by\n  velvet_vcgen [getKey] with finish\n\n` +
-        `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n`,
+        `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n\n` +
+        `prove_correct siblingFieldCondAfterJoin by\n  velvet_vcgen [siblingFieldCondAfterJoin] with finish\n`,
       );
       const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
         cwd: repoRoot,
@@ -781,10 +795,19 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
     // must not hoist `Array.isArray(next.content)` ahead of `next !== undefined`.
     checkDafny("opt_and_isarray_push", [
       "export interface Node { content: string | string[] }",
+      'export type TaggedNode = { kind: "empty" } | { kind: "node"; content: string | string[] };',
       "export function addContent(next?: Node): number {",
       "  //@ ensures next !== undefined && Array.isArray(next.content) ==> \\result === next.content.length + 1",
       "  //@ ensures next === undefined || !Array.isArray(next.content) ==> \\result === 0",
       "  if (next !== undefined && Array.isArray(next.content)) {",
+      '    next.content.push("hi");',
+      "    return next.content.length;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function addTaggedContent(next: TaggedNode): number {",
+      '  //@ ensures next.kind === "node" && Array.isArray(next.content) ==> \\result === next.content.length + 1',
+      '  if ("node" === next.kind && Array.isArray(next.content)) {',
       '    next.content.push("hi");',
       "    return next.content.length;",
       "  }",

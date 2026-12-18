@@ -21,7 +21,7 @@
  */
 
 import type { TExpr, TStmt, Ty } from "./typedir.js";
-import { isNullishStorageTy, optAbsent } from "./typedir.js";
+import { anyTExpr, isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
 import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
@@ -514,19 +514,21 @@ export function typeofStringFact(e: TExpr, ctx: CondCtx): (IsArrayFact & { varia
   return { scrutinee: tof, typeName: tof.ty.name, variant: "NonArrayBranch" };
 }
 
-function flattenAnd(e: TExpr): TExpr[] {
-  return e.kind === "binop" && e.op === "&&" ? [...flattenAnd(e.left), ...flattenAnd(e.right)] : [e];
-}
-
-function isStrictPrefixPath(prefix: TExpr, full: TExpr): boolean {
-  const p = pathParts(prefix), f = pathParts(full);
-  return !!p && !!f && p.length < f.length && p.every((s, i) => s === f[i]);
-}
-
-function guardedScrutinee(c: TExpr, ctx: CondCtx): TExpr | null {
-  if (c.kind === "binop" && c.left.kind === "field" && c.left.isDiscriminant) return c.left.obj;
-  return presentFact(c)?.scrutinee ?? variantFact(c, ctx)?.scrutinee ??
-    negVariantFact(c, ctx)?.scrutinee ?? typeofStringFact(c, ctx)?.scrutinee ?? null;
+function guardsPrefixOfPath(guard: TExpr, scrutinee: TExpr): boolean {
+  const parts = pathParts(scrutinee);
+  if (!parts || parts.length < 2) return false;
+  const isPrefix = (x: TExpr): boolean => {
+    const p = pathParts(x);
+    return !!p && p.length < parts.length && p.every((s, i) => s === parts[i]);
+  };
+  return anyTExpr(guard, e =>
+    ((e.ty.kind === "optional" || e.ty.kind === "nullish") && isPrefix(e)) ||
+    (e.kind === "field" && !!e.isDiscriminant && isPrefix(e.obj)) ||
+    (e.kind === "unop" && e.op === "typeof" && isPrefix(e.expr)) ||
+    (e.kind === "binop" && e.op === "in" && e.left.kind === "str" && isPrefix(e.right)) ||
+    (e.kind === "call" && e.fn.kind === "field" && e.fn.field === "isArray" &&
+      e.fn.obj.kind === "var" && e.fn.obj.name === "Array" && e.args.length === 1 && isPrefix(e.args[0])) ||
+    ((e.kind === "someMatch" || e.kind === "tagMatch") && isPrefix(e.scrutinee)));
 }
 
 /** Leading `Array.isArray(path)` fact of an `&&` chain (positive form only — a
@@ -537,10 +539,7 @@ export function leadingIsArray(cond: TExpr, ctx: CondCtx) {
   return extractConjunct(
     cond,
     e => isArrayFact(e, ctx),
-    (earlier, candidate) => !flattenAnd(earlier).some(c => {
-      const g = guardedScrutinee(c, ctx);
-      return g !== null && isStrictPrefixPath(g, candidate.scrutinee);
-    }),
+    (earlier, candidate) => !guardsPrefixOfPath(earlier, candidate.scrutinee),
   );
 }
 

@@ -828,18 +828,39 @@ function exprRootVar(e: Expr): string | null {
   return null;
 }
 
-/** Side-effect-free structural key for an unwrap target path, avoiding `emitExpr` counters. */
-function unwrapTargetKey(e: Expr): string | null {
-  if (e.kind === "var") return e.name;
-  if (e.kind === "num" || e.kind === "bigint") return `${e.value}`;
-  if (e.kind === "str") return JSON.stringify(e.value);
-  if (e.kind === "field") { const o = unwrapTargetKey(e.obj); return o !== null ? `${o}.${e.field}` : null; }
-  if (e.kind === "checkedUnwrap") { const o = unwrapTargetKey(e.expr); return o !== null ? `${o}!` : null; }
-  if (e.kind === "index") {
-    const a = unwrapTargetKey(e.arr), i = unwrapTargetKey(e.idx);
-    return a !== null && i !== null ? `${a}[${i}]` : null;
+/** Total side-effect-free structural key for an unwrap target, stripping
+ *  incidental field/union metadata while avoiding `emitExpr` counters. */
+function unwrapTargetKey(e: Expr): string {
+  switch (e.kind) {
+    case "var": return `v:${e.name}`;
+    case "field": return `${unwrapTargetKey(e.obj)}.${e.field}`;
+    case "tupleProj": return `${unwrapTargetKey(e.obj)}.#${e.index}/${e.arity}`;
+    case "checkedUnwrap": return `${unwrapTargetKey(e.expr)}!`;
+    case "index": return `${unwrapTargetKey(e.arr)}[${unwrapTargetKey(e.idx)}]`;
+    case "stringIndex": return `s:${unwrapTargetKey(e.str)}[${unwrapTargetKey(e.idx)}]`;
+    case "binop": return `(${unwrapTargetKey(e.left)}${e.op}${unwrapTargetKey(e.right)})`;
+    case "unop": return `(${e.op}${unwrapTargetKey(e.expr)})`;
+    case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
+      return `${e.kind}(${unwrapTargetKey(e.expr)})`;
+    default: return JSON.stringify(e);
   }
-  return null;
+}
+
+const PRESENCE_PROPS = new Set(["isNull", "isUndefined", "isValue", "isSome", "isNone", "Some?", "None?"]);
+
+/** True when `guard` tests the presence of the optional/nullish/map target `key`
+ *  (rather than merely passing it as an optional argument to a pure function). */
+function guardsPresenceOf(guard: Expr, key: string): boolean {
+  return anyExpr(guard, x =>
+    (x.kind === "match" && unwrapTargetKey(x.scrutinee) === key) ||
+    ((x.kind === "methodCall" || x.kind === "field") &&
+      PRESENCE_PROPS.has(x.kind === "methodCall" ? x.method : x.field) &&
+      unwrapTargetKey(x.obj) === key) ||
+    (x.kind === "methodCall" && (x.method === "has" || x.method === "contains") && x.args.length === 1 &&
+      `${unwrapTargetKey(x.obj)}[${unwrapTargetKey(x.args[0])}]` === key) ||
+    (x.kind === "binop" && x.op === "in" && `${unwrapTargetKey(x.right)}[${unwrapTargetKey(x.left)}]` === key) ||
+    (x.kind === "binop" && (x.op === "=" || x.op === "≠" || x.op === "==" || x.op === "!=") &&
+      (unwrapTargetKey(x.left) === key || unwrapTargetKey(x.right) === key)));
 }
 
 /** Collect `checkedUnwrap` nodes inside `e` (innermost first) whose presence is
@@ -851,7 +872,7 @@ function collectCheckedUnwrapsInExpr(e: Expr, out: UnwrapHit[]): void {
     collectCheckedUnwrapsInExpr(sub, inner);
     for (const c of inner) {
       const k = unwrapTargetKey(c.expr);
-      if (k === null || !guards.some(g => anyExpr(g, x => unwrapTargetKey(x) === k))) out.push(c);
+      if (!guards.some(g => guardsPresenceOf(g, k))) out.push(c);
     }
   };
   switch (e.kind) {
@@ -868,7 +889,7 @@ function collectCheckedUnwrapsInExpr(e: Expr, out: UnwrapHit[]): void {
       guarded(e.conclusion, e.premises);
       return;
     case "if": rec(e.cond); guarded(e.then, [e.cond]); guarded(e.else, [e.cond]); return;
-    case "match": rec(e.scrutinee); e.arms.forEach(a => guarded(a.body, [e.scrutinee])); return;
+    case "match": rec(e.scrutinee); e.arms.forEach(a => guarded(a.body, [e])); return;
     case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct": rec(e.expr); return;
     case "constructor": case "app": e.args.forEach(rec); return;
     case "field": case "tupleProj": rec(e.obj); return;
@@ -909,7 +930,7 @@ function emitLoopHeaderExpr(e: Expr, loopMutated: ReadonlySet<string>, mode: "bo
   const seen = new Set<string>();
   const guards = raw.flatMap(c => {
     const root = exprRootVar(c.expr), key = unwrapTargetKey(c.expr);
-    if (!root || !loopMutated.has(root) || !key || seen.has(key)) return [];
+    if (!root || !loopMutated.has(root) || seen.has(key)) return [];
     seen.add(key);
     return [{ expr: c.expr, key, isNullish: c.isNullish }];
   });
