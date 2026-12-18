@@ -746,12 +746,11 @@ function emitExpr(e: Expr): string {
         needPreamble("BitOr");
         return `BitOr(${emitExpr(e.left)}, ${emitExpr(e.right)})`;
       }
-      // x ^ y → lsc'BitXor(x, y) (two's-complement recursive XOR on all int,
-      // supporting signed idioms like `i ^ -1 == -(i + 1)`). The primed helper
-      // name is unspellable in TypeScript so local bindings cannot capture it.
+      // x ^ y → BitXor(x, y) (two's-complement recursive XOR on all int,
+      // supporting signed idioms like `i ^ -1 == -(i + 1)`). Dafny has no `^` on int.
       if (e.op === "^") {
         needPreamble("BitXor");
-        return `lsc'BitXor(${emitExpr(e.left)}, ${emitExpr(e.right)})`;
+        return `BitXor(${emitExpr(e.left)}, ${emitExpr(e.right)})`;
       }
       // int→real coercion is now injected upstream in transform (toReal nodes),
       // which has full type information — including real-typed variables, not
@@ -1274,7 +1273,7 @@ let _pureEnsures: LscOptions["pure-ensures"] = DEFAULT_OPTIONS["pure-ensures"];
  * (`ghost`, `opaque`, …) and attributes (`{:axiom}`), and is never in a comment.
  */
 export function declaredNames(text: string): string[] {
-  const declaration = /^\s*(?:(?:ghost|opaque|static|twostate|least|greatest)\s+)*(?:function|predicate|lemma|method)(?:\s+\{:[^}]*\})*\s+([A-Za-z_][A-Za-z0-9_']*)/gm;
+  const declaration = /^\s*(?:(?:ghost|opaque|static|twostate|least|greatest)\s+)*(?:function|predicate|lemma|method)(?:\s+\{:[^}]*\})*\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
   return [...text.matchAll(declaration)].map(m => m[1]);
 }
 

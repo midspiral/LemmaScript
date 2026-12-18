@@ -30,14 +30,14 @@ const BIT_OR = `function BitOr(x: int, y: int): int
   else 2 * BitOr(x / 2, y / 2) + (if x % 2 == 1 || y % 2 == 1 then 1 else 0)
 }`;
 
-const BIT_XOR = `function lsc'BitXor(x: int, y: int): int
+const BIT_XOR = `function BitXor(x: int, y: int): int
   decreases (if x >= 0 then x else -x - 1)
 {
   if x == 0 then y
   else if y == 0 then x
   else if x == -1 then -y - 1
   else if y == -1 then -x - 1
-  else 2 * lsc'BitXor(x / 2, y / 2) + (if (x % 2) != (y % 2) then 1 else 0)
+  else 2 * BitXor(x / 2, y / 2) + (if (x % 2) != (y % 2) then 1 else 0)
 }`;
 
 const JS_FLOOR_DIV = `function JSFloorDiv(a: int, b: int): int

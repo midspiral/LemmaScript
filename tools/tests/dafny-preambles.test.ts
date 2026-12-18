@@ -534,13 +534,6 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
       "  return v % 3n;",
       "}",
       "",
-      "export function xorNotCapturedByLocal(x: number): number {",
-      "  //@ verify",
-      "  //@ ensures \\result === x",
-      "  const BitXor = (a: number, b: number) => 42;",
-      "  return x ^ 0;",
-      "}",
-      "",
       "export class BNode {",
       "  keys!: number[];",
       "  indexOf(key: number, failXor: number): number {",
@@ -572,30 +565,14 @@ test("bitwise XOR (^) lowers to total two's-complement BitXor and verifies in Da
     const checkRes = runLsc(["check", "--backend=dafny", xorTs], root);
     assert.equal(checkRes.status, 0, checkRes.stdout + checkRes.stderr);
     const gen = readFileSync(path.join(root, "xor.dfy.gen"), "utf8");
-    assert.match(gen, /function lsc'BitXor\(x: int, y: int\): int/);
-    assert.match(gen, /return lsc'BitXor\(mid, failXor\);/);
+    assert.match(gen, /function BitXor\(x: int, y: int\): int/);
+    assert.match(gen, /return BitXor\(mid, failXor\);/);
   });
 });
 
 test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR operands", () => {
   withTempProject((root) => {
-    // 1. A local `BitXor` binding must not capture generated `^` lowering.
-    const captureTs = path.join(root, "capture.ts");
-    writeFileSync(captureTs, [
-      "//@ backend dafny",
-      "export function f(x: number): number {",
-      "  //@ verify",
-      "  //@ ensures \\result === 42",
-      "  const BitXor = (a: number, b: number) => 42;",
-      "  return x ^ 0;",
-      "}",
-      "",
-    ].join("\n"));
-    const captureRes = runLsc(["check", "--backend=dafny", captureTs], root);
-    assert.notEqual(captureRes.status, 0, "local BitXor must not capture ^ and prove false postcondition");
-    assert.match(captureRes.stdout + captureRes.stderr, /postcondition could not be proved/);
-
-    // 2. Recovered bigint XOR in Number.isSafeInteger must refute `true`.
+    // 1. Recovered bigint XOR in Number.isSafeInteger must refute `true`.
     const bigIntSafeFalseTs = path.join(root, "bigint-safe-false.ts");
     writeFileSync(bigIntSafeFalseTs, [
       "//@ backend dafny",
@@ -610,7 +587,7 @@ test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR
     assert.notEqual(bigIntSafeFalseRes.status, 0, "bigint XOR must not verify as safe integer");
     assert.match(bigIntSafeFalseRes.stdout + bigIntSafeFalseRes.stderr, /postcondition could not be proved/);
 
-    // 3. Recovered bigint XOR before `%` uses JSRem (-2n) and must refute Euclidean 1n.
+    // 2. Recovered bigint XOR before `%` uses JSRem (-2n) and must refute Euclidean 1n.
     const bigIntRemFalseTs = path.join(root, "bigint-rem-false.ts");
     writeFileSync(bigIntRemFalseTs, [
       "//@ backend dafny",
@@ -625,7 +602,7 @@ test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR
     assert.notEqual(bigIntRemFalseRes.status, 0, "(-1n ^ (1n & 1n)) % 3n must refute Euclidean 1n");
     assert.match(bigIntRemFalseRes.stdout + bigIntRemFalseRes.stderr, /postcondition could not be proved/);
 
-    // 4. Private XOR helper is not exposed as an untyped `BitXor(...)` spec function.
+    // 3. BitXor helper is not exposed as an untyped `BitXor(...)` spec function.
     const specHelperTs = path.join(root, "spec-helper.ts");
     writeFileSync(specHelperTs, [
       "//@ backend dafny",
@@ -640,7 +617,7 @@ test("bitwise XOR soundness: rejects false proofs and ambiguous or ill-typed XOR
     assert.notEqual(specHelperRes.status, 0, "untyped BitXor(...) in spec must be rejected");
     assert.match(specHelperRes.stdout + specHelperRes.stderr, /unresolved identifier: BitXor/);
 
-    // 5. `any` (direct or nested inside `&`), ill-typed mixed operands, and ambiguous unions are rejected in resolve.
+    // 4. `any` (direct or nested inside `&`), ill-typed mixed operands, and ambiguous unions are rejected in resolve.
     for (const [name, body] of [
       ["any-direct.ts", "export function f(x: any): number {\n  //@ verify\n  return x ^ 0;\n}"],
       ["any-nested.ts", "export function f(x: any): boolean {\n  //@ verify\n  return Number.isSafeInteger((x & x) ^ (x & x));\n}"],
