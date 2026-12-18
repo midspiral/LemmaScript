@@ -108,60 +108,36 @@ function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boo
   return false;
 }
 
-function formatSubstTypeNode(
-  tn: TypeNode,
-  subst: TypeNodeSubst,
-  ctx: ExtractTypeCtx,
-): string {
-  const typeParamMap = ctx.typeParamMap;
-  if (Node.isIndexedAccessTypeNode(tn) && !substReferencesAny(tn, subst)) {
-    return typeToTsString(tn.getType(), ctx);
+function tyToTsString(ty: Ty): string {
+  switch (ty.kind) {
+    case "int": return ty.big ? "bigint" : "number";
+    case "nat": return "nat";
+    case "real": return "real";
+    case "bool": return "boolean";
+    case "string": return "string";
+    case "null": return "null";
+    case "void": return "undefined";
+    case "unknown": return "unknown";
+    case "user": return ty.name;
+    case "array": return `${tyToTsString(ty.elem)}[]`;
+    case "set": return `Set<${tyToTsString(ty.elem)}>`;
+    case "map": return `Map<${tyToTsString(ty.key)}, ${tyToTsString(ty.value)}>`;
+    case "optional": return `${tyToTsString(ty.inner)} | ${optAbsent(ty)}`;
+    case "nullish": return `${tyToTsString(ty.inner)} | null | undefined`;
+    case "tuple": return `[${ty.elems.map(tyToTsString).join(", ")}]`;
+    case "fn": return `(${ty.params.map((p, i) => `p${i}: ${tyToTsString(p)}`).join(", ")}) => ${tyToTsString(ty.result)}`;
   }
-  if (subst.size === 0 && !hasIndexedAccessType(tn)) return eraseTypeText(tn.getText(), typeParamMap);
-  if (Node.isParenthesizedTypeNode(tn)) return `(${formatSubstTypeNode(tn.getTypeNode(), subst, ctx)})`;
-  if (Node.isUnionTypeNode(tn)) {
-    return tn.getTypeNodes().map(a => formatSubstTypeNode(a, subst, ctx)).join(" | ");
-  }
-  if (Node.isArrayTypeNode(tn)) {
-    return `${formatSubstTypeNode(tn.getElementTypeNode(), subst, ctx)}[]`;
-  }
-  if (Node.isTypeReference(tn)) {
-    const args = tn.getTypeArguments();
-    if (args.length === 0) {
-      const bound = subst.get(tn.getTypeName().getText());
-      if (bound) return formatSubstTypeNode(bound.node, bound.subst, ctx);
-      return eraseTypeText(tn.getText(), typeParamMap);
-    }
-    return `${tn.getTypeName().getText()}<${args.map(a => formatSubstTypeNode(a, subst, ctx)).join(", ")}>`;
-  }
-  return eraseTypeText(tn.getText(), typeParamMap);
 }
 
-function extractSubstTypeNode(
-  checkerType: Type,
-  tn: TypeNode,
-  ctx: ExtractTypeCtx,
-  subst: TypeNodeSubst,
-): Ty {
-  if (subst.size === 0) return extractTy(checkerType, tn, ctx);
-  const ty = lowerTypeNode(tn, ctx, subst);
-  return ctx.typeParamMap && ctx.typeParamMap.size > 0
-    ? eraseGenericTy(ty, ctx.typeParamMap)
-    : ty;
-}
-
-/** Follow outer parens and user type-alias references (both non-generic and
- *  generic, with capture-avoiding lexical substitution) to the underlying
- *  syntactic collection `TypeNode` (`Map<...>`, `Set<...>`, `Record<...>`,
- *  `{ [k: string]: ... }`, `T[]`), cycle-safe. */
+/** Follow outer parens and user type-alias references (including generic
+ *  aliases with default parameters, using capture-avoiding lexical
+ *  substitution) to the underlying syntactic collection `TypeNode`, cycle-safe. */
 function resolveCollectionTypeNode(
-  tn: TypeNode | undefined,
+  tn: TypeNode,
   ctx: ExtractTypeCtx,
-  initialSubst: TypeNodeSubst = new Map(),
-): { node: TypeNode; subst: TypeNodeSubst } | undefined {
-  if (!tn) return undefined;
+): { node: TypeNode; subst: TypeNodeSubst } {
   let cur = unwrapParenTypeNode(tn);
-  let subst: TypeNodeSubst = initialSubst;
+  let subst: TypeNodeSubst = new Map();
   const seen = new Set<ts.Symbol>();
   while (Node.isTypeReference(cur)) {
     const args = cur.getTypeArguments();
@@ -173,14 +149,11 @@ function resolveCollectionTypeNode(
         continue;
       }
     }
-    const sym = resolveTypeRefSymbol(cur, ctx);
-    const target = unwrapAliasSymbol(sym);
-    if (!target || isDefaultLibSymbol(target)) break;
-    if (seen.has(target.compilerSymbol)) break;
+    const target = unwrapAliasSymbol(resolveTypeRefSymbol(cur, ctx));
+    if (!target || isDefaultLibSymbol(target) || seen.has(target.compilerSymbol)) break;
     const decl = target.getDeclarations().find(Node.isTypeAliasDeclaration);
-    if (!decl) break;
-    const rhs = decl.getTypeNode();
-    if (!rhs) break;
+    const rhs = decl?.getTypeNode();
+    if (!decl || !rhs) break;
     const tps = decl.getTypeParameters();
     const nextSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
     let missingRequiredArg = false;
@@ -201,123 +174,51 @@ function resolveCollectionTypeNode(
   return { node: cur, subst };
 }
 
+function builtinCollectionKind(type: Type): "array" | "set" | "map" | null {
+  if (isBuiltinArrayType(type)) return "array";
+  const symTarget = unwrapAliasSymbol(type.getSymbol());
+  if (symTarget && isDefaultLibCollectionSymbol(symTarget) && type.getTypeArguments().length > 0) {
+    const n = symTarget.getName();
+    if (n === "Set" || n === "ReadonlySet") return "set";
+    if (n === "Map" || n === "ReadonlyMap") return "map";
+  }
+  if (type.isObject() && !type.isIntersection()
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0
+      && (type.getStringIndexType() || type.getNumberIndexType())) {
+    return "map";
+  }
+  return null;
+}
+
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`) and a
- *  non-self-referential TypeScript spelling from the underlying checker `Type`,
- *  ignoring any outer user type-alias wrapper (e.g. `type Multiset = Map<string, number>`,
- *  `type Tags = Set<string>`, `type Counts = Record<string, number>`, or chained /
- *  generic aliases thereof). When `typeNode` is provided, preserves the user's
- *  declared syntactic type arguments (e.g. `| null` / `| undefined` under
- *  non-strict null checks). Returns `null` when `type` is not a default-library
- *  collection. */
+ *  non-self-referential TypeScript spelling, ignoring any outer user type-alias
+ *  wrapper. When `typeNode` is provided, unwraps aliases syntactically and
+ *  reuses `lowerTypeNode` so declared type arguments (such as `| null` under
+ *  non-strict null checks) are preserved. Returns `null` for non-collections. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
   typeNode?: TypeNode,
 ): { ty: Ty; tsType: string } | null {
-  const resolved = resolveCollectionTypeNode(typeNode, ctx);
-  const resolvedNode = resolved?.node;
-  const resolvedSubst: TypeNodeSubst = resolved?.subst ?? new Map();
-  if (isBuiltinArrayType(type)) {
-    const elem = type.getArrayElementTypeOrThrow();
-    let elemNode: TypeNode | undefined;
-    if (resolvedNode) {
-      const unwrapped = Node.isTypeOperatorTypeNode(resolvedNode) && resolvedNode.getOperator() === SyntaxKind.ReadonlyKeyword
-        ? unwrapParenTypeNode(resolvedNode.getTypeNode())
-        : resolvedNode;
-      if (Node.isArrayTypeNode(unwrapped)) elemNode = unwrapped.getElementTypeNode();
-      else if (Node.isTypeReference(unwrapped) && unwrapped.getTypeArguments().length === 1) {
-        const refSym = resolveTypeRefSymbol(unwrapped, ctx);
-        const refTarget = unwrapAliasSymbol(refSym);
-        if (!refTarget || refTarget.getDeclarations().length === 0 || isDefaultLibCollectionSymbol(refTarget)) {
-          elemNode = unwrapped.getTypeArguments()[0];
-        }
-      }
-    }
-    const elemTy = elemNode
-      ? extractSubstTypeNode(elem, elemNode, ctx, resolvedSubst)
-      : lowerCheckerType(elem, ctx, new Set([type]));
-    const ty: Ty = { kind: "array", elem: elemTy };
-    const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-    const elemText = elemNode ? formatSubstTypeNode(elemNode, resolvedSubst, ctx) : typeToTsString(elem, ctx);
-    return { ty: finalTy, tsType: `${elemText}[]` };
-  }
-  const sym = type.getSymbol();
-  if (sym) {
-    const symTarget = unwrapAliasSymbol(sym);
-    const typeArgs = type.getTypeArguments();
-    if (symTarget && isDefaultLibCollectionSymbol(symTarget) && typeArgs.length > 0) {
-      const visited = new Set<Type>([type]);
-      let argNodes: TypeNode[] | undefined;
-      if (resolvedNode && Node.isTypeReference(resolvedNode) && resolvedNode.getTypeArguments().length === typeArgs.length) {
-        const refSym = resolveTypeRefSymbol(resolvedNode, ctx);
-        const refTarget = unwrapAliasSymbol(refSym);
-        if (!refTarget || refTarget.getDeclarations().length === 0
-            || (isDefaultLibSymbol(refTarget) && refTarget.getName() === symTarget.getName())) {
-          argNodes = resolvedNode.getTypeArguments();
-        }
-      }
-      if (resolvedNode && !argNodes) {
-        throw new Error(
-          `Collection type alias '${resolvedNode.getText()}' cannot preserve declared type arguments; spell the underlying ${symTarget.getName()}<...> directly`,
-        );
-      }
-      const loweredArgs = typeArgs.map((t, i) =>
-        argNodes ? extractSubstTypeNode(t, argNodes[i], ctx, resolvedSubst) : lowerCheckerType(t, ctx, visited),
+  const kind = builtinCollectionKind(type);
+  if (!kind) return null;
+  let ty: Ty;
+  if (typeNode) {
+    const resolved = resolveCollectionTypeNode(typeNode, ctx);
+    ty = lowerTypeNode(resolved.node, ctx, resolved.subst);
+    if (ty.kind !== kind) {
+      throw new Error(
+        `Collection type alias '${resolved.node.getText()}' cannot preserve declared type arguments; spell the underlying collection directly`,
       );
-      const builtin = lowerBuiltinCollection(symTarget.getName(), loweredArgs);
-      if (builtin) {
-        const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
-          ? eraseGenericTy(builtin, ctx.typeParamMap)
-          : builtin;
-        const argTexts = argNodes
-          ? argNodes.map(a => formatSubstTypeNode(a, resolvedSubst, ctx))
-          : typeArgs.map(t => typeToTsString(t, ctx));
-        return {
-          ty: finalTy,
-          tsType: `${symTarget.getName()}<${argTexts.join(", ")}>`,
-        };
-      }
     }
+  } else {
+    ty = lowerCheckerType(type, ctx, new Set(), true);
+    if (ty.kind !== kind) return null;
   }
-  // Pure index-signature map aliases such as `type Counts = Record<string, number>`
-  // or `type Dict = { [k: string]: number }` (excluding finite-key Records like
-  // `Record<"a" | "b", number>`, which carry named properties and lower as records).
-  if (type.isObject() && !type.isIntersection()
-      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
-    const visited = new Set<Type>([type]);
-    let valNode: TypeNode | undefined;
-    if (resolvedNode && Node.isTypeReference(resolvedNode) && resolvedNode.getTypeArguments().length === 2) {
-      const refSym = resolveTypeRefSymbol(resolvedNode, ctx);
-      const refTarget = unwrapAliasSymbol(refSym);
-      if (!refTarget || refTarget.getDeclarations().length === 0
-          || (isDefaultLibSymbol(refTarget) && refTarget.getName() === "Record")) {
-        valNode = resolvedNode.getTypeArguments()[1];
-      }
-    } else if (resolvedNode && Node.isTypeLiteral(resolvedNode)) {
-      const members = resolvedNode.getMembers();
-      if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
-        valNode = members[0].getReturnTypeNode();
-      }
-    }
-    const stringIndex = type.getStringIndexType();
-    const numberIndex = stringIndex ? undefined : type.getNumberIndexType();
-    const indexType = stringIndex ?? numberIndex;
-    if (indexType) {
-      if (resolvedNode && !valNode) {
-        throw new Error(
-          `Collection type alias '${resolvedNode.getText()}' cannot preserve declared index value type; spell Record<..., ...> or an index signature directly`,
-        );
-      }
-      const keyTy: Ty = stringIndex ? { kind: "string" } : { kind: "int" };
-      const keyText = stringIndex ? "string" : "number";
-      const valTy = valNode ? extractSubstTypeNode(indexType, valNode, ctx, resolvedSubst) : lowerCheckerType(indexType, ctx, visited);
-      const ty: Ty = { kind: "map", key: keyTy, value: valTy };
-      const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0 ? eraseGenericTy(ty, ctx.typeParamMap) : ty;
-      const valText = valNode ? formatSubstTypeNode(valNode, resolvedSubst, ctx) : typeToTsString(indexType, ctx);
-      return { ty: finalTy, tsType: `Record<${keyText}, ${valText}>` };
-    }
-  }
-  return null;
+  const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
+    ? eraseGenericTy(ty, ctx.typeParamMap)
+    : ty;
+  return { ty: finalTy, tsType: tyToTsString(finalTy) };
 }
 
 /** Property names present on JS Array instances (own `length` plus
@@ -1031,6 +932,20 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst)
     case SyntaxKind.UnknownKeyword:
     case SyntaxKind.AnyKeyword: return { kind: "unknown" };
   }
+  if (Node.isTypeLiteral(tn)) {
+    const members = tn.getMembers();
+    if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
+      const keyNode = members[0].getKeyTypeNode();
+      const valNode = members[0].getReturnTypeNode();
+      if (keyNode && valNode && (keyNode.getKind() === SyntaxKind.StringKeyword || keyNode.getKind() === SyntaxKind.NumberKeyword)) {
+        return {
+          kind: "map",
+          key: keyNode.getKind() === SyntaxKind.StringKeyword ? { kind: "string" } : { kind: "int" },
+          value: lowerTypeNode(valNode, ctx, subst),
+        };
+      }
+    }
+  }
   if (Node.isTypeReference(tn)) {
     const typeName = tn.getTypeName();
     const rawName = typeName.getText();
@@ -1151,7 +1066,7 @@ export function extractTy(
     : ty;
 }
 
-function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): Ty {
+function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, skipOuterAlias = false): Ty {
   if (ctx.isConstEnum?.(type)) return { kind: "int" };
   if (type.isUndefined()) return { kind: "void" };
   if (type.isNull()) return { kind: "null" };
@@ -1165,7 +1080,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // shadowed by `//@ declare-type Foo`) as `isAny() === true` with `aliasSym`
   // carrying the imported name, and MUST check built-in collection aliases
   // (`Record<K, V>`) before returning `{ kind: "user" }`.
-  const aliasSym = type.getAliasSymbol();
+  const aliasSym = skipOuterAlias ? undefined : type.getAliasSymbol();
   if (aliasSym) {
     const aliasTarget = unwrapAliasSymbol(aliasSym);
     const args = type.getAliasTypeArguments();
@@ -1291,6 +1206,21 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
     });
     const result = lowerCheckerType(sig.getReturnType(), ctx, nextVisited);
     return { kind: "fn", params, result };
+  }
+
+  if (skipOuterAlias && type.isObject() && !type.isIntersection()
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
+    const strIdx = type.getStringIndexType();
+    const idx = strIdx ?? type.getNumberIndexType();
+    if (idx) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(type);
+      return {
+        kind: "map",
+        key: strIdx ? { kind: "string" } : { kind: "int" },
+        value: lowerCheckerType(idx, ctx, nextVisited),
+      };
+    }
   }
 
   const symbol = type.getSymbol();
