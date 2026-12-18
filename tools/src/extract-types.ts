@@ -95,19 +95,6 @@ export function isBuiltinArrayType(type: Type): boolean {
 
 type TypeNodeSubst = ReadonlyMap<string, { node: TypeNode; subst: TypeNodeSubst }>;
 
-function substReferencesAny(tn: TypeNode, subst: TypeNodeSubst | undefined): boolean {
-  if (!subst || subst.size === 0) return false;
-  if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 0) {
-    if (subst.has(tn.getTypeName().getText())) return true;
-  }
-  for (const ref of tn.getDescendantsOfKind(SyntaxKind.TypeReference)) {
-    if (ref.getTypeArguments().length === 0 && subst.has(ref.getTypeName().getText())) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function tyToTsString(ty: Ty): string {
   switch (ty.kind) {
     case "int": return ty.big ? "bigint" : "number";
@@ -792,7 +779,11 @@ function unwrapParenTypeNode(tn: TypeNode): TypeNode {
 function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst): Ty {
   if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx, subst);
   if (Node.isIndexedAccessTypeNode(tn)) {
-    if (substReferencesAny(tn, subst)) {
+    const boundRef = subst?.size && tn.getFirstDescendant(n =>
+      Node.isTypeReference(n) && n.getTypeArguments().length === 0 &&
+      subst.has(n.getTypeName().getText())
+    );
+    if (boundRef) {
       throw new Error(`Indexed access type '${tn.getText()}' inside generic alias cannot be resolved syntactically`);
     }
     return extractTy(tn.getType(), undefined, ctx);
