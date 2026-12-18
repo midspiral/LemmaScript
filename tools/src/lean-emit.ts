@@ -226,6 +226,8 @@ let _needsNullish = false;
 let _needsUnknown = false;
 let _unknownEmitted = false;  // across files in one run — the def file imports the types file
 let _depIfCounter = 0;
+let _loopUnwrapCounter = 0;
+const _loopUnwrapBinders = new Map<string, string>();
 
 // Bool-vs-Prop context. Lean keeps `Bool` and `Prop` distinct; the IR uses the
 // Prop connectives (∧/∨/¬) uniformly. In a computational position the connectives
@@ -680,8 +682,14 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
-    case "checkedUnwrap":
+    case "checkedUnwrap": {
+      if (_loopUnwrapBinders.size > 0) {
+        const key = unwrapTargetKey(e.expr);
+        const bound = key !== null ? _loopUnwrapBinders.get(key) : undefined;
+        if (bound !== undefined) return bound;
+      }
       return `((${emitExpr(e.expr)}).get (by grind))`;
+    }
 
     case "checkedToNat":
       return `(_root_.LemmaScript.checkedToNat (${emitExpr(e.expr)}))`;
@@ -820,15 +828,43 @@ function exprRootVar(e: Expr): string | null {
   }
 }
 
-/** Collect `checkedUnwrap` nodes that are unconditionally evaluated when `e`
- *  runs (innermost first). Never descends into guarded branches (`∧`/`∨` RHS,
- *  `if` branches, `match` arms, `implies`, quantifiers, lambdas) so a presence
- *  check is never hoisted out of the condition that guards the read. */
+/** Side-effect-free structural key for an unwrap target path (`var`, `field`,
+ *  `checkedUnwrap`, `index`), avoiding `emitExpr` counter side effects. */
+function unwrapTargetKey(e: Expr): string | null {
+  switch (e.kind) {
+    case "var": return e.name;
+    case "num": case "bigint": return `${e.value}`;
+    case "str": return JSON.stringify(e.value);
+    case "field": {
+      const inner = unwrapTargetKey(e.obj);
+      return inner !== null ? `${inner}.${e.field}` : null;
+    }
+    case "checkedUnwrap": {
+      const inner = unwrapTargetKey(e.expr);
+      return inner !== null ? `${inner}!` : null;
+    }
+    case "index": {
+      const arr = unwrapTargetKey(e.arr);
+      const idx = unwrapTargetKey(e.idx);
+      return arr !== null && idx !== null ? `${arr}[${idx}]` : null;
+    }
+    default: return null;
+  }
+}
+
+function exprMentionsTarget(root: Expr, key: string | null): boolean {
+  if (key === null) return false;
+  return anyExpr(root, x => unwrapTargetKey(x) === key);
+}
+
+/** Collect `checkedUnwrap` nodes inside `e` (innermost first) whose presence is
+ *  not already established by an enclosing guard inside `e` (`∧`/`∨` LHS,
+ *  `if` condition, `match` scrutinee, or `implies` premise). */
 function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: boolean }[]): void {
   switch (e.kind) {
     case "var": case "num": case "bigint": case "bool": case "str":
     case "emptyMap": case "emptySet": case "havoc": case "default":
-    case "lambda": case "implies": case "forall": case "exists":
+    case "lambda": case "forall": case "exists":
       return;
     case "checkedUnwrap":
       collectCheckedUnwrapsInExpr(e.expr, out);
@@ -836,8 +872,34 @@ function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: bool
       return;
     case "binop":
       collectCheckedUnwrapsInExpr(e.left, out);
-      if (e.op !== "∧" && e.op !== "∨") collectCheckedUnwrapsInExpr(e.right, out);
+      if (e.op === "∧" || e.op === "∨") {
+        const rhs: { expr: Expr; isNullish: boolean }[] = [];
+        collectCheckedUnwrapsInExpr(e.right, rhs);
+        for (const c of rhs) {
+          if (!exprMentionsTarget(e.left, unwrapTargetKey(c.expr))) out.push(c);
+        }
+      } else {
+        collectCheckedUnwrapsInExpr(e.right, out);
+      }
       return;
+    case "implies": {
+      for (let i = 0; i < e.premises.length; i++) {
+        const sub: { expr: Expr; isNullish: boolean }[] = [];
+        collectCheckedUnwrapsInExpr(e.premises[i], sub);
+        const earlier = e.premises.slice(0, i);
+        for (const c of sub) {
+          const key = unwrapTargetKey(c.expr);
+          if (!earlier.some(p => exprMentionsTarget(p, key))) out.push(c);
+        }
+      }
+      const concl: { expr: Expr; isNullish: boolean }[] = [];
+      collectCheckedUnwrapsInExpr(e.conclusion, concl);
+      for (const c of concl) {
+        const key = unwrapTargetKey(c.expr);
+        if (!e.premises.some(p => exprMentionsTarget(p, key))) out.push(c);
+      }
+      return;
+    }
     case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
       collectCheckedUnwrapsInExpr(e.expr, out);
       return;
@@ -875,12 +937,25 @@ function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: bool
       collectCheckedUnwrapsInExpr(e.obj, out);
       for (const a of e.args) collectCheckedUnwrapsInExpr(a, out);
       return;
-    case "if":
+    case "if": {
       collectCheckedUnwrapsInExpr(e.cond, out);
+      const branches: { expr: Expr; isNullish: boolean }[] = [];
+      collectCheckedUnwrapsInExpr(e.then, branches);
+      collectCheckedUnwrapsInExpr(e.else, branches);
+      for (const c of branches) {
+        if (!exprMentionsTarget(e.cond, unwrapTargetKey(c.expr))) out.push(c);
+      }
       return;
-    case "match":
+    }
+    case "match": {
       collectCheckedUnwrapsInExpr(e.scrutinee, out);
+      const arms: { expr: Expr; isNullish: boolean }[] = [];
+      for (const a of e.arms) collectCheckedUnwrapsInExpr(a.body, arms);
+      for (const c of arms) {
+        if (!exprMentionsTarget(e.scrutinee, unwrapTargetKey(c.expr))) out.push(c);
+      }
       return;
+    }
     case "let":
       collectCheckedUnwrapsInExpr(e.value, out);
       collectCheckedUnwrapsInExpr(e.body, out);
@@ -898,7 +973,7 @@ function collectDirectCheckedUnwraps(s: Stmt): { expr: Expr; isNullish: boolean 
     case "assert":
       collectCheckedUnwrapsInExpr(s.expr, out);
       break;
-    case "if": case "while":
+    case "if":
       collectCheckedUnwrapsInExpr(s.cond, out);
       break;
     case "forin":
@@ -909,6 +984,67 @@ function collectDirectCheckedUnwraps(s: Stmt): { expr: Expr; isNullish: boolean 
       break;
   }
   return out;
+}
+
+function stmtsAlwaysReturn(stmts: readonly Stmt[]): boolean {
+  return stmts.some(s => {
+    if (s.kind === "return") return true;
+    if (s.kind === "if") return s.else.length > 0 && stmtsAlwaysReturn(s.then) && stmtsAlwaysReturn(s.else);
+    if (s.kind === "match") return s.arms.length > 0 && s.arms.every(a => stmtsAlwaysReturn(a.body));
+    return false;
+  });
+}
+
+/** Emit a loop-header expression (`while` condition, `invariant`, `decreasing`,
+ *  or `done_with`), pattern-matching any `checkedUnwrap` whose root variable is
+ *  mutated across iterations (#541) so loop headers carry no `Option.get (by grind)`
+ *  proof obligations over mutated loop state. */
+function emitLoopHeaderExpr(
+  e: Expr,
+  loopMutated: ReadonlySet<string>,
+  mode: "bool" | "prop" | "nat",
+): string {
+  if (loopMutated.size === 0) return emitExpr(e);
+  const raw: { expr: Expr; isNullish: boolean }[] = [];
+  collectCheckedUnwrapsInExpr(e, raw);
+  const seen = new Set<string>();
+  const guards: { expr: Expr; key: string; isNullish: boolean }[] = [];
+  for (const c of raw) {
+    const root = exprRootVar(c.expr);
+    if (root === null || !loopMutated.has(root)) continue;
+    const key = unwrapTargetKey(c.expr);
+    if (key === null || seen.has(key)) continue;
+    seen.add(key);
+    guards.push({ expr: c.expr, key, isNullish: c.isNullish });
+  }
+  if (guards.length === 0) return emitExpr(e);
+
+  const saved = new Map(_loopUnwrapBinders);
+  const targetTexts: string[] = [];
+  const binders: string[] = [];
+  let inner: string;
+  try {
+    for (const g of guards) {
+      targetTexts.push(emitExpr(g.expr));
+      const binder = freshName(`_lu${_loopUnwrapCounter++}`);
+      binders.push(binder);
+      _loopUnwrapBinders.set(g.key, binder);
+    }
+    inner = emitExpr(e);
+  } finally {
+    _loopUnwrapBinders.clear();
+    for (const [k, v] of saved) _loopUnwrapBinders.set(k, v);
+  }
+
+  let acc = isPropValued(e) && mode !== "nat" ? `decide (${inner})` : inner;
+  const fallback = mode === "nat" ? "0" : "false";
+  for (let i = guards.length - 1; i >= 0; i--) {
+    const g = guards[i]!;
+    acc = g.isNullish
+      ? `(match ${targetTexts[i]} with | .value ${binders[i]} => ${acc} | _ => ${fallback})`
+      : `(match ${targetTexts[i]} with | .some ${binders[i]} => ${acc} | .none => ${fallback})`;
+  }
+  return mode === "prop" ? `${acc} = true` : acc;
 }
 
 function emitStmts(
@@ -942,7 +1078,7 @@ function emitStmts(
         const nextGuarded = new Set(guarded);
         nextGuarded.add(targetText);
         const tail = stmts.slice(i);
-        const isTailReturn = tailRetTy !== null && tail.length > 0 && tail[tail.length - 1].kind === "return";
+        const isTailReturn = tailRetTy !== null && stmtsAlwaysReturn(tail);
         const elseBody = isTailReturn
           ? `${pad}  assertGadget ((false) = true)\n${pad}  return (default : ${tyToLean(tailRetTy)})`
           : `${pad}  assertGadget ((false) = true)`;
@@ -1091,15 +1227,17 @@ function emitStmt(
     }
 
     case "while": {
+      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       // Guard is computational (Bool); invariants / done_with are Prop.
-      const lines = [`${pad}while ${emitExpr(s.cond)}`];
+      const lines = [`${pad}while ${emitLoopHeaderExpr(s.cond, loopMutated, "bool")}`];
       const prevBoolCtx = _boolCtx;
       _boolCtx = false;
-      for (const inv of s.invariants) lines.push(`${pad}  invariant invariant_${++_invariantIndex}: (${emitExpr(inv)} : Prop)`);
-      if (s.decreasing) lines.push(`${pad}  decreasing ${emitExpr(s.decreasing)}`);
-      if (s.doneWith) lines.push(`${pad}  done_with (${emitExpr(s.doneWith)} : Prop)`);
+      for (const inv of s.invariants) {
+        lines.push(`${pad}  invariant invariant_${++_invariantIndex}: (${emitLoopHeaderExpr(inv, loopMutated, "prop")} : Prop)`);
+      }
+      if (s.decreasing) lines.push(`${pad}  decreasing ${emitLoopHeaderExpr(s.decreasing, loopMutated, "nat")}`);
+      if (s.doneWith) lines.push(`${pad}  done_with (${emitLoopHeaderExpr(s.doneWith, loopMutated, "prop")} : Prop)`);
       _boolCtx = prevBoolCtx;
-      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       lines.push(`${pad}do`);
       lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
       return lines.join("\n");
@@ -1108,19 +1246,19 @@ function emitStmt(
     case "forin": {
       // Velvet 2 needs an explicit exit assertion when invariants use the cursor.
       // Preserve the range endpoint used by the old rule, including on `break`.
+      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       const stop = freshName(`_rangeStop${_rangeIndex++}`);
       const idx = escapeName(s.idx);
       const lines = [`${pad}let ${stop} : Nat := ${emitExpr(s.bound)}`,
         `${pad}for ${idx} in [:${stop}]`];
       const prevBoolCtx = _boolCtx;
       _boolCtx = false;
-      const invariants = s.invariants.map(inv => `(${emitExpr(inv)} : Prop)`);
+      const invariants = s.invariants.map(inv => `(${emitLoopHeaderExpr(inv, loopMutated, "prop")} : Prop)`);
       for (const inv of invariants)
         lines.push(`${pad}  invariant invariant_${++_invariantIndex}: ${inv}`);
       if (invariants.length > 0)
         lines.push(`${pad}  done_with (let ${idx} : Nat := ${stop}; ${invariants.join(" ∧ ")})`);
       _boolCtx = prevBoolCtx;
-      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       lines.push(`${pad}do`);
       lines.push(`${pad}  let ${idx} : Nat := ${idx}`);
       lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
@@ -1341,6 +1479,8 @@ export function resetLeanModule(): void {
   _needsUnknown = false;
   _unknownEmitted = false;
   _depIfCounter = 0;
+  _loopUnwrapCounter = 0;
+  _loopUnwrapBinders.clear();
   _boolCtx = false;
 }
 
@@ -1352,6 +1492,8 @@ export function emitLeanFile(file: Module): string {
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
+  _loopUnwrapCounter = 0;
+  _loopUnwrapBinders.clear();
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
   const decls = [

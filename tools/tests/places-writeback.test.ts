@@ -394,6 +394,76 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  if (a !== undefined) a.push(1);",
       "  return a !== undefined && a.length > 0;",
       "}",
+      "export function tailIfReturn(arr: number[] | undefined, c: boolean): number {",
+      "  //@ ensures arr === undefined ==> \\result === -1",
+      "  //@ ensures arr !== undefined && (c || arr.length > 0) ==> \\result === 1",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    if (arr.length > 0) { return 1; } else { return 0; }",
+      "  } else {",
+      "    return -1;",
+      "  }",
+      "}",
+      "export function flagTernaryAfterJoin(arr: number[] | undefined, c: boolean, flag: boolean): number {",
+      "  //@ ensures arr !== undefined && flag ==> \\result === arr.length + (c ? 1 : 0)",
+      "  //@ ensures arr === undefined || !flag ==> \\result === 0",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    return flag ? arr.length : 0;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function boolAndAfterJoin(arr: number[] | undefined, c: boolean, flag: boolean): boolean {",
+      "  //@ ensures arr !== undefined && c && flag ==> \\result === true",
+      "  //@ ensures arr === undefined || !flag ==> \\result === false",
+      "  if (arr !== undefined) {",
+      "    if (c) arr.push(1);",
+      "    return flag && arr.length > 0;",
+      "  }",
+      "  return false;",
+      "}",
+      "export function pushInWhile(arr: number[] | undefined, n: number): number {",
+      "  //@ requires n >= 0",
+      "  //@ ensures arr !== undefined ==> \\result === n",
+      "  const before = arr !== undefined ? arr.length : 0;",
+      "  if (arr !== undefined) {",
+      "    let i = 0;",
+      "    while (i < n) {",
+      "      //@ invariant 0 <= i && i <= n",
+      "      //@ invariant arr !== undefined && arr.length === before + i",
+      "      //@ decreases n - i",
+      "      arr.push(i);",
+      "      i = i + 1;",
+      "    }",
+      "  }",
+      "  const after = arr !== undefined ? arr.length : 0;",
+      "  return after - before;",
+      "}",
+      "export function drainWhile(arr?: number[]): number {",
+      "  //@ ensures arr !== undefined ==> \\result === 0",
+      "  //@ ensures arr === undefined ==> \\result === -1",
+      "  if (arr !== undefined) {",
+      "    while (arr.length > 0) {",
+      "      //@ invariant arr !== undefined",
+      "      //@ decreases arr.length",
+      "      arr.pop();",
+      "    }",
+      "    return arr.length;",
+      "  }",
+      "  return -1;",
+      "}",
+      "export function getKey(k: string): string {",
+      "  //@ ensures \\result === k",
+      "  let out = k;",
+      "  return out;",
+      "}",
+      "export function pushMapMonadicKey(m: Map<string, number[]>, k: string): number {",
+      "  //@ ensures m.has(k) ==> \\result === 1",
+      "  const before = m.get(k)?.length ?? 0;",
+      "  m.get(getKey(k))?.push(1);",
+      "  const after = m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
       '    case "a": return u.v;',
@@ -409,11 +479,19 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.doesNotMatch(leanDef, /let mut _arr_val/, "Lean should not emit someMatch binder let-mut shadow");
     assert.match(leanDef, /arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 1\)/, "Lean should update live optional storage directly via checkedUnwrap");
     assert.match(leanDef, /if _h\d+ : \(arr\)\.isSome = true then\n\s+arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 2\)\n\s+else\n\s+assertGadget \(\(false\) = true\)/, "Lean should re-guard checkedUnwrap after a mutating if join point");
-    const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method pushUnion"));
+    const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method tailIfReturn"));
     assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its presence guard inside the short-circuiting return expression");
+    const tailIfBody = leanDef.slice(leanDef.indexOf("method tailIfReturn"), leanDef.indexOf("method flagTernaryAfterJoin"));
+    assert.match(tailIfBody, /assertGadget \(\(false\) = true\)\n\s+return \(default : Int\)/, "tail returning if-else after join point must emit typed fallback return");
+    const flagTernaryBody = leanDef.slice(leanDef.indexOf("method flagTernaryAfterJoin"), leanDef.indexOf("method boolAndAfterJoin"));
+    assert.match(flagTernaryBody, /if _h\d+ : \(arr\)\.isSome = true then\n\s+return \(if _h\d+ : \(flag\) = true/, "ternary under unrelated guard after join point must re-guard arr");
+    const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method getKey"));
+    assert.match(drainWhileBody, /while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over loop-mutated optional must pattern-match rather than calling .get (by grind)");
+    const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method pushUnion"));
+    assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
 
-    // When Lean/lake is installed locally, verify both pushOptJoin and pushThenCheck
+    // When Lean/lake is installed locally, verify all join-point & loop-header methods
     // end-to-end in Velvet (not just emitted text).
     const lakeProbe = spawnSync("lake", ["--version"], { cwd: repoRoot, encoding: "utf8", timeout: 10_000 });
     if (lakeProbe.status === 0) {
@@ -425,7 +503,14 @@ test("review regressions (#49): union variant field/index assign, optional field
         leanVerifyFile,
         `import LemmaScript\n${defBody}\n` +
         `prove_correct pushOptJoin by\n  velvet_vcgen [pushOptJoin] with finish\n\n` +
-        `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n`,
+        `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n\n` +
+        `prove_correct tailIfReturn by\n  velvet_vcgen [tailIfReturn] with finish\n\n` +
+        `prove_correct flagTernaryAfterJoin by\n  velvet_vcgen [flagTernaryAfterJoin] with finish\n\n` +
+        `prove_correct boolAndAfterJoin by\n  velvet_vcgen [boolAndAfterJoin] with finish\n\n` +
+        `prove_correct pushInWhile by\n  velvet_vcgen [pushInWhile] with finish\n\n` +
+        `prove_correct drainWhile by\n  velvet_vcgen [drainWhile] with finish\n\n` +
+        `prove_correct getKey by\n  velvet_vcgen [getKey] with finish\n\n` +
+        `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n`,
       );
       const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
         cwd: repoRoot,
@@ -689,6 +774,37 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
       "    }",
       "  }",
       "  return -1;",
+      "}",
+    ].join("\n"));
+
+    // 13. Deferred `if (next !== undefined && Array.isArray(next.content))` with mutation
+    // must not hoist `Array.isArray(next.content)` ahead of `next !== undefined`.
+    checkDafny("opt_and_isarray_push", [
+      "export interface Node { content: string | string[] }",
+      "export function addContent(next?: Node): number {",
+      "  //@ ensures next !== undefined && Array.isArray(next.content) ==> \\result === next.content.length + 1",
+      "  //@ ensures next === undefined || !Array.isArray(next.content) ==> \\result === 0",
+      "  if (next !== undefined && Array.isArray(next.content)) {",
+      '    next.content.push("hi");',
+      "    return next.content.length;",
+      "  }",
+      "  return 0;",
+      "}",
+    ].join("\n"));
+
+    // 14. `m.get(getKey(k))?.push(1)` lifts an impure key call once before the presence check.
+    checkDafny("map_get_impure_key_push", [
+      "export function getKey(k: string): string {",
+      "  //@ ensures \\result === k",
+      "  let out = k;",
+      "  return out;",
+      "}",
+      "export function pushMapImpureKey(m: Map<string, number[]>, k: string): number {",
+      "  //@ ensures m.has(k) ==> \\result === 1",
+      "  const before = m.get(k)?.length ?? 0;",
+      "  m.get(getKey(k))?.push(1);",
+      "  const after = m.get(k)?.length ?? 0;",
+      "  return after - before;",
       "}",
     ].join("\n"));
   } finally {

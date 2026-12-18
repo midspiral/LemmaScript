@@ -3031,8 +3031,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           s.expr.someBody.fn.obj.kind === "var" && s.expr.someBody.fn.obj.name === s.expr.binder &&
           s.expr.someBody.fn.obj.ty.kind === "array") {
         const mapExpr = s.expr.scrutinee.fn.obj;
-        const mapIr = lowerExpr(mapExpr, null);
-        const keyExpr = lowerExpr(s.expr.scrutinee.args[0], null);
+        const preBinds: Stmt[] = [];
+        const mapIr = lowerExpr(mapExpr, preBinds);
+        const keyExpr = lowerExpr(s.expr.scrutinee.args[0], preBinds);
         const directGet: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "getDirect", args: [keyExpr], monadic: false };
         const pushBinds: Stmt[] = [];
         const pushArgs = s.expr.someBody.args.map(a => lowerExpr(a, pushBinds));
@@ -3041,12 +3042,15 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const write = buildPlaceWrite(mapExpr, updated);
         if (write) {
           const hasCond: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "has", args: [keyExpr], monadic: false };
-          return [{
-            kind: "if",
-            cond: hasCond,
-            then: [...pushBinds, { kind: "assign", target: write.target, value: write.value }],
-            else: [],
-          }];
+          return [
+            ...preBinds,
+            {
+              kind: "if",
+              cond: hasCond,
+              then: [...pushBinds, { kind: "assign", target: write.target, value: write.value }],
+              else: [],
+            },
+          ];
         }
       }
       const { binds, expr } = liftMethodCalls(s.expr);
