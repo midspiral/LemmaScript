@@ -257,12 +257,12 @@ function exprMayMutatePath(e: TExpr, pathStr: string): boolean {
         exprMayMutatePath(e.then, pathStr) ||
         exprMayMutatePath(e.else, pathStr);
     case "optChain": {
-      // `m.get(k)?.push(v)` before `ruleOptChain` rewrites it to a `someMatch`.
+      // Direct `m.get(k)?.push(...)` before `ruleOptChain` rewrites it to a `someMatch`.
       if (e.obj.kind === "call" && e.obj.fn.kind === "field" &&
           e.obj.fn.field === "get" && e.obj.fn.obj.ty.kind === "map" &&
-          e.chain.some((c, i) =>
-            (c.kind === "field" && c.name === "push" && e.chain[i + 1]?.kind === "call") ||
-            (c.kind === "call" && c.builtinId === "array.push"))) {
+          e.chain.length === 2 &&
+          e.chain[0].kind === "field" && e.chain[0].name === "push" &&
+          e.chain[1].kind === "call") {
         const mapPath = exprPathStr(e.obj.fn.obj);
         if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
       }
@@ -275,11 +275,12 @@ function exprMayMutatePath(e: TExpr, pathStr: string): boolean {
     case "nullish":
       return exprMayMutatePath(e.left, pathStr) || exprMayMutatePath(e.right, pathStr);
     case "someMatch": {
-      // `m.get(k)?.push(v)` after `ruleOptChain` rewrites it to a `someMatch`.
+      // Direct `m.get(k)?.push(...)` after `ruleOptChain` rewrites it to a `someMatch`.
       if (e.scrutinee.kind === "call" && e.scrutinee.fn.kind === "field" &&
           e.scrutinee.fn.field === "get" && e.scrutinee.fn.obj.ty.kind === "map" &&
           e.someBody.kind === "call" && e.someBody.fn.kind === "field" &&
-          e.someBody.fn.field === "push") {
+          e.someBody.fn.field === "push" &&
+          e.someBody.fn.obj.kind === "var" && e.someBody.fn.obj.name === e.binder) {
         const mapPath = exprPathStr(e.scrutinee.fn.obj);
         if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
       }
@@ -399,11 +400,14 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
     if (d.residual) residualLeaves.push(d.residual);
   }
   if (detectors.length === 0) return null;
-  if (detectors.some(d => scrutineeMayBeMutated(d.scrutinee, rest))) return null;
 
   let inner: TStmt[] = residualLeaves.length === 0
     ? rest
     : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
+  // Check the entire constructed `Some` arm (including `s.then` when moved in via
+  // `residualLeaves`) so mutations inside the terminating branch don't write to a
+  // match binder and leave storage stale.
+  if (detectors.some(d => scrutineeMayBeMutated(d.scrutinee, inner))) return null;
   for (let i = detectors.length - 1; i >= 0; i--) {
     const d = detectors[i]!;
     inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
@@ -427,7 +431,7 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   if (c.kind !== "binop" || c.op !== "!==") return null;
   const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
   if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
-  if (scrutineeMayBeMutated(oc.obj, rest)) return null;
+  if (scrutineeMayBeMutated(oc.obj, [...s.then, ...rest])) return null;
   const lit = c.left === oc ? c.right : c.left;
   if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
   const innerTy = oc.obj.ty.inner;
@@ -604,11 +608,14 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
       return { kind: "var", name: "undefined", ty: { kind: "void" } };
     }
     if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) return null;
-    return applyChain(e.obj, e.chain);
+    const body = applyChain(e.obj, e.chain);
+    restoreDiscriminantFlag(body, ctx.decls);
+    return body;
   }
   const innerTy = e.obj.ty.inner;
   const binder = freshOcBinder(ctx);
   const body = applyChain({ kind: "var", name: binder, ty: innerTy }, e.chain);
+  restoreDiscriminantFlag(body, ctx.decls);
   const noneBody: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return {
     kind: "someMatch",

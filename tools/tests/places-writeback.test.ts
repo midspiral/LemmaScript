@@ -380,11 +380,19 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  return arr !== undefined ? arr.length : 0;",
       "}",
       "export function pushOptJoin(arr: number[] | undefined, c: boolean): number {",
+      "  //@ ensures arr === undefined ==> \\result === 0",
+      "  //@ ensures arr !== undefined ==> \\result === arr.length + (c ? 2 : 1)",
       "  if (arr !== undefined) {",
       "    if (c) arr.push(1);",
       "    arr.push(2);",
       "  }",
       "  return arr !== undefined ? arr.length : 0;",
+      "}",
+      "export function pushThenCheck(a?: number[]): boolean {",
+      "  //@ ensures a === undefined ==> \\result === false",
+      "  //@ ensures a !== undefined ==> \\result === true",
+      "  if (a !== undefined) a.push(1);",
+      "  return a !== undefined && a.length > 0;",
       "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
@@ -401,7 +409,32 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.doesNotMatch(leanDef, /let mut _arr_val/, "Lean should not emit someMatch binder let-mut shadow");
     assert.match(leanDef, /arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 1\)/, "Lean should update live optional storage directly via checkedUnwrap");
     assert.match(leanDef, /if _h\d+ : \(arr\)\.isSome = true then\n\s+arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 2\)\n\s+else\n\s+assertGadget \(\(false\) = true\)/, "Lean should re-guard checkedUnwrap after a mutating if join point");
+    const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method pushUnion"));
+    assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its presence guard inside the short-circuiting return expression");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
+
+    // When Lean/lake is installed locally, verify both pushOptJoin and pushThenCheck
+    // end-to-end in Velvet (not just emitted text).
+    const lakeProbe = spawnSync("lake", ["--version"], { cwd: repoRoot, encoding: "utf8", timeout: 10_000 });
+    if (lakeProbe.status === 0) {
+      const leanVerifyFile = path.join(workDir, "OptionBLeanProof.lean");
+      const defBody = leanDef
+        .replace(/^import «lean_wb\.types»\n/m, "")
+        .slice(0, leanDef.replace(/^import «lean_wb\.types»\n/m, "").indexOf("method pushUnion"));
+      writeFileSync(
+        leanVerifyFile,
+        `import LemmaScript\n${defBody}\n` +
+        `prove_correct pushOptJoin by\n  velvet_vcgen [pushOptJoin] with finish\n\n` +
+        `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n`,
+      );
+      const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+      assert.ifError(leanRes.error);
+      assert.equal(leanRes.status, 0, `Lean Velvet proof failed:\n${leanRes.stdout}\n${leanRes.stderr}`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -543,6 +576,87 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
     const firstStmt = narrowedUnion.functions[0]?.body[0];
     assert.equal(firstStmt?.kind, "tagMatch", "consecutive union ifs with field mutation should still merge into one tagMatch");
     assert.equal(firstStmt.cases.length, 2, "merged tagMatch should include both union variants");
+
+    // 9. Field-map `b.m.get(k)?.push(1, 2)` grows by 2; `b.m.get(k)?.slice().push(1)` grows by 0.
+    checkDafny("field_map_multi_push_and_slice_push", [
+      "export interface Holder { m: Map<string, number[]> }",
+      "export function pushTwo(b: Holder, k: string): number {",
+      "  //@ ensures b.m.has(k) ==> \\result === 2",
+      "  const before = b.m.get(k)?.length ?? 0;",
+      "  b.m.get(k)?.push(1, 2);",
+      "  const after = b.m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+      "export function slicePush(b: Holder, k: string): number {",
+      "  //@ ensures b.m.has(k) ==> \\result === 0",
+      "  const before = b.m.get(k)?.length ?? 0;",
+      "  b.m.get(k)?.slice().push(1);",
+      "  const after = b.m.get(k)?.length ?? 0;",
+      "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 10. Early-return `||`-chain whose terminating arm mutates `b.arr` defers off `someMatch`:
+    // the false postcondition (`length !== 1`) is rejected and the true postcondition verifies.
+    const fillFalseFile = path.join(workDir, "fill_false.ts");
+    writeFileSync(fillFalseFile, [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures \\result.arr === undefined || \\result.arr.length !== 1",
+      "export function fill(b: Box): Box {",
+      "  if (b.arr === undefined || b.arr.length === 0) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+    const fillFalseRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", fillFalseFile], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 60_000,
+    });
+    assert.notEqual(fillFalseRes.status, 0, "Dafny must reject false postcondition on fill({ arr: [] })");
+
+    checkDafny("fill_true", [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures b.arr !== undefined && b.arr.length === 0 ==> \\result.arr !== undefined && \\result.arr.length === 1",
+      "export function fill(b: Box): Box {",
+      "  if (b.arr === undefined || b.arr.length === 0) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+
+    // 11. Deferred `if (u?.kind !== "b") return -1; u.items.push(1);` lowers `.kind` via kind helper.
+    checkDafny("optchain_kind_push", [
+      'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
+      "export function pushIfB(u?: Item): number {",
+      '  //@ ensures u !== undefined && u.kind === "b" ==> \\result === u.items.length + 1',
+      '  if (u?.kind !== "b") return -1;',
+      "  u.items.push(1);",
+      "  return u.items.length;",
+      "}",
+    ].join("\n"));
+
+    // 12. Guarded dotted write through a `for-of` binding preserves the loop element's type.
+    checkDafny("forof_guarded_nested_assign", [
+      "export interface Inner { count: number }",
+      "export interface Box { value?: Inner }",
+      "export function firstBumped(boxes: Box[]): number {",
+      "  //@ ensures boxes.length > 0 && boxes[0].value !== undefined ==> \\result === 5",
+      "  for (const b of boxes) {",
+      "    //@ invariant forall(j: number, 0 <= j && j < _b_idx ==> boxes[j].value === undefined)",
+      "    if (b.value !== undefined) {",
+      "      b.value.count = 5;",
+      "      return b.value.count;",
+      "    }",
+      "  }",
+      "  return -1;",
+      "}",
+    ].join("\n"));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

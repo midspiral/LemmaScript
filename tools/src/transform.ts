@@ -2627,6 +2627,9 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
       }
 
+      for (const st of perIter) {
+        if (st.kind === "let") _varTypes.set(st.name, st.type);
+      }
       const arrSize: Expr = { kind: "field", obj: seq, field: "size" };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
@@ -3015,22 +3018,25 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           );
         }
       }
-      // Optional chaining on map.get at statement level: m.get(k)?.push(v)
-      // → if k in m { m[k] := m[k] + [v] } (actual mutation, not value-discard).
-      // Narrow rewrote this to a someMatch — destructure to find the underlying
-      // m.get(k) scrutinee and the .push(v) body call, routing the map write
-      // through `buildPlaceWrite` so narrowed optional/field maps write back cleanly.
+      // Optional chaining on map.get at statement level: m.get(k)?.push(v1, ...)
+      // → if k in m { m[k] := m[k] + [v1, ...] } (actual mutation, not value-discard).
+      // Only rewrite when `.push(...)` is called directly on the value bound by
+      // `get` (so e.g. `m.get(k)?.slice().push(1)` does not mutate `m[k]`),
+      // routing the map write through `buildPlaceWrite`.
       if (s.expr.kind === "someMatch" &&
           s.expr.scrutinee.kind === "call" && s.expr.scrutinee.fn.kind === "field" &&
           s.expr.scrutinee.fn.field === "get" && s.expr.scrutinee.fn.obj.ty.kind === "map" &&
           s.expr.someBody.kind === "call" && s.expr.someBody.fn.kind === "field" &&
-          s.expr.someBody.fn.field === "push") {
+          s.expr.someBody.fn.field === "push" &&
+          s.expr.someBody.fn.obj.kind === "var" && s.expr.someBody.fn.obj.name === s.expr.binder &&
+          s.expr.someBody.fn.obj.ty.kind === "array") {
         const mapExpr = s.expr.scrutinee.fn.obj;
         const mapIr = lowerExpr(mapExpr, null);
         const keyExpr = lowerExpr(s.expr.scrutinee.args[0], null);
-        const pushArg = lowerExpr(s.expr.someBody.args[0], null);
         const directGet: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "getDirect", args: [keyExpr], monadic: false };
-        const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: (mapExpr.ty as any).value, method: "push", args: [pushArg], monadic: false };
+        const pushBinds: Stmt[] = [];
+        const pushArgs = s.expr.someBody.args.map(a => lowerExpr(a, pushBinds));
+        const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: s.expr.someBody.fn.obj.ty, method: "push", args: pushArgs, monadic: false };
         const updated: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "set", args: [keyExpr, pushed], monadic: false };
         const write = buildPlaceWrite(mapExpr, updated);
         if (write) {
@@ -3038,7 +3044,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           return [{
             kind: "if",
             cond: hasCond,
-            then: [{ kind: "assign", target: write.target, value: write.value }],
+            then: [...pushBinds, { kind: "assign", target: write.target, value: write.value }],
             else: [],
           }];
         }

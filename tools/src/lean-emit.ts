@@ -820,17 +820,72 @@ function exprRootVar(e: Expr): string | null {
   }
 }
 
+/** Collect `checkedUnwrap` nodes that are unconditionally evaluated when `e`
+ *  runs (innermost first). Never descends into guarded branches (`∧`/`∨` RHS,
+ *  `if` branches, `match` arms, `implies`, quantifiers, lambdas) so a presence
+ *  check is never hoisted out of the condition that guards the read. */
 function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: boolean }[]): void {
-  const found: { expr: Expr; isNullish: boolean }[] = [];
-  anyExpr(e, node => {
-    if (node.kind === "checkedUnwrap") {
-      found.push({ expr: node.expr, isNullish: !!node.isNullish });
-    }
-    return false;
-  });
-  // `anyExpr` visits outer nodes before inner ones; reverse so inner targets
-  // (e.g. `b` before `b.get.inner`) are guarded first.
-  for (let i = found.length - 1; i >= 0; i--) out.push(found[i]!);
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "bool": case "str":
+    case "emptyMap": case "emptySet": case "havoc": case "default":
+    case "lambda": case "implies": case "forall": case "exists":
+      return;
+    case "checkedUnwrap":
+      collectCheckedUnwrapsInExpr(e.expr, out);
+      out.push({ expr: e.expr, isNullish: !!e.isNullish });
+      return;
+    case "binop":
+      collectCheckedUnwrapsInExpr(e.left, out);
+      if (e.op !== "∧" && e.op !== "∨") collectCheckedUnwrapsInExpr(e.right, out);
+      return;
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
+      collectCheckedUnwrapsInExpr(e.expr, out);
+      return;
+    case "constructor": case "app":
+      for (const a of e.args) collectCheckedUnwrapsInExpr(a, out);
+      return;
+    case "field": case "tupleProj":
+      collectCheckedUnwrapsInExpr(e.obj, out);
+      return;
+    case "index":
+      collectCheckedUnwrapsInExpr(e.arr, out);
+      collectCheckedUnwrapsInExpr(e.idx, out);
+      return;
+    case "stringIndex":
+      collectCheckedUnwrapsInExpr(e.str, out);
+      collectCheckedUnwrapsInExpr(e.idx, out);
+      return;
+    case "tupleLiteral": case "arrayLiteral":
+      for (const el of e.elems) collectCheckedUnwrapsInExpr(el, out);
+      return;
+    case "arrayRange":
+      collectCheckedUnwrapsInExpr(e.length, out);
+      return;
+    case "record":
+      if (e.spread) collectCheckedUnwrapsInExpr(e.spread, out);
+      for (const f of e.fields) collectCheckedUnwrapsInExpr(f.value, out);
+      return;
+    case "mapLiteral":
+      for (const en of e.entries) {
+        collectCheckedUnwrapsInExpr(en.key, out);
+        collectCheckedUnwrapsInExpr(en.value, out);
+      }
+      return;
+    case "methodCall":
+      collectCheckedUnwrapsInExpr(e.obj, out);
+      for (const a of e.args) collectCheckedUnwrapsInExpr(a, out);
+      return;
+    case "if":
+      collectCheckedUnwrapsInExpr(e.cond, out);
+      return;
+    case "match":
+      collectCheckedUnwrapsInExpr(e.scrutinee, out);
+      return;
+    case "let":
+      collectCheckedUnwrapsInExpr(e.value, out);
+      collectCheckedUnwrapsInExpr(e.body, out);
+      return;
+  }
 }
 
 function collectDirectCheckedUnwraps(s: Stmt): { expr: Expr; isNullish: boolean }[] {
