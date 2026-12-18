@@ -37,6 +37,7 @@
 import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
 import { isTerminatorKind } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
+import { isMutatingCollectionMethod } from "./place-lowering.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
   optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
@@ -211,6 +212,135 @@ function scrutineeMayBeReassigned(scrutinee: TExpr, stmts: readonly TStmt[]): bo
   return pathStr !== null && stmtsMayReassignPath(stmts, pathStr);
 }
 
+/** True when a write/mutation targeting `targetPath` touches `pathStr`, a
+ *  prefix of `pathStr` (e.g. `box = ...` when narrowing `box.val`), or a
+ *  descendant under `pathStr` (e.g. `b.items.push(...)` or `b.count = 5` when
+ *  narrowing `b`). */
+function pathMatchesMutation(targetPath: string, pathStr: string): boolean {
+  return targetPath === pathStr ||
+    pathStr.startsWith(`${targetPath}.`) ||
+    targetPath.startsWith(`${pathStr}.`);
+}
+
+function exprMayMutatePath(e: TExpr, pathStr: string): boolean {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool":
+    case "havoc": case "lambda": case "forall": case "exists":
+      return false;
+    case "binop":
+      return exprMayMutatePath(e.left, pathStr) || exprMayMutatePath(e.right, pathStr);
+    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
+      return exprMayMutatePath(e.expr, pathStr);
+    case "field":
+      return exprMayMutatePath(e.obj, pathStr);
+    case "index":
+      return exprMayMutatePath(e.obj, pathStr) || exprMayMutatePath(e.idx, pathStr);
+    case "call": {
+      if (e.fn.kind === "field") {
+        const recv = e.fn.obj;
+        const field = e.fn.field;
+        const isPopOrShift = recv.ty.kind === "array" && (field === "pop" || field === "shift");
+        if (isMutatingCollectionMethod(recv.ty, field) || isPopOrShift) {
+          const recvPath = exprPathStr(recv);
+          if (recvPath !== null && pathMatchesMutation(recvPath, pathStr)) return true;
+        }
+      }
+      return exprMayMutatePath(e.fn, pathStr) || e.args.some(a => exprMayMutatePath(a, pathStr));
+    }
+    case "record":
+      return (e.spread !== null && exprMayMutatePath(e.spread, pathStr)) ||
+        e.fields.some(f => exprMayMutatePath(f.value, pathStr));
+    case "arrayLiteral":
+      return e.elems.some(el => exprMayMutatePath(el, pathStr));
+    case "conditional":
+      return exprMayMutatePath(e.cond, pathStr) ||
+        exprMayMutatePath(e.then, pathStr) ||
+        exprMayMutatePath(e.else, pathStr);
+    case "optChain": {
+      // `m.get(k)?.push(v)` before `ruleOptChain` rewrites it to a `someMatch`.
+      if (e.obj.kind === "call" && e.obj.fn.kind === "field" &&
+          e.obj.fn.field === "get" && e.obj.fn.obj.ty.kind === "map" &&
+          e.chain.some((c, i) =>
+            (c.kind === "field" && c.name === "push" && e.chain[i + 1]?.kind === "call") ||
+            (c.kind === "call" && c.builtinId === "array.push"))) {
+        const mapPath = exprPathStr(e.obj.fn.obj);
+        if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
+      }
+      return exprMayMutatePath(e.obj, pathStr) || e.chain.some(c =>
+        c.kind === "call" ? c.args.some(a => exprMayMutatePath(a, pathStr))
+          : c.kind === "index" ? exprMayMutatePath(c.idx, pathStr)
+            : false,
+      );
+    }
+    case "nullish":
+      return exprMayMutatePath(e.left, pathStr) || exprMayMutatePath(e.right, pathStr);
+    case "someMatch": {
+      // `m.get(k)?.push(v)` after `ruleOptChain` rewrites it to a `someMatch`.
+      if (e.scrutinee.kind === "call" && e.scrutinee.fn.kind === "field" &&
+          e.scrutinee.fn.field === "get" && e.scrutinee.fn.obj.ty.kind === "map" &&
+          e.someBody.kind === "call" && e.someBody.fn.kind === "field" &&
+          e.someBody.fn.field === "push") {
+        const mapPath = exprPathStr(e.scrutinee.fn.obj);
+        if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
+      }
+      return exprMayMutatePath(e.scrutinee, pathStr) ||
+        exprMayMutatePath(e.someBody, pathStr) ||
+        exprMayMutatePath(e.noneBody, pathStr);
+    }
+    case "tagMatch":
+      return exprMayMutatePath(e.scrutinee, pathStr) ||
+        e.cases.some(c => exprMayMutatePath(c.body, pathStr)) ||
+        (e.fallthrough !== null && exprMayMutatePath(e.fallthrough, pathStr));
+  }
+}
+
+/** True if `stmts` mutates `pathStr`, any prefix of `pathStr`, or any
+ *  descendant under `pathStr` (direct assignment, dotted field write,
+ *  collection mutation, value-position `pop()`/`shift()`, or `m.get(k)?.push`).
+ *  Mutating optional arms defer to `if` + `checkedUnwrap` so match binders are
+ *  never mutated in either Dafny or Lean (#530). */
+function stmtsMayMutatePath(stmts: readonly TStmt[], pathStr: string): boolean {
+  for (const s of stmts) {
+    if (s.kind === "assign") {
+      if (pathMatchesMutation(s.target, pathStr) || exprMayMutatePath(s.value, pathStr)) return true;
+    } else if (s.kind === "let") {
+      if (exprMayMutatePath(s.init, pathStr)) return true;
+    } else if (s.kind === "return") {
+      if (exprMayMutatePath(s.value, pathStr)) return true;
+    } else if (s.kind === "expr") {
+      if (exprMayMutatePath(s.expr, pathStr)) return true;
+    } else if (s.kind === "if") {
+      if (exprMayMutatePath(s.cond, pathStr) ||
+          stmtsMayMutatePath(s.then, pathStr) ||
+          stmtsMayMutatePath(s.else, pathStr)) return true;
+    } else if (s.kind === "while") {
+      if (exprMayMutatePath(s.cond, pathStr) || stmtsMayMutatePath(s.body, pathStr)) return true;
+    } else if (s.kind === "forof") {
+      if (exprMayMutatePath(s.iterable, pathStr) || stmtsMayMutatePath(s.body, pathStr)) return true;
+    } else if (s.kind === "switch") {
+      if (exprMayMutatePath(s.expr, pathStr) ||
+          s.cases.some(c => stmtsMayMutatePath(c.body, pathStr)) ||
+          stmtsMayMutatePath(s.defaultBody, pathStr)) return true;
+    } else if (s.kind === "someMatch") {
+      if (exprMayMutatePath(s.scrutinee, pathStr) ||
+          stmtsMayMutatePath(s.someBody, pathStr) ||
+          stmtsMayMutatePath(s.noneBody, pathStr)) return true;
+    } else if (s.kind === "tagMatch") {
+      if (exprMayMutatePath(s.scrutinee, pathStr) ||
+          s.cases.some(c => stmtsMayMutatePath(c.body, pathStr)) ||
+          stmtsMayMutatePath(s.fallthrough, pathStr)) return true;
+    }
+  }
+  return false;
+}
+
+function scrutineeMayBeMutated(scrutinee: TExpr, stmts: readonly TStmt[], extraExpr?: TExpr): boolean {
+  const pathStr = exprPathStr(scrutinee);
+  if (pathStr === null) return false;
+  return stmtsMayMutatePath(stmts, pathStr) ||
+    (extraExpr !== undefined && exprMayMutatePath(extraExpr, pathStr));
+}
+
 /** Driver: `if (e !== undefined) then else` — presence fact in if position.
  *  → `someMatch e { Some(_e_val) => then, None => else }`. Requires a
  *  non-empty Some branch, and defers to checked reads when `someBody` may
@@ -222,7 +352,7 @@ function ruleIfOptionalSimple(s: TStmt, ctx: CondCtx): TStmt | null {
   const someBody = check.negated ? s.else : s.then;
   const noneBody = check.negated ? s.then : s.else;
   if (someBody.length === 0) return null;
-  if (scrutineeMayBeReassigned(check.scrutinee, someBody)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, someBody)) return null;
   return presentMatchStmts(check, someBody, noneBody, ctx);
 }
 
@@ -238,7 +368,7 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   const noneBranch = check.negated ? s.then : s.else;
   if (someBranch.length !== 0) return null;
   if (!isTerminating(noneBranch)) return null;
-  if (scrutineeMayBeReassigned(check.scrutinee, rest)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, rest)) return null;
   return presentMatchStmts(check, rest, noneBranch, ctx);
 }
 
@@ -269,7 +399,7 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
     if (d.residual) residualLeaves.push(d.residual);
   }
   if (detectors.length === 0) return null;
-  if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
+  if (detectors.some(d => scrutineeMayBeMutated(d.scrutinee, rest))) return null;
 
   let inner: TStmt[] = residualLeaves.length === 0
     ? rest
@@ -297,7 +427,7 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   if (c.kind !== "binop" || c.op !== "!==") return null;
   const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
   if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
-  if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
+  if (scrutineeMayBeMutated(oc.obj, rest)) return null;
   const lit = c.left === oc ? c.right : c.left;
   if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
   const innerTy = oc.obj.ty.inner;
@@ -529,18 +659,16 @@ function ruleIfAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   const extracted = leadingPresent(s.cond);
   if (!extracted) return null;
   const { check, restCond } = extracted;
-  if (scrutineeMayBeReassigned(check.scrutinee, s.then)) return null;
+  if (scrutineeMayBeMutated(check.scrutinee, s.then, restCond)) return null;
   const innerIf: TStmt = { kind: "if", cond: restCond, then: s.then, else: [] };
   return presentMatchStmts(check, [walkStmt(innerIf, ctx)], [], ctx);
 }
 
 /** Driver: a bare expression statement `x !== undefined && rest` (the
  *  `if`-less guard idiom, TS-equivalent to `if (x !== undefined) rest;`).
- *  → `someMatch x { Some(_x_val) => rest;, None => {} }`.
- *  Runs `rest` for effect inside the narrowed scope. Unlike the ternary
- *  driver (`ruleConditionalAndOptional`), a method call in `rest` is fine
- *  here: a statement-level someMatch arm keeps it in statement position, so
- *  transform never ANF-lifts it out of the arm. */
+ *  → `someMatch x { Some(_x_val) => rest;, None => {} }` for read-only bodies,
+ *  or `if (left) { right; }` when `rest` mutates `x` so `checkedUnwrap` lowers
+ *  the write directly on live storage (#530). */
 function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   if (s.kind !== "expr") return null;
   if (s.expr.kind !== "binop" || s.expr.op !== "&&") return null;
@@ -548,6 +676,9 @@ function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   if (!extracted) return null;
   const { check, restCond } = extracted;
   const innerStmt: TStmt = { kind: "expr", expr: restCond };
+  if (scrutineeMayBeMutated(check.scrutinee, [innerStmt])) {
+    return walkStmt({ kind: "if", cond: s.expr.left, then: [{ kind: "expr", expr: s.expr.right }], else: [] }, ctx);
+  }
   return presentMatchStmts(check, [walkStmt(innerStmt, ctx)], [], ctx);
 }
 
@@ -564,6 +695,12 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
   const { check, restCond } = extracted;
   const assignIf: TStmt = { kind: "if", cond: restCond,
     then: [{ kind: "assign", target: s.name, value: s.init.then }], else: [] };
+  if (scrutineeMayBeMutated(check.scrutinee, [assignIf], restCond)) {
+    return [
+      { kind: "let", name: s.name, ty: s.ty, mutable: true, init: s.init.else },
+      { kind: "if", cond: s.init.cond, then: [{ kind: "assign", target: s.name, value: s.init.then }], else: [] },
+    ];
+  }
   return [
     { kind: "let", name: s.name, ty: s.ty, mutable: true, init: s.init.else },
     presentMatchStmts(check, [assignIf], [], ctx),

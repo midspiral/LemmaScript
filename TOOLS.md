@@ -57,7 +57,7 @@ Type names: `Expr`, `Stmt`, `Module`, `MatchArm`, `StmtMatchArm`, and `Decl` = `
 
 **Auto-havoc** (`autohavoc.ts`): Opt-in (`//@ autohavoc`) Typed IR pass run after narrow. Replaces unmodellable expressions with arbitrary `havoc` values while preserving contracted sinks (`//@ requires`); no-op unless a function opts in.
 
-**Transform** (`transform.ts` + `place-lowering.ts` + self-verified `places.ts`): Typed IR → IR. Consumes resolved types and classifications. Pattern-matches on `ty` to decide: constructor vs string, `.toNat` vs direct, `if` vs `match`, pure def vs method. Configured with `TransformOptions` for backend-specific behavior (`backend`, `monadic`). Lowers `someMatch` to IR `match` Some/None — substituting the binder for any pure access path scrutinee, or lowering naively when the scrutinee is complex (narrow pre-bound the someBody) — and routes in-place mutations through `Place` write-back frames so `someMatch` binders and underlying `Option` storage stay in sync. Imperative union `switch` / `tagMatch` arms match with wildcards and operate directly on live scrutinee storage (while pure functions destructure into match binders). For executable optional comparisons with precondition-bearing operands, hoists the operand into `let _cmpN` before matching.
+**Transform** (`transform.ts` + `place-lowering.ts`): Typed IR → IR. Consumes resolved types and classifications. Pattern-matches on `ty` to decide: constructor vs string, `.toNat` vs direct, `if` vs `match`, pure def vs method. Configured with `TransformOptions` for backend-specific behavior (`backend`, `monadic`). Lowers read-only `someMatch` arms to IR `match` Some/None — substituting the binder for any pure access path scrutinee, or lowering naively when the scrutinee is complex (narrow pre-bound the someBody). Mutating optional arms defer in `narrow.ts` to `if` + `checkedUnwrap` so all in-place updates route through `buildPlaceWrite` directly on live storage (#530), and imperative union `switch` / `tagMatch` arms match with wildcards and operate directly on live scrutinee storage (while pure functions destructure into match binders). For executable optional comparisons with precondition-bearing operands, hoists the operand into `let _cmpN` before matching.
 
 For array callbacks, transform invokes `lowerIndexedCallback` from `callback-lowering.ts` after lowering the receiver and arguments. This shared adapter constructs ordinary IR inside transform; it does not run as a separate module-wide phase.
 
@@ -358,8 +358,7 @@ The Dafny emitter wraps `if-then-else` and `let` (var-binding) expressions in pa
 | `narrow-checks.ts` | (test/fuzz) | Post-narrow IR invariant checks (unwrapped optional/nullish and binder-collision checks; used by tests and fuzzers) |
 | `condition-facts.ts` | (shared) | What a condition establishes — detection + materializers, used by narrow, resolve, transform |
 | `autohavoc.ts` | Auto-havoc | Opt-in `//@ autohavoc` abstraction replacing unmodellable expressions with `havoc` |
-| `places.ts` | Transform | Self-verified pure `PlacePath` kernel (verified in CI via `LemmaScript-files.txt`) |
-| `place-lowering.ts` | Transform | Unified write-back through active `someMatch` unwrap frames and nested field updates |
+| `place-lowering.ts` | (shared) | Shared mutation-lowering helpers (`isMutatingCollectionMethod`, `collectAssignedIrTargets`, `describeReceiver`) |
 | `callback-lowering.ts` | Transform | Lowers multi-parameter JS array callbacks `(el, idx, arr)` to `arrayRange` |
 | `ir.ts` | Types | Backend-neutral IR type definitions |
 | `transform.ts` | Transform | Typed IR → IR (`Place` write-back, callbacks, `#349` `let _cmpN`, `Nullish` lowering) |

@@ -10,6 +10,7 @@ import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl
 import type { Ty } from "./typedir.js";
 import { containsNat, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
+import { collectAssignedIrTargets } from "./place-lowering.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
 
@@ -809,12 +810,93 @@ function isPropValued(e: Expr): boolean {
 
 // ── Statement emission ──────────────────────────────────────
 
-function emitStmts(stmts: Stmt[], indent: number): string {
+function exprRootVar(e: Expr): string | null {
+  switch (e.kind) {
+    case "var": return e.name;
+    case "field": return exprRootVar(e.obj);
+    case "checkedUnwrap": return exprRootVar(e.expr);
+    case "index": return exprRootVar(e.arr);
+    default: return null;
+  }
+}
+
+function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: boolean }[]): void {
+  const found: { expr: Expr; isNullish: boolean }[] = [];
+  anyExpr(e, node => {
+    if (node.kind === "checkedUnwrap") {
+      found.push({ expr: node.expr, isNullish: !!node.isNullish });
+    }
+    return false;
+  });
+  // `anyExpr` visits outer nodes before inner ones; reverse so inner targets
+  // (e.g. `b` before `b.get.inner`) are guarded first.
+  for (let i = found.length - 1; i >= 0; i--) out.push(found[i]!);
+}
+
+function collectDirectCheckedUnwraps(s: Stmt): { expr: Expr; isNullish: boolean }[] {
+  const out: { expr: Expr; isNullish: boolean }[] = [];
+  switch (s.kind) {
+    case "let": case "assign": case "bind": case "let-bind":
+    case "return": case "ghostLet": case "ghostAssign":
+      collectCheckedUnwrapsInExpr(s.value, out);
+      break;
+    case "assert":
+      collectCheckedUnwrapsInExpr(s.expr, out);
+      break;
+    case "if": case "while":
+      collectCheckedUnwrapsInExpr(s.cond, out);
+      break;
+    case "forin":
+      collectCheckedUnwrapsInExpr(s.bound, out);
+      break;
+    case "match":
+      collectCheckedUnwrapsInExpr(s.scrutinee, out);
+      break;
+  }
+  return out;
+}
+
+function emitStmts(
+  stmts: Stmt[],
+  indent: number,
+  joinMutated: ReadonlySet<string> = new Set(),
+  tailRetTy: Ty | null = null,
+  guardedKeys: ReadonlySet<string> = new Set(),
+): string {
   const pad = "  ".repeat(indent);
   const out: string[] = [];
+  const mutated = new Set(joinMutated);
+  let guarded = new Set(guardedKeys);
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
+    // Lean's `do`-block elaborator forgets outer dependent `_h` hypotheses on
+    // mutable locals after a control-flow join point (`if`/`while`/`match`) or
+    // inside a loop body. Re-establish presence locally via `if _hN : ... then`
+    // over the continuation with `else assertGadget ((false) = true)` so `grind`
+    // elaborates `.get` while Velvet's WP discharges the unreachable branch (#530).
+    if (mutated.size > 0) {
+      const cu = collectDirectCheckedUnwraps(s).find(c => {
+        const root = exprRootVar(c.expr);
+        return root !== null && mutated.has(root) && !guarded.has(emitExpr(c.expr));
+      });
+      if (cu) {
+        const targetText = emitExpr(cu.expr);
+        const pred = cu.isNullish ? `(${targetText}).isValue = true` : `(${targetText}).isSome = true`;
+        const h = freshName(`_h${_depIfCounter++}`);
+        const nextGuarded = new Set(guarded);
+        nextGuarded.add(targetText);
+        const tail = stmts.slice(i);
+        const isTailReturn = tailRetTy !== null && tail.length > 0 && tail[tail.length - 1].kind === "return";
+        const elseBody = isTailReturn
+          ? `${pad}  assertGadget ((false) = true)\n${pad}  return (default : ${tyToLean(tailRetTy)})`
+          : `${pad}  assertGadget ((false) = true)`;
+        out.push(
+          `${pad}if ${h} : ${pred} then\n${emitStmts(tail, indent + 1, mutated, tailRetTy, nextGuarded)}\n${pad}else\n${elseBody}`,
+        );
+        break;
+      }
+    }
     // Early-exit `if` followed by statements containing `checkedUnwrap`:
     // nest the continuation in the `else` branch of a dependent `if _hN : ...`
     // so Lean keeps the negated guard in local proof context for `grind`.
@@ -824,15 +906,29 @@ function emitStmts(stmts: Stmt[], indent: number): string {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
-      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
+      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1, mutated, null, guarded)}\n${pad}else\n${emitStmts(rest, indent + 1, mutated, tailRetTy, guarded)}`);
       break;
     }
-    out.push(emitStmt(s, indent));
+    const isLast = i === stmts.length - 1;
+    out.push(emitStmt(s, indent, mutated, isLast ? tailRetTy : null, guarded));
+    if (s.kind === "if" || s.kind === "while" || s.kind === "forin" || s.kind === "match") {
+      const assigned = collectAssignedIrTargets([s]);
+      if (assigned.size > 0) {
+        for (const v of assigned) mutated.add(v);
+        guarded = new Set();
+      }
+    }
   }
   return out.join("\n");
 }
 
-function emitStmt(s: Stmt, indent: number): string {
+function emitStmt(
+  s: Stmt,
+  indent: number,
+  joinMutated: ReadonlySet<string> = new Set(),
+  tailRetTy: Ty | null = null,
+  guardedKeys: ReadonlySet<string> = new Set(),
+): string {
   const pad = "  ".repeat(indent);
   switch (s.kind) {
     case "let": {
@@ -876,7 +972,7 @@ function emitStmt(s: Stmt, indent: number): string {
 
     case "if": {
       const emitBlock = (stmts: Stmt[], ind: number): string =>
-        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
+        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind, joinMutated, tailRetTy, guardedKeys);
       const hasCU = anyExprInStmts(s.then, needsDepProof) ||
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
@@ -915,13 +1011,13 @@ function emitStmt(s: Stmt, indent: number): string {
           if (someArm.body.length === 0) {
             lines.push(`${pad}  pure ()`);
           } else {
-            lines.push(emitStmts(someArm.body, indent + 1));
+            lines.push(emitStmts(someArm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
           }
           lines.push(`${pad}else`);
           if (noneArm.body.length === 0) {
             lines.push(`${pad}  pure ()`);
           } else {
-            lines.push(emitStmts(noneArm.body, indent + 1));
+            lines.push(emitStmts(noneArm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
           }
           return lines.join("\n");
         }
@@ -933,7 +1029,7 @@ function emitStmt(s: Stmt, indent: number): string {
         if (arm.body.length === 0) {
           lines.push(`${pad}  pure ()`);
         } else {
-          lines.push(emitStmts(arm.body, indent + 1));
+          lines.push(emitStmts(arm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
         }
       }
       return lines.join("\n");
@@ -948,8 +1044,9 @@ function emitStmt(s: Stmt, indent: number): string {
       if (s.decreasing) lines.push(`${pad}  decreasing ${emitExpr(s.decreasing)}`);
       if (s.doneWith) lines.push(`${pad}  done_with (${emitExpr(s.doneWith)} : Prop)`);
       _boolCtx = prevBoolCtx;
+      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       lines.push(`${pad}do`);
-      lines.push(emitStmts(s.body, indent + 1));
+      lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
       return lines.join("\n");
     }
 
@@ -968,9 +1065,10 @@ function emitStmt(s: Stmt, indent: number): string {
       if (invariants.length > 0)
         lines.push(`${pad}  done_with (let ${idx} : Nat := ${stop}; ${invariants.join(" ∧ ")})`);
       _boolCtx = prevBoolCtx;
+      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
       lines.push(`${pad}do`);
       lines.push(`${pad}  let ${idx} : Nat := ${idx}`);
-      lines.push(emitStmts(s.body, indent + 1));
+      lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
       return lines.join("\n");
     }
   }
@@ -1093,7 +1191,7 @@ function emitDecl(d: Decl): string {
       d.ensures.forEach((e, i) => lines.push(`  ensures ensures_${i + 1}: (${emitExpr(e)} : Prop)`));
       lines.push("  do");
       _boolCtx = true;
-      lines.push(emitStmts(d.body, 2));
+      lines.push(emitStmts(d.body, 2, new Set(), d.returnType));
       _boolCtx = prevBoolCtx;
       return lines.join("\n");
     }

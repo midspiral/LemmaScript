@@ -243,14 +243,16 @@ churn on existing proofs):
    also projects flow-narrowed reads of synthesized array-unions
    (`ArrayBranch` / `NonArrayBranch`) to `.arr` / `.val` directly on live
    storage.
-2. **Unified `Place` write-back (`places.ts`, `place-lowering.ts`, `transform.ts`).**
-   In-place mutations (`arr.push`, `arr[i] = v`, nested field writes,
-   optional `pop`/`shift`, `m.get(k)?.push`) inside a `someMatch` arm write
-   back through the active `unwrap` frames so storage and binder stay in
-   sync (re-wrapping `Option.Some(...)`). Imperative union arms do not need
-   variant write-back frames because they operate directly on live storage.
-   The pure `PlacePath` kernel in `tools/src/places.ts` is self-verified
-   in CI (`LemmaScript-files.txt`).
+2. **Unified live-storage `Place` writes (`place-lowering.ts`, `transform.ts`).**
+   When an optional-narrowed arm mutates the scrutinee or any descendant under
+   it (`arr.push`, `arr[i] = v`, nested field writes like `b.inner.count = 5`,
+   optional `pop`/`shift`, `m.get(k)?.push`), `narrow.ts` defers the guard to
+   `if` + `checkedUnwrap` rather than emitting a `someMatch` binder (#530).
+   All in-place writes route through `buildPlaceWrite` in `transform.ts`,
+   re-wrapping intermediate optional/nullish hops (`Option.Some(...)` /
+   `Nullish.Value(...)`) directly on live storage so match binders are never
+   mutated in either Dafny or Lean. Imperative union arms likewise match with
+   wildcards and operate directly on live storage.
 3. **Live-alias mutation rejection (`alias-check.ts`, `alias-check-pass.ts`).**
    Because Dafny and Lean model arrays, maps, sets, and records as
    immutable values, mutating a container through an alias while the
