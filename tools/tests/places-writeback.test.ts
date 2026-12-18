@@ -630,6 +630,40 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
       "}",
     ].join("\n"));
 
+    // 10b. Two-detector early-return `||`-chain (`b.arr === undefined || x === undefined`):
+    // outer detector's Some arm includes inner detector's None branch (`s.then`).
+    const fillTwoFalseFile = path.join(workDir, "fill_two_false.ts");
+    writeFileSync(fillTwoFalseFile, [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures \\result.arr === undefined || \\result.arr.length === 0",
+      "export function fillTwo(b: Box, x?: number): Box {",
+      "  if (b.arr === undefined || x === undefined) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+    const fillTwoFalseRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", fillTwoFalseFile], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 60_000,
+    });
+    assert.notEqual(fillTwoFalseRes.status, 0, "Dafny must reject false postcondition on fillTwo({ arr: [] }, undefined)");
+
+    checkDafny("fill_two_true", [
+      "export interface Box { arr?: number[] }",
+      "//@ ensures b.arr !== undefined && b.arr.length === 0 && x === undefined ==> \\result.arr !== undefined && \\result.arr.length === 1",
+      "export function fillTwo(b: Box, x?: number): Box {",
+      "  if (b.arr === undefined || x === undefined) {",
+      "    if (b.arr !== undefined) b.arr.push(9);",
+      "    return b;",
+      "  }",
+      "  return { arr: undefined };",
+      "}",
+    ].join("\n"));
+
     // 11. Deferred `if (u?.kind !== "b") return -1; u.items.push(1);` lowers `.kind` via kind helper.
     checkDafny("optchain_kind_push", [
       'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',

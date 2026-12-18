@@ -404,12 +404,11 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   let inner: TStmt[] = residualLeaves.length === 0
     ? rest
     : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
-  // Check the entire constructed `Some` arm (including `s.then` when moved in via
-  // `residualLeaves`) so mutations inside the terminating branch don't write to a
-  // match binder and leave storage stale.
-  if (detectors.some(d => scrutineeMayBeMutated(d.scrutinee, inner))) return null;
+  // Check the exact `inner` becoming each `someMatch`'s `Some` arm (including
+  // `s.then` moved in via `residualLeaves` or an inner detector's `noneBody`).
   for (let i = detectors.length - 1; i >= 0; i--) {
     const d = detectors[i]!;
+    if (scrutineeMayBeMutated(d.scrutinee, inner)) return null;
     inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
   }
   return inner[0];
