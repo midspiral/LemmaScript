@@ -453,6 +453,30 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  }",
       "  return -1;",
       "}",
+      "export function first(arr?: number[]): number {",
+      "  //@ ensures \\result === 1",
+      "  let n = 0;",
+      "  while (n === 0 || arr!.length > 0) {",
+      "    //@ invariant n === 0 || (n === 1 && arr !== undefined && arr.length === 0)",
+      "    //@ decreases 1 - n",
+      "    n = 1;",
+      "    arr = [];",
+      "  }",
+      "  return n;",
+      "}",
+      "export function firstUndefined(): number {",
+      "  //@ ensures \\result === 1",
+      "  return first(undefined);",
+      "}",
+      "export function truthyOptAndPush(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (a && a.length > 0) {",
+      "    a.push(9);",
+      "    return a.length;",
+      "  }",
+      "  return 0;",
+      "}",
       "export function getKey(k: string): string {",
       "  //@ ensures \\result === k",
       "  let out = k;",
@@ -495,8 +519,11 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.match(tailIfBody, /assertGadget \(\(false\) = true\)\n\s+return \(default : Int\)/, "tail returning if-else after join point must emit typed fallback return");
     const flagTernaryBody = leanDef.slice(leanDef.indexOf("method flagTernaryAfterJoin"), leanDef.indexOf("method boolAndAfterJoin"));
     assert.match(flagTernaryBody, /if _h\d+ : \(arr\)\.isSome = true then\n\s+return \(if _h\d+ : \(flag\) = true/, "ternary under unrelated guard after join point must re-guard arr");
-    const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method getKey"));
+    const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method first"));
     assert.match(drainWhileBody, /while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over loop-mutated optional must pattern-match rather than calling .get (by grind)");
+    const firstBody = leanDef.slice(leanDef.indexOf("method first"), leanDef.indexOf("method firstUndefined"));
+    assert.match(firstBody, /assertGadget \(\(n = 0\) ∨ \(\(arr\)\.isSome = true\)\)/, "while condition with short-circuiting unwrap must check short-circuit presence WF");
+    assert.match(firstBody, /while \(n = 0\) \|\| \(\(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)\)/, "while condition must keep pattern-match inside the short-circuiting operand");
     const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method siblingFieldCondAfterJoin"));
     assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
     const siblingCondBody = leanDef.slice(leanDef.indexOf("method siblingFieldCondAfterJoin"), leanDef.indexOf("method pushUnion"));
@@ -522,6 +549,9 @@ test("review regressions (#49): union variant field/index assign, optional field
         `prove_correct boolAndAfterJoin by\n  velvet_vcgen [boolAndAfterJoin] with finish\n\n` +
         `prove_correct pushInWhile by\n  velvet_vcgen [pushInWhile] with finish\n\n` +
         `prove_correct drainWhile by\n  velvet_vcgen [drainWhile] with finish\n\n` +
+        `prove_correct first by\n  velvet_vcgen [first] with finish\n\n` +
+        `prove_correct firstUndefined by\n  velvet_vcgen [firstUndefined, first] with finish\n\n` +
+        `prove_correct truthyOptAndPush by\n  velvet_vcgen [truthyOptAndPush] with finish\n\n` +
         `prove_correct getKey by\n  velvet_vcgen [getKey] with finish\n\n` +
         `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n\n` +
         `prove_correct siblingFieldCondAfterJoin by\n  velvet_vcgen [siblingFieldCondAfterJoin] with finish\n`,
@@ -533,6 +563,33 @@ test("review regressions (#49): union variant field/index assign, optional field
       });
       assert.ifError(leanRes.error);
       assert.equal(leanRes.status, 0, `Lean Velvet proof failed:\n${leanRes.stdout}\n${leanRes.stderr}`);
+
+      // Soundness check: unguarded `arr!` reached when `arr === undefined` (`n = 1`) must NOT verify!
+      const badSf = project.createSourceFile("lean_bad_loop.ts", [
+        "export function badFirst(arr?: number[]): number {",
+        "  //@ ensures \\result === 1",
+        "  let n = 1;",
+        "  while (n === 0 || arr!.length > 0) {",
+        "    //@ invariant n === 1",
+        "    //@ decreases 0",
+        "    n = 1;",
+        "    arr = [];",
+        "  }",
+        "  return n;",
+        "}",
+      ].join("\n"), { overwrite: true });
+      const badDef = emitLeanFile(transformModuleLean(narrowModule(resolveModule(extractModule(badSf)))).defFile);
+      const badVerifyFile = path.join(workDir, "OptionBBadLoopProof.lean");
+      writeFileSync(
+        badVerifyFile,
+        `${badDef}\nprove_correct badFirst by\n  velvet_vcgen [badFirst] with finish\n`,
+      );
+      const badRes = spawnSync("lake", ["env", "lean", badVerifyFile], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.notEqual(badRes.status, 0, "Velvet must reject unguarded while-condition arr! when arr can be undefined");
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -828,6 +885,42 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
       "  m.get(getKey(k))?.push(1);",
       "  const after = m.get(k)?.length ?? 0;",
       "  return after - before;",
+      "}",
+    ].join("\n"));
+
+    // 15. Deferred truthy optional `&&` guards (`if (a && a.length > 0)` and `if (b && Array.isArray(b.x))`).
+    checkDafny("truthy_opt_and_guards", [
+      "export interface Box { x: string | string[] }",
+      "export function pushTruthyOpt(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (a && a.length > 0) {",
+      "    a.push(9);",
+      "    return a.length;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function pushTruthyOptEarlyExit(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === a.length + 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (!a || a.length === 0) return 0;",
+      "  a.push(9);",
+      "  return a.length;",
+      "}",
+      "export function checkNegatedTruthyOptAnd(a?: number[]): number {",
+      "  //@ ensures a !== undefined && a.length > 0 ==> \\result === 1",
+      "  //@ ensures a === undefined || a.length === 0 ==> \\result === 0",
+      "  if (!(a && a.length > 0)) return 0;",
+      "  return 1;",
+      "}",
+      "export function pushTruthyOptIsArray(b?: Box): number {",
+      "  //@ ensures b !== undefined && Array.isArray(b.x) ==> \\result === b.x.length + 1",
+      "  //@ ensures b === undefined || !Array.isArray(b.x) ==> \\result === 0",
+      "  if (b && Array.isArray(b.x)) {",
+      '    b.x.push("hi");',
+      "    return b.x.length;",
+      "  }",
+      "  return 0;",
       "}",
     ].join("\n"));
   } finally {

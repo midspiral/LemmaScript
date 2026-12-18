@@ -496,12 +496,16 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  operand (resolve), so coercing the whole expression by its type would emit
  *  `((i >= 0) && carry) != 0`, which is not well-typed.
  *
- *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
+ *  Deferred optional/nullish guards (e.g. `if (a && a.length > 0) a.push(9)`)
+ *  have overall type `bool` from their RHS while their LHS is still `Option<T>` /
+ *  `Nullish<T>`, so distribute over `&&`/`||` (and negated `&&`/`||`) first. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
-  if (e.ty.kind === "bool") return e;
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
     return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
+  if (e.kind === "unop" && e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "&&" || e.expr.op === "||"))
+    return { ...e, expr: asCondition(e.expr) };
+  if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
   if (e.ty.kind === "string")
