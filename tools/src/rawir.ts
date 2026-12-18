@@ -83,7 +83,7 @@ export type RawExpr =
   | { kind: "bigint"; value: string }   // BigInt literal (123n) — canonical decimal, no `n`
   | { kind: "str"; value: string }
   | { kind: "bool"; value: boolean }
-  | { kind: "binop"; op: string; left: RawExpr; right: RawExpr; checkedTy?: Ty }
+  | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
   | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
