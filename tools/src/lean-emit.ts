@@ -818,231 +818,122 @@ function isPropValued(e: Expr): boolean {
 
 // ── Statement emission ──────────────────────────────────────
 
+type UnwrapHit = { expr: Expr; isNullish: boolean };
+
 function exprRootVar(e: Expr): string | null {
-  switch (e.kind) {
-    case "var": return e.name;
-    case "field": return exprRootVar(e.obj);
-    case "checkedUnwrap": return exprRootVar(e.expr);
-    case "index": return exprRootVar(e.arr);
-    default: return null;
-  }
+  if (e.kind === "var") return e.name;
+  if (e.kind === "field" || e.kind === "tupleProj") return exprRootVar(e.obj);
+  if (e.kind === "checkedUnwrap") return exprRootVar(e.expr);
+  if (e.kind === "index") return exprRootVar(e.arr);
+  return null;
 }
 
-/** Side-effect-free structural key for an unwrap target path (`var`, `field`,
- *  `checkedUnwrap`, `index`), avoiding `emitExpr` counter side effects. */
+/** Side-effect-free structural key for an unwrap target path, avoiding `emitExpr` counters. */
 function unwrapTargetKey(e: Expr): string | null {
-  switch (e.kind) {
-    case "var": return e.name;
-    case "num": case "bigint": return `${e.value}`;
-    case "str": return JSON.stringify(e.value);
-    case "field": {
-      const inner = unwrapTargetKey(e.obj);
-      return inner !== null ? `${inner}.${e.field}` : null;
-    }
-    case "checkedUnwrap": {
-      const inner = unwrapTargetKey(e.expr);
-      return inner !== null ? `${inner}!` : null;
-    }
-    case "index": {
-      const arr = unwrapTargetKey(e.arr);
-      const idx = unwrapTargetKey(e.idx);
-      return arr !== null && idx !== null ? `${arr}[${idx}]` : null;
-    }
-    default: return null;
+  if (e.kind === "var") return e.name;
+  if (e.kind === "num" || e.kind === "bigint") return `${e.value}`;
+  if (e.kind === "str") return JSON.stringify(e.value);
+  if (e.kind === "field") { const o = unwrapTargetKey(e.obj); return o !== null ? `${o}.${e.field}` : null; }
+  if (e.kind === "checkedUnwrap") { const o = unwrapTargetKey(e.expr); return o !== null ? `${o}!` : null; }
+  if (e.kind === "index") {
+    const a = unwrapTargetKey(e.arr), i = unwrapTargetKey(e.idx);
+    return a !== null && i !== null ? `${a}[${i}]` : null;
   }
-}
-
-function exprMentionsTarget(root: Expr, key: string | null): boolean {
-  if (key === null) return false;
-  return anyExpr(root, x => unwrapTargetKey(x) === key);
+  return null;
 }
 
 /** Collect `checkedUnwrap` nodes inside `e` (innermost first) whose presence is
- *  not already established by an enclosing guard inside `e` (`∧`/`∨` LHS,
- *  `if` condition, `match` scrutinee, or `implies` premise). */
-function collectCheckedUnwrapsInExpr(e: Expr, out: { expr: Expr; isNullish: boolean }[]): void {
+ *  not already established by an enclosing guard inside `e`. */
+function collectCheckedUnwrapsInExpr(e: Expr, out: UnwrapHit[]): void {
+  const rec = (x: Expr) => collectCheckedUnwrapsInExpr(x, out);
+  const guarded = (sub: Expr, guards: Expr[]) => {
+    const inner: UnwrapHit[] = [];
+    collectCheckedUnwrapsInExpr(sub, inner);
+    for (const c of inner) {
+      const k = unwrapTargetKey(c.expr);
+      if (k === null || !guards.some(g => anyExpr(g, x => unwrapTargetKey(x) === k))) out.push(c);
+    }
+  };
   switch (e.kind) {
     case "var": case "num": case "bigint": case "bool": case "str":
     case "emptyMap": case "emptySet": case "havoc": case "default":
-    case "lambda": case "forall": case "exists":
-      return;
-    case "checkedUnwrap":
-      collectCheckedUnwrapsInExpr(e.expr, out);
-      out.push({ expr: e.expr, isNullish: !!e.isNullish });
-      return;
+    case "lambda": case "forall": case "exists": return;
+    case "checkedUnwrap": rec(e.expr); out.push({ expr: e.expr, isNullish: !!e.isNullish }); return;
     case "binop":
-      collectCheckedUnwrapsInExpr(e.left, out);
-      if (e.op === "∧" || e.op === "∨") {
-        const rhs: { expr: Expr; isNullish: boolean }[] = [];
-        collectCheckedUnwrapsInExpr(e.right, rhs);
-        for (const c of rhs) {
-          if (!exprMentionsTarget(e.left, unwrapTargetKey(c.expr))) out.push(c);
-        }
-      } else {
-        collectCheckedUnwrapsInExpr(e.right, out);
-      }
+      rec(e.left);
+      if (e.op === "∧" || e.op === "∨") guarded(e.right, [e.left]); else rec(e.right);
       return;
-    case "implies": {
-      for (let i = 0; i < e.premises.length; i++) {
-        const sub: { expr: Expr; isNullish: boolean }[] = [];
-        collectCheckedUnwrapsInExpr(e.premises[i], sub);
-        const earlier = e.premises.slice(0, i);
-        for (const c of sub) {
-          const key = unwrapTargetKey(c.expr);
-          if (!earlier.some(p => exprMentionsTarget(p, key))) out.push(c);
-        }
-      }
-      const concl: { expr: Expr; isNullish: boolean }[] = [];
-      collectCheckedUnwrapsInExpr(e.conclusion, concl);
-      for (const c of concl) {
-        const key = unwrapTargetKey(c.expr);
-        if (!e.premises.some(p => exprMentionsTarget(p, key))) out.push(c);
-      }
+    case "implies":
+      e.premises.forEach((p, i) => guarded(p, e.premises.slice(0, i)));
+      guarded(e.conclusion, e.premises);
       return;
-    }
-    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
-      collectCheckedUnwrapsInExpr(e.expr, out);
-      return;
-    case "constructor": case "app":
-      for (const a of e.args) collectCheckedUnwrapsInExpr(a, out);
-      return;
-    case "field": case "tupleProj":
-      collectCheckedUnwrapsInExpr(e.obj, out);
-      return;
-    case "index":
-      collectCheckedUnwrapsInExpr(e.arr, out);
-      collectCheckedUnwrapsInExpr(e.idx, out);
-      return;
-    case "stringIndex":
-      collectCheckedUnwrapsInExpr(e.str, out);
-      collectCheckedUnwrapsInExpr(e.idx, out);
-      return;
-    case "tupleLiteral": case "arrayLiteral":
-      for (const el of e.elems) collectCheckedUnwrapsInExpr(el, out);
-      return;
-    case "arrayRange":
-      collectCheckedUnwrapsInExpr(e.length, out);
-      return;
-    case "record":
-      if (e.spread) collectCheckedUnwrapsInExpr(e.spread, out);
-      for (const f of e.fields) collectCheckedUnwrapsInExpr(f.value, out);
-      return;
-    case "mapLiteral":
-      for (const en of e.entries) {
-        collectCheckedUnwrapsInExpr(en.key, out);
-        collectCheckedUnwrapsInExpr(en.value, out);
-      }
-      return;
-    case "methodCall":
-      collectCheckedUnwrapsInExpr(e.obj, out);
-      for (const a of e.args) collectCheckedUnwrapsInExpr(a, out);
-      return;
-    case "if": {
-      collectCheckedUnwrapsInExpr(e.cond, out);
-      const branches: { expr: Expr; isNullish: boolean }[] = [];
-      collectCheckedUnwrapsInExpr(e.then, branches);
-      collectCheckedUnwrapsInExpr(e.else, branches);
-      for (const c of branches) {
-        if (!exprMentionsTarget(e.cond, unwrapTargetKey(c.expr))) out.push(c);
-      }
-      return;
-    }
-    case "match": {
-      collectCheckedUnwrapsInExpr(e.scrutinee, out);
-      const arms: { expr: Expr; isNullish: boolean }[] = [];
-      for (const a of e.arms) collectCheckedUnwrapsInExpr(a.body, arms);
-      for (const c of arms) {
-        if (!exprMentionsTarget(e.scrutinee, unwrapTargetKey(c.expr))) out.push(c);
-      }
-      return;
-    }
-    case "let":
-      collectCheckedUnwrapsInExpr(e.value, out);
-      collectCheckedUnwrapsInExpr(e.body, out);
-      return;
+    case "if": rec(e.cond); guarded(e.then, [e.cond]); guarded(e.else, [e.cond]); return;
+    case "match": rec(e.scrutinee); e.arms.forEach(a => guarded(a.body, [e.scrutinee])); return;
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct": rec(e.expr); return;
+    case "constructor": case "app": e.args.forEach(rec); return;
+    case "field": case "tupleProj": rec(e.obj); return;
+    case "index": rec(e.arr); rec(e.idx); return;
+    case "stringIndex": rec(e.str); rec(e.idx); return;
+    case "tupleLiteral": case "arrayLiteral": e.elems.forEach(rec); return;
+    case "arrayRange": rec(e.length); return;
+    case "record": if (e.spread) rec(e.spread); e.fields.forEach(f => rec(f.value)); return;
+    case "mapLiteral": e.entries.forEach(en => { rec(en.key); rec(en.value); }); return;
+    case "methodCall": rec(e.obj); e.args.forEach(rec); return;
+    case "let": rec(e.value); rec(e.body); return;
   }
 }
 
-function collectDirectCheckedUnwraps(s: Stmt): { expr: Expr; isNullish: boolean }[] {
-  const out: { expr: Expr; isNullish: boolean }[] = [];
-  switch (s.kind) {
-    case "let": case "assign": case "bind": case "let-bind":
-    case "return": case "ghostLet": case "ghostAssign":
-      collectCheckedUnwrapsInExpr(s.value, out);
-      break;
-    case "assert":
-      collectCheckedUnwrapsInExpr(s.expr, out);
-      break;
-    case "if":
-      collectCheckedUnwrapsInExpr(s.cond, out);
-      break;
-    case "forin":
-      collectCheckedUnwrapsInExpr(s.bound, out);
-      break;
-    case "match":
-      collectCheckedUnwrapsInExpr(s.scrutinee, out);
-      break;
-  }
+function collectDirectCheckedUnwraps(s: Stmt): UnwrapHit[] {
+  const out: UnwrapHit[] = [];
+  if (s.kind === "let" || s.kind === "assign" || s.kind === "bind" || s.kind === "let-bind" ||
+      s.kind === "return" || s.kind === "ghostLet" || s.kind === "ghostAssign") collectCheckedUnwrapsInExpr(s.value, out);
+  else if (s.kind === "assert") collectCheckedUnwrapsInExpr(s.expr, out);
+  else if (s.kind === "if") collectCheckedUnwrapsInExpr(s.cond, out);
+  else if (s.kind === "forin") collectCheckedUnwrapsInExpr(s.bound, out);
+  else if (s.kind === "match") collectCheckedUnwrapsInExpr(s.scrutinee, out);
   return out;
 }
 
 function stmtsAlwaysReturn(stmts: readonly Stmt[]): boolean {
-  return stmts.some(s => {
-    if (s.kind === "return") return true;
-    if (s.kind === "if") return s.else.length > 0 && stmtsAlwaysReturn(s.then) && stmtsAlwaysReturn(s.else);
-    if (s.kind === "match") return s.arms.length > 0 && s.arms.every(a => stmtsAlwaysReturn(a.body));
-    return false;
-  });
+  return stmts.some(s => s.kind === "return" ||
+    (s.kind === "if" && s.else.length > 0 && stmtsAlwaysReturn(s.then) && stmtsAlwaysReturn(s.else)) ||
+    (s.kind === "match" && s.arms.length > 0 && s.arms.every(a => stmtsAlwaysReturn(a.body))));
 }
 
-/** Emit a loop-header expression (`while` condition, `invariant`, `decreasing`,
- *  or `done_with`), pattern-matching any `checkedUnwrap` whose root variable is
- *  mutated across iterations (#541) so loop headers carry no `Option.get (by grind)`
- *  proof obligations over mutated loop state. */
-function emitLoopHeaderExpr(
-  e: Expr,
-  loopMutated: ReadonlySet<string>,
-  mode: "bool" | "prop" | "nat",
-): string {
+/** Pattern-match any `checkedUnwrap` on a loop-mutated variable in a loop header
+ *  (`while` condition, `invariant`, `decreasing`, or `done_with`) (#541). */
+function emitLoopHeaderExpr(e: Expr, loopMutated: ReadonlySet<string>, mode: "bool" | "prop" | "nat"): string {
   if (loopMutated.size === 0) return emitExpr(e);
-  const raw: { expr: Expr; isNullish: boolean }[] = [];
+  const raw: UnwrapHit[] = [];
   collectCheckedUnwrapsInExpr(e, raw);
   const seen = new Set<string>();
-  const guards: { expr: Expr; key: string; isNullish: boolean }[] = [];
-  for (const c of raw) {
-    const root = exprRootVar(c.expr);
-    if (root === null || !loopMutated.has(root)) continue;
-    const key = unwrapTargetKey(c.expr);
-    if (key === null || seen.has(key)) continue;
+  const guards = raw.flatMap(c => {
+    const root = exprRootVar(c.expr), key = unwrapTargetKey(c.expr);
+    if (!root || !loopMutated.has(root) || !key || seen.has(key)) return [];
     seen.add(key);
-    guards.push({ expr: c.expr, key, isNullish: c.isNullish });
-  }
+    return [{ expr: c.expr, key, isNullish: c.isNullish }];
+  });
   if (guards.length === 0) return emitExpr(e);
 
-  const saved = new Map(_loopUnwrapBinders);
-  const targetTexts: string[] = [];
-  const binders: string[] = [];
+  const targets: string[] = [], binders: string[] = [];
   let inner: string;
   try {
     for (const g of guards) {
-      targetTexts.push(emitExpr(g.expr));
-      const binder = freshName(`_lu${_loopUnwrapCounter++}`);
-      binders.push(binder);
-      _loopUnwrapBinders.set(g.key, binder);
+      targets.push(emitExpr(g.expr));
+      const b = freshName(`_lu${_loopUnwrapCounter++}`);
+      binders.push(b);
+      _loopUnwrapBinders.set(g.key, b);
     }
     inner = emitExpr(e);
   } finally {
     _loopUnwrapBinders.clear();
-    for (const [k, v] of saved) _loopUnwrapBinders.set(k, v);
   }
-
   let acc = isPropValued(e) && mode !== "nat" ? `decide (${inner})` : inner;
   const fallback = mode === "nat" ? "0" : "false";
   for (let i = guards.length - 1; i >= 0; i--) {
-    const g = guards[i]!;
-    acc = g.isNullish
-      ? `(match ${targetTexts[i]} with | .value ${binders[i]} => ${acc} | _ => ${fallback})`
-      : `(match ${targetTexts[i]} with | .some ${binders[i]} => ${acc} | .none => ${fallback})`;
+    acc = guards[i]!.isNullish
+      ? `(match ${targets[i]} with | .value ${binders[i]} => ${acc} | _ => ${fallback})`
+      : `(match ${targets[i]} with | .some ${binders[i]} => ${acc} | .none => ${fallback})`;
   }
   return mode === "prop" ? `${acc} = true` : acc;
 }

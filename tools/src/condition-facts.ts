@@ -514,95 +514,33 @@ export function typeofStringFact(e: TExpr, ctx: CondCtx): (IsArrayFact & { varia
   return { scrutinee: tof, typeName: tof.ty.name, variant: "NonArrayBranch" };
 }
 
-/** True if `guard` tests a strict prefix path of `scrutinee` through an
- *  optional/nullish receiver or union discriminant/`in`/`isArray`/`typeof`
- *  check, making it unsafe to hoist `scrutinee` ahead of `guard` in an `&&`
- *  chain (#541). */
-function guardsPrefixOfPath(guard: TExpr, scrutinee: TExpr): boolean {
-  const parts = pathParts(scrutinee);
-  if (!parts || parts.length < 2) return false;
-  const prefixes = new Set<string>();
-  for (let len = 1; len < parts.length; len++) {
-    prefixes.add(parts.slice(0, len).join("."));
-  }
-  const pathStr = (e: TExpr): string | null => {
-    const p = pathParts(e);
-    return p ? p.join(".") : null;
-  };
-  const visit = (e: TExpr): boolean => {
-    const p = pathStr(e);
-    if (p !== null && prefixes.has(p) && (e.ty.kind === "optional" || e.ty.kind === "nullish")) {
-      return true;
-    }
-    switch (e.kind) {
-      case "var": case "num": case "bigint": case "str": case "bool": case "havoc":
-      case "lambda": case "forall": case "exists":
-        return false;
-      case "field":
-        if (e.isDiscriminant) {
-          const op = pathStr(e.obj);
-          if (op !== null && prefixes.has(op)) return true;
-        }
-        return visit(e.obj);
-      case "unop":
-        if (e.op === "typeof") {
-          const op = pathStr(e.expr);
-          if (op !== null && prefixes.has(op)) return true;
-        }
-        return visit(e.expr);
-      case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
-        return visit(e.expr);
-      case "binop":
-        if (e.op === "in" && e.left.kind === "str") {
-          const rp = pathStr(e.right);
-          if (rp !== null && prefixes.has(rp)) return true;
-        }
-        return visit(e.left) || visit(e.right);
-      case "call":
-        if (e.fn.kind === "field" && e.fn.field === "isArray" &&
-            e.fn.obj.kind === "var" && e.fn.obj.name === "Array" && e.args.length === 1) {
-          const ap = pathStr(e.args[0]);
-          if (ap !== null && prefixes.has(ap)) return true;
-        }
-        return visit(e.fn) || e.args.some(visit);
-      case "index":
-        return visit(e.obj) || visit(e.idx);
-      case "record":
-        return (e.spread !== null && visit(e.spread)) || e.fields.some(f => visit(f.value));
-      case "arrayLiteral":
-        return e.elems.some(visit);
-      case "conditional":
-        return visit(e.cond) || visit(e.then) || visit(e.else);
-      case "optChain":
-        return visit(e.obj) || e.chain.some(c =>
-          c.kind === "call" ? c.args.some(visit) : c.kind === "index" ? visit(c.idx) : false);
-      case "nullish":
-        return visit(e.left) || visit(e.right);
-      case "someMatch": {
-        const sp = pathStr(e.scrutinee);
-        if (sp !== null && prefixes.has(sp)) return true;
-        return visit(e.scrutinee) || visit(e.someBody) || visit(e.noneBody);
-      }
-      case "tagMatch": {
-        const sp = pathStr(e.scrutinee);
-        if (sp !== null && prefixes.has(sp)) return true;
-        return visit(e.scrutinee) || e.cases.some(c => visit(c.body)) || (e.fallthrough !== null && visit(e.fallthrough));
-      }
-    }
-  };
-  return visit(guard);
+function flattenAnd(e: TExpr): TExpr[] {
+  return e.kind === "binop" && e.op === "&&" ? [...flattenAnd(e.left), ...flattenAnd(e.right)] : [e];
+}
+
+function isStrictPrefixPath(prefix: TExpr, full: TExpr): boolean {
+  const p = pathParts(prefix), f = pathParts(full);
+  return !!p && !!f && p.length < f.length && p.every((s, i) => s === f[i]);
+}
+
+function guardedScrutinee(c: TExpr, ctx: CondCtx): TExpr | null {
+  if (c.kind === "binop" && c.left.kind === "field" && c.left.isDiscriminant) return c.left.obj;
+  return presentFact(c)?.scrutinee ?? variantFact(c, ctx)?.scrutinee ??
+    negVariantFact(c, ctx)?.scrutinee ?? typeofStringFact(c, ctx)?.scrutinee ?? null;
 }
 
 /** Leading `Array.isArray(path)` fact of an `&&` chain (positive form only — a
  *  negated `!Array.isArray(...)` would narrow to the wrong variant for then-body
  *  consumers, so those are left to the untouched-conditional path). Never skips
- *  past an earlier conjunct that guards an optional/nullish/union prefix of
- *  `path` (e.g. `next !== undefined && Array.isArray(next.content)`). */
+ *  past an earlier conjunct that guards an optional/nullish/union prefix of `path`. */
 export function leadingIsArray(cond: TExpr, ctx: CondCtx) {
   return extractConjunct(
     cond,
     e => isArrayFact(e, ctx),
-    (earlier, candidate) => !guardsPrefixOfPath(earlier, candidate.scrutinee),
+    (earlier, candidate) => !flattenAnd(earlier).some(c => {
+      const g = guardedScrutinee(c, ctx);
+      return g !== null && isStrictPrefixPath(g, candidate.scrutinee);
+    }),
   );
 }
 

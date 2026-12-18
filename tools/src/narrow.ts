@@ -181,30 +181,55 @@ function exprPathStr(e: TExpr): string | null {
   return null;
 }
 
-/** True if `stmts` contains an assignment to `pathStr` (or any prefix of
- *  `pathStr`, e.g. `box = ...` when narrowing `box.val`). Direct reassignment
- *  of a `someMatch` scrutinee (`x = 5`, `x = undefined`, `box = newBox`) would
- *  either assign to an immutable Dafny match binder or leave the binder stale;
- *  deferring to `if` + `checkedUnwrap` keeps all reads and writes on live storage. */
-function stmtsMayReassignPath(stmts: readonly TStmt[], pathStr: string): boolean {
-  for (const s of stmts) {
-    if (s.kind === "assign") {
-      if (s.target === pathStr || pathStr.startsWith(`${s.target}.`)) {
-        return true;
-      }
-    } else if (s.kind === "if") {
-      if (stmtsMayReassignPath(s.then, pathStr) || stmtsMayReassignPath(s.else, pathStr)) return true;
-    } else if (s.kind === "while" || s.kind === "forof") {
-      if (stmtsMayReassignPath(s.body, pathStr)) return true;
-    } else if (s.kind === "switch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.defaultBody, pathStr)) return true;
-    } else if (s.kind === "someMatch") {
-      if (stmtsMayReassignPath(s.someBody, pathStr) || stmtsMayReassignPath(s.noneBody, pathStr)) return true;
-    } else if (s.kind === "tagMatch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.fallthrough, pathStr)) return true;
-    }
+function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean {
+  if (pred(e)) return true;
+  const rec = (x: TExpr) => anyTExpr(x, pred, enterQuantifiers);
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool":
+    case "havoc": case "lambda": return false;
+    case "forall": case "exists": return enterQuantifiers && rec(e.body);
+    case "binop": case "nullish": return rec(e.left) || rec(e.right);
+    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": return rec(e.expr);
+    case "field": return rec(e.obj);
+    case "index": return rec(e.obj) || rec(e.idx);
+    case "call": return rec(e.fn) || e.args.some(rec);
+    case "record": return (e.spread !== null && rec(e.spread)) || e.fields.some(f => rec(f.value));
+    case "arrayLiteral": return e.elems.some(rec);
+    case "conditional": return rec(e.cond) || rec(e.then) || rec(e.else);
+    case "optChain":
+      return rec(e.obj) || e.chain.some(c =>
+        c.kind === "call" ? c.args.some(rec) : c.kind === "index" ? rec(c.idx) : false);
+    case "someMatch": return rec(e.scrutinee) || rec(e.someBody) || rec(e.noneBody);
+    case "tagMatch":
+      return rec(e.scrutinee) || e.cases.some(c => rec(c.body)) || (e.fallthrough !== null && rec(e.fallthrough));
   }
-  return false;
+}
+
+function anyTStmt(stmts: readonly TStmt[], onStmt: (s: TStmt) => boolean, onExpr?: (e: TExpr) => boolean): boolean {
+  const ex = (e: TExpr) => onExpr !== undefined && onExpr(e);
+  const rec = (ss: readonly TStmt[]) => anyTStmt(ss, onStmt, onExpr);
+  return stmts.some(s => {
+    if (onStmt(s)) return true;
+    switch (s.kind) {
+      case "assign": case "ghostAssign": return ex(s.value);
+      case "let": case "ghostLet": return ex(s.init);
+      case "return": return ex(s.value);
+      case "expr": case "assert": return ex(s.expr);
+      case "if": return ex(s.cond) || rec(s.then) || rec(s.else);
+      case "while": return ex(s.cond) || rec(s.body);
+      case "forof": return ex(s.iterable) || rec(s.body);
+      case "switch": return ex(s.expr) || s.cases.some(c => rec(c.body)) || rec(s.defaultBody);
+      case "someMatch": return ex(s.scrutinee) || rec(s.someBody) || rec(s.noneBody);
+      case "tagMatch": return ex(s.scrutinee) || s.cases.some(c => rec(c.body)) || rec(s.fallthrough);
+      case "break": case "continue": case "throw": return false;
+    }
+  });
+}
+
+/** True if `stmts` contains an assignment to `pathStr` (or any prefix of
+ *  `pathStr`, e.g. `box = ...` when narrowing `box.val`). */
+function stmtsMayReassignPath(stmts: readonly TStmt[], pathStr: string): boolean {
+  return anyTStmt(stmts, s => s.kind === "assign" && (s.target === pathStr || pathStr.startsWith(`${s.target}.`)));
 }
 
 function scrutineeMayBeReassigned(scrutinee: TExpr, stmts: readonly TStmt[]): boolean {
@@ -213,9 +238,7 @@ function scrutineeMayBeReassigned(scrutinee: TExpr, stmts: readonly TStmt[]): bo
 }
 
 /** True when a write/mutation targeting `targetPath` touches `pathStr`, a
- *  prefix of `pathStr` (e.g. `box = ...` when narrowing `box.val`), or a
- *  descendant under `pathStr` (e.g. `b.items.push(...)` or `b.count = 5` when
- *  narrowing `b`). */
+ *  prefix of `pathStr`, or a descendant under `pathStr`. */
 function pathMatchesMutation(targetPath: string, pathStr: string): boolean {
   return targetPath === pathStr ||
     pathStr.startsWith(`${targetPath}.`) ||
@@ -223,116 +246,37 @@ function pathMatchesMutation(targetPath: string, pathStr: string): boolean {
 }
 
 function exprMayMutatePath(e: TExpr, pathStr: string): boolean {
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-    case "havoc": case "lambda": case "forall": case "exists":
-      return false;
-    case "binop":
-      return exprMayMutatePath(e.left, pathStr) || exprMayMutatePath(e.right, pathStr);
-    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
-      return exprMayMutatePath(e.expr, pathStr);
-    case "field":
-      return exprMayMutatePath(e.obj, pathStr);
-    case "index":
-      return exprMayMutatePath(e.obj, pathStr) || exprMayMutatePath(e.idx, pathStr);
-    case "call": {
-      if (e.fn.kind === "field") {
-        const recv = e.fn.obj;
-        const field = e.fn.field;
-        const isPopOrShift = recv.ty.kind === "array" && (field === "pop" || field === "shift");
-        if (isMutatingCollectionMethod(recv.ty, field) || isPopOrShift) {
-          const recvPath = exprPathStr(recv);
-          if (recvPath !== null && pathMatchesMutation(recvPath, pathStr)) return true;
-        }
+  return anyTExpr(e, x => {
+    if (x.kind === "call" && x.fn.kind === "field") {
+      const recv = x.fn.obj, f = x.fn.field;
+      if (isMutatingCollectionMethod(recv.ty, f) || (recv.ty.kind === "array" && (f === "pop" || f === "shift"))) {
+        const p = exprPathStr(recv);
+        if (p !== null && pathMatchesMutation(p, pathStr)) return true;
       }
-      return exprMayMutatePath(e.fn, pathStr) || e.args.some(a => exprMayMutatePath(a, pathStr));
+    } else if (x.kind === "optChain" && x.obj.kind === "call" && x.obj.fn.kind === "field" &&
+        x.obj.fn.field === "get" && x.obj.fn.obj.ty.kind === "map" && x.chain.length === 2 &&
+        x.chain[0].kind === "field" && x.chain[0].name === "push" && x.chain[1].kind === "call") {
+      const p = exprPathStr(x.obj.fn.obj);
+      if (p !== null && pathMatchesMutation(p, pathStr)) return true;
+    } else if (x.kind === "someMatch" && x.scrutinee.kind === "call" && x.scrutinee.fn.kind === "field" &&
+        x.scrutinee.fn.field === "get" && x.scrutinee.fn.obj.ty.kind === "map" &&
+        x.someBody.kind === "call" && x.someBody.fn.kind === "field" && x.someBody.fn.field === "push" &&
+        x.someBody.fn.obj.kind === "var" && x.someBody.fn.obj.name === x.binder) {
+      const p = exprPathStr(x.scrutinee.fn.obj);
+      if (p !== null && pathMatchesMutation(p, pathStr)) return true;
     }
-    case "record":
-      return (e.spread !== null && exprMayMutatePath(e.spread, pathStr)) ||
-        e.fields.some(f => exprMayMutatePath(f.value, pathStr));
-    case "arrayLiteral":
-      return e.elems.some(el => exprMayMutatePath(el, pathStr));
-    case "conditional":
-      return exprMayMutatePath(e.cond, pathStr) ||
-        exprMayMutatePath(e.then, pathStr) ||
-        exprMayMutatePath(e.else, pathStr);
-    case "optChain": {
-      // Direct `m.get(k)?.push(...)` before `ruleOptChain` rewrites it to a `someMatch`.
-      if (e.obj.kind === "call" && e.obj.fn.kind === "field" &&
-          e.obj.fn.field === "get" && e.obj.fn.obj.ty.kind === "map" &&
-          e.chain.length === 2 &&
-          e.chain[0].kind === "field" && e.chain[0].name === "push" &&
-          e.chain[1].kind === "call") {
-        const mapPath = exprPathStr(e.obj.fn.obj);
-        if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
-      }
-      return exprMayMutatePath(e.obj, pathStr) || e.chain.some(c =>
-        c.kind === "call" ? c.args.some(a => exprMayMutatePath(a, pathStr))
-          : c.kind === "index" ? exprMayMutatePath(c.idx, pathStr)
-            : false,
-      );
-    }
-    case "nullish":
-      return exprMayMutatePath(e.left, pathStr) || exprMayMutatePath(e.right, pathStr);
-    case "someMatch": {
-      // Direct `m.get(k)?.push(...)` after `ruleOptChain` rewrites it to a `someMatch`.
-      if (e.scrutinee.kind === "call" && e.scrutinee.fn.kind === "field" &&
-          e.scrutinee.fn.field === "get" && e.scrutinee.fn.obj.ty.kind === "map" &&
-          e.someBody.kind === "call" && e.someBody.fn.kind === "field" &&
-          e.someBody.fn.field === "push" &&
-          e.someBody.fn.obj.kind === "var" && e.someBody.fn.obj.name === e.binder) {
-        const mapPath = exprPathStr(e.scrutinee.fn.obj);
-        if (mapPath !== null && pathMatchesMutation(mapPath, pathStr)) return true;
-      }
-      return exprMayMutatePath(e.scrutinee, pathStr) ||
-        exprMayMutatePath(e.someBody, pathStr) ||
-        exprMayMutatePath(e.noneBody, pathStr);
-    }
-    case "tagMatch":
-      return exprMayMutatePath(e.scrutinee, pathStr) ||
-        e.cases.some(c => exprMayMutatePath(c.body, pathStr)) ||
-        (e.fallthrough !== null && exprMayMutatePath(e.fallthrough, pathStr));
-  }
+    return false;
+  });
 }
 
 /** True if `stmts` mutates `pathStr`, any prefix of `pathStr`, or any
- *  descendant under `pathStr` (direct assignment, dotted field write,
- *  collection mutation, value-position `pop()`/`shift()`, or `m.get(k)?.push`).
- *  Mutating optional arms defer to `if` + `checkedUnwrap` so match binders are
- *  never mutated in either Dafny or Lean (#530). */
+ *  descendant under `pathStr` (#530). */
 function stmtsMayMutatePath(stmts: readonly TStmt[], pathStr: string): boolean {
-  for (const s of stmts) {
-    if (s.kind === "assign") {
-      if (pathMatchesMutation(s.target, pathStr) || exprMayMutatePath(s.value, pathStr)) return true;
-    } else if (s.kind === "let") {
-      if (exprMayMutatePath(s.init, pathStr)) return true;
-    } else if (s.kind === "return") {
-      if (exprMayMutatePath(s.value, pathStr)) return true;
-    } else if (s.kind === "expr") {
-      if (exprMayMutatePath(s.expr, pathStr)) return true;
-    } else if (s.kind === "if") {
-      if (exprMayMutatePath(s.cond, pathStr) ||
-          stmtsMayMutatePath(s.then, pathStr) ||
-          stmtsMayMutatePath(s.else, pathStr)) return true;
-    } else if (s.kind === "while") {
-      if (exprMayMutatePath(s.cond, pathStr) || stmtsMayMutatePath(s.body, pathStr)) return true;
-    } else if (s.kind === "forof") {
-      if (exprMayMutatePath(s.iterable, pathStr) || stmtsMayMutatePath(s.body, pathStr)) return true;
-    } else if (s.kind === "switch") {
-      if (exprMayMutatePath(s.expr, pathStr) ||
-          s.cases.some(c => stmtsMayMutatePath(c.body, pathStr)) ||
-          stmtsMayMutatePath(s.defaultBody, pathStr)) return true;
-    } else if (s.kind === "someMatch") {
-      if (exprMayMutatePath(s.scrutinee, pathStr) ||
-          stmtsMayMutatePath(s.someBody, pathStr) ||
-          stmtsMayMutatePath(s.noneBody, pathStr)) return true;
-    } else if (s.kind === "tagMatch") {
-      if (exprMayMutatePath(s.scrutinee, pathStr) ||
-          s.cases.some(c => stmtsMayMutatePath(c.body, pathStr)) ||
-          stmtsMayMutatePath(s.fallthrough, pathStr)) return true;
-    }
-  }
-  return false;
+  return anyTStmt(
+    stmts,
+    s => s.kind === "assign" && pathMatchesMutation(s.target, pathStr),
+    e => exprMayMutatePath(e, pathStr),
+  );
 }
 
 function scrutineeMayBeMutated(scrutinee: TExpr, stmts: readonly TStmt[], extraExpr?: TExpr): boolean {
@@ -720,38 +664,8 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
  *  (they lower to pure Dafny expressions: `x in arr`, `x in m`, `s.Keys`,
  *  …) are exempt even though they carry `callKind: "method"`. */
 function containsMethodCall(e: TExpr): boolean {
-  if (e.kind === "call" && e.callKind === "method" &&
-      !(e.builtinId !== undefined && builtinSpec(e.builtinId).pure)) {
-    return true;
-  }
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-    case "havoc":
-      return false;
-    case "binop": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "unop": return containsMethodCall(e.expr);
-    case "checkedUnwrap": return containsMethodCall(e.expr);
-    case "seqDistinct": return containsMethodCall(e.expr);
-    case "nullishSentinel": return containsMethodCall(e.expr);
-    case "call": return containsMethodCall(e.fn) || e.args.some(containsMethodCall);
-    case "index": return containsMethodCall(e.obj) || containsMethodCall(e.idx);
-    case "field": return containsMethodCall(e.obj);
-    case "record":
-      return (e.spread ? containsMethodCall(e.spread) : false) ||
-        e.fields.some(f => containsMethodCall(f.value));
-    case "arrayLiteral": return e.elems.some(containsMethodCall);
-    case "lambda": return false;  // body is its own scope
-    case "conditional":
-      return containsMethodCall(e.cond) || containsMethodCall(e.then) || containsMethodCall(e.else);
-    case "optChain": return containsMethodCall(e.obj);
-    case "nullish": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "forall": case "exists": return containsMethodCall(e.body);
-    case "someMatch": return containsMethodCall(e.scrutinee) ||
-      containsMethodCall(e.someBody) || containsMethodCall(e.noneBody);
-    case "tagMatch": return containsMethodCall(e.scrutinee) ||
-      e.cases.some(c => containsMethodCall(c.body)) ||
-      (e.fallthrough ? containsMethodCall(e.fallthrough) : false);
-  }
+  return anyTExpr(e, x => x.kind === "call" && x.callKind === "method" &&
+    !(x.builtinId !== undefined && builtinSpec(x.builtinId).pure), true);
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
