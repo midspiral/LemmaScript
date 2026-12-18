@@ -3993,6 +3993,104 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const opaqueImports: Decl[] = [...referenced]
     .filter(n => !knownTypeNames.has(n) && !allTypeParams.has(n))
     .map(n => ({ kind: "opaque-type" as const, name: n }));
+
+  // Drop synthesized `opaque-type` decls that never survive lowering into the
+  // emitted IR (e.g. an erased callback rest parameter's union annotation).
+  const opaqueUsed = new Set<string>(referenced);
+  const collectUsedTy = (ty: Ty | undefined): void => {
+    if (!ty) return;
+    switch (ty.kind) {
+      case "user": opaqueUsed.add(tyBaseName(ty.name)); return;
+      case "array": case "set": collectUsedTy(ty.elem); return;
+      case "optional": case "nullish": collectUsedTy(ty.inner); return;
+      case "map": collectUsedTy(ty.key); collectUsedTy(ty.value); return;
+      case "tuple": ty.elems.forEach(collectUsedTy); return;
+      case "fn": ty.params.forEach(collectUsedTy); collectUsedTy(ty.result); return;
+      default: return;
+    }
+  };
+  const collectExprTys = (e: Expr | null | undefined): void => {
+    if (!e) return;
+    switch (e.kind) {
+      case "var": case "num": case "bigint": case "bool": case "str":
+      case "emptyMap": case "emptySet": return;
+      case "havoc": case "default": collectUsedTy(e.type); return;
+      case "constructor": case "app": e.args.forEach(collectExprTys); return;
+      case "binop": collectExprTys(e.left); collectExprTys(e.right); return;
+      case "unop": case "toNat": case "toInt": case "toReal":
+      case "checkedUnwrap": case "checkedToNat": case "seqDistinct": collectExprTys(e.expr); return;
+      case "field": case "tupleProj": collectExprTys(e.obj); return;
+      case "index": collectExprTys(e.arr); collectExprTys(e.idx); return;
+      case "stringIndex": collectExprTys(e.str); collectExprTys(e.idx); return;
+      case "tupleLiteral": case "arrayLiteral": e.elems.forEach(collectExprTys); return;
+      case "arrayRange": collectExprTys(e.length); return;
+      case "implies": e.premises.forEach(collectExprTys); collectExprTys(e.conclusion); return;
+      case "record": collectExprTys(e.spread); e.fields.forEach(f => collectExprTys(f.value)); return;
+      case "mapLiteral": e.entries.forEach(en => { collectExprTys(en.key); collectExprTys(en.value); }); return;
+      case "methodCall": collectUsedTy(e.objTy); collectExprTys(e.obj); e.args.forEach(collectExprTys); return;
+      case "lambda": e.params.forEach(p => collectUsedTy(p.type)); collectStmtTys(e.body); return;
+      case "if": collectExprTys(e.cond); collectExprTys(e.then); collectExprTys(e.else); return;
+      case "match": collectExprTys(e.scrutinee); e.arms.forEach(a => collectExprTys(a.body)); return;
+      case "forall": case "exists": collectUsedTy(e.type); collectExprTys(e.body); return;
+      case "let": collectUsedTy(e.type); collectExprTys(e.value); collectExprTys(e.body); return;
+    }
+  };
+  const collectStmtTys = (stmts: Stmt[]): void => {
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "let": case "ghostLet": collectUsedTy(s.type); collectExprTys(s.value); break;
+        case "assign": case "bind": case "let-bind": case "return": case "ghostAssign": collectExprTys(s.value); break;
+        case "assert": collectExprTys(s.expr); break;
+        case "break": case "continue": break;
+        case "if": collectExprTys(s.cond); collectStmtTys(s.then); collectStmtTys(s.else); break;
+        case "match": collectExprTys(s.scrutinee); s.arms.forEach(a => collectStmtTys(a.body)); break;
+        case "while":
+          collectExprTys(s.cond);
+          s.invariants.forEach(collectExprTys);
+          collectExprTys(s.decreasing);
+          collectExprTys(s.doneWith);
+          collectStmtTys(s.body);
+          break;
+        case "forin": collectExprTys(s.bound); s.invariants.forEach(collectExprTys); collectStmtTys(s.body); break;
+      }
+    }
+  };
+  for (const c of constDecls) collectExprTys(c.value);
+  for (const ext of externDecls) {
+    if (ext.kind === "extern") {
+      ext.requires.forEach(collectExprTys);
+      ext.ensures.forEach(collectExprTys);
+    }
+  }
+  for (const d of pureDefs) {
+    d.requires.forEach(collectExprTys);
+    d.ensures.forEach(collectExprTys);
+    collectExprTys(d.decreases);
+    collectExprTys(d.body);
+  }
+  for (const d of defByMethods) {
+    d.requires.forEach(collectExprTys);
+    d.ensures.forEach(collectExprTys);
+    collectExprTys(d.decreases);
+    collectStmtTys(d.methodBody);
+  }
+  for (const m of methods) {
+    m.requires.forEach(collectExprTys);
+    m.ensures.forEach(collectExprTys);
+    collectExprTys(m.decreases);
+    collectStmtTys(m.body);
+  }
+  for (const cls of classDecls) {
+    if (cls.kind === "class") {
+      for (const m of cls.methods) {
+        m.requires.forEach(collectExprTys);
+        m.ensures.forEach(collectExprTys);
+        collectExprTys(m.decreases);
+        collectStmtTys(m.body);
+      }
+    }
+  }
+  const activeTypeDecls = typeDecls.filter(d => d.kind !== "opaque-type" || opaqueUsed.has(d.name));
   const typesImports: string[] = ["LemmaScript"];
   let typesFile: Module | null = null;
   const pureNamespace: Decl[] = pureDefs.length > 0
@@ -4002,15 +4100,15 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // by pure functions must precede `namespace Pure` in `.types.lean` (`.def.lean`
   // imports `.types.lean` and reuses them).
   const constantsInTypes = _opts.backend === "lean" && pureDefs.length > 0;
-  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
+  if (activeTypeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
     // Declaration order differs by backend. Dafny allows forward references, so
     // externs go first to be in scope everywhere. Lean requires definition-before-use:
     // an extern's signature may reference a declared type (e.g. `estimateTokens(m: AgentMessage)`),
     // so types must precede externs, which in turn precede the pure mirrors that may call them.
     // Kind-helpers sit right after the datatypes they discriminate.
     const decls = _opts.backend === "lean"
-      ? [...opaqueImports, ...typeDecls, ...kindHelpers, ...externDecls, ...(constantsInTypes ? constDecls : []), ...pureNamespace]
-      : [...externDecls, ...opaqueImports, ...typeDecls, ...kindHelpers, ...pureNamespace];
+      ? [...opaqueImports, ...activeTypeDecls, ...kindHelpers, ...externDecls, ...(constantsInTypes ? constDecls : []), ...pureNamespace]
+      : [...externDecls, ...opaqueImports, ...activeTypeDecls, ...kindHelpers, ...pureNamespace];
     typesFile = {
       comment: "  Generated by lsc — Lean types and pure function mirrors.",
       imports: typesImports,

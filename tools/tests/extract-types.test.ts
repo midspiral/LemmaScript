@@ -2190,42 +2190,53 @@ test("syntactic multi-member unions synthesize canonical Opaque_* types matching
   for (const useTypeNode of [false, true]) {
     const d1: TypeDeclInfo[] = [];
     const r1 = getVarType("declare const x: string | number;", "x", { useTypeNode, ctx: { synthArrayUnions: d1 } });
-    assert.deepEqual(r1.ty, { kind: "user", name: "Opaque_number_or_string" });
-    assert.deepEqual(d1, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+    assert.deepEqual(r1.ty, { kind: "user", name: "Opaque_string_or_number" });
+    assert.deepEqual(d1, [{ name: "Opaque_string_or_number", kind: "opaque" }]);
 
     const d2: TypeDeclInfo[] = [];
     const r2 = getVarType("declare const x: number | string;", "x", { useTypeNode, ctx: { synthArrayUnions: d2 } });
-    assert.deepEqual(r2.ty, { kind: "user", name: "Opaque_number_or_string" });
-    assert.deepEqual(d2, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+    assert.deepEqual(r2.ty, { kind: "user", name: "Opaque_string_or_number" });
+    assert.deepEqual(d2, [{ name: "Opaque_string_or_number", kind: "opaque" }]);
 
     const d3: TypeDeclInfo[] = [];
     const r3 = getVarType("declare const x: ReadonlyArray<string | number>;", "x", { useTypeNode, ctx: { synthArrayUnions: d3 } });
-    assert.deepEqual(r3.ty, { kind: "array", elem: { kind: "user", name: "Opaque_number_or_string" } });
-    assert.deepEqual(d3, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+    assert.deepEqual(r3.ty, { kind: "array", elem: { kind: "user", name: "Opaque_string_or_number" } });
+    assert.deepEqual(d3, [{ name: "Opaque_string_or_number", kind: "opaque" }]);
 
     const d4: TypeDeclInfo[] = [];
     const r4 = getVarType("declare const x: (string | null) | number;", "x", { useTypeNode, ctx: { synthArrayUnions: d4 } });
-    assert.deepEqual(r4.ty, { kind: "optional", inner: { kind: "user", name: "Opaque_number_or_string" }, absent: "null" });
-    assert.deepEqual(d4, [{ name: "Opaque_number_or_string", kind: "opaque" }]);
+    assert.deepEqual(r4.ty, { kind: "optional", inner: { kind: "user", name: "Opaque_string_or_number" }, absent: "null" });
+    assert.deepEqual(d4, [{ name: "Opaque_string_or_number", kind: "opaque" }]);
 
     const r5 = getVarType('declare const x: string | "a";', "x", { useTypeNode });
     assert.deepEqual(r5.ty, { kind: "string" });
+
+    // Named union order follows TS checker order without alphabetical sorting
+    // (preserving existing Opaque_TextContent_or_ImageContent).
+    const d6: TypeDeclInfo[] = [];
+    const r6 = getVarType(
+      "interface TextContent { kind: 'text'; text: string } interface ImageContent { kind: 'image'; url: string } declare const x: TextContent | ImageContent;",
+      "x",
+      { useTypeNode, ctx: { synthArrayUnions: d6 } },
+    );
+    assert.deepEqual(r6.ty, { kind: "user", name: "Opaque_TextContent_or_ImageContent" });
+    assert.deepEqual(d6, [{ name: "Opaque_TextContent_or_ImageContent", kind: "opaque" }]);
   }
 
-  // Collision avoidance: user type named Opaque_number_or_string must not capture `string | number`.
-  const reserved = new Set(["Opaque_number_or_string"]);
-  const collisionDecls: TypeDeclInfo[] = [{ name: "Opaque_number_or_string", kind: "record", fields: [{ name: "x", tsType: "number", type: { kind: "int" } }] }];
+  // Collision avoidance: user type named Opaque_string_or_number must not capture `string | number`.
+  const reserved = new Set(["Opaque_string_or_number"]);
+  const collisionDecls: TypeDeclInfo[] = [{ name: "Opaque_string_or_number", kind: "record", fields: [{ name: "x", tsType: "number", type: { kind: "int" } }] }];
   const rCol = getVarType(
-    "interface Opaque_number_or_string { x: number } declare const y: string | number;",
+    "interface Opaque_string_or_number { x: number } declare const y: string | number;",
     "y",
     { useTypeNode: true, ctx: { synthArrayUnions: collisionDecls, isSynthNameReserved: n => reserved.has(n) } },
   );
-  assert.deepEqual(rCol.ty, { kind: "user", name: "Opaque_number_or_string_2" });
-  assert.ok(collisionDecls.some(d => d.name === "Opaque_number_or_string_2" && d.kind === "opaque"));
+  assert.deepEqual(rCol.ty, { kind: "user", name: "Opaque_string_or_number_2" });
+  assert.ok(collisionDecls.some(d => d.name === "Opaque_string_or_number_2" && d.kind === "opaque"));
 
   // End-to-end Dafny verification: syntactic `number | string`, inferred local,
   // `ReadonlyArray<string | number>`, and imported extern `compareKeys(a: string | number, b: string | number)`
-  // all emit valid Dafny with canonical `Opaque_number_or_string` (never raw `type string | number(==)`).
+  // all emit valid Dafny with canonical `Opaque_string_or_number` (never raw `type string | number(==)`).
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-opaque-union-"));
   const lscBin = path.resolve(import.meta.dirname, "../dist/lsc.js");
   try {
@@ -2274,7 +2285,7 @@ export function compareFirst(xs: ReadonlyArray<string | number>, k: string | num
     assert.equal(res.status, 0, `sample.ts should verify in Dafny (stdout=${res.stdout}, stderr=${res.stderr})`);
     const gen = readFileSync(path.join(dir, "sample.dfy.gen"), "utf8");
     assert.doesNotMatch(gen, /string \| number/);
-    assert.match(gen, /type Opaque_number_or_string\(==\)/);
+    assert.match(gen, /type Opaque_string_or_number\(==\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
