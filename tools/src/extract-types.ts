@@ -95,27 +95,6 @@ export function isBuiltinArrayType(type: Type): boolean {
 
 type TypeNodeSubst = ReadonlyMap<string, { node: TypeNode; subst: TypeNodeSubst }>;
 
-function tyToTsString(ty: Ty): string {
-  switch (ty.kind) {
-    case "int": return ty.big ? "bigint" : "number";
-    case "nat": return "nat";
-    case "real": return "real";
-    case "bool": return "boolean";
-    case "string": return "string";
-    case "null": return "null";
-    case "void": return "undefined";
-    case "unknown": return "unknown";
-    case "user": return ty.name;
-    case "array": return `${tyToTsString(ty.elem)}[]`;
-    case "set": return `Set<${tyToTsString(ty.elem)}>`;
-    case "map": return `Map<${tyToTsString(ty.key)}, ${tyToTsString(ty.value)}>`;
-    case "optional": return `${tyToTsString(ty.inner)} | ${optAbsent(ty)}`;
-    case "nullish": return `${tyToTsString(ty.inner)} | null | undefined`;
-    case "tuple": return `[${ty.elems.map(tyToTsString).join(", ")}]`;
-    case "fn": return `(${ty.params.map((p, i) => `p${i}: ${tyToTsString(p)}`).join(", ")}) => ${tyToTsString(ty.result)}`;
-  }
-}
-
 /** Follow outer parens and user type-alias references (including generic
  *  aliases with default parameters, using capture-avoiding lexical
  *  substitution) to the underlying syntactic collection `TypeNode`, cycle-safe. */
@@ -194,18 +173,18 @@ function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | un
   return undefined;
 }
 
-/** Extract a builtin collection `Ty` (`array`, `set`, or `map`) and a
- *  non-self-referential TypeScript spelling, ignoring any outer user type-alias
- *  wrapper. When `typeNode` is provided, unwraps aliases syntactically and
- *  reuses `lowerTypeNode` so declared type arguments (such as `| null` under
- *  non-strict null checks) are preserved. For pure index-signature dictionaries,
- *  uses TypeScript's resolved index key domain while lowering the value from
- *  its declared syntax. Returns `null` for non-collections. */
+/** Extract a builtin collection `Ty` (`array`, `set`, or `map`), ignoring any
+ *  outer user type-alias wrapper. When `typeNode` is provided, unwraps aliases
+ *  syntactically and reuses `lowerTypeNode` so declared type arguments (such as
+ *  `| null` under non-strict null checks) are preserved. For pure
+ *  index-signature dictionaries, uses TypeScript's resolved index key domain
+ *  while lowering the value from its declared syntax. Returns `null` for
+ *  non-collections. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
   typeNode?: TypeNode,
-): { ty: Ty; tsType: string } | null {
+): Ty | null {
   const info = builtinCollectionInfo(type);
   if (!info) return null;
   let ty: Ty;
@@ -231,13 +210,9 @@ export function extractBuiltinCollection(
     ty = lowerCheckerType(type, ctx, new Set(), true);
     if (ty.kind !== info.kind) return null;
   }
-  const finalTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
+  return ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(ty, ctx.typeParamMap)
     : ty;
-  const tsType = info.indexKeyTy && finalTy.kind === "map"
-    ? `Record<${tyToTsString(finalTy.key)}, ${tyToTsString(finalTy.value)}>`
-    : tyToTsString(finalTy);
-  return { ty: finalTy, tsType };
 }
 
 /** Property names present on JS Array instances (own `length` plus

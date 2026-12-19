@@ -1014,7 +1014,7 @@ function extractExpr(node: Expression): RawExpr {
       if (name === "Map" && args && args.length === 1) {
         const argType = (args[0] as Expression).getType();
         if (extractTy(argType, undefined, colCtx).kind === "map"
-            || extractBuiltinCollection(argType, colCtx)?.ty.kind === "map") {
+            || extractBuiltinCollection(argType, colCtx)?.kind === "map") {
           // new Map(existingMap) or new Map(record) — identity (Dafny maps are value types),
           // marked freshClone so alias analysis knows JS allocates a fresh Map.
           return markFreshClone(extractExpr(args[0] as Expression));
@@ -1032,7 +1032,7 @@ function extractExpr(node: Expression): RawExpr {
         // new Set(existingSet) — identity (sets are value types), marked freshClone,
         // carrying the constructor's element type so resolve checks widening/equality.
         if (extractTy(arg.getType(), undefined, colCtx).kind === "set"
-            || extractBuiltinCollection(arg.getType(), colCtx)?.ty.kind === "set") {
+            || extractBuiltinCollection(arg.getType(), colCtx)?.kind === "set") {
           return { kind: "setClone", expr: extractExpr(arg), elemType: setElemTy, freshClone: true };
         }
         // new Set(arr) — build a deduplicated set from the array's elements
@@ -1536,13 +1536,13 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // report as object types and must precede `extractRecord`, which would
   // otherwise enumerate `Map.prototype` / `Set.prototype` methods as fields.
   const builtinCol = extractBuiltinCollection(type, ctx, decl.getTypeNode());
-  if (builtinCol && (builtinCol.ty.kind === "map" || builtinCol.ty.kind === "set")) {
+  if (builtinCol && (builtinCol.kind === "map" || builtinCol.kind === "set")) {
     return {
       name,
       typeParams: tpField,
       kind: "alias",
-      aliasOf: builtinCol.tsType,
-      aliasOfTy: builtinCol.ty,
+      aliasOf: decl.getTypeNode()?.getText(),
+      aliasOfTy: builtinCol,
     };
   }
   if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
@@ -2047,7 +2047,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
               ?? annotationNode?.getText() ?? typeToString(declType));
             const varTy = extractTy(declType, annotationNode, stmtCtx);
             const effectiveVarTy = varTy.kind === "user"
-              ? (extractBuiltinCollection(declType, stmtCtx, annotationNode)?.ty ?? varTy)
+              ? (extractBuiltinCollection(declType, stmtCtx, annotationNode) ?? varTy)
               : varTy;
             if (effectiveVarTy.kind === "optional" || effectiveVarTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
             else if (effectiveVarTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
@@ -3631,7 +3631,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const v of d.variants ?? [])
         for (const f of v.fields)
           for (const m of f.tsType.matchAll(/\b([A-Z]\w*)\b/g)) markType(m[1]);
-      if (d.aliasOf) {
+      if (d.aliasOf || d.aliasOfTy) {
         const markTy = (ty: Ty | undefined): void => {
           if (!ty) return;
           switch (ty.kind) {
@@ -3644,8 +3644,10 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
           }
         };
         markTy(d.aliasOfTy);
-        for (const m of d.aliasOf.matchAll(/\b([A-Z]\w*)\b/g)) {
-          if (deferredTypeErrorsByName.has(m[1])) markType(m[1]);
+        if (d.aliasOf) {
+          for (const m of d.aliasOf.matchAll(/\b([A-Z]\w*)\b/g)) {
+            if (deferredTypeErrorsByName.has(m[1])) markType(m[1]);
+          }
         }
       }
     }

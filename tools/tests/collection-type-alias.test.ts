@@ -89,13 +89,10 @@ test("Map / ReadonlyMap / chained aliases extract as map aliases, not Map.protot
 
   const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
   assert.equal(byName.get("Multiset")?.kind, "alias");
-  assert.equal(byName.get("Multiset")?.aliasOf, "Map<string, number>");
   assert.deepEqual(byName.get("Multiset")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("Bag")?.kind, "alias");
-  assert.equal(byName.get("Bag")?.aliasOf, "Map<string, number>");
   assert.deepEqual(byName.get("Bag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("ReadonlyBag")?.kind, "alias");
-  assert.equal(byName.get("ReadonlyBag")?.aliasOf, "Map<string, number>");
   assert.deepEqual(byName.get("ReadonlyBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
 
   // Must not fall through to __mapFromArray or emit Map.prototype as datatype fields.
@@ -174,16 +171,12 @@ test("Record<string, V> / Record<number, V> aliases lower to map, while finite-k
 
   const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
   assert.equal(byName.get("Counts")?.kind, "alias");
-  assert.equal(byName.get("Counts")?.aliasOf, "Record<string, number>");
   assert.deepEqual(byName.get("Counts")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("IdMap")?.kind, "alias");
-  assert.equal(byName.get("IdMap")?.aliasOf, "Record<number, string>");
   assert.deepEqual(byName.get("IdMap")?.aliasOfTy, { kind: "map", key: { kind: "int" }, value: { kind: "string" } });
   assert.equal(byName.get("UnionKeyMap")?.kind, "alias");
-  assert.equal(byName.get("UnionKeyMap")?.aliasOf, "Record<string, number>");
   assert.deepEqual(byName.get("UnionKeyMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("AliasedKeyDict")?.kind, "alias");
-  assert.equal(byName.get("AliasedKeyDict")?.aliasOf, "Record<string, number>");
   assert.deepEqual(byName.get("AliasedKeyDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
   assert.equal(byName.get("StatusCounts")?.kind, "record");
   assert.match(dfy, /datatype StatusCounts = StatusCounts\(open: int, closed: int\)/);
@@ -357,15 +350,10 @@ test("collection aliases preserve declared nullable value/element types even und
     const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
     const optInt = { kind: "optional", inner: { kind: "int" }, absent: "null" };
     const optStr = { kind: "optional", inner: { kind: "string" }, absent: "null" };
-    assert.equal(byName.get("NullableBag")?.aliasOf, "Map<string, number | null>");
     assert.deepEqual(byName.get("NullableBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("ChainedBag")?.aliasOf, "Map<string, number | null>");
     assert.deepEqual(byName.get("ChainedBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("NullableSet")?.aliasOf, "Set<string | null>");
     assert.deepEqual(byName.get("NullableSet")?.aliasOfTy, { kind: "set", elem: optStr });
-    assert.equal(byName.get("NullableRec")?.aliasOf, "Record<string, number | null>");
     assert.deepEqual(byName.get("NullableRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("NullableDict")?.aliasOf, "Record<string, number | null>");
     assert.deepEqual(byName.get("NullableDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.match(dfy, /type NullableBag = map<string, Option<int>>/);
     assert.match(dfy, /type NullableSet = set<Option<string>>/);
@@ -463,15 +451,10 @@ test("generic collection alias wrappers preserve declared type arguments (paired
     );
 
     const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
-    assert.equal(byName.get("Wrapped")?.aliasOf, "Map<string, number | null>");
     assert.deepEqual(byName.get("Wrapped")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("WrappedChained")?.aliasOf, "Map<string, number | null>");
     assert.deepEqual(byName.get("WrappedChained")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("WrappedSet")?.aliasOf, "Set<string | null>");
     assert.deepEqual(byName.get("WrappedSet")?.aliasOfTy, { kind: "set", elem: optStr });
-    assert.equal(byName.get("WrappedRec")?.aliasOf, "Record<string, number | null>");
     assert.deepEqual(byName.get("WrappedRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.equal(byName.get("WrappedLit")?.aliasOf, "Record<string, number | null>");
     assert.deepEqual(byName.get("WrappedLit")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.match(dfy, /type Wrapped = map<string, Option<int>>/);
     assert.match(dfy, /type WrappedChained = map<string, Option<int>>/);
