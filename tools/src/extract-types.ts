@@ -148,7 +148,7 @@ function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; ind
     if (n === "Set" || n === "ReadonlySet") return { kind: "set" };
     if (n === "Map" || n === "ReadonlyMap") return { kind: "map" };
   }
-  if (type.isObject() && !type.isIntersection()
+  if (type.isObject() && !type.isInterface() && !type.isIntersection()
       && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
     if (type.getStringIndexType()) return { kind: "map", indexKeyTy: { kind: "string" } };
     if (type.getNumberIndexType()) return { kind: "map", indexKeyTy: { kind: "int" } };
@@ -175,11 +175,10 @@ function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | un
 
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`), ignoring any
  *  outer user type-alias wrapper. When `typeNode` is provided, unwraps aliases
- *  syntactically and reuses `lowerTypeNode` so declared type arguments (such as
- *  `| null` under non-strict null checks) are preserved. For pure
- *  index-signature dictionaries, uses TypeScript's resolved index key domain
- *  while lowering the value from its declared syntax. Returns `null` for
- *  non-collections. */
+ *  syntactically on a best-effort basis and reuses `lowerTypeNode` so declared
+ *  type arguments (such as `| null` under non-strict null checks) are
+ *  preserved, falling back to `lowerCheckerType` for computed/utility types.
+ *  Returns `null` for non-collections. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
@@ -187,26 +186,20 @@ export function extractBuiltinCollection(
 ): Ty | null {
   const info = builtinCollectionInfo(type);
   if (!info) return null;
-  let ty: Ty;
+  let ty: Ty | undefined;
   if (typeNode) {
     const resolved = resolveCollectionTypeNode(typeNode, ctx);
     if (info.indexKeyTy) {
       const valNode = extractIndexValueNode(resolved.node, ctx);
-      if (!valNode) {
-        throw new Error(
-          `Collection type alias '${resolved.node.getText()}' cannot preserve declared index value type; spell Record<..., ...> or an index signature directly`,
-        );
+      if (valNode) {
+        ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
       }
-      ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
     } else {
-      ty = lowerTypeNode(resolved.node, ctx, resolved.subst);
-      if (ty.kind !== info.kind) {
-        throw new Error(
-          `Collection type alias '${resolved.node.getText()}' cannot preserve declared type arguments; spell the underlying collection directly`,
-        );
-      }
+      const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
+      if (lowered.kind === info.kind) ty = lowered;
     }
-  } else {
+  }
+  if (!ty) {
     ty = lowerCheckerType(type, ctx, new Set(), true);
     if (ty.kind !== info.kind) return null;
   }

@@ -588,3 +588,34 @@ test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) a
   assert.match(dfy, /datatype Result = Result\(/);
   assert.match(dfy, /r\.value/);
 });
+
+test("utility/computed collection aliases fall back to checker types and interface index dicts stay records", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    interface DictIface { [k: string]: number; }
+    type MyDictIface = DictIface;
+    type ReadonlyRec = Readonly<Record<string, number | null>>;
+    type ComputedMap = ReturnType<() => Map<string, number | null>>;
+    type DualDict = { [k: string]: number; [i: number]: number };
+
+    export function idIface(d: MyDictIface): MyDictIface {
+      //@ verify
+      return d;
+    }
+
+    export function readUtility(r: ReadonlyRec, m: ComputedMap, d: DualDict, k: string): number {
+      //@ verify
+      return (r[k] ?? 0) + (m.get(k) ?? 0) + (d[k] ?? 0);
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  const optInt = { kind: "optional", inner: { kind: "int" }, absent: "null" };
+  assert.equal(byName.get("MyDictIface"), undefined);
+  assert.deepEqual(byName.get("ReadonlyRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+  assert.deepEqual(byName.get("ComputedMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+  assert.deepEqual(byName.get("DualDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.match(dfy, /function idIface\(d: MyDictIface\): MyDictIface/);
+  assert.match(dfy, /type ReadonlyRec = map<string, Option<int>>/);
+  assert.match(dfy, /type ComputedMap = map<string, Option<int>>/);
+  assert.match(dfy, /type DualDict = map<string, int>/);
+});
