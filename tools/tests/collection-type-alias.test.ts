@@ -596,15 +596,27 @@ test("utility/computed collection aliases fall back to checker types and interfa
     type ReadonlyRec = Readonly<Record<string, number | null>>;
     type ComputedMap = ReturnType<() => Map<string, number | null>>;
     type DualDict = { [k: string]: number; [i: number]: number };
+    type LookupMap<T extends { k: number | null }> = Map<string, T["k"]>;
+    type InstantiatedLookup = LookupMap<{ k: number | null }>;
+    type Outer<T> = Map<string, T>;
+    type Mid<U extends { k: number | null }> = Outer<U["k"]>;
+    type NestedLookup = Mid<{ k: number | null }>;
 
     export function idIface(d: MyDictIface): MyDictIface {
       //@ verify
       return d;
     }
 
-    export function readUtility(r: ReadonlyRec, m: ComputedMap, d: DualDict, k: string): number {
+    export function readUtility(
+      r: ReadonlyRec,
+      m: ComputedMap,
+      d: DualDict,
+      l: InstantiatedLookup,
+      n: NestedLookup,
+      k: string,
+    ): number {
       //@ verify
-      return (r[k] ?? 0) + (m.get(k) ?? 0) + (d[k] ?? 0);
+      return (r[k] ?? 0) + (m.get(k) ?? 0) + (d[k] ?? 0) + (l.get(k) ?? 0) + (n.get(k) ?? 0);
     }
   `);
 
@@ -614,8 +626,12 @@ test("utility/computed collection aliases fall back to checker types and interfa
   assert.deepEqual(byName.get("ReadonlyRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
   assert.deepEqual(byName.get("ComputedMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
   assert.deepEqual(byName.get("DualDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(byName.get("InstantiatedLookup")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+  assert.deepEqual(byName.get("NestedLookup")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
   assert.match(dfy, /function idIface\(d: MyDictIface\): MyDictIface/);
   assert.match(dfy, /type ReadonlyRec = map<string, Option<int>>/);
   assert.match(dfy, /type ComputedMap = map<string, Option<int>>/);
   assert.match(dfy, /type DualDict = map<string, int>/);
+  assert.match(dfy, /type InstantiatedLookup = map<string, Option<int>>/);
+  assert.match(dfy, /type NestedLookup = map<string, Option<int>>/);
 });

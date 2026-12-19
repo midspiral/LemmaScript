@@ -173,6 +173,22 @@ function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | un
   return undefined;
 }
 
+function hasBoundIndexedAccess(tn: TypeNode, subst: TypeNodeSubst): boolean {
+  if (subst.size === 0) return false;
+  for (const idx of [tn, ...tn.getDescendantsOfKind(SyntaxKind.IndexedAccessType)]) {
+    if (Node.isIndexedAccessTypeNode(idx) && idx.getFirstDescendant(n =>
+      Node.isTypeReference(n) && n.getTypeArguments().length === 0 && subst.has(n.getTypeName().getText()),
+    )) return true;
+  }
+  for (const ref of [tn, ...tn.getDescendantsOfKind(SyntaxKind.TypeReference)]) {
+    if (Node.isTypeReference(ref) && ref.getTypeArguments().length === 0) {
+      const bound = subst.get(ref.getTypeName().getText());
+      if (bound && hasBoundIndexedAccess(bound.node, bound.subst)) return true;
+    }
+  }
+  return false;
+}
+
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`), ignoring any
  *  outer user type-alias wrapper. When `typeNode` is provided, unwraps aliases
  *  syntactically on a best-effort basis and reuses `lowerTypeNode` so declared
@@ -191,10 +207,10 @@ export function extractBuiltinCollection(
     const resolved = resolveCollectionTypeNode(typeNode, ctx);
     if (info.indexKeyTy) {
       const valNode = extractIndexValueNode(resolved.node, ctx);
-      if (valNode) {
+      if (valNode && !hasBoundIndexedAccess(valNode, resolved.subst)) {
         ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
       }
-    } else {
+    } else if (!hasBoundIndexedAccess(resolved.node, resolved.subst)) {
       const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
       if (lowered.kind === info.kind) ty = lowered;
     }
@@ -746,16 +762,7 @@ function unwrapParenTypeNode(tn: TypeNode): TypeNode {
 
 function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst): Ty {
   if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx, subst);
-  if (Node.isIndexedAccessTypeNode(tn)) {
-    const boundRef = subst?.size && tn.getFirstDescendant(n =>
-      Node.isTypeReference(n) && n.getTypeArguments().length === 0 &&
-      subst.has(n.getTypeName().getText())
-    );
-    if (boundRef) {
-      throw new Error(`Indexed access type '${tn.getText()}' inside generic alias cannot be resolved syntactically`);
-    }
-    return extractTy(tn.getType(), undefined, ctx);
-  }
+  if (Node.isIndexedAccessTypeNode(tn)) return extractTy(tn.getType(), undefined, ctx);
   // `readonly T[]`, `readonly [A, B]` — Readonly TypeOperator wrapping the inner type.
   if (Node.isTypeOperatorTypeNode(tn) && tn.getOperator() === SyntaxKind.ReadonlyKeyword) {
     return lowerTypeNode(tn.getTypeNode(), ctx, subst);
