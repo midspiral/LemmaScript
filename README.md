@@ -65,7 +65,7 @@ lsc check --backend=dafny src/myModule.ts
 lsc regen --backend=dafny src/myModule.ts
 ```
 
-To verify the generated Dafny proofs with [bayleaf](https://github.com/yocontra/bayleaf) instead of the .NET `dafny` CLI, pass `--backend=bayleaf` (or set `LSC_BAYLEAF_BINARY` to override the `bayleaf` executable path):
+To verify the generated Dafny proofs with [bayleaf](https://github.com/ontospace/bayleaf) instead of the .NET `dafny` CLI, pass `--backend=bayleaf` (or set `LSC_BAYLEAF_BINARY` to override the `bayleaf` executable path):
 
 ```sh
 lsc check --backend=bayleaf src/myModule.ts
