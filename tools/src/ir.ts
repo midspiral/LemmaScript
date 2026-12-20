@@ -266,56 +266,181 @@ export function exactIntegerLiteral(e: Expr): bigint | null {
 
 // ── Traversal ────────────────────────────────────────────────
 //
-// A single generic query visitor. `mapExpr`/`mapStmt` (in transform.ts) rewrite
-// the IR; these instead *query* it. `anyExpr(e, pred)` is true iff `pred` holds
-// for `e` or any sub-expression, descending through statements (lambda / if /
-// match / loop bodies), short-circuiting on the first hit. Query walkers (`does X
-// use var v?`, `does this body need Bool connectives?`) are one-liners on top of
-// this rather than a fresh hand-rolled recursion over every node kind.
+// Canonical one-level child combinators (`forEach*Child` / `map*Children`) plus
+// recursive queries and rewrites built on top of them. Every pass delegates its
+// structural descent here so adding an IR variant updates one place instead of
+// a dozen hand-rolled switches.
+
+/** Visit every direct `Expr` child of `e` (and `Stmt` body children of `lambda`
+ *  when `onStmt` is provided). */
+export function forEachExprChild(
+  e: Expr,
+  onExpr: (c: Expr) => void,
+  onStmt?: (s: Stmt) => void,
+): void {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "bool": case "str":
+    case "emptyMap": case "emptySet": case "havoc": case "default": return;
+    case "constructor": e.args.forEach(onExpr); return;
+    case "binop": onExpr(e.left); onExpr(e.right); return;
+    case "unop": case "toNat": case "toInt": case "toReal":
+    case "checkedUnwrap": case "checkedToNat": case "seqDistinct":
+      onExpr(e.expr); return;
+    case "app": e.args.forEach(onExpr); return;
+    case "field": case "tupleProj": onExpr(e.obj); return;
+    case "index": onExpr(e.arr); onExpr(e.idx); return;
+    case "stringIndex": onExpr(e.str); onExpr(e.idx); return;
+    case "tupleLiteral": case "arrayLiteral": e.elems.forEach(onExpr); return;
+    case "implies": e.premises.forEach(onExpr); onExpr(e.conclusion); return;
+    case "record": if (e.spread) onExpr(e.spread); e.fields.forEach(f => onExpr(f.value)); return;
+    case "arrayRange": onExpr(e.length); return;
+    case "mapLiteral": e.entries.forEach(en => { onExpr(en.key); onExpr(en.value); }); return;
+    case "methodCall": onExpr(e.obj); e.args.forEach(onExpr); return;
+    case "lambda": if (onStmt) e.body.forEach(onStmt); return;
+    case "if": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
+    case "match": onExpr(e.scrutinee); e.arms.forEach(a => onExpr(a.body)); return;
+    case "forall": case "exists": onExpr(e.body); return;
+    case "let": onExpr(e.value); onExpr(e.body); return;
+    default: { const _: never = e; void _; }
+  }
+}
+
+/** Visit every direct `Expr` and `Stmt` child of `s`. */
+export function forEachStmtChild(
+  s: Stmt,
+  onExpr?: (e: Expr) => void,
+  onStmt?: (c: Stmt) => void,
+  includeSpecs = true,
+): void {
+  const ex = onExpr ?? (() => {});
+  const st = onStmt ?? (() => {});
+  switch (s.kind) {
+    case "let": case "assign": case "bind": case "let-bind": case "return":
+    case "ghostLet": case "ghostAssign": ex(s.value); return;
+    case "assert": ex(s.expr); return;
+    case "break": case "continue": return;
+    case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
+    case "match": ex(s.scrutinee); s.arms.forEach(a => a.body.forEach(st)); return;
+    case "while":
+      ex(s.cond);
+      if (includeSpecs) {
+        s.invariants.forEach(ex);
+        if (s.decreasing) ex(s.decreasing);
+        if (s.doneWith) ex(s.doneWith);
+      }
+      s.body.forEach(st);
+      return;
+    case "forin":
+      ex(s.bound);
+      if (includeSpecs) s.invariants.forEach(ex);
+      s.body.forEach(st);
+      return;
+    default: { const _: never = s; void _; }
+  }
+}
+
+/** Rebuild `e` by mapping every direct `Expr` child with `onExpr` (and
+ *  `lambda` bodies with `onStmts` when provided). */
+export function mapExprChildren(
+  e: Expr,
+  onExpr: (c: Expr) => Expr,
+  onStmts?: (ss: Stmt[]) => Stmt[],
+): Expr {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "bool": case "str":
+    case "emptyMap": case "emptySet": case "havoc": case "default": return e;
+    case "constructor": return { ...e, args: e.args.map(onExpr) };
+    case "mapLiteral": return { ...e, entries: e.entries.map(en => ({ key: onExpr(en.key), value: onExpr(en.value) })) };
+    case "binop": return { ...e, left: onExpr(e.left), right: onExpr(e.right) };
+    case "unop": case "toNat": case "toInt": case "toReal":
+    case "checkedUnwrap": case "checkedToNat": case "seqDistinct":
+      return { ...e, expr: onExpr(e.expr) };
+    case "implies": return { ...e, premises: e.premises.map(onExpr), conclusion: onExpr(e.conclusion) };
+    case "app": return { ...e, args: e.args.map(onExpr) };
+    case "field": case "tupleProj": return { ...e, obj: onExpr(e.obj) };
+    case "index": return { ...e, arr: onExpr(e.arr), idx: onExpr(e.idx) };
+    case "stringIndex": return { ...e, str: onExpr(e.str), idx: onExpr(e.idx) };
+    case "tupleLiteral": case "arrayLiteral": return { ...e, elems: e.elems.map(onExpr) };
+    case "record":
+      return { ...e, spread: e.spread ? onExpr(e.spread) : null, fields: e.fields.map(fi => ({ ...fi, value: onExpr(fi.value) })) };
+    case "arrayRange": return { ...e, length: onExpr(e.length) };
+    case "if": return { ...e, cond: onExpr(e.cond), then: onExpr(e.then), else: onExpr(e.else) };
+    case "match": return { ...e, scrutinee: onExpr(e.scrutinee), arms: e.arms.map(a => ({ ...a, body: onExpr(a.body) })) };
+    case "forall": case "exists": return { ...e, body: onExpr(e.body) };
+    case "let": return { ...e, value: onExpr(e.value), body: onExpr(e.body) };
+    case "methodCall": return { ...e, obj: onExpr(e.obj), args: e.args.map(onExpr) };
+    case "lambda": return onStmts ? { ...e, body: onStmts(e.body) } : e;
+  }
+}
+
+/** Rebuild `s` by mapping every direct `Expr` child with `onExpr` and every
+ *  child statement block with `onStmts`. */
+export function mapStmtChildren(
+  s: Stmt,
+  onExpr: (e: Expr) => Expr,
+  onStmts: (ss: Stmt[]) => Stmt[],
+  includeSpecs = true,
+): Stmt {
+  switch (s.kind) {
+    case "let": case "assign": case "bind": case "let-bind": case "return":
+    case "ghostLet": case "ghostAssign": return { ...s, value: onExpr(s.value) };
+    case "assert": return { ...s, expr: onExpr(s.expr) };
+    case "break": case "continue": return s;
+    case "if": return { ...s, cond: onExpr(s.cond), then: onStmts(s.then), else: onStmts(s.else) };
+    case "match": return { ...s, scrutinee: onExpr(s.scrutinee), arms: s.arms.map(a => ({ ...a, body: onStmts(a.body) })) };
+    case "while":
+      return {
+        ...s,
+        cond: onExpr(s.cond),
+        ...(includeSpecs ? {
+          invariants: s.invariants.map(onExpr),
+          decreasing: s.decreasing ? onExpr(s.decreasing) : null,
+          doneWith: s.doneWith ? onExpr(s.doneWith) : null,
+        } : {}),
+        body: onStmts(s.body),
+      };
+    case "forin":
+      return {
+        ...s,
+        bound: onExpr(s.bound),
+        ...(includeSpecs ? { invariants: s.invariants.map(onExpr) } : {}),
+        body: onStmts(s.body),
+      };
+  }
+}
+
+/** Top-down expression rewrite over `Expr` (does not descend into `lambda`
+ *  bodies; callers substituting inside closures handle `lambda` in `f`). */
+export function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
+  return f(e) ?? mapExprChildren(e, x => mapExpr(x, f));
+}
+
+/** Top-down expression rewrite across a `Stmt` tree. */
+export function mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt {
+  return mapStmtChildren(s, x => mapExpr(x, f), ss => ss.map(t => mapStmt(t, f)));
+}
 
 type ExprPred = (e: Expr) => boolean;
 
 export function anyExpr(e: Expr, pred: ExprPred): boolean {
   if (pred(e)) return true;
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "bool": case "str":
-    case "emptyMap": case "emptySet": case "havoc": case "default": return false;
-    case "constructor": return e.args.some(a => anyExpr(a, pred));
-    case "binop": return anyExpr(e.left, pred) || anyExpr(e.right, pred);
-    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": case "checkedToNat": case "seqDistinct": return anyExpr(e.expr, pred);
-    case "app": return e.args.some(a => anyExpr(a, pred));
-    case "field": return anyExpr(e.obj, pred);
-    case "index": return anyExpr(e.arr, pred) || anyExpr(e.idx, pred);
-    case "stringIndex": return anyExpr(e.str, pred) || anyExpr(e.idx, pred);
-    case "tupleLiteral": return e.elems.some(x => anyExpr(x, pred));
-    case "tupleProj": return anyExpr(e.obj, pred);
-    case "implies": return e.premises.some(p => anyExpr(p, pred)) || anyExpr(e.conclusion, pred);
-    case "record": return (e.spread ? anyExpr(e.spread, pred) : false) || e.fields.some(f => anyExpr(f.value, pred));
-    case "arrayLiteral": return e.elems.some(x => anyExpr(x, pred));
-    case "arrayRange": return anyExpr(e.length, pred);
-    case "mapLiteral": return e.entries.some(en => anyExpr(en.key, pred) || anyExpr(en.value, pred));
-    case "methodCall": return anyExpr(e.obj, pred) || e.args.some(a => anyExpr(a, pred));
-    case "lambda": return e.body.some(s => anyExprInStmt(s, pred));
-    case "if": return anyExpr(e.cond, pred) || anyExpr(e.then, pred) || anyExpr(e.else, pred);
-    case "match": return anyExpr(e.scrutinee, pred) || e.arms.some(a => anyExpr(a.body, pred));
-    case "forall": case "exists": return anyExpr(e.body, pred);
-    case "let": return anyExpr(e.value, pred) || anyExpr(e.body, pred);
-  }
+  let hit = false;
+  forEachExprChild(
+    e,
+    c => { if (!hit && anyExpr(c, pred)) hit = true; },
+    s => { if (!hit && anyExprInStmt(s, pred)) hit = true; },
+  );
+  return hit;
 }
 
 export function anyExprInStmt(s: Stmt, pred: ExprPred): boolean {
-  switch (s.kind) {
-    case "let": case "assign": case "bind": case "let-bind": case "return":
-    case "ghostLet": case "ghostAssign": return anyExpr(s.value, pred);
-    case "assert": return anyExpr(s.expr, pred);
-    case "break": case "continue": return false;
-    case "if": return anyExpr(s.cond, pred) || anyExprInStmts(s.then, pred) || anyExprInStmts(s.else, pred);
-    case "match": return anyExpr(s.scrutinee, pred) || s.arms.some(a => anyExprInStmts(a.body, pred));
-    case "while": return anyExpr(s.cond, pred) || s.invariants.some(i => anyExpr(i, pred))
-      || (s.decreasing ? anyExpr(s.decreasing, pred) : false) || (s.doneWith ? anyExpr(s.doneWith, pred) : false)
-      || anyExprInStmts(s.body, pred);
-    case "forin": return anyExpr(s.bound, pred) || s.invariants.some(i => anyExpr(i, pred)) || anyExprInStmts(s.body, pred);
-  }
+  let hit = false;
+  forEachStmtChild(
+    s,
+    e => { if (!hit && anyExpr(e, pred)) hit = true; },
+    c => { if (!hit && anyExprInStmt(c, pred)) hit = true; },
+  );
+  return hit;
 }
 
 export function anyExprInStmts(stmts: Stmt[], pred: ExprPred): boolean {
@@ -367,17 +492,17 @@ export function capturesResult(e: Expr, name: string): boolean {
  *  from `usesNameInStmts` (expression references only): an unread or assign-only
  *  local still duplicate-declares against a method's out-parameter in Dafny. */
 export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
-  return stmts.some(s => {
-    switch (s.kind) {
-      case "let": case "let-bind": case "ghostLet": return s.name === name;
-      case "assign": case "bind": case "ghostAssign": return s.target === name;
-      case "forin": return s.idx === name || bindsNameInStmts(s.body, name);
-      case "if": return bindsNameInStmts(s.then, name) || bindsNameInStmts(s.else, name);
-      case "while": return bindsNameInStmts(s.body, name);
-      case "match": return s.arms.some(a => patternBinds(a.pattern, name) || bindsNameInStmts(a.body, name));
-      default: return false;
-    }
-  });
+  let hit = false;
+  const check = (s: Stmt): void => {
+    if (hit) return;
+    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
+    if ((s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") && s.target === name) { hit = true; return; }
+    if (s.kind === "forin" && s.idx === name) { hit = true; return; }
+    if (s.kind === "match" && s.arms.some(a => patternBinds(a.pattern, name))) { hit = true; return; }
+    forEachStmtChild(s, undefined, check, false);
+  };
+  for (const s of stmts) { check(s); if (hit) return true; }
+  return false;
 }
 
 /** Every occurrence of `name` a method's out-parameter binder must dodge —

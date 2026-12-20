@@ -14,7 +14,7 @@
  * Statement-level rule 1 also handles match-statement on m.get.
  */
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { patternCtor, patternBinders, usesName, usesNameInStmts } from "./ir.js";
+import { mapExprChildren, mapStmtChildren, patternCtor, patternBinders, usesName, usesNameInStmts } from "./ir.js";
 
 // ── Shape detection ──────────────────────────────────────────
 
@@ -241,42 +241,7 @@ function peepholeExpr(e: Expr): Expr {
 }
 
 function rewriteChildrenExpr(e: Expr): Expr {
-  const r = peepholeExpr;
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "bool": case "str":
-    case "emptyMap": case "emptySet": case "havoc": case "default": return e;
-    case "constructor": return { ...e, args: e.args.map(r) };
-    case "mapLiteral": return { ...e, entries: e.entries.map(en => ({ ...en, key: r(en.key), value: r(en.value) })) };
-    case "binop": return { ...e, left: r(e.left), right: r(e.right) };
-    case "unop": return { ...e, expr: r(e.expr) };
-    case "implies": return { ...e, premises: e.premises.map(r), conclusion: r(e.conclusion) };
-    case "app": return { ...e, args: e.args.map(r) };
-    case "field": return { ...e, obj: r(e.obj) };
-    case "toNat": return { ...e, expr: r(e.expr) };
-    case "toInt": return { ...e, expr: r(e.expr) };
-    case "toReal": return { ...e, expr: r(e.expr) };
-    case "checkedUnwrap": return { ...e, expr: r(e.expr) };
-    case "checkedToNat": return { ...e, expr: r(e.expr) };
-    case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
-    case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
-    case "tupleLiteral": return { ...e, elems: e.elems.map(r) };
-    case "tupleProj": return { ...e, obj: r(e.obj) };
-    case "record": return { ...e, spread: e.spread ? r(e.spread) : null,
-      fields: e.fields.map(fi => ({ ...fi, value: r(fi.value) })) };
-    case "arrayLiteral": return { ...e, elems: e.elems.map(r) };
-    case "arrayRange": return { ...e, length: r(e.length) };
-    case "seqDistinct": return { ...e, expr: r(e.expr) };
-    case "if": return { ...e, cond: r(e.cond), then: r(e.then), else: r(e.else) };
-    case "match": {
-      const scr = r(e.scrutinee);
-      return { ...e, scrutinee: scr, arms: e.arms.map(a => ({ ...a, body: r(a.body) })) };
-    }
-    case "forall": return { ...e, body: r(e.body) };
-    case "exists": return { ...e, body: r(e.body) };
-    case "let": return { ...e, value: r(e.value), body: r(e.body) };
-    case "methodCall": return { ...e, obj: r(e.obj), args: e.args.map(r) };
-    case "lambda": return { ...e, body: peepholeStmts(e.body) };
-  }
+  return mapExprChildren(e, peepholeExpr, peepholeStmts);
 }
 
 function peepholeStmt(s: Stmt): Stmt {
@@ -298,26 +263,10 @@ function peepholeStmt(s: Stmt): Stmt {
 }
 
 function rewriteChildrenStmt(s: Stmt): Stmt {
-  const re = peepholeExpr;
-  const rs = peepholeStmts;
-  switch (s.kind) {
-    case "let": return { ...s, value: re(s.value) };
-    case "assign": return { ...s, value: re(s.value) };
-    case "bind": return { ...s, value: re(s.value) };
-    case "let-bind": return { ...s, value: re(s.value) };
-    case "return": return { ...s, value: re(s.value) };
-    case "break": case "continue": return s;
-    case "if": return { ...s, cond: re(s.cond), then: rs(s.then), else: rs(s.else) };
-    case "match": {
-      const scr = re(s.scrutinee);
-      return { ...s, scrutinee: scr, arms: s.arms.map(a => ({ ...a, body: rs(a.body) })) };
-    }
-    case "while": return { ...s, cond: re(s.cond), invariants: s.invariants.map(re), body: rs(s.body) };
-    case "forin": return { ...s, bound: re(s.bound), invariants: s.invariants.map(re), body: rs(s.body) };
-    case "ghostLet": return { ...s, value: re(s.value) };
-    case "ghostAssign": return { ...s, value: re(s.value) };
-    case "assert": return { ...s, expr: re(s.expr) };
+  if (s.kind === "while") {
+    return { ...s, cond: peepholeExpr(s.cond), invariants: s.invariants.map(peepholeExpr), body: peepholeStmts(s.body) };
   }
+  return mapStmtChildren(s, peepholeExpr, peepholeStmts);
 }
 
 // ── Module entry ────────────────────────────────────────────

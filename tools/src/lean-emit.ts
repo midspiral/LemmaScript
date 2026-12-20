@@ -8,7 +8,7 @@
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
-import { containsNat, optAbsent } from "./typedir.js";
+import { containsNat, forEachTyChild, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 // ── Ty → Lean type string ──────────────────────────────────
@@ -169,15 +169,9 @@ const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
-  switch (ty.kind) {
-    case "array": case "set": collectUserRefs(ty.elem, into); break;
-    case "tuple": ty.elems.forEach(el => collectUserRefs(el, into)); break;
-    case "optional": case "nullish": collectUserRefs(ty.inner, into); break;
-    case "map": collectUserRefs(ty.key, into); collectUserRefs(ty.value, into); break;
-    case "fn": ty.params.forEach(p => collectUserRefs(p, into)); collectUserRefs(ty.result, into); break;
-    case "user": into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name); break;
-    case "unknown": into.add("Unknown"); break;
-  }
+  if (ty.kind === "user") into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name);
+  else if (ty.kind === "unknown") into.add("Unknown");
+  else forEachTyChild(ty, c => collectUserRefs(c, into));
 }
 
 function registerInductives(decls: Decl[]): void {

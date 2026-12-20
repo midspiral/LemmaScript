@@ -46,6 +46,7 @@
  */
 
 import type { TExpr, TStmt, TModule, TFunction, Ty } from "./typedir.js";
+import { forEachTExprChild, forEachTStmtChild } from "./typedir.js";
 import { extendStorageTypes, isNullable, pathKey, storageTyOf } from "./checked-reads.js";
 
 export type NarrowCheck = "unwrapped-optional" | "binder-collision";
@@ -173,13 +174,8 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
       }
       return;
     }
-    case "num": case "bigint": case "str": case "bool": case "havoc":
-      return;
     case "checkedUnwrap":
       walkScrutinee(e.expr, scope, ctx);
-      return;
-    case "seqDistinct": case "nullishSentinel":
-      walkExpr(e.expr, scope, ctx);
       return;
     case "field": {
       requireUnwrapped(e.obj, "a field receiver", scope, ctx);
@@ -225,44 +221,19 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
         walkExpr(a, scope, ctx);
       });
       return;
-    case "record":
-      if (e.spread) walkExpr(e.spread, scope, ctx);
-      for (const f of e.fields) walkExpr(f.value, scope, ctx);
-      return;
-    case "arrayLiteral":
-      for (const x of e.elems) walkExpr(x, scope, ctx);
-      return;
     case "lambda":
       walkStmts(e.body, extend(scope, e.params), ctx);
-      return;
-    case "conditional":
-      walkExpr(e.cond, scope, ctx);
-      walkExpr(e.then, scope, ctx);
-      walkExpr(e.else, scope, ctx);
-      return;
-    case "optChain":
-      walkExpr(e.obj, scope, ctx);
-      for (const step of e.chain) {
-        if (step.kind === "call") for (const a of step.args) walkExpr(a, scope, ctx);
-        if (step.kind === "index") walkExpr(step.idx, scope, ctx);
-      }
-      return;
-    case "nullish":
-      walkExpr(e.left, scope, ctx);
-      walkExpr(e.right, scope, ctx);
       return;
     case "someMatch":
       walkScrutinee(e.scrutinee, scope, ctx);
       walkExpr(e.someBody, withBinder(scope, e.binder, e.binderTy, e.scrutinee, ctx), ctx);
       walkExpr(e.noneBody, scope, ctx);
       return;
-    case "tagMatch":
-      walkExpr(e.scrutinee, scope, ctx);
-      for (const c of e.cases) walkExpr(c.body, scope, ctx);
-      if (e.fallthrough) walkExpr(e.fallthrough, scope, ctx);
-      return;
     case "forall": case "exists":
       walkExpr(e.body, extend(scope, [{ name: e.var, ty: e.varTy }]), ctx);
+      return;
+    default:
+      forEachTExprChild(e, c => walkExpr(c, scope, ctx));
       return;
   }
 }
@@ -292,20 +263,6 @@ function walkStmt(s: TStmt, scope: Scope, ctx: Ctx): Scope {
     case "let": case "ghostLet":
       walkExpr(s.init, scope, ctx);
       return extend(scope, [{ name: s.name, ty: s.ty }]);
-    case "assign": case "ghostAssign":
-      walkExpr(s.value, scope, ctx);
-      return scope;
-    case "return":
-      walkExpr(s.value, scope, ctx);
-      return scope;
-    case "expr":
-      walkExpr(s.expr, scope, ctx);
-      return scope;
-    case "assert":
-      walkExpr(s.expr, scope, ctx);
-      return scope;
-    case "break": case "continue": case "throw":
-      return scope;
     case "if":
       walkExpr(s.cond, scope, ctx);
       walkStmts(s.then, scope, ctx);
@@ -340,6 +297,9 @@ function walkStmt(s: TStmt, scope: Scope, ctx: Ctx): Scope {
       walkExpr(s.scrutinee, scope, ctx);
       for (const c of s.cases) walkStmts(c.body, scope, ctx);
       walkStmts(s.fallthrough, scope, ctx);
+      return scope;
+    default:
+      forEachTStmtChild(s, e => walkExpr(e, scope, ctx));
       return scope;
   }
 }

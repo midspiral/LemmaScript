@@ -24,6 +24,7 @@
  */
 
 import type { TExpr, TStmt, TModule } from "./typedir.js";
+import { anyTStmt, forEachTExprChild, forEachTStmtChild, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 
 /** A node whose own value can't be modeled and must become an arbitrary value.
  *  Leaves (var/literal/havoc) are never havoc'd — a reference to an already
@@ -71,45 +72,17 @@ function mustHavoc(e: TExpr): boolean {
 // ── structural recursion helpers ────────────────────────────
 
 function forEachChildExpr(e: TExpr, f: (c: TExpr) => void): void {
-  switch (e.kind) {
-    case "binop": f(e.left); f(e.right); return;
-    case "unop": f(e.expr); return;
-    case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": f(e.expr); return;
-    case "call": f(e.fn); e.args.forEach(f); return;
-    case "index": f(e.obj); f(e.idx); return;
-    case "field": f(e.obj); return;
-    case "record": if (e.spread) f(e.spread); e.fields.forEach(fl => f(fl.value)); return;
-    case "arrayLiteral": e.elems.forEach(f); return;
-    case "conditional": f(e.cond); f(e.then); f(e.else); return;
-    case "optChain": f(e.obj); return;
-    case "nullish": f(e.left); f(e.right); return;
-    case "forall": case "exists": f(e.body); return;
-    case "someMatch": f(e.scrutinee); f(e.someBody); f(e.noneBody); return;
-    case "tagMatch": f(e.scrutinee); e.cases.forEach(c => f(c.body)); if (e.fallthrough) f(e.fallthrough); return;
-    case "lambda": e.body.forEach(s => forEachChildExprInStmt(s, f)); return;
-  }
+  if (e.kind === "optChain") { f(e.obj); return; }
+  if (e.kind === "lambda") { e.body.forEach(s => forEachChildExprInStmt(s, f)); return; }
+  forEachTExprChild(e, f);
 }
 
 function forEachChildExprInStmt(s: TStmt, f: (c: TExpr) => void): void {
-  switch (s.kind) {
-    case "let": case "ghostLet": f(s.init); return;
-    case "assign": case "ghostAssign": f(s.value); return;
-    case "return": f(s.value); return;
-    case "expr": f(s.expr); return;
-    case "assert": f(s.expr); return;
-    case "if": f(s.cond); s.then.forEach(st => forEachChildExprInStmt(st, f)); s.else.forEach(st => forEachChildExprInStmt(st, f)); return;
-    case "while": f(s.cond); s.body.forEach(st => forEachChildExprInStmt(st, f)); return;
-    case "forof": f(s.iterable); s.body.forEach(st => forEachChildExprInStmt(st, f)); return;
-    case "switch": f(s.expr); s.cases.forEach(c => c.body.forEach(st => forEachChildExprInStmt(st, f))); s.defaultBody.forEach(st => forEachChildExprInStmt(st, f)); return;
-    case "someMatch": f(s.scrutinee); s.someBody.forEach(st => forEachChildExprInStmt(st, f)); s.noneBody.forEach(st => forEachChildExprInStmt(st, f)); return;
-    case "tagMatch": f(s.scrutinee); s.cases.forEach(c => c.body.forEach(st => forEachChildExprInStmt(st, f))); s.fallthrough.forEach(st => forEachChildExprInStmt(st, f)); return;
-  }
+  forEachTStmtChild(s, f, st => forEachChildExprInStmt(st, f), false);
 }
 
 function stmtContainsBad(s: TStmt): boolean {
-  let found = false;
-  forEachChildExprInStmt(s, e => { if (containsBad(e)) found = true; });
-  return found;
+  return anyTStmt([s], () => false, containsBad);
 }
 
 // ── contracted-call ("sink") detection ──────────────────────
@@ -179,22 +152,15 @@ function opaqueCallName(e: TExpr, locals: Set<string>): string | null {
 function localNames(stmts: TStmt[], seed: Set<string>): Set<string> {
   const out = new Set(seed);
   const inExpr = (e: TExpr): void => {
-    if (e.kind === "lambda") { e.params.forEach(p => out.add(p.name)); inStmts(e.body); return; }
+    if (e.kind === "lambda") { e.params.forEach(p => out.add(p.name)); e.body.forEach(inStmt); return; }
     forEachChildExpr(e, inExpr);
   };
-  const inStmts = (ss: TStmt[]): void => {
-    for (const s of ss) {
-      if (s.kind === "let" || s.kind === "ghostLet") out.add(s.name);
-      if (s.kind === "forof") s.names.forEach(n => out.add(n));
-      forEachChildExprInStmt(s, inExpr);
-      if (s.kind === "if") { inStmts(s.then); inStmts(s.else); }
-      else if (s.kind === "while" || s.kind === "forof") inStmts(s.body);
-      else if (s.kind === "switch") { s.cases.forEach(c => inStmts(c.body)); inStmts(s.defaultBody); }
-      else if (s.kind === "someMatch") { inStmts(s.someBody); inStmts(s.noneBody); }
-      else if (s.kind === "tagMatch") { s.cases.forEach(c => inStmts(c.body)); inStmts(s.fallthrough); }
-    }
+  const inStmt = (s: TStmt): void => {
+    if (s.kind === "let" || s.kind === "ghostLet") out.add(s.name);
+    if (s.kind === "forof") s.names.forEach(n => out.add(n));
+    forEachTStmtChild(s, inExpr, inStmt, false);
   };
-  inStmts(stmts);
+  stmts.forEach(inStmt);
   return out;
 }
 
@@ -239,29 +205,11 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     }
     return { kind: "havoc", ty: e.ty };
   }
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool": case "havoc": return e;
-    case "binop": return { ...e, left: rewriteExpr(e.left, hoisted), right: rewriteExpr(e.right, hoisted) };
-    case "unop": return { ...e, expr: rewriteExpr(e.expr, hoisted) };
-    case "checkedUnwrap": case "seqDistinct": case "nullishSentinel": return { ...e, expr: rewriteExpr(e.expr, hoisted) };
-    case "call": return { ...e, fn: rewriteExpr(e.fn, hoisted), args: e.args.map(a => rewriteExpr(a, hoisted)) };
-    case "index": return { ...e, obj: rewriteExpr(e.obj, hoisted), idx: rewriteExpr(e.idx, hoisted) };
-    case "field": return { ...e, obj: rewriteExpr(e.obj, hoisted) };
-    case "record": return { ...e, spread: e.spread ? rewriteExpr(e.spread, hoisted) : null,
-      fields: e.fields.map(fl => ({ ...fl, value: rewriteExpr(fl.value, hoisted) })) };
-    case "arrayLiteral": return { ...e, elems: e.elems.map(el => rewriteExpr(el, hoisted)) };
-    case "conditional": return { ...e, cond: rewriteExpr(e.cond, hoisted), then: rewriteExpr(e.then, hoisted), else: rewriteExpr(e.else, hoisted) };
-    case "optChain": return { ...e, obj: rewriteExpr(e.obj, hoisted) };
-    case "nullish": return { ...e, left: rewriteExpr(e.left, hoisted), right: rewriteExpr(e.right, hoisted) };
-    case "forall": case "exists": return { ...e, body: rewriteExpr(e.body, hoisted) };
-    case "someMatch": return { ...e, scrutinee: rewriteExpr(e.scrutinee, hoisted), someBody: rewriteExpr(e.someBody, hoisted), noneBody: rewriteExpr(e.noneBody, hoisted) };
-    case "tagMatch": return { ...e, scrutinee: rewriteExpr(e.scrutinee, hoisted),
-      cases: e.cases.map(c => ({ ...c, body: rewriteExpr(c.body, hoisted) })),
-      fallthrough: e.fallthrough ? rewriteExpr(e.fallthrough, hoisted) : null };
-    // A lambda body is its own statement scope; rewrite it independently
-    // (its hoists belong inside the lambda, not the enclosing statement).
-    case "lambda": return { ...e, body: rewriteStmts(e.body) };
-  }
+  if (e.kind === "optChain") return { ...e, obj: rewriteExpr(e.obj, hoisted) };
+  // A lambda body is its own statement scope; rewrite it independently
+  // (its hoists belong inside the lambda, not the enclosing statement).
+  if (e.kind === "lambda") return { ...e, body: rewriteStmts(e.body) };
+  return mapTExprChildren(e, c => rewriteExpr(c, hoisted));
 }
 
 /** A condition in a boolean context. If it touches anything unmodellable
@@ -301,27 +249,16 @@ function rewriteStmts(stmts: TStmt[]): TStmt[] {
 
 function rewriteStmt(s: TStmt): TStmt[] {
   const h: TStmt[] = [];
-  const rw = (e: TExpr) => rewriteExpr(e, h);
-  switch (s.kind) {
-    case "let": { const init = rw(s.init); return [...h, { ...s, init }]; }
-    case "ghostLet": { const init = rw(s.init); return [...h, { ...s, init }]; }
-    case "assign": { const value = rw(s.value); return [...h, { ...s, value }]; }
-    case "ghostAssign": { const value = rw(s.value); return [...h, { ...s, value }]; }
-    case "return": { const value = rw(s.value); return [...h, { ...s, value }]; }
-    case "expr": { const expr = rw(s.expr); return [...h, { ...s, expr }]; }
-    case "assert": { const expr = rw(s.expr); return [...h, { ...s, expr }]; }
-    case "if": { const cond = rewriteCond(s.cond, h); return [...h, { ...s, cond, then: rewriteStmts(s.then), else: rewriteStmts(s.else) }]; }
-    case "while": { const cond = rewriteCond(s.cond, h); return [...h, { ...s, cond, body: rewriteStmts(s.body) }]; }
-    case "forof": { const iterable = rw(s.iterable); return [...h, { ...s, iterable, body: rewriteStmts(s.body) }]; }
-    case "switch": { const expr = rw(s.expr); return [...h, { ...s, expr,
-      cases: s.cases.map(c => ({ ...c, body: rewriteStmts(c.body) })),
-      defaultBody: rewriteStmts(s.defaultBody) }]; }
-    case "someMatch": { const scrutinee = rw(s.scrutinee); return [...h, { ...s, scrutinee, someBody: rewriteStmts(s.someBody), noneBody: rewriteStmts(s.noneBody) }]; }
-    case "tagMatch": { const scrutinee = rw(s.scrutinee); return [...h, { ...s, scrutinee,
-      cases: s.cases.map(c => ({ ...c, body: rewriteStmts(c.body) })),
-      fallthrough: rewriteStmts(s.fallthrough) }]; }
-    case "break": case "continue": case "throw": return [s];
+  if (s.kind === "if") {
+    const cond = rewriteCond(s.cond, h);
+    return [...h, { ...s, cond, then: rewriteStmts(s.then), else: rewriteStmts(s.else) }];
   }
+  if (s.kind === "while") {
+    const cond = rewriteCond(s.cond, h);
+    return [...h, { ...s, cond, body: rewriteStmts(s.body) }];
+  }
+  const next = mapTStmtChildren(s, e => rewriteExpr(e, h), rewriteStmts, false);
+  return [...h, next];
 }
 
 /** Does any statement in the body contain a havoc expression? Havoc is only

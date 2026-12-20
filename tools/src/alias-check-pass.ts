@@ -12,6 +12,7 @@
  */
 
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
+import { forEachTExprChild } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 import { declOfTy } from "./typedecls.js";
 import { isMutatingCollectionMethod } from "./place-lowering.js";
@@ -281,73 +282,21 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
     case "var":
       if (e.name !== "undefined" && e.name !== "null" && e.name !== "\\result") out.add(e.name);
       return;
-    case "num": case "bigint": case "str": case "bool": case "havoc":
-      return;
-    case "binop":
-      collectFreeVarsExpr(e.left, out);
-      collectFreeVarsExpr(e.right, out);
-      return;
-    case "unop":
-      collectFreeVarsExpr(e.expr, out);
-      return;
-    case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
-      collectFreeVarsExpr(e.expr, out);
-      return;
-    case "call":
-      collectFreeVarsExpr(e.fn, out);
-      for (const a of e.args) collectFreeVarsExpr(a, out);
-      return;
-    case "index":
-      collectFreeVarsExpr(e.obj, out);
-      collectFreeVarsExpr(e.idx, out);
-      return;
-    case "field":
-      collectFreeVarsExpr(e.obj, out);
-      return;
-    case "record":
-      if (e.spread) collectFreeVarsExpr(e.spread, out);
-      for (const f of e.fields) collectFreeVarsExpr(f.value, out);
-      return;
-    case "arrayLiteral":
-      for (const el of e.elems) collectFreeVarsExpr(el, out);
-      return;
     case "lambda": {
       const inner = liveBeforeStmts(e.body, new Set(), new Set(), new Set(), new Set());
       for (const p of e.params) inner.delete(p.name);
       for (const v of inner) out.add(v);
       return;
     }
-    case "conditional":
-      collectFreeVarsExpr(e.cond, out);
-      collectFreeVarsExpr(e.then, out);
-      collectFreeVarsExpr(e.else, out);
-      return;
-    case "optChain":
-      collectFreeVarsExpr(e.obj, out);
-      for (const step of e.chain) {
-        if (step.kind === "call") for (const a of step.args) collectFreeVarsExpr(a, out);
-        else if (step.kind === "index") collectFreeVarsExpr(step.idx, out);
-      }
-      return;
-    case "nullish":
-      collectFreeVarsExpr(e.left, out);
-      collectFreeVarsExpr(e.right, out);
-      return;
-    case "someMatch":
+    case "someMatch": {
       collectFreeVarsExpr(e.scrutinee, out);
-      {
-        const sb = new Set<string>();
-        collectFreeVarsExpr(e.someBody, sb);
-        sb.delete(e.binder);
-        for (const v of sb) out.add(v);
-      }
+      const sb = new Set<string>();
+      collectFreeVarsExpr(e.someBody, sb);
+      sb.delete(e.binder);
+      for (const v of sb) out.add(v);
       collectFreeVarsExpr(e.noneBody, out);
       return;
-    case "tagMatch":
-      collectFreeVarsExpr(e.scrutinee, out);
-      for (const c of e.cases) collectFreeVarsExpr(c.body, out);
-      if (e.fallthrough) collectFreeVarsExpr(e.fallthrough, out);
-      return;
+    }
     case "forall":
     case "exists": {
       const inner = new Set<string>();
@@ -356,6 +305,9 @@ function collectFreeVarsExpr(e: TExpr, out: Set<string>): void {
       for (const v of inner) out.add(v);
       return;
     }
+    default:
+      forEachTExprChild(e, c => collectFreeVarsExpr(c, out));
+      return;
   }
 }
 
@@ -808,79 +760,23 @@ function checkLambdasInExpr(
   fnName: string,
   out: LiveAliasConflict[],
 ): void {
-  switch (e.kind) {
-    case "lambda": {
-      let lamState = cloneAliasState(state);
-      for (const p of e.params) {
-        if (isMutableRefTy(p.ty, typeDecls)) {
-          lamState.map = bindFreshGroup(lamState.map, p.name, lamState.nextId);
-          lamState.nextId += 1;
-          lamState.shallowParents.delete(p.name);
-        }
+  if (e.kind === "lambda") {
+    let lamState = cloneAliasState(state);
+    for (const p of e.params) {
+      if (isMutableRefTy(p.ty, typeDecls)) {
+        lamState.map = bindFreshGroup(lamState.map, p.name, lamState.nextId);
+        lamState.nextId += 1;
+        lamState.shallowParents.delete(p.name);
       }
-      // Captured variables remain observed by the enclosing scope after the callback returns.
-      const lamLiveOut = unionSets(liveAfter, ensuresVars);
-      for (const p of e.params) lamLiveOut.delete(p.name);
-      checkStmts(e.body, lamState, lamLiveOut, lamLiveOut, new Set(), new Set(), typeDecls, fnName, out);
-      return;
     }
-    case "binop":
-      checkLambdasInExpr(e.left, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.right, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "unop":
-      checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
-      checkLambdasInExpr(e.expr, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "call":
-      checkLambdasInExpr(e.fn, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      for (const a of e.args) checkLambdasInExpr(a, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "index":
-      checkLambdasInExpr(e.obj, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.idx, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "field":
-      checkLambdasInExpr(e.obj, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "record":
-      if (e.spread) checkLambdasInExpr(e.spread, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      for (const f of e.fields) checkLambdasInExpr(f.value, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "arrayLiteral":
-      for (const el of e.elems) checkLambdasInExpr(el, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "conditional":
-      checkLambdasInExpr(e.cond, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.then, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.else, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "optChain":
-      checkLambdasInExpr(e.obj, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      for (const st of e.chain) {
-        if (st.kind === "call") for (const a of st.args) checkLambdasInExpr(a, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-        else if (st.kind === "index") checkLambdasInExpr(st.idx, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      }
-      return;
-    case "nullish":
-      checkLambdasInExpr(e.left, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.right, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "someMatch":
-      checkLambdasInExpr(e.scrutinee, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.someBody, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      checkLambdasInExpr(e.noneBody, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    case "tagMatch":
-      checkLambdasInExpr(e.scrutinee, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      for (const c of e.cases) checkLambdasInExpr(c.body, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      if (e.fallthrough) checkLambdasInExpr(e.fallthrough, state, liveAfter, ensuresVars, typeDecls, fnName, out);
-      return;
-    default:
-      return;
+    // Captured variables remain observed by the enclosing scope after the callback returns.
+    const lamLiveOut = unionSets(liveAfter, ensuresVars);
+    for (const p of e.params) lamLiveOut.delete(p.name);
+    checkStmts(e.body, lamState, lamLiveOut, lamLiveOut, new Set(), new Set(), typeDecls, fnName, out);
+    return;
   }
+  if (e.kind === "forall" || e.kind === "exists") return;
+  forEachTExprChild(e, c => checkLambdasInExpr(c, state, liveAfter, ensuresVars, typeDecls, fnName, out));
 }
 
 function checkStmts(

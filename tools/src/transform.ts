@@ -6,9 +6,9 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
+import { anyExpr, anyExprInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -27,78 +27,7 @@ import {
   type WriteBackFrame,
 } from "./place-lowering.js";
 
-// ── Generic IR walkers ──────────────────────────────────────
-
-/**
- * Map over all sub-expressions in an Expr. `f` is called on each node;
- * if it returns non-null, that replaces the node (and recursion stops).
- * If it returns null, the walker recurses into children.
- */
-function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
-  const hit = f(e);
-  if (hit) return hit;
-  const r = (x: Expr) => mapExpr(x, f);
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "bool": case "str": case "emptyMap": case "emptySet": case "havoc": case "default": return e;
-    case "mapLiteral": return { ...e, entries: e.entries.map(en => ({ key: r(en.key), value: r(en.value) })) };
-    case "constructor": return e.args ? { ...e, args: e.args.map(r) } : e;
-    case "binop": return { ...e, left: r(e.left), right: r(e.right) };
-    case "unop": return { ...e, expr: r(e.expr) };
-    case "implies": return { ...e, premises: e.premises.map(r), conclusion: r(e.conclusion) };
-    case "app": return { ...e, args: e.args.map(r) };
-    case "field": return { ...e, obj: r(e.obj) };
-    case "toNat": return { ...e, expr: r(e.expr) };
-    case "toInt": return { ...e, expr: r(e.expr) };
-    case "toReal": return { ...e, expr: r(e.expr) };
-    case "checkedUnwrap": return { ...e, expr: r(e.expr) };
-    case "checkedToNat": return { ...e, expr: r(e.expr) };
-    case "seqDistinct": return { ...e, expr: r(e.expr) };
-    case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
-    case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
-    case "tupleLiteral": return { ...e, elems: e.elems.map(r) };
-    case "tupleProj": return { ...e, obj: r(e.obj) };
-    case "record": return { ...e, spread: e.spread ? r(e.spread) : null, fields: e.fields.map(fi => ({ ...fi, value: r(fi.value) })) };
-    case "arrayLiteral": return { ...e, elems: e.elems.map(r) };
-    case "arrayRange": return { ...e, length: r(e.length) };
-    case "if": return { ...e, cond: r(e.cond), then: r(e.then), else: r(e.else) };
-    case "match": {
-      const scr = r(e.scrutinee);
-      return { ...e, scrutinee: scr, arms: e.arms.map(a => ({ ...a, body: r(a.body) })) };
-    }
-    case "forall": return { ...e, body: r(e.body) };
-    case "exists": return { ...e, body: r(e.body) };
-    case "let": return { ...e, value: r(e.value), body: r(e.body) };
-    case "methodCall": return { ...e, obj: r(e.obj), args: e.args.map(r) };
-    case "lambda": return e;
-  }
-}
-
-/** Map over all expressions in a statement tree. */
-function mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt {
-  const r = (e: Expr) => mapExpr(e, f);
-  switch (s.kind) {
-    case "let": return { ...s, value: r(s.value) };
-    case "assign": return { ...s, value: r(s.value) };
-    case "bind": return { ...s, value: r(s.value) };
-    case "let-bind": return { ...s, value: r(s.value) };
-    case "return": return { ...s, value: r(s.value) };
-    case "break": case "continue": return s;
-    case "if": return { ...s, cond: r(s.cond), then: s.then.map(t => mapStmt(t, f)), else: s.else.map(t => mapStmt(t, f)) };
-    case "match": {
-      const scr = r(s.scrutinee);
-      return { ...s, scrutinee: scr, arms: s.arms.map(a => ({ ...a, body: a.body.map(t => mapStmt(t, f)) })) };
-    }
-    case "while": return { ...s, cond: r(s.cond), invariants: s.invariants.map(r),
-      decreasing: s.decreasing ? r(s.decreasing) : null,
-      doneWith: s.doneWith ? r(s.doneWith) : null,
-      body: s.body.map(t => mapStmt(t, f)) };
-    case "forin": return { ...s, bound: r(s.bound), invariants: s.invariants.map(r),
-      body: s.body.map(t => mapStmt(t, f)) };
-    case "ghostLet": return { ...s, value: r(s.value) };
-    case "ghostAssign": return { ...s, value: r(s.value) };
-    case "assert": return { ...s, expr: r(s.expr) };
-  }
-}
+// ── IR variable-renaming helpers ────────────────────────────
 
 const varE = (name: string): Expr => ({ kind: "var", name });
 
@@ -141,70 +70,6 @@ function renameFreeVar(e: Expr, from: string, to: string): Expr {
     return null;
   };
   return mapExpr(e, f);
-}
-
-/** Map over all sub-expressions in a TExpr (typed IR), including lambda
- *  defaults and bodies. Extraction leaves no binding that shadows another
- *  (see LexicalNames), so callers substituting for a narrowed name can rely
- *  on names identifying their variables across nested scopes (#353). */
-function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
-  const hit = f(e);
-  if (hit) return hit;
-  const r = (x: TExpr) => mapTExpr(x, f);
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool": case "havoc": return e;
-    case "binop": return { ...e, left: r(e.left), right: r(e.right) };
-    case "unop": return { ...e, expr: r(e.expr) };
-    case "call": return { ...e, fn: r(e.fn), args: e.args.map(r) };
-    case "index": return { ...e, obj: r(e.obj), idx: r(e.idx) };
-    case "field": return { ...e, obj: r(e.obj) };
-    case "record": return { ...e, spread: e.spread ? r(e.spread) : null, fields: e.fields.map(fi => ({ ...fi, value: r(fi.value) })) };
-    case "arrayLiteral": return { ...e, elems: e.elems.map(r) };
-    case "conditional": return { ...e, cond: r(e.cond), then: r(e.then), else: r(e.else) };
-    case "optChain": return { ...e, obj: r(e.obj),
-      chain: e.chain.map(s => s.kind === "call" ? { ...s, args: s.args.map(r) }
-        : s.kind === "index" ? { ...s, idx: r(s.idx) }
-        : s) };
-    case "nullish": return { ...e, left: r(e.left), right: r(e.right) };
-    case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
-    case "checkedUnwrap": return { ...e, expr: r(e.expr) };
-    case "seqDistinct": return { ...e, expr: r(e.expr) };
-    case "nullishSentinel": return { ...e, expr: r(e.expr) };
-    case "tagMatch": return { ...e, scrutinee: r(e.scrutinee),
-      cases: e.cases.map(c => ({ ...c, body: r(c.body) })),
-      fallthrough: e.fallthrough ? r(e.fallthrough) : null };
-    case "forall": return { ...e, body: r(e.body) };
-    case "exists": return { ...e, body: r(e.body) };
-    case "lambda": return { ...e,
-      params: e.params.map(p => p.defaultValue ? { ...p, defaultValue: r(p.defaultValue) } : p),
-      body: e.body.map(s => mapTStmt(s, f)) };
-  }
-}
-
-/** Map over all expressions in a TStmt tree (typed IR). */
-function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
-  const r = (e: TExpr) => mapTExpr(e, f);
-  switch (s.kind) {
-    case "let": return { ...s, init: r(s.init) };
-    case "assign": return { ...s, value: r(s.value) };
-    case "return": return { ...s, value: r(s.value) };
-    case "break": case "continue": case "throw": return s;
-    case "expr": return { ...s, expr: r(s.expr) };
-    case "if": return { ...s, cond: r(s.cond), then: s.then.map(t => mapTStmt(t, f)), else: s.else.map(t => mapTStmt(t, f)) };
-    case "while": return { ...s, cond: r(s.cond), invariants: s.invariants.map(r),
-      decreases: s.decreases ? r(s.decreases) : null,
-      doneWith: s.doneWith ? r(s.doneWith) : null, body: s.body.map(t => mapTStmt(t, f)) };
-    case "switch": return { ...s, expr: r(s.expr), cases: s.cases.map(c => ({ ...c, body: c.body.map(t => mapTStmt(t, f)) })), defaultBody: s.defaultBody.map(t => mapTStmt(t, f)) };
-    case "forof": return { ...s, iterable: r(s.iterable), invariants: s.invariants.map(r),
-      doneWith: s.doneWith ? r(s.doneWith) : null, body: s.body.map(t => mapTStmt(t, f)) };
-    case "ghostLet": return { ...s, init: r(s.init) };
-    case "ghostAssign": return { ...s, value: r(s.value) };
-    case "assert": return { ...s, expr: r(s.expr) };
-    case "someMatch": return { ...s, scrutinee: r(s.scrutinee), someBody: s.someBody.map(t => mapTStmt(t, f)), noneBody: s.noneBody.map(t => mapTStmt(t, f)) };
-    case "tagMatch": return { ...s, scrutinee: r(s.scrutinee),
-      cases: s.cases.map(c => ({ ...c, body: c.body.map(t => mapTStmt(t, f)) })),
-      fallthrough: s.fallthrough.map(t => mapTStmt(t, f)) };
-  }
 }
 
 // ── Backend configuration ───────────────────────────────────
@@ -280,16 +145,15 @@ let _inWhileCond = false;
  *  `asCondition` so truthiness folding (e.g. array/record-returning helpers)
  *  cannot silently erase an un-mirrored method call. */
 function checkLeanWhileCondCalls(cond: TExpr): void {
-  mapTExpr(cond, e => {
-    if (e.kind === "lambda") return e;
+  anyTExpr(cond, e => {
     if (e.kind === "call" && e.topLevelFn && e.fn.kind === "var" && !_leanWhilePureMirrors.has(e.fn.name)) {
       throw new Error(
         `Lean: cannot call '${e.fn.name}' directly in a while condition because it has no Lean Pure mirror (it is emitted only as a Velvet method). ` +
         `For a simple guard \`while (${e.fn.name}(...))\`, rewrite as \`while (true)\`, evaluate \`${e.fn.name}(...)\` at the top of each iteration, and \`break\` when it returns false (with a \`//@ done_with\` clause on Lean); for a compound guard, keep the call on its original short-circuit path.`,
       );
     }
-    return null;
-  });
+    return false;
+  }, true);
 }
 
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
@@ -401,16 +265,14 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
 
 /** Check if transformed lambda body contains monadic binds. */
 function isMonadicBody(stmts: Stmt[]): boolean {
-  for (const s of stmts) {
-    if (s.kind === "let-bind" || s.kind === "bind") return true;
-    if (s.kind === "if" && (isMonadicBody(s.then) || isMonadicBody(s.else))) return true;
-    if (s.kind === "while" && isMonadicBody(s.body)) return true;
-    if (s.kind === "forin" && isMonadicBody(s.body)) return true;
-    if (s.kind === "match") {
-      for (const arm of s.arms) if (isMonadicBody(arm.body)) return true;
-    }
-  }
-  return false;
+  let hit = false;
+  const walk = (s: Stmt): void => {
+    if (hit) return;
+    if (s.kind === "let-bind" || s.kind === "bind") { hit = true; return; }
+    forEachStmtChild(s, undefined, walk, false);
+  };
+  stmts.forEach(walk);
+  return hit;
 }
 
 
@@ -733,23 +595,19 @@ function wrapCheckedUnwrapValue(expr: Expr, storageTy: Ty): Expr {
  *  assigned let already forces a method, so purity is unaffected. */
 function promoteAssignedLets(stmts: Stmt[]): Stmt[] {
   const assigned = new Set<string>();
-  const collect = (ss: Stmt[]) => {
-    for (const s of ss) {
-      if (s.kind === "assign") assigned.add(s.target);
-      else if (s.kind === "if") { collect(s.then); collect(s.else); }
-      else if (s.kind === "while" || s.kind === "forin") collect(s.body);
-      else if (s.kind === "match") s.arms.forEach(a => collect(a.body));
-    }
+  const collect = (s: Stmt): void => {
+    if (s.kind === "assign") assigned.add(s.target);
+    forEachStmtChild(s, undefined, collect, false);
   };
-  collect(stmts);
+  stmts.forEach(collect);
   if (assigned.size === 0) return stmts;
-  const fix = (ss: Stmt[]): Stmt[] => ss.map(s => {
-    const s2: Stmt = s.kind === "let" && !s.mutable && assigned.has(s.name) ? { ...s, mutable: true } : s;
-    if (s2.kind === "if") return { ...s2, then: fix(s2.then), else: fix(s2.else) };
-    if (s2.kind === "while" || s2.kind === "forin") return { ...s2, body: fix(s2.body) };
-    if (s2.kind === "match") return { ...s2, arms: s2.arms.map(a => ({ ...a, body: fix(a.body) })) };
-    return s2;
-  });
+  const id = (e: Expr) => e;
+  const fix = (ss: Stmt[]): Stmt[] => ss.map(s =>
+    mapStmtChildren(
+      s.kind === "let" && !s.mutable && assigned.has(s.name) ? { ...s, mutable: true } : s,
+      id, fix, false,
+    ),
+  );
   return fix(stmts);
 }
 
@@ -2425,10 +2283,7 @@ function stmtsUseVar(stmts: Stmt[], name: string): boolean {
  */
 function matchToIfChains(stmts: Stmt[]): Stmt[] {
   return stmts.flatMap((s): Stmt[] => {
-    if (s.kind === "if") return [{ ...s, then: matchToIfChains(s.then), else: matchToIfChains(s.else) }];
-    if (s.kind === "while") return [{ ...s, body: matchToIfChains(s.body) }];
-    if (s.kind === "forin") return [{ ...s, body: matchToIfChains(s.body) }];
-    if (s.kind !== "match") return [s];
+    if (s.kind !== "match") return [mapStmtChildren(s, e => e, matchToIfChains, false)];
 
     const arms = s.arms.map(a => ({ ...a, body: matchToIfChains(a.body) }));
     // Literal-value matches are not user-inductive matches and need no
@@ -2508,19 +2363,17 @@ function stmtsContainBreak(stmts: Stmt[]): boolean {
  * Lean-only; Dafny derives loop-exit facts from the break sites themselves.
  */
 function requireDoneWithForBreaks(stmts: Stmt[], fnName: string): void {
-  for (const s of stmts) {
-    if (s.kind === "if") { requireDoneWithForBreaks(s.then, fnName); requireDoneWithForBreaks(s.else, fnName); }
-    if (s.kind === "match") for (const a of s.arms) requireDoneWithForBreaks(a.body, fnName);
-    if (s.kind === "while") {
-      if (!s.doneWith && stmtsContainBreak(s.body)) {
-        throw new Error(
-          `${fnName}: loop with break needs //@ done_with on the Lean backend ` +
-          `(an early return in a loop also lowers to a break). ` +
-          `Use //@ done_with true when the loop invariants carry the exit facts.`);
-      }
-      requireDoneWithForBreaks(s.body, fnName);
+  const walk = (s: Stmt): void => {
+    if (s.kind === "forin") return;
+    if (s.kind === "while" && !s.doneWith && stmtsContainBreak(s.body)) {
+      throw new Error(
+        `${fnName}: loop with break needs //@ done_with on the Lean backend ` +
+        `(an early return in a loop also lowers to a break). ` +
+        `Use //@ done_with true when the loop invariants carry the exit facts.`);
     }
-  }
+    forEachStmtChild(s, undefined, walk, false);
+  };
+  stmts.forEach(walk);
 }
 
 /** The forin emission places the index increment at the loop-body end, so a
@@ -2825,39 +2678,15 @@ const TOTAL_PURE_BUILTINS = new Set([
 ]);
 
 function hasPreconditionExpr(e: TExpr): boolean {
-  switch (e.kind) {
-    case "call":
-      if (e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)) {
-        return hasPreconditionExpr(e.fn) || e.args.some(hasPreconditionExpr);
-      }
-      return true;
-    case "index":
-      return true;
-    case "checkedUnwrap":
-      return true;
-    case "seqDistinct": case "nullishSentinel":
-      return hasPreconditionExpr(e.expr);
-    case "binop":
-      return e.op === "/" || e.op === "%" || hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
-    case "unop":
-      return hasPreconditionExpr(e.expr);
-    case "field":
-      return hasPreconditionExpr(e.obj);
-    case "record":
-      return (e.spread !== null && hasPreconditionExpr(e.spread)) || e.fields.some(f => hasPreconditionExpr(f.value));
-    case "arrayLiteral":
-      return e.elems.some(hasPreconditionExpr);
-    case "conditional":
-      return hasPreconditionExpr(e.cond) || hasPreconditionExpr(e.then) || hasPreconditionExpr(e.else);
-    case "nullish":
-      return hasPreconditionExpr(e.left) || hasPreconditionExpr(e.right);
-    case "someMatch":
-      return hasPreconditionExpr(e.scrutinee) || hasPreconditionExpr(e.someBody) || hasPreconditionExpr(e.noneBody);
-    case "tagMatch":
-      return hasPreconditionExpr(e.scrutinee) || e.cases.some(c => hasPreconditionExpr(c.body)) || (e.fallthrough !== null && hasPreconditionExpr(e.fallthrough));
-    default:
-      return false;
+  if (e.kind === "optChain" || e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
+  if (e.kind === "index" || e.kind === "checkedUnwrap" ||
+      (e.kind === "binop" && (e.op === "/" || e.op === "%")) ||
+      (e.kind === "call" && !(e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)))) {
+    return true;
   }
+  let hit = false;
+  forEachTExprChild(e, c => { if (!hit && hasPreconditionExpr(c)) hit = true; });
+  return hit;
 }
 
 function liftMethodCalls(e: TExpr): { binds: Stmt[]; expr: Expr } {
@@ -3612,34 +3441,27 @@ function findReassignedNames(stmts: TStmt[], names: Set<string>): Set<string> {
   const markRoot = (root: string | null) => {
     if (root && names.has(root)) found.add(root);
   };
-  function scan(stmts: TStmt[]) {
-    for (const s of stmts) {
-      if (s.kind === "assign") {
-        markRoot(s.target.split(".")[0]!);
-        if (s.value.kind === "call" && s.value.fn.kind === "field" &&
-            (s.value.fn.field === "pop" || s.value.fn.field === "shift") && s.value.fn.obj.ty.kind === "array") {
-          markRoot(placeRootVar(s.value.fn.obj));
-        }
+  const scan = (s: TStmt): void => {
+    if (s.kind === "assign") {
+      markRoot(s.target.split(".")[0]!);
+      if (s.value.kind === "call" && s.value.fn.kind === "field" &&
+          (s.value.fn.field === "pop" || s.value.fn.field === "shift") && s.value.fn.obj.ty.kind === "array") {
+        markRoot(placeRootVar(s.value.fn.obj));
       }
-      if (s.kind === "ghostAssign" && names.has(s.target)) found.add(s.target);
-      if (s.kind === "let" && s.init.kind === "call" && s.init.fn.kind === "field" &&
-          (s.init.fn.field === "pop" || s.init.fn.field === "shift") && s.init.fn.obj.ty.kind === "array") {
-        markRoot(placeRootVar(s.init.fn.obj));
-      }
-      // Mutating collection calls: s.add(x), m.set(k,v), s.delete(x), arr.push(x), b.items.pop()
-      if (s.kind === "expr" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
-          ["add", "set", "delete", "push", "unshift", "sort", "pop", "shift"].includes(s.expr.fn.field)) {
-        markRoot(placeRootVar(s.expr.fn.obj));
-      }
-      if (s.kind === "if") { scan(s.then); scan(s.else); }
-      if (s.kind === "while") scan(s.body);
-      if (s.kind === "forof") scan(s.body);
-      if (s.kind === "switch") { for (const c of s.cases) scan(c.body); scan(s.defaultBody); }
-      if (s.kind === "someMatch") { scan(s.someBody); scan(s.noneBody); }
-      if (s.kind === "tagMatch") { for (const c of s.cases) scan(c.body); scan(s.fallthrough); }
     }
-  }
-  scan(stmts);
+    if (s.kind === "ghostAssign" && names.has(s.target)) found.add(s.target);
+    if (s.kind === "let" && s.init.kind === "call" && s.init.fn.kind === "field" &&
+        (s.init.fn.field === "pop" || s.init.fn.field === "shift") && s.init.fn.obj.ty.kind === "array") {
+      markRoot(placeRootVar(s.init.fn.obj));
+    }
+    // Mutating collection calls: s.add(x), m.set(k,v), s.delete(x), arr.push(x), b.items.pop()
+    if (s.kind === "expr" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
+        ["add", "set", "delete", "push", "unshift", "sort", "pop", "shift"].includes(s.expr.fn.field)) {
+      markRoot(placeRootVar(s.expr.fn.obj));
+    }
+    forEachTStmtChild(s, undefined, scan, false);
+  };
+  stmts.forEach(scan);
   return found;
 }
 
@@ -3959,15 +3781,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // reference to an undeclared type still errors in the backend.
   const referenced = new Set<string>();
   const collectTy = (ty: Ty): void => {
-    switch (ty.kind) {
-      case "user": referenced.add(tyBaseName(ty.name)); return;
-      case "array": case "set": collectTy(ty.elem); return;
-      case "optional": case "nullish": collectTy(ty.inner); return;
-      case "map": collectTy(ty.key); collectTy(ty.value); return;
-      case "tuple": ty.elems.forEach(collectTy); return;
-      case "fn": ty.params.forEach(collectTy); collectTy(ty.result); return;
-      default: return;
-    }
+    if (ty.kind === "user") referenced.add(tyBaseName(ty.name));
+    else forEachTyChild(ty, collectTy);
   };
   const knownTypeNames = new Set<string>(typeDecls.map(d => (d as { name: string }).name));
   for (const cls of mod.classes ?? []) knownTypeNames.add(cls.name);
