@@ -195,6 +195,7 @@ export interface RawSwitch {
 export interface RawForOf {
   kind: "forof";
   names: string[];        // single name or destructured: [k, v, ...]
+  indexParam?: string;    // optional 2nd callback parameter from arr.forEach((x, i) => ...)
   iterable: RawExpr;
   invariants: string[];  doneWith: string | null;
   body: RawStmt[];

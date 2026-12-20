@@ -858,6 +858,8 @@ All expressions `e` above are translated using the spec expression rules (§3).
 
 **For-of loops** are desugared to indexed loops: `for idx in [:bound]` (Lean) or `while idx < bound` (Dafny) with an auto-generated index variable `_varName_idx`. A bound invariant `_varName_idx ≤ bound` is automatically prepended to the user's invariants. When multiple for-of loops in one function use the same variable name, the index is disambiguated with a suffix in source order: `_id_idx`, `_id_idx2`, etc. Each loop's annotations refer to its own index name.
 
+**Statement-position `.forEach()`** on arrays (`arr.forEach((x[, idx]) => ...)`) and sets (`set.forEach((x) => ...)`) desugars to a `for-of` loop. Bare `return;` statements in the callback body lower to `continue`. `//@ invariant` and `//@ done-with` annotations may be placed at the top of a block callback body or immediately before the `.forEach()` call (required for expression-bodied callbacks). When a second index parameter `idx` is given on an array, loop specs may reference either `idx` or `_x_idx`. `async`, generator, `this`/`arguments`-referencing `function` callbacks, `thisArg`, value-returning `return`, `return` inside nested loops, and mutating an iterated `Set` are rejected.
+
 ### 4.2 While Loops
 
 ```typescript

@@ -37,8 +37,8 @@ import {
   type ErasedTypeParam,
   type ExtractTypeCtx,
 } from "./extract-types.js";
-import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
-import { foldObjectLiteral, forEachRawExprChild, forEachRawStmtChild, normalizeBigIntLiteral } from "./rawir.js";
+import type { RawExpr, RawObjectEntry, RawStmt, RawForOf, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
+import { foldObjectLiteral, forEachRawExprChild, forEachRawStmtChild, normalizeBigIntLiteral, walkRawStmts } from "./rawir.js";
 import { setUserNames, freshName, isUserName, reserveName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
@@ -1873,6 +1873,223 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
   return null;
 }
 
+/** True if a `function(...)` expression's own body references `this`, `super`,
+ *  or `arguments` (not inside a nested non-arrow function/method/class). */
+function usesThisOrArguments(fn: Node): boolean {
+  let found = false;
+  const visit = (n: Node): void => {
+    if (found) return;
+    if (Node.isFunctionExpression(n) || Node.isFunctionDeclaration(n) ||
+        Node.isMethodDeclaration(n) || Node.isGetAccessorDeclaration(n) ||
+        Node.isSetAccessorDeclaration(n) || Node.isConstructorDeclaration(n) ||
+        Node.isClassDeclaration(n) || Node.isClassExpression(n)) {
+      return;
+    }
+    const k = n.getKind();
+    if (k === SyntaxKind.ThisKeyword || k === SyntaxKind.SuperKeyword) {
+      found = true;
+      return;
+    }
+    if (Node.isIdentifier(n) && n.getText() === "arguments") {
+      const parent = n.getParent();
+      const isPropName = (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === n)
+        || (Node.isPropertyAssignment(parent) && parent.getNameNode() === n);
+      if (!isPropName) {
+        found = true;
+        return;
+      }
+    }
+    n.forEachChild(visit);
+  };
+  if (Node.isFunctionExpression(fn)) fn.getBody().forEachChild(visit);
+  return found;
+}
+
+/** Pre-check a `.forEach()` block body AST before `extractStmts` so disallowed
+ *  returns fail cleanly without extracting the body twice. */
+function checkForEachReturnAst(stmts: readonly Node[]): void {
+  const visit = (n: Node, inLoop: boolean): void => {
+    if (Node.isStatement(n) && n.getLeadingCommentRanges().some(r => r.getText().trim() === "//@ skip")) return;
+    if (Node.isArrowFunction(n) || Node.isFunctionExpression(n) ||
+        Node.isFunctionDeclaration(n) || Node.isMethodDeclaration(n) ||
+        Node.isGetAccessorDeclaration(n) || Node.isSetAccessorDeclaration(n) ||
+        Node.isClassDeclaration(n) || Node.isClassExpression(n)) {
+      return;
+    }
+    if (Node.isReturnStatement(n)) {
+      const retLine = n.getStartLineNumber();
+      if (inLoop) {
+        throw new Error(`Unsupported .forEach() at line ${retLine}: \`return\` inside a nested loop cannot be desugared to \`continue\``);
+      }
+      if (n.getExpression()) {
+        throw new Error(`Unsupported .forEach() at line ${retLine}: value-returning \`return\` in .forEach() callback is not supported`);
+      }
+      return;
+    }
+    const nextInLoop = inLoop || Node.isForStatement(n) || Node.isForOfStatement(n) ||
+      Node.isForInStatement(n) || Node.isWhileStatement(n) || Node.isDoStatement(n);
+    n.forEachChild(child => visit(child, nextInLoop));
+  };
+  for (const s of stmts) visit(s, false);
+}
+
+/** Rewrite callback-level bare `return;` in a `.forEach()` body to `continue`.
+ *  `checkForEachReturnAst` has already rejected value-returning `return`s and
+ *  `return`s inside nested loops. Exhaustive over `RawStmt`. */
+function rewriteForEachReturn(stmts: RawStmt[]): RawStmt[] {
+  return stmts.map((s): RawStmt => {
+    switch (s.kind) {
+      case "return":
+        return { kind: "continue", line: s.line };
+      case "if":
+        return { ...s, then: rewriteForEachReturn(s.then), else: rewriteForEachReturn(s.else) };
+      case "switch":
+        return {
+          ...s,
+          cases: s.cases.map(c => ({ ...c, body: rewriteForEachReturn(c.body) })),
+          defaultBody: rewriteForEachReturn(s.defaultBody),
+        };
+      case "while":
+      case "forof":
+      case "let":
+      case "assign":
+      case "break":
+      case "continue":
+      case "expr":
+      case "throw":
+      case "ghostLet":
+      case "ghostAssign":
+      case "assert":
+        return s;
+      default: { const _: never = s; void _; return s; }
+    }
+  });
+}
+
+function rawAccessRoot(e: RawExpr): string | null {
+  if (e.kind === "var") return e.name;
+  if (e.kind === "field") return rawAccessRoot(e.obj);
+  return null;
+}
+
+/** Desugar statement-position `arr.forEach((x[, i]) => { ... })` (and
+ *  `set.forEach((x) => { ... })`) into a `RawForOf` loop. Supports both block
+ *  bodies (with bare `return;` lowered to `continue`) and expression bodies,
+ *  plus `//@ invariant` / `//@ done-with` before the call or inside the block. */
+function desugarForEachStmt(stmtNode: Node, expr: Expression, line: number): RawForOf | null {
+  if (!Node.isCallExpression(expr)) return null;
+  const callee = expr.getExpression();
+  if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== "forEach") return null;
+  const recv = callee.getExpression();
+  const recvTy = extractTy(recv.getType(), undefined, currentTypeCtx({ eraseGenerics: true }));
+  if (recvTy.kind !== "array" && recvTy.kind !== "set") return null;
+
+  const callArgs = expr.getArguments();
+  if (callArgs.length === 0) return null;
+  if (callArgs.length > 1) {
+    throw new Error(`Unsupported .forEach() at line ${line}: \`thisArg\` argument is not supported`);
+  }
+
+  const arg0 = unwrapParens(callArgs[0] as Expression);
+  if (!Node.isArrowFunction(arg0) && !Node.isFunctionExpression(arg0)) return null;
+  if (arg0.isAsync()) {
+    throw new Error(`Unsupported .forEach() at line ${line}: \`async\` callbacks are not supported (\`forEach\` does not await)`);
+  }
+  if (Node.isFunctionExpression(arg0)) {
+    if (arg0.isGenerator()) {
+      throw new Error(`Unsupported .forEach() at line ${line}: generator callbacks are not supported`);
+    }
+    if (usesThisOrArguments(arg0)) {
+      throw new Error(`Unsupported .forEach() at line ${line}: \`function\` callbacks referencing \`this\` or \`arguments\` are not supported (use an arrow function)`);
+    }
+  }
+  const params = arg0.getParameters();
+  if (params.some(p => p.isRestParameter() || p.hasInitializer())) {
+    throw new Error(`Unsupported .forEach() at line ${line}: rest and default callback parameters are not supported`);
+  }
+  const maxParams = recvTy.kind === "array" ? 2 : 1;
+  if (params.length > maxParams) {
+    throw new Error(`Unsupported .forEach() at line ${line}: expected at most ${maxParams} callback parameter(s) for ${recvTy.kind}.forEach()`);
+  }
+
+  const names: string[] = [];
+  if (params.length === 0) {
+    names.push("_");
+  } else {
+    const p0Name = params[0]!.getNameNode();
+    if (Node.isArrayBindingPattern(p0Name)) {
+      for (const elem of p0Name.getElements()) {
+        if (Node.isOmittedExpression(elem)) names.push("_");
+        else if (Node.isBindingElement(elem) && Node.isIdentifier(elem.getNameNode())) {
+          names.push(sourceName(elem.getNameNode()));
+        } else {
+          throw new Error(`Unsupported .forEach() at line ${line}: unsupported element binding pattern`);
+        }
+      }
+    } else if (Node.isIdentifier(p0Name)) {
+      names.push(sourceName(p0Name));
+    } else {
+      throw new Error(`Unsupported .forEach() at line ${line}: unsupported callback parameter pattern (use an identifier or array destructuring)`);
+    }
+  }
+  let indexParam: string | undefined;
+  if (params.length === 2) {
+    const p1Name = params[1]!.getNameNode();
+    if (!Node.isIdentifier(p1Name)) {
+      throw new Error(`Unsupported .forEach() at line ${line}: index parameter must be an identifier`);
+    }
+    indexParam = sourceName(p1Name);
+  }
+
+  const cbBody = arg0.getBody();
+  const stmtAnnots = (scopeNode: Node): Annotation[] =>
+    parseAnnotations(stmtNode).map(a =>
+      ["invariant", "decreases", "done_with"].includes(a.kind)
+        ? { ...a, expr: _lexicalNames?.spec(a.expr, scopeNode) ?? a.expr } : a);
+
+  let annots: Annotation[];
+  let body: RawStmt[];
+  if (Node.isBlock(cbBody)) {
+    const bodyStmts = cbBody.getStatements();
+    checkForEachReturnAst(bodyStmts);
+    const scopeNode = bodyStmts.length > 0 ? bodyStmts[0]! : cbBody;
+    annots = [...stmtAnnots(scopeNode), ...collectLoopAnnotations(bodyStmts)];
+    body = rewriteForEachReturn(extractStmts(bodyStmts));
+  } else {
+    const bodyExpr = cbBody as Expression;
+    annots = stmtAnnots(bodyExpr);
+    const bodyLine = bodyExpr.getStartLineNumber();
+    const asAssign = desugarStmtExpr(bodyExpr, bodyLine);
+    const asInnerForEach = asAssign ? null : desugarForEachStmt(bodyExpr, bodyExpr, bodyLine);
+    body = [asAssign ?? asInnerForEach ?? { kind: "expr", expr: extractExpr(bodyExpr), line: bodyLine }];
+  }
+
+  const iterable = extractExpr(recv);
+  if (recvTy.kind === "set") {
+    const setRoot = rawAccessRoot(iterable);
+    if (setRoot) {
+      walkRawStmts(body, s => {
+        if (s.kind === "expr" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
+            (s.expr.fn.field === "add" || s.expr.fn.field === "delete" || s.expr.fn.field === "clear") &&
+            rawAccessRoot(s.expr.fn.obj) === setRoot) {
+          throw new Error(`Unsupported .forEach() at line ${line}: mutating the iterated Set \`${setRoot}\` inside .forEach() is not supported`);
+        }
+      });
+    }
+  }
+
+  return {
+    kind: "forof",
+    names,
+    ...(indexParam ? { indexParam } : {}),
+    iterable,
+    invariants: annotExprs(annots, "invariant"),
+    doneWith: firstAnnotExpr(annots, "done_with"),
+    body,
+    line,
+  };
+}
+
 // ── Statement extraction ─────────────────────────────────────
 
 /** Parse ghost and assert annotations in their original lexical scope. */
@@ -2593,7 +2810,12 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         continue;
       }
       const asAssign = desugarStmtExpr(expr, line);
-      result.push(asAssign ?? { kind: "expr", expr: extractExpr(expr), line });
+      if (asAssign) {
+        result.push(asAssign);
+        continue;
+      }
+      const asForEach = desugarForEachStmt(s, expr, line);
+      result.push(asForEach ?? { kind: "expr", expr: extractExpr(expr), line });
       continue;
     }
 
