@@ -292,7 +292,7 @@ function peepholeDecl(d: Decl): Decl {
         decreases: d.decreases ? peepholeExpr(d.decreases) : null };
     case "namespace": return { ...d, decls: d.decls.map(peepholeDecl) };
     case "class": return { ...d, methods: d.methods.map(m => peepholeDecl(m) as typeof m) };
-    case "const": return { ...d, value: peepholeExpr(d.value) };
+    case "const": return d.value ? { ...d, value: peepholeExpr(d.value) } : d;
     case "inductive":
     case "structure":
     case "type-alias":
