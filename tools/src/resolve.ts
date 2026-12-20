@@ -647,6 +647,18 @@ function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     }
     return ctx;
   }
+  // Bare optional chain in truthy position (`opt?.startsWith(p)`, `opt?.flag`):
+  // when `opt` is absent the chain evaluates to `undefined` (falsy), so inside
+  // the truthy branch `opt` is definitely present.
+  if (cond.kind === "optChain" && cond.obj.ty.kind === "optional" && !cond.obj.ty.fromNullish) {
+    if (cond.obj.kind === "var") {
+      return withEnv(ctx, refine(ctx.env, cond.obj.name, cond.obj.ty.inner));
+    }
+    const path = asTExprAccessPath(cond.obj, ctx.inSpec);
+    if (path) {
+      return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: cond.obj.ty.inner }] };
+    }
+  }
   // Positive discriminant check (`x.kind === "bool"`, `"bool" === x.kind`, or
   // `x.kind !== "other"` on a 2-variant union): record the variant so field
   // reads on the path resolve against that variant's field types.
