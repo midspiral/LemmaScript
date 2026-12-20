@@ -81,3 +81,13 @@ export function truncateAt(xs: number[], start: number): number[] {
   copy.splice(start);
   return copy;
 }
+
+/**
+ * Return the removed slice directly via `return copy.splice(...)`.
+ */
+//@ requires 0 <= idx && idx < xs.length
+//@ ensures \result.length === 1 && \result[0] === xs[idx]
+export function extractAt(xs: number[], idx: number): number[] {
+  const copy = xs.slice();
+  return copy.splice(idx, 1);
+}

@@ -124,6 +124,7 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | `SeqFlatten` | `arr.flat()` | Flatten one level |
 | `SeqJoin` | `arr.join(sep)` | Join into a string |
 | `SafeSlice` | `arr.slice(lo, hi)` with effective `safe-slice: true` | Bounds-clamping slice |
+| `SeqSplice` / `SeqSpliceRemoved` | `arr.splice(start[, deleteCount[, ...items]])` | Clamped in-place splice update and removed slice |
 | `Perm` | `perm(a, b)` (spec-only) | `predicate Perm<T(==)>(a, b) { multiset(a) == multiset(b) }` |
 
 **String:**

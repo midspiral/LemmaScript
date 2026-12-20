@@ -256,6 +256,8 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
 }`;
 
 const SEQ_SPLICE = `function SeqSplice<T>(s: seq<T>, start: int, deleteCount: int, items: seq<T>): seq<T>
+  ensures |SeqSplice(s, start, deleteCount, items)| <= |s| + |items|
+  ensures deleteCount <= 0 ==> |SeqSplice(s, start, deleteCount, items)| == |s| + |items|
 {
   var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
   var remaining := |s| - actualStart;
@@ -264,6 +266,7 @@ const SEQ_SPLICE = `function SeqSplice<T>(s: seq<T>, start: int, deleteCount: in
 }`;
 
 const SEQ_SPLICE_REMOVED = `function SeqSpliceRemoved<T>(s: seq<T>, start: int, deleteCount: int): seq<T>
+  ensures |SeqSpliceRemoved(s, start, deleteCount)| <= |s|
 {
   var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
   var remaining := |s| - actualStart;

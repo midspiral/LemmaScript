@@ -15,7 +15,7 @@ import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
 import { forEachTExprChild } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 import { declOfTy } from "./typedecls.js";
-import { isMutatingCollectionMethod } from "./place-lowering.js";
+import { isArrayMutatorWithResult, isMutatingCollectionMethod } from "./place-lowering.js";
 import { bindCopyGroup, bindFreshGroup, findLiveAliasConflict } from "./alias-check.js";
 
 export interface LiveAliasConflict {
@@ -346,7 +346,7 @@ function mutationInfoOfStmt(s: TStmt): MutationInfo | null {
     const e = s.expr;
     if (e.kind === "call" && e.fn.kind === "field" && (
       isMutatingCollectionMethod(e.fn.obj.ty, e.fn.field) ||
-      ((e.fn.field === "pop" || e.fn.field === "shift" || e.fn.field === "splice") && e.fn.obj.ty.kind === "array") ||
+      isArrayMutatorWithResult(e.fn.obj.ty, e.fn.field) ||
       (e.fn.obj.ty.kind === "unknown" && ["push", "unshift", "sort", "pop", "shift", "splice", "set", "add", "delete"].includes(e.fn.field))
     )) {
       const root = accessPathRoot(e.fn.obj);
@@ -382,13 +382,18 @@ function mutationInfoOfStmt(s: TStmt): MutationInfo | null {
     return null;
   }
   if (s.kind === "let" && s.init.kind === "call" && s.init.fn.kind === "field" &&
-      (s.init.fn.field === "pop" || s.init.fn.field === "shift" || s.init.fn.field === "splice") && s.init.fn.obj.ty.kind === "array") {
+      isArrayMutatorWithResult(s.init.fn.obj.ty, s.init.fn.field)) {
     const root = accessPathRoot(s.init.fn.obj);
     return root ? { root, nested: s.init.fn.obj.kind === "field" } : null;
   }
+  if (s.kind === "return" && s.value.kind === "call" && s.value.fn.kind === "field" &&
+      isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
+    const root = accessPathRoot(s.value.fn.obj);
+    return root ? { root, nested: s.value.fn.obj.kind === "field" } : null;
+  }
   if (s.kind === "assign") {
     if (s.value.kind === "call" && s.value.fn.kind === "field" &&
-        (s.value.fn.field === "pop" || s.value.fn.field === "shift" || s.value.fn.field === "splice") && s.value.fn.obj.ty.kind === "array") {
+        isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
       const root = accessPathRoot(s.value.fn.obj);
       return root ? { root, nested: s.value.fn.obj.kind === "field" } : null;
     }
@@ -546,7 +551,7 @@ function computeStmtLiveAfter(
   const result: Set<string>[] = new Array(stmts.length);
   let cur = new Set(liveAfterBlock);
   for (let i = stmts.length - 1; i >= 0; i--) {
-    result[i] = cur;
+    result[i] = stmts[i]!.kind === "return" ? new Set(ensuresVars) : cur;
     cur = liveBeforeStmt(stmts[i]!, cur, ensuresVars, breakLive, continueLive);
   }
   return result;
