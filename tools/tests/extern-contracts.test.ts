@@ -1001,6 +1001,40 @@ export function bad(): boolean {
     assert.notEqual(res.status, 0, "namespace imported as Map must not bypass free-dotted-call decline");
   }
 
+  // 7c. Builtin spec call exemptions must match arity: a 1-arg user function
+  // named `perm` is not the 2-arg `perm(a, b)` builtin.
+  const permProv = `
+function perm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+export function checkPerm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> perm(n)
+  return n > 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { checkPerm } from "./permProv";
+function perm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+export function bad(): boolean {
+  //@ ensures checkPerm(-1)
+  return perm(-1);
+}
+`,
+      { "permProv.ts": permProv },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkPerm\(/);
+    assert.notEqual(res.status, 0, "1-arg user perm must not bypass binding conflict check");
+  }
+
   // 8. Same-declaration opaque predicate composition still verifies in both call orders.
   const opaqueLib = `
 export function wellFormed(xs: number[]): boolean {

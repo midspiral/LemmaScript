@@ -358,7 +358,11 @@ interface SpecRefs {
   typeNames: Set<string>;
 }
 
-const SPEC_BUILTIN_CALLS = new Set(["perm", "MaxOfSeq", "MinOfSeq"]);
+const SPEC_BUILTIN_CALL_ARITIES = new Map<string, number>([
+  ["perm", 2],
+  ["MaxOfSeq", 1],
+  ["MinOfSeq", 1],
+]);
 const SPEC_BUILTIN_GLOBALS = new Set([
   "Math", "Array", "String", "Number", "Object", "Boolean", "BigInt",
   "JSON", "Map", "Set", "Infinity", "NaN",
@@ -393,7 +397,9 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
         return;
       case "call":
         if (e.fn.kind === "var") {
-          if (!bound.has(e.fn.name) && !SPEC_BUILTIN_CALLS.has(e.fn.name)) refs.bareCalls.add(e.fn.name);
+          if (!bound.has(e.fn.name) && SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length) {
+            refs.bareCalls.add(e.fn.name);
+          }
         } else {
           walk(e.fn, bound);
         }
