@@ -68,7 +68,15 @@ function tyToLean(ty: Ty): string {
       const inner = tyToLean(ty.inner);
       return inner.includes(" ") ? `Nullish (${inner})` : `Nullish ${inner}`;
     }
-    case "user": return escapeName(ty.name);
+    case "user": {
+      const base = escapeName(ty.name);
+      if (!ty.args?.length) return base;
+      const args = ty.args.map(a => {
+        const s = tyToLean(a);
+        return s.includes(" ") ? `(${s})` : s;
+      });
+      return `${base} ${args.join(" ")}`;
+    }
     case "fn": {
       const params = ty.params.length === 0 ? ["Unit"] : ty.params.map(p => {
         const s = tyToLean(p);
@@ -169,9 +177,9 @@ const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
-  if (ty.kind === "user") into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name);
+  if (ty.kind === "user") into.add(ty.name);
   else if (ty.kind === "unknown") into.add("Unknown");
-  else forEachTyChild(ty, c => collectUserRefs(c, into));
+  forEachTyChild(ty, c => collectUserRefs(c, into));
 }
 
 function registerInductives(decls: Decl[]): void {
@@ -272,9 +280,7 @@ function matchDiscriminator(e: Expr): CtorInfo | undefined {
   if (e.kind !== "binop" || (e.op !== "=" && e.op !== "≠") || e.right.kind !== "constructor") return;
   const rhs = e.right;
   if (rhs.args && rhs.args.length > 0) return;
-  const rawType = rhs.type;
-  const baseType = rawType?.includes("<") ? rawType.slice(0, rawType.indexOf("<")) : rawType;
-  const decl = baseType ? _unionDecls.get(baseType) : undefined;
+  const decl = rhs.type ? _unionDecls.get(rhs.type) : undefined;
   if (!decl) return;
   const ctor = decl.constructors.find(c => c.name === rhs.name);
   if (ctor && (ctor.fields.length > 0 || !decl.deriving.includes("DecidableEq") || _taintedTypes.has(decl.name))) return ctor;
@@ -838,8 +844,7 @@ function emitStmt(s: Stmt, indent: number): string {
       // `nat` alias, so `//@ type n nat` / `type Count = nat` is enforced rather
       // than silently inferred as Int, #429). Other shapes stay bare to keep
       // previously generated artifacts byte-stable.
-      const resolveAliasTy = (name: string): Ty | undefined =>
-        _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
+      const resolveAliasTy = (name: string): Ty | undefined => _typeAliases.get(name);
       const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;

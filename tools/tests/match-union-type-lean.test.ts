@@ -250,7 +250,7 @@ export function isRed(c: Color): boolean {
   assert.match(lean, /def isRed \(c : Color\) : Bool :=\n  c = Color\.red/, lean);
 });
 
-test("Lean matchDiscriminator handles opaque-tainted inductives, generic type names, and skips applied constructors (#471)", () => {
+test("Lean matchDiscriminator handles opaque-tainted inductives, generic type arguments, and skips applied constructors (#471)", () => {
   resetLeanModule();
   const lean = emitLeanFile({
     comment: "",
@@ -280,7 +280,7 @@ test("Lean matchDiscriminator handles opaque-tainted inductives, generic type na
           kind: "binop",
           op: "=",
           left: { kind: "var", name: "b" },
-          right: { kind: "constructor", name: "empty", type: "Box<Blob>", args: [] },
+          right: { kind: "constructor", name: "empty", type: "Box", args: [] },
         },
       },
       {

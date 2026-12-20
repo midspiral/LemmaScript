@@ -60,7 +60,10 @@ function tyToDafny(ty: Ty): string {
     case "set": return `set<${tyToDafny(ty.elem)}>`;
     case "optional": { needPreamble("OptionType"); return `Option<${tyToDafny(ty.inner)}>`; }
     case "nullish": { needPreamble("NullishType"); return `Nullish<${tyToDafny(ty.inner)}>`; }
-    case "user": return escapeName(ty.name);
+    case "user":
+      return ty.args?.length
+        ? `${escapeName(ty.name)}<${ty.args.map(tyToDafny).join(", ")}>`
+        : escapeName(ty.name);
     case "fn": return `(${ty.params.map(tyToDafny).join(", ")}) -> ${tyToDafny(ty.result)}`;
     // Out-of-subset (`any`/`unknown`); opaque so real ops on it fail loudly
     // rather than silently verify as `int`. Mirrors the Lean backend's `_`.
@@ -1345,12 +1348,15 @@ function buildRecordCtorMap(decls: Decl[]) {
 
 /** Resolve a Ty to a Dafny-safe type, falling back to string for undeclared user types. */
 function resolveTy(ty: Ty): Ty {
-  if (ty.kind === "user" && !_declaredTypes.has(ty.name)) return { kind: "string" };
+  if (ty.kind === "user") {
+    if (!_declaredTypes.has(ty.name)) return { kind: "string" };
+    return ty.args?.length ? { kind: "user", name: ty.name, args: ty.args.map(resolveTy) } : ty;
+  }
   if (ty.kind === "optional") return { ...ty, inner: resolveTy(ty.inner) };
   if (ty.kind === "nullish") return { kind: "nullish", inner: resolveTy(ty.inner) };
   if (ty.kind === "array") return { kind: "array", elem: resolveTy(ty.elem) };
   if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(resolveTy) };
-  if (ty.kind === "map") return { kind: "map", key: resolveTy(ty.key), value: resolveTy(ty.value) };
+  if (ty.kind === "map") return { ...ty, key: resolveTy(ty.key), value: resolveTy(ty.value) };
   if (ty.kind === "set") return { kind: "set", elem: resolveTy(ty.elem) };
   return ty;
 }
