@@ -98,6 +98,8 @@ const _externSigTypes: { type: Type; node: Node }[] = [];
 const _externTypeNodes: TypeNode[] = [];
 /** Imported closed constant arrays, keyed by local import binding name and emitted once. */
 const _importedArrays = new Map<string, RawConst>();
+/** Auto-externed inline regex literal `.test()` helpers, keyed by literal text. */
+const _regexExterns = new Map<string, string>();
 let _currentSourceFile: SourceFile | null = null;
 /** True only while extracting a function body. Module-level constants that
  *  reference cross-file callees (e.g., `BusEvent.define(...)` inside a
@@ -151,6 +153,94 @@ function registerExternIfCrossFile(
     }
   }
   return renamed;
+}
+
+/** Return true if a RegExp expression is statically stateless (no `g` or `y` flag).
+ *  Stateful regexes mutate `lastIndex` on each `.test()` call and therefore must
+ *  be modeled as impure extern methods rather than deterministic pure functions. */
+function isStatelessRegExp(expr: Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (Node.isRegularExpressionLiteral(unwrapped)) {
+    const text = unwrapped.getText();
+    const lastSlash = text.lastIndexOf("/");
+    const flags = lastSlash >= 0 ? text.slice(lastSlash + 1) : "";
+    return !flags.includes("g") && !flags.includes("y");
+  }
+  if (Node.isNewExpression(unwrapped) && unwrapped.getExpression().getText() === "RegExp") {
+    const args = unwrapped.getArguments();
+    if (args.length <= 1) return true;
+    const flagsArg = unwrapParens(args[1] as Expression);
+    if (Node.isStringLiteral(flagsArg) || Node.isNoSubstitutionTemplateLiteral(flagsArg)) {
+      const flags = flagsArg.getLiteralValue();
+      return !flags.includes("g") && !flags.includes("y");
+    }
+    return false;
+  }
+  if (Node.isIdentifier(unwrapped)) {
+    const sym = unwrapAliasSymbol(unwrapped.getSymbol()) ?? unwrapped.getSymbol();
+    const decl = sym?.getDeclarations().find(Node.isVariableDeclaration);
+    if (!decl) return false;
+    const declList = decl.getParent();
+    if (!declList || !Node.isVariableDeclarationList(declList) || !(declList.getFlags() & 2 /* const */)) {
+      return false;
+    }
+    const init = decl.getInitializer();
+    return init ? isStatelessRegExp(init) : false;
+  }
+  return false;
+}
+
+/** Auto-extern `re.test(s)` on a `RegExp` receiver as an uninterpreted
+ *  `string -> bool` predicate (pure when statically stateless, impure otherwise).
+ *  Returns a flat call target name for inline regex literals, or `undefined`
+ *  for named regexes (resolved via `qualified = "<name>.test"`). */
+function registerRegExpTestExtern(
+  call: CallExpression,
+  callee: import("ts-morph").PropertyAccessExpression,
+): string | undefined {
+  if (callee.getName() !== "test" || call.getArguments().length !== 1) return undefined;
+  const recv = unwrapParens(callee.getExpression());
+  if (recv.getType().getSymbol()?.getName() !== "RegExp") return undefined;
+  const impure = !isStatelessRegExp(recv);
+  if (Node.isIdentifier(recv)) {
+    const name = recv.getText();
+    const qualified = `${name}.test`;
+    if (!_externs.has(qualified)) {
+      _externs.set(qualified, {
+        qualified,
+        flat: `${name}_test`,
+        typeParams: [],
+        params: [{ name: "s", tsType: "string", type: { kind: "string" } }],
+        returnType: "boolean",
+        returnTy: { kind: "bool" },
+        requires: [],
+        ensures: [],
+        impure,
+      });
+    }
+    return undefined;
+  }
+  if (Node.isRegularExpressionLiteral(recv)) {
+    const reText = recv.getText();
+    let flat = _regexExterns.get(reText);
+    if (!flat) {
+      flat = `_regex${_regexExterns.size}_test`;
+      _regexExterns.set(reText, flat);
+      _externs.set(flat, {
+        qualified: flat,
+        flat,
+        typeParams: [],
+        params: [{ name: "s", tsType: "string", type: { kind: "string" } }],
+        returnType: "boolean",
+        returnTy: { kind: "bool" },
+        requires: [],
+        ensures: [],
+        impure,
+      });
+    }
+    return flat;
+  }
+  return undefined;
 }
 
 function detectCrossFileExtern(
@@ -887,6 +977,9 @@ function extractExpr(node: Expression): RawExpr {
     if (_currentSourceFile && _inFunctionExtraction &&
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
+      if (!externName && Node.isPropertyAccessExpression(callee)) {
+        externName = registerRegExpTestExtern(node, callee);
+      }
     }
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
@@ -2962,6 +3055,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
+  _regexExterns.clear();
   _readLines.clear();
   _skippedSpans.length = 0;
 
@@ -3225,6 +3319,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             const declTsType = typeToString(initType);
             const isAnonObject = declTsType.startsWith("__");
             if (isAnonObject) continue;
+            // Skip RegExp constants — Dafny has no RegExp value model, and
+            // `.test(s)` calls auto-extern to uninterpreted `string -> bool` predicates.
+            if (initType.getSymbol()?.getName() === "RegExp") continue;
             // Callbacks in the initializer get the same no-shadowing names
             // as those in a function body.
             _lexicalNames = new LexicalNames(init);
