@@ -3095,9 +3095,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 /** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
  *  function's own statements, and no `havoc` anywhere (including inside lambdas).
- *  Matches the statement kinds `transformPureBody` can lower to pure expressions,
- *  so `computePureFns` propagates method-ness upfront to all callers. Exhaustive
- *  over `RawStmt` so any new statement kind must be classified explicitly. */
+ *  Exhaustive over `RawStmt` so any new statement kind must be classified
+ *  explicitly; `computePureFns` propagates syntactic impurity to callers. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
