@@ -625,6 +625,17 @@ function emitExpr(e: Expr): string {
           return `(|${obj}| >= |${args[0]}| && ${obj}[..|${args[0]}|] == ${args[0]})`;
         }
         if (e.method === "charCodeAt") return `(${obj}[${args[0]}] as int)`;
+        if (e.method === "replace" && args.length === 2) {
+          if (e.args[1].kind === "lambda") {
+            throw new Error("Dafny string.replace() does not support replacer callback functions");
+          }
+          if (e.args[1].kind === "str" && e.args[1].value.includes("$")) {
+            throw new Error("Dafny string.replace() does not support '$' replacement patterns");
+          }
+          needPreamble("StringIndexOf");
+          needPreamble("StringReplace");
+          return `StringReplace(${obj}, ${args[0]}, ${args[1]})`;
+        }
         if (e.method === "repeat") { needPreamble("StringRepeat"); return `StringRepeat(${obj}, ${args[0]})`; }
       }
       // Nullish<T> discriminators (#304)

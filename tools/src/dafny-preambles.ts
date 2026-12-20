@@ -255,6 +255,14 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+// Plain first-occurrence string-to-string replacement (no RegExp or `$` patterns).
+const STRING_REPLACE = `function StringReplace(s: string, search: string, replacement: string): string
+{
+  var idx := StringIndexOf(s, search);
+  if idx < 0 then s
+  else s[..idx] + replacement + s[idx + |search|..]
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -671,6 +679,7 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  StringReplace: STRING_REPLACE,
   StringIndexOf: STRING_INDEX_OF,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
