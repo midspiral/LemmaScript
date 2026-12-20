@@ -26,7 +26,8 @@ import {
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
-import { transformModuleLean } from "../src/transform.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile } from "../src/lean-emit.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -445,6 +446,82 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.match(leanDef, /let mut _arr_val/, "Lean should shadow mutated someMatch binder with let mut");
     assert.match(leanDef, /arr := Option\.some _arr_val/, "Lean should write back Option.some");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Dafny mutating someMatch arms copy match binders into mutable locals (#530)", () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "lsc-530-opta-"));
+  const project = new Project({
+    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    useInMemoryFileSystem: true,
+  });
+  const src = [
+    "export interface Box { items?: number[] }",
+    "export function readOnlyOpt(arr?: number[]): number {",
+    "  //@ ensures arr !== undefined ==> \\result === arr.length",
+    "  let n = 0;",
+    "  if (arr !== undefined) { n = arr.length; }",
+    "  return n;",
+    "}",
+    "export function pushOpt(arr?: number[]): number {",
+    "  //@ ensures arr !== undefined ==> \\result === arr.length + 1",
+    "  //@ ensures arr === undefined ==> \\result === 0",
+    "  if (arr !== undefined) { arr.push(9); }",
+    "  return arr !== undefined ? arr.length : 0;",
+    "}",
+    "export function pushNestedOpt(b?: Box): number {",
+    "  //@ ensures b !== undefined && b.items !== undefined ==> \\result === b.items.length + 1",
+    "  //@ ensures b === undefined || b.items === undefined ==> \\result === 0",
+    "  if (b !== undefined) {",
+    "    if (b.items !== undefined) {",
+    "      b.items.push(9);",
+    "    }",
+    "  }",
+    "  return b !== undefined && b.items !== undefined ? b.items.length : 0;",
+    "}",
+  ].join("\n");
+  const collisionSrc = [
+    "export function pushOptCollision(arr: number[] | undefined, _arr_val_in: number, i_arr_val_in: number): number {",
+    "  //@ ensures arr !== undefined ==> \\result === arr.length + 1 + _arr_val_in + i_arr_val_in",
+    "  if (arr !== undefined) { arr.push(9); }",
+    "  return (arr !== undefined ? arr.length : 0) + _arr_val_in + i_arr_val_in;",
+    "}",
+  ].join("\n");
+  try {
+    const sf = project.createSourceFile("dafny_match_binder.ts", src, { overwrite: true });
+    const { typesFile, defFile } = transformModuleDafny(narrowModule(resolveModule(extractModule(sf))));
+    const combined = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
+    const dfy = emitDafnyFile(combined, "dafny_match_binder.ts");
+
+    const readOnlyBody = dfy.slice(dfy.indexOf("method readOnlyOpt"), dfy.indexOf("method pushOpt("));
+    assert.match(readOnlyBody, /case Some\(i_arr_val\) =>/, "read-only someMatch arm should keep its direct binder");
+    assert.doesNotMatch(readOnlyBody, /_in\b/, "read-only someMatch arm must not allocate a mutable copy");
+
+    const pushOptBody = dfy.slice(dfy.indexOf("method pushOpt("), dfy.indexOf("method pushNestedOpt("));
+    assert.match(pushOptBody, /case Some\(i_arr_val_in\) =>\n\s+var i_arr_val := i_arr_val_in;/, "mutating someMatch arm should copy fresh binder into mutable local");
+    assert.doesNotMatch(pushOptBody, /\bi_arr_val_in\s*:=/, "must never assign to the match pattern binder");
+
+    const nestedBody = dfy.slice(dfy.indexOf("method pushNestedOpt("));
+    assert.match(nestedBody, /case Some\(i_b_val_in\) =>\n\s+var i_b_val := i_b_val_in;/, "outer nested mutating someMatch arm should copy fresh binder");
+    assert.match(nestedBody, /case Some\(i_b_items_val_in\) =>\n\s+var i_b_items_val := i_b_items_val_in;/, "inner nested mutating someMatch arm should copy fresh binder");
+    assert.doesNotMatch(nestedBody, /\bi_b_val_in\s*:=/, "must never assign to outer match pattern binder");
+    assert.doesNotMatch(nestedBody, /\bi_b_items_val_in\s*:=/, "must never assign to inner match pattern binder");
+
+    // Verify all methods end-to-end in Dafny (including user-name collision cases).
+    for (const [name, content] of [["dafny_match_binder.ts", src], ["dafny_match_binder_collision.ts", collisionSrc]] as const) {
+      const file = path.join(workDir, name);
+      writeFileSync(file, content);
+      const res = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", file], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, LSC_RUN_LOG: "false" },
+        timeout: 60_000,
+      });
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, `Dafny verification failed for ${name}:\n${res.stdout}\n${res.stderr}`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
