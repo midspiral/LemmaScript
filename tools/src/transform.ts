@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import { anyTExpr, containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -255,7 +255,61 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
 function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
   if (!isKnownAlwaysTruthy(e.ty)) return false;
   if (isFunctionTy(e.ty)) return e.kind === "var";
-  return true;
+  return !anyTExpr(e, x => x.kind === "index" || x.kind === "checkedUnwrap" || x.kind === "havoc");
+}
+
+function isLeanInhabitedTy(ty: Ty): boolean {
+  switch (ty.kind) {
+    case "int": case "nat": case "real": case "bool": case "string": case "void":
+    case "array": case "map": case "set": case "optional": case "nullish":
+      return true;
+    case "tuple": return ty.elems.every(isLeanInhabitedTy);
+    default: return false;
+  }
+}
+
+/** Allocate a mutable branch result temp in `binds`. On Lean, types that may
+ *  lack `Inhabited` (generics, opaque types) use `Option T := none` +
+ *  `LemmaScript.unwrapOption` so no `(default : T)` is emitted. */
+function emitBranchBind(
+  binds: Stmt[], ty: Ty, buildStmt: (assign: (v: Expr) => Stmt) => Stmt,
+): Expr {
+  const name = freshName(`_branch${_branchCounter++}`);
+  const wrapOpt = _opts.backend === "lean" && !isLeanInhabitedTy(ty);
+  binds.push({
+    kind: "let", name,
+    type: wrapOpt ? { kind: "optional", inner: ty } : ty,
+    mutable: true,
+    value: wrapOpt
+      ? { kind: "constructor", name: "none", type: "Option", args: [] }
+      : { kind: _opts.backend === "dafny" ? "havoc" : "default", type: ty },
+  });
+  binds.push(buildStmt(v => ({
+    kind: "assign", target: name,
+    value: wrapOpt ? { kind: "app", fn: "Some", args: [v] } : v,
+  })));
+  if (wrapOpt) {
+    const out = freshName(`_u${_liftCounter++}`);
+    binds.push({ kind: "let-bind", name: out, value: { kind: "app", fn: "LemmaScript.unwrapOption", args: [{ kind: "var", name }] } });
+    return { kind: "var", name: out };
+  }
+  return { kind: "var", name };
+}
+
+/** Short-circuit value-producing `||`: keep `rightBinds` inside the falsy branch. */
+function lowerShortCircuitOr(
+  ty: Ty, cond: Expr, thenVal: Expr, rightExpr: TExpr, binds: Stmt[] | null,
+): Expr {
+  const rightBinds: Stmt[] | null = binds ? [] : null;
+  const right = lowerExpr(rightExpr, rightBinds);
+  if (binds && rightBinds?.length) {
+    const name = freshName(`_branch${_branchCounter++}`);
+    binds.push({ kind: "let", name, type: ty, mutable: true, value: thenVal });
+    binds.push({ kind: "if", cond: { kind: "unop", op: "¬", expr: cond },
+      then: [...rightBinds, { kind: "assign", target: name, value: right }], else: [] });
+    return { kind: "var", name };
+  }
+  return { kind: "if", cond, then: thenVal, else: right };
 }
 
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
@@ -268,6 +322,7 @@ let _pureDefNames: Set<string> = new Set();
  *  pure callers — see #491), `Pure.<fn>` mirrors do not re-check `//@ requires`. */
 let _leanWhilePureMirrors: Set<string> = new Set();
 let _inWhileCond = false;
+let _inPureCtx = false;
 
 /** Verify that every resolved same-file call inside a Lean `while` condition
  *  has an emitted `Pure` mirror. Runs on the original typed guard *before*
@@ -1126,7 +1181,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // || on nullish → 3-arm match Value/Null/Undefined with default.
       if (e.op === "||" && e.left.ty.kind === "nullish") {
         const nulExpr = lowerExpr(e.left, binds);
-        const defaultExpr = lowerExpr(e.right, binds);
+        const rightBinds: Stmt[] | null = binds ? [] : null;
+        const defaultExpr = lowerExpr(e.right, rightBinds);
         const bound = matchBinder("value");
         const truthy = valueTruthyCond({ kind: "var", name: bound }, e.left.ty.inner);
         const valPresent: Expr = e.ty.kind === "nullish"
@@ -1134,6 +1190,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           : e.ty.kind === "optional"
             ? { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }] }
             : { kind: "var", name: bound };
+        if (binds && rightBinds?.length) {
+          return emitBranchBind(binds, e.ty, assign => {
+            const fb: Stmt[] = [...rightBinds, assign(defaultExpr)];
+            const valArm: Stmt[] = truthy ? [{ kind: "if", cond: truthy, then: [assign(valPresent)], else: fb }] : [assign(valPresent)];
+            return { kind: "match", scrutinee: nulExpr, arms: [
+              { pattern: pCtor("nullishValue", bound), body: valArm },
+              { pattern: pCtor("nullishNull"), body: fb },
+              { pattern: pCtor("nullishUndefined"), body: fb },
+            ] };
+          });
+        }
         const someBody: Expr = truthy
           ? { kind: "if", cond: truthy, then: valPresent, else: defaultExpr }
           : valPresent;
@@ -1152,9 +1219,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // unwrap directly. Same gate as condition-facts' `canBeFalsy`.
       if (e.op === "||" && e.left.ty.kind === "optional") {
         const optExpr = lowerExpr(e.left, binds);
-        const defaultExpr = lowerExpr(e.right, binds);
+        const rightBinds: Stmt[] | null = binds ? [] : null;
+        const defaultExpr = lowerExpr(e.right, rightBinds);
         const bound = matchBinder("value");
         const truthy = valueTruthyCond({ kind: "var", name: bound }, e.left.ty.inner);
+        if (binds && rightBinds?.length) {
+          return emitBranchBind(binds, e.ty, assign => {
+            const fb: Stmt[] = [...rightBinds, assign(defaultExpr)];
+            const someArm: Stmt[] = truthy ? [{ kind: "if", cond: truthy, then: [assign({ kind: "var", name: bound })], else: fb }] : [assign({ kind: "var", name: bound })];
+            return { kind: "match", scrutinee: optExpr, arms: [
+              { pattern: pCtor("some", bound), body: someArm },
+              { pattern: pCtor("none"), body: fb },
+            ] };
+          });
+        }
         const someBody: Expr = truthy
           ? { kind: "if", cond: truthy, then: { kind: "var", name: bound }, else: defaultExpr }
           : { kind: "var", name: bound };
@@ -1173,12 +1251,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "||" && e.left.kind === "index" && e.left.obj.ty.kind === "map") {
         const map = lowerExpr(e.left.obj, binds);
         const key = lowerExpr(e.left.idx, binds);
-        const right = lowerExpr(e.right, binds);
+        const rightBinds: Stmt[] | null = binds ? [] : null;
+        const right = lowerExpr(e.right, rightBinds);
         const got: Expr = { kind: "index", arr: map, idx: key };
         const truthy = valueTruthyCond(got, e.left.obj.ty.value);
+        const inMap: Expr = { kind: "binop", op: "in", left: key, right: map };
+        if (binds && rightBinds?.length) {
+          return emitBranchBind(binds, e.ty, assign => {
+            const fb: Stmt[] = [...rightBinds, assign(right)];
+            return { kind: "if", cond: inMap, then: truthy ? [{ kind: "if", cond: truthy, then: [assign(got)], else: fb }] : [assign(got)], else: fb };
+          });
+        }
         return {
           kind: "if",
-          cond: { kind: "binop", op: "in", left: key, right: map },
+          cond: inMap,
           then: truthy ? { kind: "if", cond: truthy, then: got, else: right } : got,
           else: right,
         };
@@ -1195,17 +1281,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "||" && (e.left.ty.kind === "string" ||
           (e.left.ty.kind === "user" && e.right.ty.kind === "string"))) {
         const left = lowerExpr(e.left, binds);
-        const right = lowerExpr(e.right, binds);
         // `s || undefined` / `s || null` produces `Option<string>` — wrap the truthy branch in Some.
         const rightIsUndef = e.right.kind === "var" && (e.right.name === "undefined" || e.right.name === "null");
-        return {
-          kind: "if",
-          // strings carry the `length` marker — it renders to `|x|` in Dafny and
-          // `.length` in Lean (whose String has no `.size` field).
-          cond: { kind: "binop", op: ">", left: { kind: "field", obj: left, field: e.left.ty.kind === "string" ? "length" : "size" }, right: { kind: "num", value: 0 } },
-          then: rightIsUndef ? { kind: "app", fn: "Some", args: [left] } : left,
-          else: right,
-        };
+        const cond: Expr = { kind: "binop", op: ">", left: { kind: "field", obj: left, field: e.left.ty.kind === "string" ? "length" : "size" }, right: { kind: "num", value: 0 } };
+        return lowerShortCircuitOr(e.ty, cond, rightIsUndef ? { kind: "app", fn: "Some", args: [left] } : left, e.right, binds);
       }
       // `bool || undefined` / `bool || null` → `if bool then Some(bool) else None`. Used in
       // optional-field initialization where the source assigns a truthy/false
@@ -1224,9 +1303,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // || on a number → `if x != 0 then x else default` (0 the only falsy int).
       if (e.op === "||" && (e.left.ty.kind === "int" || e.left.ty.kind === "nat")) {
         const left = lowerExpr(e.left, binds);
-        const right = lowerExpr(e.right, binds);
-        const truthy = valueTruthyCond(left, e.left.ty)!;
-        return { kind: "if", cond: truthy, then: left, else: right };
+        const branchTy = e.left.ty.kind === "int" && e.ty.kind === "nat" ? e.left.ty : e.ty;
+        return lowerShortCircuitOr(branchTy, valueTruthyCond(left, e.left.ty)!, left, e.right, binds);
       }
       // String concatenation: `+` with a string operand. Stringify int/nat
       // operands (Dafny NatToString, Lean toString) and join with arrayConcat
@@ -1845,12 +1923,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
       const prevInWhileCond = _inWhileCond;
+      const prevInPure = _inPureCtx;
       _inWhileCond = false;
+      if (binds === null) _inPureCtx = true;
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);
       } finally {
         _inWhileCond = prevInWhileCond;
+        _inPureCtx = prevInPure;
       }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
@@ -1888,15 +1969,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         elseExpr = wrapNullishBranch(elseExpr, e.else);
       }
       if (binds && (thenBinds?.length || elseBinds?.length)) {
-        const name = freshName(`_branch${_branchCounter++}`);
-        // Both arms assign before the result is read. This initializer is not
-        // observable and supplies no assumption about the selected result.
-        binds.push({ kind: "let", name, type: e.ty, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-        binds.push({ kind: "if", cond,
-          then: [...(thenBinds ?? []), { kind: "assign", target: name, value: thenExpr }],
-          else: [...(elseBinds ?? []), { kind: "assign", target: name, value: elseExpr }] });
-        return { kind: "var", name };
+        return emitBranchBind(binds, e.ty, assign => ({
+          kind: "if", cond,
+          then: [...(thenBinds ?? []), assign(thenExpr)],
+          else: [...(elseBinds ?? []), assign(elseExpr)],
+        }));
       }
       return { kind: "if", cond, then: thenExpr, else: elseExpr };
     }
@@ -1917,15 +1994,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
         }
         if (binds && valBinds?.length) {
-          const name = freshName(`_branch${_branchCounter++}`);
-          binds.push({ kind: "let", name, type: e.ty, mutable: true,
-            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-          binds.push({ kind: "match", scrutinee, arms: [
-            { pattern: pCtor("nullishValue", binder), body: [...valBinds, { kind: "assign", target: name, value: valBody }] },
-            { pattern: pCtor("nullishNull"), body: [{ kind: "assign", target: name, value: absentBody }] },
-            { pattern: pCtor("nullishUndefined"), body: [{ kind: "assign", target: name, value: absentBody }] },
-          ] });
-          return { kind: "var", name };
+          return emitBranchBind(binds, e.ty, assign => ({
+            kind: "match", scrutinee, arms: [
+              { pattern: pCtor("nullishValue", binder), body: [...valBinds, assign(valBody)] },
+              { pattern: pCtor("nullishNull"), body: [assign(absentBody)] },
+              { pattern: pCtor("nullishUndefined"), body: [assign(absentBody)] },
+            ],
+          }));
         }
         return nullishMatch(scrutinee, binder, valBody, absentBody);
       }
@@ -1949,16 +2024,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           rightBody = wrapNullishBranch(rightBody, e.right);
         }
         if (binds && rightBinds?.length) {
-          const name = freshName(`_branch${_branchCounter++}`);
-          binds.push({ kind: "let", name, type: e.ty, mutable: true,
-            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-          const absentStmts: Stmt[] = [...rightBinds, { kind: "assign", target: name, value: rightBody }];
-          binds.push({ kind: "match", scrutinee, arms: [
-            { pattern: pCtor("nullishValue", binder), body: [{ kind: "assign", target: name, value: valBody }] },
-            { pattern: pCtor("nullishNull"), body: absentStmts },
-            { pattern: pCtor("nullishUndefined"), body: absentStmts },
-          ] });
-          return { kind: "var", name };
+          return emitBranchBind(binds, e.ty, assign => {
+            const absentStmts: Stmt[] = [...rightBinds, assign(rightBody)];
+            return { kind: "match", scrutinee, arms: [
+              { pattern: pCtor("nullishValue", binder), body: [assign(valBody)] },
+              { pattern: pCtor("nullishNull"), body: absentStmts },
+              { pattern: pCtor("nullishUndefined"), body: absentStmts },
+            ] };
+          });
         }
         return nullishMatch(scrutinee, binder, valBody, rightBody);
       }
@@ -1978,7 +2051,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "checkedUnwrap": {
       const inner = lowerExpr(e.expr, binds);
       const isNullish = e.expr.ty.kind === "nullish";
-      if (_opts.backend === "lean" && binds !== null) {
+      if (_opts.backend === "lean" && binds !== null && !_inPureCtx) {
         const name = freshName(`_u${_liftCounter++}`);
         const fn = isNullish ? "LemmaScript.unwrapNullish" : "LemmaScript.unwrapOption";
         binds.push({ kind: "let-bind", name, value: { kind: "app", fn, args: [inner] } });
@@ -2021,16 +2094,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         noneBody = wrapNullishBranch(noneBody, e.noneBody);
       }
       if (binds && (someBinds?.length || noneBinds?.length)) {
-        const name = freshName(`_branch${_branchCounter++}`);
-        binds.push({ kind: "let", name, type: e.ty, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-        binds.push({ kind: "match", scrutinee, arms: [
-          { pattern: pCtor("some", e.binder),
-            body: [...(someBinds ?? []), { kind: "assign", target: name, value: someBody }] },
-          { pattern: pCtor("none"),
-            body: [...(noneBinds ?? []), { kind: "assign", target: name, value: noneBody }] },
-        ] });
-        return { kind: "var", name };
+        return emitBranchBind(binds, e.ty, assign => ({
+          kind: "match", scrutinee, arms: [
+            { pattern: pCtor("some", e.binder), body: [...(someBinds ?? []), assign(someBody)] },
+            { pattern: pCtor("none"), body: [...(noneBinds ?? []), assign(noneBody)] },
+          ],
+        }));
       }
       return {
         kind: "match", scrutinee,
@@ -2069,25 +2138,23 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const taken = (n: string) => read.has(n);
       const hasArmBinds = !!binds && (caseBinds.some(b => b && b.length > 0) || (fallthroughBinds?.length ?? 0) > 0);
       if (hasArmBinds && binds) {
-        const name = freshName(`_branch${_branchCounter++}`);
-        binds.push({ kind: "let", name, type: e.ty, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-        const stmtArms: { pattern: MatchPattern; body: Stmt[] }[] = e.cases.map((c, i) => {
-          const variant = decl?.variants?.find(v => v.name === c.variant);
-          const fields = variant?.fields ?? [];
-          let body = lowered[i];
-          if (wrapOpt) body = wrapOptionalBranch(body, c.body);
-          else if (wrapNullish) body = wrapNullishBranch(body, c.body);
-          return { pattern: buildWildcardMatchPattern(c.variant, fields), body: [...(caseBinds[i] ?? []), { kind: "assign", target: name, value: body }] };
+        return emitBranchBind(binds, e.ty, assign => {
+          const stmtArms: { pattern: MatchPattern; body: Stmt[] }[] = e.cases.map((c, i) => {
+            const variant = decl?.variants?.find(v => v.name === c.variant);
+            const fields = variant?.fields ?? [];
+            let body = lowered[i];
+            if (wrapOpt) body = wrapOptionalBranch(body, c.body);
+            else if (wrapNullish) body = wrapNullishBranch(body, c.body);
+            return { pattern: buildWildcardMatchPattern(c.variant, fields), body: [...(caseBinds[i] ?? []), assign(body)] };
+          });
+          if (e.fallthrough && loweredFallthrough) {
+            let body = loweredFallthrough;
+            if (wrapOpt) body = wrapOptionalBranch(body, e.fallthrough);
+            else if (wrapNullish) body = wrapNullishBranch(body, e.fallthrough);
+            stmtArms.push({ pattern: pWild(), body: [...(fallthroughBinds ?? []), assign(body)] });
+          }
+          return { kind: "match", scrutinee: varName !== undefined ? varE(varName) : scrutinee, arms: stmtArms, unionType: e.typeName };
         });
-        if (e.fallthrough && loweredFallthrough) {
-          let body = loweredFallthrough;
-          if (wrapOpt) body = wrapOptionalBranch(body, e.fallthrough);
-          else if (wrapNullish) body = wrapNullishBranch(body, e.fallthrough);
-          stmtArms.push({ pattern: pWild(), body: [...(fallthroughBinds ?? []), { kind: "assign", target: name, value: body }] });
-        }
-        binds.push({ kind: "match", scrutinee: varName !== undefined ? varE(varName) : scrutinee, arms: stmtArms, unionType: e.typeName });
-        return { kind: "var", name };
       }
       const arms: MatchArm[] = e.cases.map((c, i) => {
         const variant = decl?.variants?.find(v => v.name === c.variant);

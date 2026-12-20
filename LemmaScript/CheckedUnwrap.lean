@@ -5,9 +5,7 @@ import LemmaScript.Nullish
 Imperative `method` `do`-blocks lift `checkedUnwrap` through `unwrapOption` /
 `unwrapNullish`, so Velvet's WP discharges presence (`isSome` / `isValue`)
 uniformly across control-flow joins and loops without Lean elaboration-time
-`(by grind)` proofs or `Inhabited` requirements. Pure loop headers use the
-total `optionGet!` / `nullishGet!` projections paired with `assertGadget`
-well-formedness checks on `while` conditions. -/
+`(by grind)` proofs or `Inhabited` requirements. -/
 
 open Std.WP
 
@@ -36,19 +34,5 @@ theorem unwrapNullish_spec {α : Type} (x : Nullish α) :
   cases hx : x with
   | undefined | null => simp [Nullish.isValue, hx] at h
   | value v => simp [unwrapNullish, WP.wp, WP.wpTrans]
-
-def optionGet! {α : Type} [Inhabited α] : Option α → α
-  | some v => v
-  | none => default
-
-@[simp, grind =]
-theorem optionGet!_some {α : Type} [Inhabited α] (v : α) : optionGet! (some v) = v := rfl
-
-def nullishGet! {α : Type} [Inhabited α] : Nullish α → α
-  | .value v => v
-  | _ => default
-
-@[simp, grind =]
-theorem nullishGet!_value {α : Type} [Inhabited α] (v : α) : nullishGet! (.value v) = v := rfl
 
 end LemmaScript

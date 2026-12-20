@@ -374,6 +374,7 @@ test("review regressions (#49): union variant field/index assign, optional field
     // Option B (#530): mutating optional arms lower to `if` + `checkedUnwrap` on live
     // storage in both backends — no `someMatch` binder mutation and no Lean `let mut` shadow.
     const leanTs = [
+      'import type { Token } from "./token";',
       'export type Item = { kind: "a"; v: number } | { kind: "b"; items: number[] };',
       "export interface PairOpt { other?: number; items?: number[] }",
       "export function pushOpt(arr?: number[]): number {",
@@ -536,12 +537,60 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  arr!.push(2);",
       "  return arr!.length;",
       "}",
+      "export function orShortCircuit(items?: number[]): number {",
+      "  //@ ensures \\result === 1",
+      "  let n = 1;",
+      "  return n || items!.length;",
+      "}",
+      "export function orShortCircuitAbsent(): number {",
+      "  //@ ensures \\result === 1",
+      "  return orShortCircuit(undefined);",
+      "}",
+      "export function hasPosOpt(xs: (number | undefined)[]): boolean {",
+      "  return xs.some(x => x !== undefined && x > 0);",
+      "}",
+      "export function pickOpaque(flag: boolean, a: Token | undefined, b: Token): Token {",
+      "  //@ requires flag ==> a !== undefined",
+      "  //@ ensures !flag ==> \\result === b",
+      "  let p: Token | undefined = a;",
+      "  return flag ? p! : b;",
+      "}",
+      "export function loopOpaqueGuard(a: Token | undefined, pred: (x: Token) => boolean): number {",
+      "  //@ requires a !== undefined",
+      "  //@ ensures \\result === 1",
+      "  let p: Token | undefined = a;",
+      "  let i = 0;",
+      "  while (i < 1 && pred(p!)) {",
+      "    //@ invariant 0 <= i && i <= 1 && p !== undefined",
+      "    //@ decreases 1 - i",
+      "    i = 1;",
+      "  }",
+      "  return 1;",
+      "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
       '    case "a": return u.v;',
       '    case "b": u.items.push(1); break;',
       "  }",
       '  return u.kind === "b" ? u.items.length : 0;',
+      "}",
+      "export function pickGeneric<T>(flag: boolean, a: T | undefined, b: T): T {",
+      "  //@ requires flag ==> a !== undefined",
+      "  //@ ensures !flag ==> \\result === b",
+      "  let p: T | undefined = a;",
+      "  return flag ? p! : b;",
+      "}",
+      "export function loopGenericGuard<T>(a: T | undefined, pred: (x: T) => boolean): number {",
+      "  //@ requires a !== undefined",
+      "  //@ ensures \\result === 1",
+      "  let p: T | undefined = a;",
+      "  let i = 0;",
+      "  while (i < 1 && pred(p!)) {",
+      "    //@ invariant 0 <= i && i <= 1 && p !== undefined",
+      "    //@ decreases 1 - i",
+      "    i = 1;",
+      "  }",
+      "  return 1;",
       "}",
     ].join("\n");
     const sf = project.createSourceFile("lean_wb.ts", leanTs, { overwrite: true });
@@ -555,10 +604,23 @@ test("review regressions (#49): union variant field/index assign, optional field
     const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method tailIfReturn"));
     assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its unwrap inside the short-circuiting branch");
     const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method first"));
-    assert.match(drainWhileBody, /assertGadget \(\(arr\)\.isSome = true\)\n\s+while \(\(LemmaScript\.optionGet! \(arr\)\)\)\.size > 0/, "while condition over optional must emit presence WF + optionGet!");
+    assert.match(drainWhileBody, /assertGadget \(\(arr\)\.isSome = true\)\n\s+while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over optional must emit presence WF + Inhabited-free total match");
     const firstBody = leanDef.slice(leanDef.indexOf("method first"), leanDef.indexOf("method firstUndefined"));
     assert.match(firstBody, /assertGadget \(\(n = 0\) ∨ \(\(arr\)\.isSome = true\)\)/, "while condition with short-circuiting unwrap must check short-circuit presence WF");
-    assert.match(firstBody, /while n = 0 \|\| \(\(LemmaScript\.optionGet! \(arr\)\)\)\.size > 0/, "while condition must preserve short-circuiting over optionGet!");
+    assert.match(firstBody, /while \(n = 0\) \|\| \(\(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)\)/, "while condition must preserve short-circuiting without Inhabited");
+    const orShortCircuitBody = leanDef.slice(leanDef.indexOf("method orShortCircuit "), leanDef.indexOf("method orShortCircuitAbsent"));
+    assert.match(orShortCircuitBody, /if !\(n ≠ 0\) then\n\s+let _u\d+ ← LemmaScript\.unwrapOption items/, "value-producing || must keep RHS unwrapOption inside the fallback branch");
+    assert.match(leanTypes, /def hasPosOpt \(xs : Array \(Option Int\)\) : Bool :=\n\s+xs\.any /, "pure callback inside pure function must stay pure (xs.any, not xs.anyM)");
+    assert.doesNotMatch(leanTypes, /anyM/, "pure callback must not emit monadic anyM");
+    assert.match(leanTypes, /opaque Token : Type/, "imported opaque type must emit opaque Token : Type without Inhabited");
+    const pickOpaqueBody = leanDef.slice(leanDef.indexOf("method pickOpaque"), leanDef.indexOf("method loopOpaqueGuard"));
+    assert.doesNotMatch(pickOpaqueBody, /\(default :/, "opaque branch bind must not emit (default : Token)");
+    const loopOpaqueBody = leanDef.slice(leanDef.indexOf("method loopOpaqueGuard"), leanDef.indexOf("method pushUnion"));
+    assert.doesNotMatch(loopOpaqueBody, /optionGet!|Inhabited/, "opaque loop guard must not require Inhabited via optionGet!");
+    const pickGenericBody = leanDef.slice(leanDef.indexOf("method pickGeneric"), leanDef.indexOf("method loopGenericGuard"));
+    assert.doesNotMatch(pickGenericBody, /\(default :/, "generic branch bind must not emit (default : T)");
+    const loopGenericBody = leanDef.slice(leanDef.indexOf("method loopGenericGuard"));
+    assert.doesNotMatch(loopGenericBody, /optionGet!|Inhabited/, "generic loop guard must not require Inhabited via optionGet!");
     const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method siblingFieldCondAfterJoin"));
     assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
@@ -591,7 +653,14 @@ test("review regressions (#49): union variant field/index assign, optional field
         `prove_correct pushAllPos by\n  velvet_vcgen [pushAllPos] with finish\n\n` +
         `prove_correct shortCircuitAfterAssign by\n  velvet_vcgen [shortCircuitAfterAssign] with finish\n\n` +
         `prove_correct makeSome by\n  velvet_vcgen [makeSome] with finish\n\n` +
-        `prove_correct bindReassignPush by\n  velvet_vcgen [bindReassignPush, makeSome] with finish\n`,
+        `prove_correct bindReassignPush by\n  velvet_vcgen [bindReassignPush, makeSome] with finish\n\n` +
+        `prove_correct orShortCircuit by\n  velvet_vcgen [orShortCircuit] with finish\n\n` +
+        `prove_correct orShortCircuitAbsent by\n  velvet_vcgen [orShortCircuitAbsent, orShortCircuit] with finish\n\n` +
+        `prove_correct hasPosOpt by\n  velvet_vcgen [hasPosOpt] with finish\n\n` +
+        `example : Pure.hasPosOpt #[none, some 2] = true := by simp [Pure.hasPosOpt]\n` +
+        `example : Pure.hasPosOpt #[none, some 0] = false := by simp [Pure.hasPosOpt]\n\n` +
+        `prove_correct pickOpaque by\n  velvet_vcgen [pickOpaque] with finish\n\n` +
+        `prove_correct loopOpaqueGuard by\n  velvet_vcgen [loopOpaqueGuard] with finish\n`,
       );
       const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
         cwd: repoRoot,
@@ -960,6 +1029,29 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
       "  return 0;",
       "}",
     ].join("\n"));
+
+    // 16. Indexed array truthiness must not fold `xs[0]` to `true` (erasing bounds/OOB falsiness).
+    for (const [name, guard, ens] of [
+      ["indexed_and_flag_false", "xs[0] && flag", "flag ==> \\result === 1"],
+      ["indexed_bare_false", "xs[0]", "\\result === 1"],
+    ] as const) {
+      const f = path.join(workDir, `${name}.ts`);
+      writeFileSync(f, [
+        "export function f(xs: number[][], flag: boolean): number {",
+        `  //@ ensures ${ens}`,
+        "  let r = 0;",
+        `  if (${guard}) { r = 1; }`,
+        "  return r;",
+        "}",
+      ].join("\n"));
+      const res = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", f], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, LSC_RUN_LOG: "false" },
+        timeout: 60_000,
+      });
+      assert.notEqual(res.status, 0, `Dafny must reject false postcondition on if (${guard})`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
