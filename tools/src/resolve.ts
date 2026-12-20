@@ -1856,7 +1856,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // expressions; `//@ impure` externs are lifted as method calls.
       if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
         const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = ctx.externs.get(qualified);
+        const ext = !binding(ctx.env, e.fn.obj.name) ? ctx.externs.get(qualified) : undefined;
         if (ext) {
           if (ext.impure && ctx.inSpec)
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
@@ -3344,6 +3344,7 @@ export function resolveModule(raw: RawModule): TModule {
       requires: resolveClauses("requires", baseCtx),
       ensures: resolveClauses("ensures", ensuresCtx),
       impure: ext.impure,
+      ...(ext.impureReason !== undefined ? { impureReason: ext.impureReason } : {}),
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });

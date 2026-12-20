@@ -298,6 +298,8 @@ export interface RawExtern {
   requires: string[];      // copied `//@ requires` annotation strings
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)
+  /** Custom diagnostic when an impure extern cannot be lowered on a backend (e.g. stateful RegExp on Lean). */
+  impureReason?: string;
   pureEnsures?: "inline" | "lemma";  // explicit //@ inline-ensures or //@ lemma-ensures on a same-file //@ extern (rejected by Dafny)
 }
 
