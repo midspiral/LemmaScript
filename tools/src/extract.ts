@@ -370,14 +370,8 @@ const SPEC_BUILTIN_GLOBALS = new Set([
 
 function collectUserTypeNames(ty: Ty | undefined, out: Set<string>): void {
   if (!ty) return;
-  switch (ty.kind) {
-    case "user": out.add(ty.name); return;
-    case "optional": case "nullish": collectUserTypeNames(ty.inner, out); return;
-    case "array": case "set": collectUserTypeNames(ty.elem, out); return;
-    case "map": collectUserTypeNames(ty.key, out); collectUserTypeNames(ty.value, out); return;
-    case "tuple": ty.elems.forEach(e => collectUserTypeNames(e, out)); return;
-    case "fn": ty.params.forEach(p => collectUserTypeNames(p, out)); collectUserTypeNames(ty.result, out); return;
-  }
+  if (ty.kind === "user") out.add(ty.name);
+  else forEachTyChild(ty, c => collectUserTypeNames(c, out));
 }
 
 function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecRefs | null {
@@ -389,66 +383,39 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
   }
   const refs: SpecRefs = { bareCalls: new Set(), freeVars: new Set(), typeNames: new Set() };
   const walk = (e: RawExpr, bound: ReadonlySet<string>): void => {
-    switch (e.kind) {
-      case "var":
-        if (!bound.has(e.name) && e.name !== "undefined" && e.name !== "null") {
-          refs.freeVars.add(e.name);
-        }
-        return;
-      case "call":
-        if (e.fn.kind === "var") {
-          if (!bound.has(e.fn.name) && SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length) {
-            refs.bareCalls.add(e.fn.name);
-          }
-        } else {
-          walk(e.fn, bound);
-        }
-        e.args.forEach(a => walk(a, bound));
-        return;
-      case "binop": walk(e.left, bound); walk(e.right, bound); return;
-      case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone":
-        walk(e.expr, bound); return;
-      case "field": walk(e.obj, bound); return;
-      case "index": walk(e.obj, bound); walk(e.idx, bound); return;
-      case "record":
-        if (e.spread) walk(e.spread, bound);
-        e.fields.forEach(f => walk(f.value, bound));
-        return;
-      case "recordMerge": walk(e.base, bound); walk(e.override, bound); return;
-      case "arrayLiteral": e.elems.forEach(el => walk(el, bound)); return;
-      case "emptyCollection":
-        collectUserTypeNames(e.type, refs.typeNames);
-        e.initElems?.forEach(el => walk(el, bound));
-        return;
-      case "conditional": walk(e.cond, bound); walk(e.then, bound); walk(e.else, bound); return;
-      case "nullish": walk(e.left, bound); walk(e.right, bound); return;
-      case "optChain":
-        walk(e.obj, bound);
-        for (const c of e.chain) {
-          if (c.kind === "call") c.args.forEach(a => walk(a, bound));
-          else if (c.kind === "index") walk(c.idx, bound);
-        }
-        return;
-      case "forall":
-      case "exists": {
-        if (e.varType) {
-          try { collectUserTypeNames(parseSpecType(e.varType), refs.typeNames); } catch { /* resolved later */ }
-        }
-        const next = new Set(bound);
-        next.add(e.var);
-        walk(e.body, next);
-        return;
+    if (e.kind === "var") {
+      if (!bound.has(e.name) && e.name !== "undefined" && e.name !== "null") {
+        refs.freeVars.add(e.name);
       }
-      case "lambda": {
-        const next = new Set(bound);
-        for (const p of e.params) {
-          if (p.defaultValue) walk(p.defaultValue, bound);
-          next.add(p.name);
-        }
-        if (!Array.isArray(e.body)) walk(e.body, next);
-        return;
-      }
+      return;
     }
+    if (e.kind === "call" && e.fn.kind === "var") {
+      if (!bound.has(e.fn.name) && SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length) {
+        refs.bareCalls.add(e.fn.name);
+      }
+      e.args.forEach(a => walk(a, bound));
+      return;
+    }
+    if (e.kind === "emptyCollection") {
+      collectUserTypeNames(e.type, refs.typeNames);
+    } else if (e.kind === "forall" || e.kind === "exists") {
+      if (e.varType) {
+        try { collectUserTypeNames(parseSpecType(e.varType), refs.typeNames); } catch { /* resolved later */ }
+      }
+      const next = new Set(bound);
+      next.add(e.var);
+      walk(e.body, next);
+      return;
+    } else if (e.kind === "lambda") {
+      const next = new Set(bound);
+      for (const p of e.params) {
+        if (p.defaultValue) walk(p.defaultValue, bound);
+        next.add(p.name);
+      }
+      if (!Array.isArray(e.body)) walk(e.body, next);
+      return;
+    }
+    forEachRawExprChild(e, c => walk(c, bound));
   };
   walk(ast, initialBound);
   return refs;
