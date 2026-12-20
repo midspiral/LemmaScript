@@ -589,3 +589,476 @@ export function useCount2(n: Count2): number {
   const chainRes = verifyDafnyText(chainDafny);
   assert.equal(chainRes.status, 0, chainRes.output);
 });
+
+test("spec-referenced cross-file helpers are picked up as externs in Dafny and Lean (#307)", () => {
+  const lib = `
+export type Multiset = Map<string, number>;
+
+export function isBag(m: Multiset): boolean {
+  //@ verify
+  //@ pure
+  //@ ensures \\result <==> forall(k: string, m.has(k) ==> m.get(k) > 0)
+  for (const [k, c] of m) {
+    if (c <= 0) return false;
+  }
+  return true;
+}
+
+export function empty(): Multiset {
+  //@ verify
+  //@ ensures isBag(\\result)
+  //@ ensures \\result.size === 0
+  return new Map<string, number>();
+}
+
+export function add(m: Multiset, x: string): Multiset {
+  //@ verify
+  //@ requires isBag(m)
+  //@ ensures isBag(\\result)
+  const r = new Map<string, number>(m);
+  r.set(x, (r.get(x) ?? 0) + 1);
+  return r;
+}
+
+export function isPos(n: number): boolean {
+  //@ verify
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+
+export function bump(n: number): number {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+
+  const caller = `
+import { type Multiset, isBag, empty, add, bump } from "./lib";
+
+export function buildBag(n: number): Multiset {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures isBag(\\result)
+  let m: Multiset = empty();
+  for (let i = 0; i < n; i++) {
+    //@ invariant 0 <= i && i <= n
+    //@ invariant isBag(m)
+    m = add(m, "a");
+  }
+  return m;
+}
+
+export function twice(n: number): number {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures \\result > 0
+  return bump(bump(n));
+}
+`;
+
+  const mod = narrowModule(resolve(caller, { "lib.ts": lib }, true));
+  const dafnyOut = transformModuleDafny(mod);
+  const dafny = emitDafnyFile({
+    ...dafnyOut.defFile,
+    decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+  });
+  assert.match(dafny, /function \{:axiom\} isBag\(m: Multiset\): bool/);
+  assert.match(dafny, /function \{:axiom\} isPos\(n: int\): bool/);
+  const res = verifyDafnyText(dafny);
+  assert.equal(res.status, 0, res.output);
+
+  // Lean emission orders helper externs before lifted specs that call them,
+  // while keeping externs in their original slots ahead of `namespace Pure`.
+  const leanLib = `
+export function double(x: number): number {
+  //@ pure
+  //@ ensures \\result === x + x
+  return x + x;
+}
+
+export function twice(x: number): number {
+  //@ pure
+  //@ ensures \\result === double(x)
+  return x * 2;
+}
+`;
+  const leanCaller = `
+import { twice } from "./lib";
+export function check(): number {
+  //@ ensures \\result === 4
+  return twice(2);
+}
+`;
+  const leanMod = narrowModule(resolve(leanCaller, { "lib.ts": leanLib }, true));
+  const leanOut = transformModuleLean(leanMod);
+  resetLeanModule();
+  const leanCombined = emitLeanFile({
+    ...leanOut.defFile,
+    decls: [...(leanOut.typesFile?.decls ?? []), ...leanOut.defFile.decls],
+  });
+  const doublePos = leanCombined.indexOf("opaque double");
+  const twicePos = leanCombined.indexOf("opaque twice");
+  const checkPos = leanCombined.indexOf("def check");
+  assert.ok(
+    doublePos >= 0 && twicePos >= 0 && checkPos >= 0 && doublePos < twicePos && twicePos < checkPos,
+    `externs must precede dependent externs and callers in Lean:\n${leanCombined}`,
+  );
+});
+
+test("spec-referenced cross-file helpers decline unsafe lifts and preserve valid patterns (#307)", () => {
+  const verifySource = (src: string, files: Record<string, string>) => {
+    const mod = narrowModule(resolve(src, files, true));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({
+      ...dafnyOut.defFile,
+      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+    });
+    return { mod, dafny, res: verifyDafnyText(dafny) };
+  };
+
+  const providerA = `
+function tag(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+export function read(): number {
+  //@ ensures tag(\\result)
+  return 1;
+}
+`;
+
+  // 1. Brownfield mode: unselected caller-local `tag` must not be replaced by
+  // provider's `tag` (would let `return tag(read())` prove `ensures \result`).
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+function tag(n: number): boolean {
+  return n < 0;
+}
+//@ verify
+export function bad(): boolean {
+  //@ ensures \\result
+  return tag(read());
+}
+`,
+      { "providerA.ts": providerA },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} tag\(/);
+    assert.notEqual(res.status, 0, "brownfield unselected tag must not be replaced by provider tag");
+  }
+
+  // 2. Class method `Checker.tag` is not a top-level `tag` binding and must
+  // not block lifting provider's `tag`.
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+export class Checker {
+  //@ verify
+  tag(n: number): boolean {
+    //@ ensures \\result <==> n < 0
+    return n < 0;
+  }
+}
+//@ verify
+export function ok(): number {
+  //@ ensures \\result > 0
+  return read();
+}
+`,
+      { "providerA.ts": providerA },
+    );
+    assert.match(dafny, /function \{:axiom\} tag\(/);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 3. Free dotted call (`ns.good`) in a spec-only helper's contract is
+  // declined so two providers' `ns.good` cannot collapse into one `ns_good`.
+  const posMod = `
+export function good(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+`;
+  const negMod = `
+export function good(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+`;
+  const provPos = `
+import * as ns from "./pos";
+export function isPos(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> ns.good(n)
+  return n > 0;
+}
+`;
+  const provNeg = `
+import * as ns from "./neg";
+export function isNeg(n: number): boolean {
+  //@ ensures \\result <==> ns.good(n)
+  return ns.good(n);
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { isPos } from "./provPos";
+import { isNeg } from "./provNeg";
+export function bad(): boolean {
+  //@ ensures isPos(-1)
+  return isNeg(-1);
+}
+`,
+      { "pos.ts": posMod, "neg.ts": negMod, "provPos.ts": provPos, "provNeg.ts": provNeg },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} isPos\(/);
+    assert.notEqual(res.status, 0, "helper with free dotted call ns.good must not be lifted");
+  }
+
+  // 4. Free dotted instance call (`rule.test`) in a spec-only helper is declined.
+  const rulesMod = `
+export class Rule {
+  readonly pos: boolean;
+  constructor(pos: boolean) { this.pos = pos; }
+  test(n: number): boolean { return this.pos ? n > 0 : n < 0; }
+}
+export const positiveRule = new Rule(true);
+export const negativeRule = new Rule(false);
+`;
+  const provRulePos = `
+import { positiveRule as rule } from "./rules";
+export function checkPos(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> rule.test(n)
+  return rule.test(n);
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { negativeRule as rule } from "./rules";
+import { checkPos } from "./provRulePos";
+export function same(n: number): boolean {
+  //@ ensures \\result <==> checkPos(n)
+  return rule.test(n);
+}
+`,
+      { "rules.ts": rulesMod, "provRulePos.ts": provRulePos },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkPos\(/);
+    assert.notEqual(res.status, 0, "helper with free dotted call rule.test must not be lifted");
+  }
+
+  // 5. Explicit `//@ extern ns.good` for the same imported namespace function
+  // keeps verifying cleanly (SPEC §2.11).
+  const sameNsProv = `
+import * as ns from "./pos";
+export function check(n: number): boolean {
+  //@ ensures \\result <==> ns.good(n)
+  return ns.good(n);
+}
+`;
+  {
+    const { res } = verifySource(
+      `
+import * as ns from "./pos";
+import { check } from "./prov";
+//@ extern ns.good
+//@ pure
+//@ ensures \\result <==> n > 0
+declare function nsGood(n: number): boolean;
+export function ok(): boolean {
+  //@ ensures \\result
+  return check(1) && ns.good(1);
+}
+`,
+      { "pos.ts": posMod, "prov.ts": sameNsProv },
+    );
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 6. Spec-only helper referencing a free module constant (`LIMIT`) or a
+  // colliding quantifier type (`Box`) is declined.
+  const constProvider = `
+const LIMIT = 10;
+export function atLimit(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n === LIMIT
+  return n === LIMIT;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { atLimit } from "./provider";
+const LIMIT = 20;
+export function bad(): number {
+  //@ ensures atLimit(\\result)
+  return LIMIT;
+}
+`,
+      { "provider.ts": constProvider },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} atLimit\(/);
+    assert.notEqual(res.status, 0, "helper referencing free module constant LIMIT must not be lifted");
+  }
+
+  const boxProvider = `
+export interface Box { x: number; }
+export function checkBox(): boolean {
+  //@ pure
+  //@ ensures forall(b: Box, b.x === b.x)
+  return true;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { checkBox } from "./provider";
+interface Box { y: string; }
+export function use(b: Box): boolean {
+  //@ ensures checkBox()
+  return b.y.length >= 0;
+}
+`,
+      { "provider.ts": boxProvider },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkBox\(/);
+    assert.notEqual(res.status, 0, "helper referencing colliding type Box must not be lifted");
+  }
+
+  // 7. Caller-spec helper (`B.tag`) must not be lifted when an already-copied
+  // contract (`A.read`) references a different `tag` (`A.tag`) — and vice versa.
+  const providerB = `
+export function tag(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+import { tag } from "./providerB";
+export function bad(): number {
+  //@ ensures tag(\\result) && \\result < 0
+  return read();
+}
+`,
+      { "providerA.ts": providerA, "providerB.ts": providerB },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} tag\(/);
+    assert.notEqual(res.status, 0, "B.tag must not be lifted when A.read's contract references A.tag");
+  }
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+import { tag } from "./providerB";
+export function bad(): boolean {
+  //@ ensures tag(read())
+  return tag(-1);
+}
+`,
+      { "providerA.ts": providerA, "providerB.ts": providerB },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} read\(/);
+    assert.notEqual(res.status, 0, "spec-only helper whose transitive callee conflicts must not be lifted");
+  }
+
+  // 7b. A namespace imported under a builtin spelling (`import * as Map`) must
+  // not receive the default-lib builtin exemption.
+  const shadowedBuiltinProv = `
+import * as Map from "./pos";
+export function isPosMap(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> Map.good(n)
+  return n > 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { isPosMap } from "./prov";
+export function bad(): boolean {
+  //@ ensures isPosMap(1)
+  return true;
+}
+`,
+      { "pos.ts": posMod, "prov.ts": shadowedBuiltinProv },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} isPosMap\(/);
+    assert.notEqual(res.status, 0, "namespace imported as Map must not bypass free-dotted-call decline");
+  }
+
+  // 7c. Builtin spec call exemptions must match arity: a 1-arg user function
+  // named `perm` is not the 2-arg `perm(a, b)` builtin.
+  const permProv = `
+function perm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+export function checkPerm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> perm(n)
+  return n > 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { checkPerm } from "./permProv";
+function perm(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+export function bad(): boolean {
+  //@ ensures checkPerm(-1)
+  return perm(-1);
+}
+`,
+      { "permProv.ts": permProv },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkPerm\(/);
+    assert.notEqual(res.status, 0, "1-arg user perm must not bypass binding conflict check");
+  }
+
+  // 8. Same-declaration opaque predicate composition still verifies in both call orders.
+  const opaqueLib = `
+export function wellFormed(xs: number[]): boolean {
+  return xs.length >= 0;
+}
+export function initialSeq(): number[] {
+  //@ ensures wellFormed(\\result)
+  return [];
+}
+`;
+  for (const body of [
+    "const xs = initialSeq(); return wellFormed(xs);",
+    "const _ = wellFormed([]); const xs = initialSeq(); return wellFormed(xs);",
+  ]) {
+    const { res } = verifySource(
+      `
+import { initialSeq, wellFormed } from "./lib";
+export function run(): boolean {
+  //@ ensures \\result
+  ${body}
+}
+`,
+      { "lib.ts": opaqueLib },
+    );
+    assert.equal(res.status, 0, res.output);
+  }
+});

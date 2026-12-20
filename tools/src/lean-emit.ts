@@ -1195,9 +1195,22 @@ export function emitLeanFile(file: Module): string {
   _depIfCounter = 0;
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
+  const nonTypeDecls = file.decls.filter(d => !isTypeDecl(d));
+  const orderedExterns = orderDeclsByDeps(
+    nonTypeDecls.filter(d => d.kind === "extern"),
+    d => {
+      const refs = collectRefNames(d);
+      if (d.kind === "extern") for (const p of d.params) refs.delete(p.name);
+      return refs;
+    },
+  );
+  let externIdx = 0;
+  const orderedNonTypeDecls = nonTypeDecls.map(d =>
+    d.kind === "extern" ? orderedExterns[externIdx++] : d,
+  );
   const decls = [
     ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),
-    ...file.decls.filter(d => !isTypeDecl(d)),
+    ...orderedNonTypeDecls,
   ];
   const declLines: string[] = [];
   for (const decl of decls) {
