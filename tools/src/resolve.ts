@@ -3102,7 +3102,7 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true;
+    if (s.kind === "while" || s.kind === "forof" || s.kind === "assign" || (s.kind === "let" && s.mutable)) impure = true;
   });
   return !impure;
 }

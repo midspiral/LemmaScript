@@ -3590,6 +3590,33 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
   }
 
+  // Any local function that fell back to a method (e.g. transformPureBody returned
+  // null without //@ pure) cannot be invoked from a pure Dafny function / Lean def.
+  // Demote transitive callers in pureDefs to methods as well.
+  const methodOnlyNames = new Set(
+    mod.functions
+      .map(f => f.name)
+      .filter(name => !pureDefs.some(d => d.name === name) && !defByMethods.some(d => d.name === name)),
+  );
+  if (methodOnlyNames.size > 0 && pureDefs.length > 0) {
+    let demoted = true;
+    while (demoted) {
+      demoted = false;
+      for (let i = pureDefs.length - 1; i >= 0; i--) {
+        const def = pureDefs[i];
+        if (anyExpr(def.body, e => {
+          const name = e.kind === "app" ? e.fn : e.kind === "var" ? e.name : "";
+          return methodOnlyNames.has(name.replace(/^Pure\./, ""));
+        })) {
+          methodOnlyNames.add(def.name);
+          _pureDefNames.delete(def.name);
+          pureDefs.splice(i, 1);
+          demoted = true;
+        }
+      }
+    }
+  }
+
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.
