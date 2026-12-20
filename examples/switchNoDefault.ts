@@ -1,8 +1,6 @@
-//@ backend dafny
-
 // Switch statements without a `default` branch must emit a wildcard fallthrough
-// arm in Dafny `match` statements when the cases are not exhaustive (e.g. plain
-// `string` switches or partial union switches).
+// arm in Dafny/Lean `match` statements when the cases are not exhaustive (e.g.
+// plain `string` switches or partial union switches).
 
 type Mode = "inc" | "dec" | "noop";
 
@@ -15,6 +13,7 @@ export function findCloseParen(code: string, openPos: number): number {
     //@ invariant openPos <= pos && pos <= code.length
     //@ invariant depth >= 1
     //@ decreases code.length - pos
+    //@ done_with true
     switch (code[pos]) {
       case "(": {
         depth++;
