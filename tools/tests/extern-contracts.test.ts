@@ -890,6 +890,94 @@ export function bad(): boolean {
     );
   }
 
+  // 3e. Two different class instances sharing a method declaration (`Rule.test`)
+  // must not collapse into one `rule_test` extern.
+  const rulesMod = `
+export class Rule {
+  readonly pos: boolean;
+  constructor(pos: boolean) { this.pos = pos; }
+  test(n: number): boolean { return this.pos ? n > 0 : n < 0; }
+}
+export const positiveRule = new Rule(true);
+export const negativeRule = new Rule(false);
+`;
+  const provRulePos = `
+import { positiveRule as rule } from "./rules";
+export function checkPos(n: number): boolean {
+  //@ ensures \\result <==> rule.test(n)
+  return rule.test(n);
+}
+`;
+  assert.throws(
+    () => resolve(
+      `
+import { negativeRule as rule } from "./rules";
+import { checkPos } from "./provRulePos";
+export function same(n: number): boolean {
+  //@ ensures \\result
+  return checkPos(n) === rule.test(n);
+}
+`,
+      { "rules.ts": rulesMod, "provRulePos.ts": provRulePos },
+      true,
+    ),
+    /conflicts with (a different 'rule'|a different declaration)/,
+  );
+
+  // 3f. Explicit `//@ extern ns.good` for the same imported namespace function
+  // verifies when both provider and caller import `ns` from the same module,
+  // and still rejects when caller imports `ns` from a different module.
+  const sameNsProv = `
+import * as ns from "./pos";
+export function check(n: number): boolean {
+  //@ ensures \\result <==> ns.good(n)
+  return ns.good(n);
+}
+`;
+  {
+    const mod = narrowModule(resolve(
+      `
+import * as ns from "./pos";
+import { check } from "./prov";
+//@ extern ns.good
+//@ pure
+//@ ensures \\result <==> n > 0
+declare function nsGood(n: number): boolean;
+export function ok(): boolean {
+  //@ ensures \\result
+  return check(1) && ns.good(1);
+}
+`,
+      { "pos.ts": posMod, "prov.ts": sameNsProv },
+      true,
+    ));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({
+      ...dafnyOut.defFile,
+      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+    });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+  assert.throws(
+    () => resolve(
+      `
+import * as ns from "./neg";
+import { check } from "./prov";
+//@ extern ns.good
+//@ pure
+//@ ensures \\result <==> n < 0
+declare function nsGood(n: number): boolean;
+export function bad(): boolean {
+  return check(1) && ns.good(1);
+}
+`,
+      { "pos.ts": posMod, "neg.ts": negMod, "prov.ts": sameNsProv },
+      true,
+    ),
+    /conflicts with a different 'ns'/,
+  );
+
   // 4. Module constant conflict (`LIMIT` in provider vs different `LIMIT` in caller).
   const constProvider = `
 const LIMIT = 10;

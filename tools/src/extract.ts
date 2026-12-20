@@ -76,6 +76,7 @@ const _externs = new Map<string, import("./rawir.js").RawExtern>();
 interface ExternOrigin {
   sourceDecl: Node;
   canonSym?: ts.Symbol;
+  receiverSym?: ts.Symbol;
   explicit: boolean;
 }
 const _externOrigins = new Map<string, ExternOrigin>();
@@ -131,10 +132,20 @@ function registerExternIfCrossFile(
   if (!detected) return;
   const { extern: ext, source: sourceDecl } = detected;
   const canonSym = unwrapAliasSymbol(sourceDecl.getSymbol())?.compilerSymbol;
+  let receiverSym: ts.Symbol | undefined;
+  if (Node.isPropertyAccessExpression(callee) && Node.isIdentifier(callee.getExpression())) {
+    const rootSym = unwrapAliasSymbol(callee.getExpression().getSymbol());
+    if (rootSym && !rootSym.getExport(callee.getName())) {
+      receiverSym = rootSym.compilerSymbol;
+    }
+  }
   const renamed = ext.qualified === ext.flat && ext.qualified !== callee.getText() ? ext.qualified : undefined;
   if (_externs.has(ext.qualified)) {
     const existing = _externOrigins.get(ext.qualified);
-    if (existing && !existing.explicit && existing.canonSym && canonSym && existing.canonSym !== canonSym) {
+    if (
+      existing && !existing.explicit && existing.canonSym && canonSym &&
+      (existing.canonSym !== canonSym || existing.receiverSym !== receiverSym)
+    ) {
       throw new Error(
         `Cross-file extern '${ext.qualified}' conflicts with a different declaration of the same name`,
       );
@@ -142,7 +153,7 @@ function registerExternIfCrossFile(
     return renamed;
   }
   _externs.set(ext.qualified, ext);
-  _externOrigins.set(ext.qualified, { sourceDecl, canonSym, explicit: false });
+  _externOrigins.set(ext.qualified, { sourceDecl, canonSym, receiverSym, explicit: false });
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes` and `_externTypeNodes`.
   _externSigTypes.push(...sigTypes);
@@ -3378,6 +3389,42 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
     return null;
   }
+  const checker = sourceFile.getProject().getTypeChecker();
+  const resolveValueSym = (name: string, loc: Node): MorphSymbol | undefined =>
+    unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Value, false));
+  const resolveTypeSym = (name: string, loc: Node): MorphSymbol | undefined =>
+    unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Type, false));
+  const resolveDottedTarget = (
+    rootSym: MorphSymbol | undefined,
+    field: string,
+    loc: Node,
+  ): { memberSym?: ts.Symbol; receiverSym?: ts.Symbol } => {
+    if (!rootSym) return {};
+    const exp = rootSym.getExport(field);
+    if (exp) {
+      return { memberSym: unwrapAliasSymbol(exp)?.compilerSymbol };
+    }
+    const prop = checker.getTypeOfSymbolAtLocation(rootSym, loc).getProperty(field);
+    return {
+      memberSym: unwrapAliasSymbol(prop)?.compilerSymbol,
+      receiverSym: rootSym.compilerSymbol,
+    };
+  };
+  const explicitExternOrigin = (qualified: string, declNode: Node): ExternOrigin => {
+    const parts = qualified.split(".");
+    if (parts.length === 2) {
+      const target = resolveDottedTarget(resolveValueSym(parts[0], sourceFile), parts[1], sourceFile);
+      if (target.memberSym) {
+        return { sourceDecl: declNode, canonSym: target.memberSym, receiverSym: target.receiverSym, explicit: true };
+      }
+    }
+    return {
+      sourceDecl: declNode,
+      canonSym: unwrapAliasSymbol(declNode.getSymbol())?.compilerSymbol,
+      explicit: true,
+    };
+  };
+
   // Begin collision tracking for the module's active verified surface
   // (`//@ extern` signatures, selected functions/classes, and resolved types).
   _trackCollisions = true;
@@ -3403,11 +3450,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         impure: externIsImpure(f.node, qualified, f.parentStmt),
         ...(pureEnsures !== undefined ? { pureEnsures } : {}),
       });
-      _externOrigins.set(qualified, {
-        sourceDecl: f.node,
-        canonSym: unwrapAliasSymbol(f.node.getSymbol())?.compilerSymbol,
-        explicit: true,
-      });
+      _externOrigins.set(qualified, explicitExternOrigin(qualified, f.node));
       continue;
     }
     const sig = f.node.getType().getCallSignatures()[0];
@@ -3437,11 +3480,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       impure: externIsImpure(f.node, qualified, f.parentStmt),
       ...(pureEnsures !== undefined ? { pureEnsures } : {}),
     });
-    _externOrigins.set(qualified, {
-      sourceDecl: f.node,
-      canonSym: unwrapAliasSymbol(f.node.getSymbol())?.compilerSymbol,
-      explicit: true,
-    });
+    _externOrigins.set(qualified, explicitExternOrigin(qualified, f.node));
   }
 
   // If any function has //@ verify, only extract those (brownfield mode).
@@ -3688,18 +3727,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Lift cross-file pure helpers referenced in caller specs (e.g. imported
   // `isBag` used only in `//@ invariant`) or in lifted cross-file contracts
   // (#307), failing closed if any name collides with a different declaration.
-  const checker = sourceFile.getProject().getTypeChecker();
-  const resolveValueSym = (name: string, loc: Node): MorphSymbol | undefined =>
-    unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Value, false));
-  const resolveTypeSym = (name: string, loc: Node): MorphSymbol | undefined =>
-    unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Type, false));
-  const resolveMemberSym = (rootSym: MorphSymbol | undefined, field: string, loc: Node): MorphSymbol | undefined => {
-    if (!rootSym) return undefined;
-    const raw =
-      rootSym.getExport(field) ??
-      checker.getTypeOfSymbolAtLocation(rootSym, loc).getProperty(field);
-    return unwrapAliasSymbol(raw);
-  };
 
   function collectStmtSpecs(stmts: RawStmt[], bound: ReadonlySet<string>, out: { spec: string; bound: ReadonlySet<string> }[]): void {
     const cur = new Set(bound);
@@ -4015,18 +4042,28 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const { root, field, qualified: dq } of refs.dottedCalls) {
         if (SPEC_BUILTIN_GLOBALS.has(root)) continue;
         const providerRootSym = resolveValueSym(root, origin.sourceDecl);
-        const providerMemberSym = resolveMemberSym(providerRootSym, field, origin.sourceDecl)?.compilerSymbol;
+        const providerTarget = resolveDottedTarget(providerRootSym, field, origin.sourceDecl);
         const callerRootSym = resolveValueSym(root, sourceFile);
         if (callerRootSym) {
-          const callerMemberSym = resolveMemberSym(callerRootSym, field, sourceFile)?.compilerSymbol;
-          if (!providerMemberSym || callerMemberSym !== providerMemberSym) {
+          const callerTarget = resolveDottedTarget(callerRootSym, field, sourceFile);
+          if (
+            !providerTarget.memberSym ||
+            callerTarget.memberSym !== providerTarget.memberSym ||
+            callerTarget.receiverSym !== providerTarget.receiverSym
+          ) {
             throw new Error(
               `Lifted contract on '${qualified}' references '${dq}', which conflicts with a different '${root}' in '${sourceFile.getBaseName()}'`,
             );
           }
         }
         const extOrigin = _externOrigins.get(dq);
-        if (extOrigin && (!providerMemberSym || (extOrigin.canonSym && extOrigin.canonSym !== providerMemberSym))) {
+        if (
+          extOrigin && (
+            !providerTarget.memberSym ||
+            (extOrigin.canonSym && extOrigin.canonSym !== providerTarget.memberSym) ||
+            extOrigin.receiverSym !== providerTarget.receiverSym
+          )
+        ) {
           throw new Error(
             `Lifted contract on '${qualified}' references '${dq}', which conflicts with extern '${dq}' from another declaration`,
           );
