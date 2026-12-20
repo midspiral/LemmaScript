@@ -8,7 +8,7 @@
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
 import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -3047,7 +3047,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           if (_opts.backend === "dafny") {
             const base = `${s.binder.replace(/'+$/, "")}_in`;
             patternBinder = freshNameWhere(base, n =>
-              isUserName(n) || _varTypes.has(n) || usesNameInStmts(someBody, n));
+              isUserName(n) || _varTypes.has(n) || usesNameInStmts(someBody, n) || bindsNameInStmts(someBody, n));
           }
           someBody = [
             { kind: "let", name: s.binder, type: s.binderTy, mutable: true, value: varE(patternBinder) },
