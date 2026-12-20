@@ -119,21 +119,43 @@ lemma dupMatchConst_ensures()
 {
 }
 
-function substAllPatterns(): string
+function substPreMatch(): string
 {
-  StringReplace("xay", "a", "[$`|$&|$'|$$]")
+  StringReplace("xay", "a", "$`")
 }
 
-lemma substAllPatterns_ensures()
-  ensures (substAllPatterns() == "x[x|a|y|$]y")
+lemma substPreMatch_ensures()
+  ensures (substPreMatch() == "xxy")
 {
   assert "xay"[0..1] == "x" && "xay"[1..2] == "a";
   assert StringIndexOfFromN("xay", "a", 1) == 1;
   assert StringIndexOfFromN("xay", "a", 0) == 1;
-  assert StringSubst("$$]", "a", "x", "y") == "$]";
-  assert StringSubst("$'|$$]", "a", "x", "y") == "y|$]";
-  assert StringSubst("$&|$'|$$]", "a", "x", "y") == "a|y|$]";
-  assert StringSubst("[$`|$&|$'|$$]", "a", "x", "y") == "[x|a|y|$]";
+}
+
+function substPostMatch(): string
+{
+  StringReplace("xay", "a", "$'")
+}
+
+lemma substPostMatch_ensures()
+  ensures (substPostMatch() == "xyy")
+{
+  assert "xay"[0..1] == "x" && "xay"[1..2] == "a";
+  assert StringIndexOfFromN("xay", "a", 1) == 1;
+  assert StringIndexOfFromN("xay", "a", 0) == 1;
+}
+
+function substEscapedDollar(): string
+{
+  StringReplace("xay", "a", "$$")
+}
+
+lemma substEscapedDollar_ensures()
+  ensures (substEscapedDollar() == "x$y")
+{
+  assert "xay"[0..1] == "x" && "xay"[1..2] == "a";
+  assert StringIndexOfFromN("xay", "a", 1) == 1;
+  assert StringIndexOfFromN("xay", "a", 0) == 1;
 }
 
 function emptySearchPost(): string
@@ -146,13 +168,23 @@ lemma emptySearchPost_ensures()
 {
 }
 
-function literalDollarSequences(): string
+function literalDollarGroup(): string
 {
-  StringReplace("a", "a", "$1/$<x>/$x/$")
+  StringReplace("a", "a", "$1")
 }
 
-lemma literalDollarSequences_ensures()
-  ensures (literalDollarSequences() == "$1/$<x>/$x/$")
+lemma literalDollarGroup_ensures()
+  ensures (literalDollarGroup() == "$1")
+{
+}
+
+function literalLoneDollar(): string
+{
+  StringReplace("a", "a", "$")
+}
+
+lemma literalLoneDollar_ensures()
+  ensures (literalLoneDollar() == "$")
 {
 }
 

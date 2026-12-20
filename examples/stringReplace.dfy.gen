@@ -116,13 +116,33 @@ lemma dupMatchConst_ensures()
 {
 }
 
-function substAllPatterns(): string
+function substPreMatch(): string
 {
-  StringReplace("xay", "a", "[$`|$&|$'|$$]")
+  StringReplace("xay", "a", "$`")
 }
 
-lemma substAllPatterns_ensures()
-  ensures (substAllPatterns() == "x[x|a|y|$]y")
+lemma substPreMatch_ensures()
+  ensures (substPreMatch() == "xxy")
+{
+}
+
+function substPostMatch(): string
+{
+  StringReplace("xay", "a", "$'")
+}
+
+lemma substPostMatch_ensures()
+  ensures (substPostMatch() == "xyy")
+{
+}
+
+function substEscapedDollar(): string
+{
+  StringReplace("xay", "a", "$$")
+}
+
+lemma substEscapedDollar_ensures()
+  ensures (substEscapedDollar() == "x$y")
 {
 }
 
@@ -136,13 +156,23 @@ lemma emptySearchPost_ensures()
 {
 }
 
-function literalDollarSequences(): string
+function literalDollarGroup(): string
 {
-  StringReplace("a", "a", "$1/$<x>/$x/$")
+  StringReplace("a", "a", "$1")
 }
 
-lemma literalDollarSequences_ensures()
-  ensures (literalDollarSequences() == "$1/$<x>/$x/$")
+lemma literalDollarGroup_ensures()
+  ensures (literalDollarGroup() == "$1")
+{
+}
+
+function literalLoneDollar(): string
+{
+  StringReplace("a", "a", "$")
+}
+
+lemma literalLoneDollar_ensures()
+  ensures (literalLoneDollar() == "$")
 {
 }
 

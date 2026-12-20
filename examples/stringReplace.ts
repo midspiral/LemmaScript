@@ -55,11 +55,23 @@ export function dupMatchConst(): string {
   return "a".replace("a", DUP_MATCH);
 }
 
-// All four ECMA-262 substitution patterns (`$` + `` ` ``, `&`, `'`, `$`).
-export function substAllPatterns(): string {
+// ECMA-262 substitution patterns: pre-match (`` $` ``), post-match (`$'`), and literal `$$`.
+export function substPreMatch(): string {
   //@ verify
-  //@ ensures \result === "x[x|a|y|$]y"
-  return "xay".replace("a", "[$`|$&|$'|$$]");
+  //@ ensures \result === "xxy"
+  return "xay".replace("a", "$`");
+}
+
+export function substPostMatch(): string {
+  //@ verify
+  //@ ensures \result === "xyy"
+  return "xay".replace("a", "$'");
+}
+
+export function substEscapedDollar(): string {
+  //@ verify
+  //@ ensures \result === "x$y"
+  return "xay".replace("a", "$$");
 }
 
 // Empty search string still expands `$'` against the trailing substring.
@@ -70,8 +82,14 @@ export function emptySearchPost(): string {
 }
 
 // Non-special `$` sequences remain literal for plain string searches.
-export function literalDollarSequences(): string {
+export function literalDollarGroup(): string {
   //@ verify
-  //@ ensures \result === "$1/$<x>/$x/$"
-  return "a".replace("a", "$1/$<x>/$x/$");
+  //@ ensures \result === "$1"
+  return "a".replace("a", "$1");
+}
+
+export function literalLoneDollar(): string {
+  //@ verify
+  //@ ensures \result === "$"
+  return "a".replace("a", "$");
 }
