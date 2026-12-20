@@ -226,8 +226,7 @@ let _needsNullish = false;
 let _needsUnknown = false;
 let _unknownEmitted = false;  // across files in one run — the def file imports the types file
 let _depIfCounter = 0;
-let _loopUnwrapCounter = 0;
-const _loopUnwrapBinders = new Map<string, string>();
+let _loopTotalUnwrap = false;
 let _loopContinueWf: string | null = null;
 
 // Bool-vs-Prop context. Lean keeps `Bool` and `Prop` distinct; the IR uses the
@@ -305,7 +304,8 @@ function connectiveHasNonCoercibleOperand(e: Expr): boolean {
 // Expressions that carry an elaboration-time proof obligation (`by grind` / `by omega`)
 // and therefore need enclosing control flow (`if`, `&&`/`||`, `→`, early-exit `if`)
 // to bind their guard hypothesis dependently.
-const needsDepProof = (e: Expr): boolean => e.kind === "checkedUnwrap" || e.kind === "checkedToNat";
+const needsDepProof = (e: Expr): boolean =>
+  (!_loopTotalUnwrap && e.kind === "checkedUnwrap") || e.kind === "checkedToNat";
 
 // True iff some ∧/∨/¬ connective in `e` has a non-coercible operand, i.e. emitting
 // the body with Prop connectives would fail to elaborate. (A decidable atom coerces,
@@ -683,10 +683,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "toInt": return `(${emitExpr(e.expr)} : Int)`;
 
     case "checkedUnwrap": {
-      if (_loopUnwrapBinders.size > 0) {
-        const key = unwrapTargetKey(e.expr);
-        const bound = key !== null ? _loopUnwrapBinders.get(key) : undefined;
-        if (bound !== undefined) return bound;
+      if (_loopTotalUnwrap) {
+        if (e.isNullish) _needsNullish = true;
+        return `(${e.isNullish ? "LemmaScript.nullishGet!" : "LemmaScript.optionGet!"} (${emitExpr(e.expr)}))`;
       }
       return `((${emitExpr(e.expr)}).get (by grind))`;
     }
@@ -817,125 +816,6 @@ function isPropValued(e: Expr): boolean {
 
 // ── Statement emission ──────────────────────────────────────
 
-type UnwrapHit = { expr: Expr; isNullish: boolean };
-
-function exprRootVar(e: Expr): string | null {
-  if (e.kind === "var") return e.name;
-  if (e.kind === "field" || e.kind === "tupleProj") return exprRootVar(e.obj);
-  if (e.kind === "checkedUnwrap") return exprRootVar(e.expr);
-  if (e.kind === "index") return exprRootVar(e.arr);
-  return null;
-}
-
-/** Total side-effect-free structural key for an unwrap target, stripping
- *  incidental field/union metadata while avoiding `emitExpr` counters. */
-function unwrapTargetKey(e: Expr): string {
-  switch (e.kind) {
-    case "var": return `v:${e.name}`;
-    case "field": return `${unwrapTargetKey(e.obj)}.${e.field}`;
-    case "tupleProj": return `${unwrapTargetKey(e.obj)}.#${e.index}/${e.arity}`;
-    case "checkedUnwrap": return `${unwrapTargetKey(e.expr)}!`;
-    case "index": return `${unwrapTargetKey(e.arr)}[${unwrapTargetKey(e.idx)}]`;
-    case "stringIndex": return `s:${unwrapTargetKey(e.str)}[${unwrapTargetKey(e.idx)}]`;
-    case "binop": return `(${unwrapTargetKey(e.left)}${e.op}${unwrapTargetKey(e.right)})`;
-    case "unop": return `(${e.op}${unwrapTargetKey(e.expr)})`;
-    case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
-      return `${e.kind}(${unwrapTargetKey(e.expr)})`;
-    default: return JSON.stringify(e);
-  }
-}
-
-const PRESENCE_PROPS = new Set(["isNull", "isUndefined", "isValue", "isSome", "isNone", "Some?", "None?"]);
-
-/** True when `guard` tests the presence of the optional/nullish/map target `key`
- *  (rather than merely passing it as an optional argument to a pure function). */
-function guardsPresenceOf(guard: Expr, key: string): boolean {
-  return anyExpr(guard, x =>
-    (x.kind === "match" && unwrapTargetKey(x.scrutinee) === key) ||
-    ((x.kind === "methodCall" || x.kind === "field") &&
-      PRESENCE_PROPS.has(x.kind === "methodCall" ? x.method : x.field) &&
-      unwrapTargetKey(x.obj) === key) ||
-    (x.kind === "methodCall" && (x.method === "has" || x.method === "contains") && x.args.length === 1 &&
-      `${unwrapTargetKey(x.obj)}[${unwrapTargetKey(x.args[0])}]` === key) ||
-    (x.kind === "binop" && x.op === "in" && `${unwrapTargetKey(x.right)}[${unwrapTargetKey(x.left)}]` === key) ||
-    (x.kind === "binop" && (x.op === "=" || x.op === "≠" || x.op === "==" || x.op === "!=") &&
-      (unwrapTargetKey(x.left) === key || unwrapTargetKey(x.right) === key)));
-}
-
-/** Collect `checkedUnwrap` nodes inside `e` (innermost first) whose presence is
- *  not already established by an enclosing guard inside `e`. */
-function collectCheckedUnwrapsInExpr(e: Expr, out: UnwrapHit[]): void {
-  const rec = (x: Expr) => collectCheckedUnwrapsInExpr(x, out);
-  const guarded = (sub: Expr, guards: Expr[]) => {
-    const inner: UnwrapHit[] = [];
-    collectCheckedUnwrapsInExpr(sub, inner);
-    for (const c of inner) {
-      const k = unwrapTargetKey(c.expr);
-      if (!guards.some(g => guardsPresenceOf(g, k))) out.push(c);
-    }
-  };
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "bool": case "str":
-    case "emptyMap": case "emptySet": case "havoc": case "default":
-    case "lambda": case "forall": case "exists": return;
-    case "checkedUnwrap": rec(e.expr); out.push({ expr: e.expr, isNullish: !!e.isNullish }); return;
-    case "binop":
-      rec(e.left);
-      if (e.op === "∧" || e.op === "∨") guarded(e.right, [e.left]); else rec(e.right);
-      return;
-    case "implies":
-      e.premises.forEach((p, i) => guarded(p, e.premises.slice(0, i)));
-      guarded(e.conclusion, e.premises);
-      return;
-    case "if": rec(e.cond); guarded(e.then, [e.cond]); guarded(e.else, [e.cond]); return;
-    case "match": rec(e.scrutinee); e.arms.forEach(a => guarded(a.body, [e])); return;
-    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct": rec(e.expr); return;
-    case "constructor": case "app": e.args.forEach(rec); return;
-    case "field": case "tupleProj": rec(e.obj); return;
-    case "index": rec(e.arr); rec(e.idx); return;
-    case "stringIndex": rec(e.str); rec(e.idx); return;
-    case "tupleLiteral": case "arrayLiteral": e.elems.forEach(rec); return;
-    case "arrayRange": rec(e.length); return;
-    case "record": if (e.spread) rec(e.spread); e.fields.forEach(f => rec(f.value)); return;
-    case "mapLiteral": e.entries.forEach(en => { rec(en.key); rec(en.value); }); return;
-    case "methodCall": rec(e.obj); e.args.forEach(rec); return;
-    case "let": rec(e.value); rec(e.body); return;
-  }
-}
-
-function collectDirectCheckedUnwraps(s: Stmt): UnwrapHit[] {
-  const out: UnwrapHit[] = [];
-  if (s.kind === "let" || s.kind === "assign" || s.kind === "bind" || s.kind === "let-bind" ||
-      s.kind === "return" || s.kind === "ghostLet" || s.kind === "ghostAssign") collectCheckedUnwrapsInExpr(s.value, out);
-  else if (s.kind === "assert") collectCheckedUnwrapsInExpr(s.expr, out);
-  else if (s.kind === "if") collectCheckedUnwrapsInExpr(s.cond, out);
-  else if (s.kind === "forin") collectCheckedUnwrapsInExpr(s.bound, out);
-  else if (s.kind === "match") collectCheckedUnwrapsInExpr(s.scrutinee, out);
-  return out;
-}
-
-function stmtsAlwaysReturn(stmts: readonly Stmt[], loopExit = false): boolean {
-  return stmts.some(s => s.kind === "return" || (loopExit && (s.kind === "break" || s.kind === "continue")) ||
-    (s.kind === "if" && s.else.length > 0 && stmtsAlwaysReturn(s.then, loopExit) && stmtsAlwaysReturn(s.else, loopExit)) ||
-    (s.kind === "match" && s.arms.length > 0 && s.arms.every(a => stmtsAlwaysReturn(a.body, loopExit))));
-}
-
-function unguardedLoopUnwraps(
-  e: Expr, loopMutated: ReadonlySet<string>, activeGuards: readonly Expr[] = [],
-): { expr: Expr; key: string; isNullish: boolean }[] {
-  if (loopMutated.size === 0) return [];
-  const raw: UnwrapHit[] = [];
-  collectCheckedUnwrapsInExpr(e, raw);
-  const seen = new Set<string>();
-  return raw.flatMap(c => {
-    const root = exprRootVar(c.expr), key = unwrapTargetKey(c.expr);
-    if (!root || !loopMutated.has(root) || seen.has(key) || activeGuards.some(g => guardsPresenceOf(g, key))) return [];
-    seen.add(key);
-    return [{ expr: c.expr, key, isNullish: c.isNullish }];
-  });
-}
-
-const hasEmittedDepProof = (s: string) => s.includes("(by grind)") || s.includes("checkedToNat");
 const isBoolCtxProp = (e: Expr) =>
   isPropValued(e) && !(_boolCtx && ((e.kind === "unop" && e.op === "¬") || (e.kind === "binop" && (e.op === "∧" || e.op === "∨"))));
 
@@ -948,185 +828,108 @@ function emitDecidableCondProp(cond: Expr): string {
   return isBoolCtxProp(cond) ? c : `(${c}) = true`;
 }
 
-function wrapLoopMatches(
-  guards: readonly { expr: Expr; key: string; isNullish: boolean }[],
-  emitInner: () => { text: string; isProp: boolean },
-  mode: "bool" | "prop" | "nat",
-): string {
-  if (guards.length === 0) return emitInner().text;
-  const targets: string[] = [], binders: string[] = [];
-  let inner: { text: string; isProp: boolean };
-  try {
-    for (const g of guards) {
-      targets.push(emitExpr(g.expr));
-      const b = freshName(`_lu${_loopUnwrapCounter++}`);
-      binders.push(b);
-      _loopUnwrapBinders.set(g.key, b);
-    }
-    inner = emitInner();
-  } finally {
-    _loopUnwrapBinders.clear();
-  }
-  let acc = inner.isProp && mode !== "nat" ? `decide (${inner.text})` : inner.text;
-  const fallback = mode === "nat" ? "0" : "false";
-  for (let i = guards.length - 1; i >= 0; i--) {
-    acc = guards[i]!.isNullish
-      ? `(match ${targets[i]} with | .value ${binders[i]} => ${acc} | _ => ${fallback})`
-      : `(match ${targets[i]} with | .some ${binders[i]} => ${acc} | .none => ${fallback})`;
-  }
-  return mode === "prop" ? `${acc} = true` : acc;
+function stmtsAlwaysExitLoopIter(stmts: readonly Stmt[]): boolean {
+  return stmts.some(s => s.kind === "return" || s.kind === "break" || s.kind === "continue" ||
+    (s.kind === "if" && s.else.length > 0 && stmtsAlwaysExitLoopIter(s.then) && stmtsAlwaysExitLoopIter(s.else)) ||
+    (s.kind === "match" && s.arms.length > 0 && s.arms.every(a => stmtsAlwaysExitLoopIter(a.body))));
 }
 
-function emitLoopProp(e: Expr, loopMutated: ReadonlySet<string>, activeGuards: readonly Expr[] = []): string {
-  const s = emitLoopHeaderExpr(e, loopMutated, "prop", activeGuards);
-  return isPropValued(e) || unguardedLoopUnwraps(e, loopMutated, activeGuards).length > 0 ? s : `(${s}) = true`;
+/** True when a loop header spec (`invariant`/`done_with`) should lower `checkedUnwrap`
+ *  via total `optionGet!`/`nullishGet!` rather than elaboration-time `(by grind)`. */
+function useTotalUnwrapInLoopSpec(e: Expr, loopMutated: ReadonlySet<string>): boolean {
+  if (loopMutated.size === 0 || !anyExpr(e, x => x.kind === "checkedUnwrap")) return false;
+  // Preserve `∀ (_h : guard), ...` invariants (e.g. `_loopRet.isSome → ...`)
+  // whose premises already bind the mutated variable in Lean's local context.
+  if (e.kind === "implies" && e.premises.some(p =>
+      anyExpr(p, y => y.kind === "var" && loopMutated.has(y.name)))) return false;
+  return true;
 }
 
-/** Pattern-match any unguarded `checkedUnwrap` on a loop-mutated variable in a loop header
- *  (`while` condition, `invariant`, `decreasing`, or `done_with`), preserving short-circuiting (#541). */
-function emitLoopHeaderExpr(
-  e: Expr, loopMutated: ReadonlySet<string>, mode: "bool" | "prop" | "nat", activeGuards: readonly Expr[] = [],
-): string {
-  const guards = unguardedLoopUnwraps(e, loopMutated, activeGuards);
-  if (guards.length === 0) return emitExpr(e);
-  const sub = (x: Expr, m: "bool" | "prop" | "nat", gs: readonly Expr[]) =>
-    m === "prop" ? emitLoopProp(x, loopMutated, gs) : emitLoopHeaderExpr(x, loopMutated, m, gs);
-  const plainProp = (x: Expr, gs: readonly Expr[]) =>
-    unguardedLoopUnwraps(x, loopMutated, gs).length === 0 && isBoolCtxProp(x);
-  const toCondProp = (x: Expr, s: string, gs: readonly Expr[]) => mode === "prop" || plainProp(x, gs) ? s : `(${s}) = true`;
-  const toArm = (x: Expr, s: string, gs: readonly Expr[]) => mode === "bool" && plainProp(x, gs) ? `decide (${s})` : s;
-
-  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨")) {
-    const rGs = [...activeGuards, e.left];
-    const l = sub(e.left, mode, activeGuards), r = sub(e.right, mode, rGs);
-    if (hasEmittedDepProof(r)) {
-      const h = freshName(`_h${_depIfCounter++}`), [tVal, fVal] = mode === "bool" ? ["true", "false"] : ["True", "False"];
-      const rOut = toArm(e.right, r, rGs), cProp = toCondProp(e.left, l, activeGuards);
-      return e.op === "∧" ? `(if ${h} : ${cProp} then (${rOut}) else ${fVal})` : `(if ${h} : ${cProp} then ${tVal} else (${rOut}))`;
-    }
-    return `(${l}) ${mode === "bool" ? (e.op === "∧" ? "&&" : "||") : e.op} (${r})`;
-  }
-  if (e.kind === "if") {
-    const cGs = [...activeGuards, e.cond];
-    const c = sub(e.cond, mode === "prop" ? "prop" : "bool", activeGuards);
-    const t = toArm(e.then, sub(e.then, mode, cGs), cGs), f = toArm(e.else, sub(e.else, mode, cGs), cGs);
-    if (hasEmittedDepProof(t) || hasEmittedDepProof(f)) {
-      return `(if ${freshName(`_h${_depIfCounter++}`)} : ${toCondProp(e.cond, c, activeGuards)} then (${t}) else (${f}))`;
-    }
-    return `(if ${c} then (${t}) else (${f}))`;
-  }
-  if (e.kind === "implies") {
-    let acc = emitLoopProp(e.conclusion, loopMutated, [...activeGuards, ...e.premises]);
-    for (let i = e.premises.length - 1; i >= 0; i--) {
-      const p = emitLoopProp(e.premises[i], loopMutated, [...activeGuards, ...e.premises.slice(0, i)]);
-      acc = hasEmittedDepProof(acc) ? `∀ (${freshName(`_h${_depIfCounter++}`)} : ${p}), ${acc}` : `(${p}) → ${acc}`;
-    }
-    return `(${acc})`;
-  }
-  return wrapLoopMatches(guards, () => ({ text: emitExpr(e), isProp: isBoolCtxProp(e) }), mode);
+/** Emit `e` with `_loopTotalUnwrap` temporarily set to `total`. */
+function withLoopTotalUnwrap<T>(total: boolean, fn: () => T): T {
+  const prev = _loopTotalUnwrap;
+  _loopTotalUnwrap = total;
+  try { return fn(); } finally { _loopTotalUnwrap = prev; }
 }
 
-/** Short-circuit presence obligation for any loop-mutated `checkedUnwrap` replaced with
- *  a total `match ... | .none => false` in a `while` condition (#541). */
-function loopCondWfProp(e: Expr, loopMutated: ReadonlySet<string>, activeGuards: readonly Expr[] = []): string | null {
-  const guards = unguardedLoopUnwraps(e, loopMutated, activeGuards);
-  if (guards.length === 0) return null;
+/** Exact short-circuit presence obligation for `checkedUnwrap`s in a `while` condition
+ *  lowered via total `optionGet!`/`nullishGet!` (called with `_boolCtx = false`,
+ *  `_loopTotalUnwrap = true`). */
+function loopCondWfProp(e: Expr): string | null {
+  if (!anyExpr(e, x => x.kind === "checkedUnwrap")) return null;
   const join = (a: string | null, b: string | null) => a && b ? `(${a}) ∧ (${b})` : a ?? b;
-  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨")) {
-    const lw = loopCondWfProp(e.left, loopMutated, activeGuards);
-    const rw = loopCondWfProp(e.right, loopMutated, [...activeGuards, e.left]);
-    if (!rw) return lw;
-    const lp = emitLoopProp(e.left, loopMutated, activeGuards);
-    return join(lw, e.op === "∧" ? `(${lp}) → (${rw})` : `(${lp}) ∨ (${rw})`);
+  const asProp = (x: Expr) => {
+    const s = emitExpr(x);
+    return isPropValued(x) ? s : `(${s}) = true`;
+  };
+  switch (e.kind) {
+    case "checkedUnwrap":
+      if (e.isNullish) _needsNullish = true;
+      return join(loopCondWfProp(e.expr), e.isNullish ? `(${emitExpr(e.expr)}).isValue = true` : `(${emitExpr(e.expr)}).isSome = true`);
+    case "binop":
+      if (e.op === "∧" || e.op === "∨") {
+        const lw = loopCondWfProp(e.left), rw = loopCondWfProp(e.right);
+        if (!rw) return lw;
+        const lp = asProp(e.left);
+        return join(lw, e.op === "∧" ? `(${lp}) → (${rw})` : `(${lp}) ∨ (${rw})`);
+      }
+      return join(loopCondWfProp(e.left), loopCondWfProp(e.right));
+    case "if": {
+      const cw = loopCondWfProp(e.cond), tw = loopCondWfProp(e.then), ew = loopCondWfProp(e.else);
+      if (!tw && !ew) return cw;
+      const cp = asProp(e.cond);
+      return join(cw, join(tw && `(${cp}) → (${tw})`, ew && `¬(${cp}) → (${ew})`));
+    }
+    case "match": {
+      const sw = loopCondWfProp(e.scrutinee);
+      const armWfs = e.arms.map(a => loopCondWfProp(a.body));
+      if (armWfs.every(w => w === null)) return sw;
+      const arms = e.arms.map((a, i) => `| ${renderLeanPattern(a.pattern)} => ${armWfs[i] ?? "True"}`).join(" ");
+      return join(sw, `(match ${emitExpr(e.scrutinee)} with ${arms})`);
+    }
+    case "let": {
+      const vw = loopCondWfProp(e.value), bw = loopCondWfProp(e.body);
+      return join(vw, bw && `(let ${escapeName(e.name)}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${bw})`);
+    }
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct":
+      return loopCondWfProp(e.expr);
+    case "field": case "tupleProj": return loopCondWfProp(e.obj);
+    case "index": return join(loopCondWfProp(e.arr), loopCondWfProp(e.idx));
+    case "stringIndex": return join(loopCondWfProp(e.str), loopCondWfProp(e.idx));
+    case "methodCall": return [e.obj, ...e.args].reduce<string | null>((a, x) => join(a, loopCondWfProp(x)), null);
+    case "app": case "constructor": return e.args.reduce<string | null>((a, x) => join(a, loopCondWfProp(x)), null);
+    case "arrayLiteral": case "tupleLiteral": return e.elems.reduce<string | null>((a, x) => join(a, loopCondWfProp(x)), null);
+    case "arrayRange": return loopCondWfProp(e.length);
+    case "record": return [...(e.spread ? [e.spread] : []), ...e.fields.map(f => f.value)].reduce<string | null>((a, x) => join(a, loopCondWfProp(x)), null);
+    case "mapLiteral": return e.entries.reduce<string | null>((a, en) => join(a, join(loopCondWfProp(en.key), loopCondWfProp(en.value))), null);
+    default: return null;
   }
-  if (e.kind === "if") {
-    const cw = loopCondWfProp(e.cond, loopMutated, activeGuards);
-    const tw = loopCondWfProp(e.then, loopMutated, [...activeGuards, e.cond]);
-    const ew = loopCondWfProp(e.else, loopMutated, [...activeGuards, e.cond]);
-    if (!tw && !ew) return cw;
-    const cp = emitLoopProp(e.cond, loopMutated, activeGuards);
-    return join(cw, join(tw && `(${cp}) → (${tw})`, ew && `¬(${cp}) → (${ew})`));
-  }
-  const last = guards[guards.length - 1]!;
-  return wrapLoopMatches(guards.slice(0, -1), () => {
-    const t = emitExpr(last.expr);
-    return { text: last.isNullish ? `(${t}).isValue = true` : `(${t}).isSome = true`, isProp: true };
-  }, "prop");
 }
 
-function emitStmts(
-  stmts: Stmt[],
-  indent: number,
-  joinMutated: ReadonlySet<string> = new Set(),
-  tailRetTy: Ty | null = null,
-  guardedKeys: ReadonlySet<string> = new Set(),
-): string {
+function emitStmts(stmts: Stmt[], indent: number): string {
   const pad = "  ".repeat(indent);
   const out: string[] = [];
-  const mutated = new Set(joinMutated);
-  let guarded = new Set(guardedKeys);
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
-    // Lean's `do`-block elaborator forgets outer dependent `_h` hypotheses on
-    // mutable locals after a control-flow join point (`if`/`while`/`match`) or
-    // inside a loop body. Re-establish presence locally via `if _hN : ... then`
-    // over the continuation with `else assertGadget ((false) = true)` so `grind`
-    // elaborates `.get` while Velvet's WP discharges the unreachable branch (#530).
-    if (mutated.size > 0) {
-      const cu = collectDirectCheckedUnwraps(s).find(c => {
-        const root = exprRootVar(c.expr);
-        return root !== null && mutated.has(root) && !guarded.has(emitExpr(c.expr));
-      });
-      if (cu) {
-        const targetText = emitExpr(cu.expr);
-        const pred = cu.isNullish ? `(${targetText}).isValue = true` : `(${targetText}).isSome = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
-        const nextGuarded = new Set(guarded);
-        nextGuarded.add(targetText);
-        const tail = stmts.slice(i);
-        const isTailReturn = tailRetTy !== null && stmtsAlwaysReturn(tail);
-        const elseBody = isTailReturn
-          ? `${pad}  assertGadget ((false) = true)\n${pad}  return (default : ${tyToLean(tailRetTy)})`
-          : `${pad}  assertGadget ((false) = true)`;
-        out.push(
-          `${pad}if ${h} : ${pred} then\n${emitStmts(tail, indent + 1, mutated, tailRetTy, nextGuarded)}\n${pad}else\n${elseBody}`,
-        );
-        break;
-      }
-    }
-    // Early-exit `if` followed by statements containing `checkedUnwrap`:
+    // Early-exit `if` followed by statements containing `checkedToNat` / `checkedUnwrap`:
     // nest the continuation in the `else` branch of a dependent `if _hN : ...`
-    // so Lean keeps the negated guard in local proof context for `grind`.
+    // so Lean keeps the negated guard in local proof context.
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
         anyExprInStmts(rest, needsDepProof)) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
-      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1, mutated, null, guarded)}\n${pad}else\n${emitStmts(rest, indent + 1, mutated, tailRetTy, guarded)}`);
+      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
       break;
     }
-    const isLast = i === stmts.length - 1;
-    out.push(emitStmt(s, indent, mutated, isLast ? tailRetTy : null, guarded));
-    if (s.kind === "if" || s.kind === "while" || s.kind === "forin" || s.kind === "match") {
-      const assigned = collectAssignedIrTargets([s]);
-      if (assigned.size > 0) {
-        for (const v of assigned) mutated.add(v);
-        guarded = new Set();
-      }
-    }
+    out.push(emitStmt(s, indent));
   }
   return out.join("\n");
 }
 
-function emitStmt(
-  s: Stmt,
-  indent: number,
-  joinMutated: ReadonlySet<string> = new Set(),
-  tailRetTy: Ty | null = null,
-  guardedKeys: ReadonlySet<string> = new Set(),
-): string {
+function emitStmt(s: Stmt, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (s.kind) {
     case "let": {
@@ -1170,7 +973,7 @@ function emitStmt(
 
     case "if": {
       const emitBlock = (stmts: Stmt[], ind: number): string =>
-        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind, joinMutated, tailRetTy, guardedKeys);
+        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
       const hasCU = anyExprInStmts(s.then, needsDepProof) ||
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
@@ -1209,13 +1012,13 @@ function emitStmt(
           if (someArm.body.length === 0) {
             lines.push(`${pad}  pure ()`);
           } else {
-            lines.push(emitStmts(someArm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
+            lines.push(emitStmts(someArm.body, indent + 1));
           }
           lines.push(`${pad}else`);
           if (noneArm.body.length === 0) {
             lines.push(`${pad}  pure ()`);
           } else {
-            lines.push(emitStmts(noneArm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
+            lines.push(emitStmts(noneArm.body, indent + 1));
           }
           return lines.join("\n");
         }
@@ -1227,52 +1030,60 @@ function emitStmt(
         if (arm.body.length === 0) {
           lines.push(`${pad}  pure ()`);
         } else {
-          lines.push(emitStmts(arm.body, indent + 1, joinMutated, tailRetTy, guardedKeys));
+          lines.push(emitStmts(arm.body, indent + 1));
         }
       }
       return lines.join("\n");
     }
 
     case "while": {
-      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
+      const loopMutated = collectAssignedIrTargets(s.body);
       // Guard is computational (Bool); invariants / done_with / WF are Prop.
       const prevBoolCtx = _boolCtx;
       _boolCtx = false;
-      const wf = loopCondWfProp(s.cond, loopMutated);
+      const wf = withLoopTotalUnwrap(true, () => loopCondWfProp(s.cond));
       _boolCtx = prevBoolCtx;
       const lines: string[] = [];
       if (wf) lines.push(`${pad}assertGadget (${wf})`);
-      lines.push(`${pad}while ${emitLoopHeaderExpr(s.cond, loopMutated, "bool")}`);
+      lines.push(`${pad}while ${withLoopTotalUnwrap(wf !== null, () => emitExpr(s.cond))}`);
       _boolCtx = false;
       for (const inv of s.invariants) {
-        lines.push(`${pad}  invariant invariant_${++_invariantIndex}: (${emitLoopHeaderExpr(inv, loopMutated, "prop")} : Prop)`);
+        const text = withLoopTotalUnwrap(useTotalUnwrapInLoopSpec(inv, loopMutated), () => emitExpr(inv));
+        lines.push(`${pad}  invariant invariant_${++_invariantIndex}: (${text} : Prop)`);
       }
-      if (s.decreasing) lines.push(`${pad}  decreasing ${emitLoopHeaderExpr(s.decreasing, loopMutated, "nat")}`);
-      if (s.doneWith) lines.push(`${pad}  done_with (${emitLoopHeaderExpr(s.doneWith, loopMutated, "prop")} : Prop)`);
+      if (s.decreasing) {
+        const dec = withLoopTotalUnwrap(loopMutated.size > 0 && anyExpr(s.decreasing, x => x.kind === "checkedUnwrap"), () => emitExpr(s.decreasing!));
+        lines.push(`${pad}  decreasing ${dec}`);
+      }
+      if (s.doneWith) {
+        const dw = withLoopTotalUnwrap(useTotalUnwrapInLoopSpec(s.doneWith, loopMutated), () => emitExpr(s.doneWith!));
+        lines.push(`${pad}  done_with (${dw} : Prop)`);
+      }
       _boolCtx = prevBoolCtx;
       lines.push(`${pad}do`);
       const prevContinueWf = _loopContinueWf;
       _loopContinueWf = wf;
       try {
-        if (s.body.length > 0 || !wf) lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
+        if (s.body.length > 0 || !wf) lines.push(emitStmts(s.body, indent + 1));
       } finally {
         _loopContinueWf = prevContinueWf;
       }
-      if (wf && !stmtsAlwaysReturn(s.body, true)) lines.push(`${pad}  assertGadget (${wf})`);
+      if (wf && !stmtsAlwaysExitLoopIter(s.body)) lines.push(`${pad}  assertGadget (${wf})`);
       return lines.join("\n");
     }
 
     case "forin": {
       // Velvet 2 needs an explicit exit assertion when invariants use the cursor.
       // Preserve the range endpoint used by the old rule, including on `break`.
-      const loopMutated = new Set([...joinMutated, ...collectAssignedIrTargets(s.body)]);
+      const loopMutated = collectAssignedIrTargets(s.body);
       const stop = freshName(`_rangeStop${_rangeIndex++}`);
       const idx = escapeName(s.idx);
       const lines = [`${pad}let ${stop} : Nat := ${emitExpr(s.bound)}`,
         `${pad}for ${idx} in [:${stop}]`];
       const prevBoolCtx = _boolCtx;
       _boolCtx = false;
-      const invariants = s.invariants.map(inv => `(${emitLoopHeaderExpr(inv, loopMutated, "prop")} : Prop)`);
+      const invariants = s.invariants.map(inv =>
+        `(${withLoopTotalUnwrap(useTotalUnwrapInLoopSpec(inv, loopMutated), () => emitExpr(inv))} : Prop)`);
       for (const inv of invariants)
         lines.push(`${pad}  invariant invariant_${++_invariantIndex}: ${inv}`);
       if (invariants.length > 0)
@@ -1283,7 +1094,7 @@ function emitStmt(
       const prevContinueWf = _loopContinueWf;
       _loopContinueWf = null;
       try {
-        lines.push(emitStmts(s.body, indent + 1, loopMutated, null, new Set()));
+        lines.push(emitStmts(s.body, indent + 1));
       } finally {
         _loopContinueWf = prevContinueWf;
       }
@@ -1409,7 +1220,7 @@ function emitDecl(d: Decl): string {
       d.ensures.forEach((e, i) => lines.push(`  ensures ensures_${i + 1}: (${emitExpr(e)} : Prop)`));
       lines.push("  do");
       _boolCtx = true;
-      lines.push(emitStmts(d.body, 2, new Set(), d.returnType));
+      lines.push(emitStmts(d.body, 2));
       _boolCtx = prevBoolCtx;
       return lines.join("\n");
     }
@@ -1504,8 +1315,7 @@ export function resetLeanModule(): void {
   _needsUnknown = false;
   _unknownEmitted = false;
   _depIfCounter = 0;
-  _loopUnwrapCounter = 0;
-  _loopUnwrapBinders.clear();
+  _loopTotalUnwrap = false;
   _loopContinueWf = null;
   _boolCtx = false;
 }
@@ -1518,8 +1328,7 @@ export function emitLeanFile(file: Module): string {
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
-  _loopUnwrapCounter = 0;
-  _loopUnwrapBinders.clear();
+  _loopTotalUnwrap = false;
   _loopContinueWf = null;
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set

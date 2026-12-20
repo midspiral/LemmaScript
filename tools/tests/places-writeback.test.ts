@@ -498,6 +498,44 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  }",
       "  return 0;",
       "}",
+      "export function pushAllPos(arr: number[] | undefined, n: number): number {",
+      "  //@ requires n >= 0",
+      "  //@ requires arr !== undefined ==> forall(k: nat, k < arr.length ==> arr[k] >= 0)",
+      "  //@ ensures arr !== undefined && n > 0 ==> \\result === 1",
+      "  if (arr !== undefined) {",
+      "    let i = 0;",
+      "    while (i < n) {",
+      "      //@ invariant 0 <= i && i <= n",
+      "      //@ invariant arr !== undefined && arr.length >= i",
+      "      //@ invariant forall(k: nat, k < arr.length ==> arr[k] >= 0)",
+      "      //@ decreases n - i",
+      "      arr.push(i);",
+      "      i = i + 1;",
+      "    }",
+      "    if (n > 0) return arr[0] >= 0 ? 1 : 0;",
+      "  }",
+      "  return 0;",
+      "}",
+      "export function shortCircuitAfterAssign(arr: number[] | undefined, c: boolean): boolean {",
+      "  //@ ensures c ==> \\result === true",
+      "  if (c) {",
+      "    arr = undefined;",
+      "  } else {",
+      "    arr = [1];",
+      "  }",
+      "  return c || arr!.length > 0;",
+      "}",
+      "export function makeSome(): number[] | undefined {",
+      "  //@ ensures \\result !== undefined",
+      "  let out: number[] | undefined = [1];",
+      "  return out;",
+      "}",
+      "export function bindReassignPush(arr?: number[]): number {",
+      "  //@ ensures \\result >= 1",
+      "  arr = makeSome();",
+      "  arr!.push(2);",
+      "  return arr!.length;",
+      "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
       '    case "a": return u.v;',
@@ -511,23 +549,18 @@ test("review regressions (#49): union variant field/index assign, optional field
     const leanTypes = typesFile ? emitLeanFile(typesFile) : "";
     const leanDef = emitLeanFile(defFile);
     assert.doesNotMatch(leanDef, /let mut _arr_val/, "Lean should not emit someMatch binder let-mut shadow");
-    assert.match(leanDef, /arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 1\)/, "Lean should update live optional storage directly via checkedUnwrap");
-    assert.match(leanDef, /if _h\d+ : \(arr\)\.isSome = true then\n\s+arr := some \(Array\.push \(\(arr\)\.get \(by grind\)\) 2\)\n\s+else\n\s+assertGadget \(\(false\) = true\)/, "Lean should re-guard checkedUnwrap after a mutating if join point");
+    assert.match(leanDef, /let _u\d+ ← LemmaScript\.unwrapOption arr\n\s+arr := some \(Array\.push _u\d+ 1\)/, "Lean should lift checkedUnwrap via Velvet unwrapOption");
+    const pushOptJoinBody = leanDef.slice(leanDef.indexOf("method pushOptJoin"), leanDef.indexOf("method pushThenCheck"));
+    assert.doesNotMatch(pushOptJoinBody, /\(by grind\)/, "method do-block should discharge checkedUnwrap in Velvet WP rather than (by grind)");
     const pushThenCheckBody = leanDef.slice(leanDef.indexOf("method pushThenCheck"), leanDef.indexOf("method tailIfReturn"));
-    assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its presence guard inside the short-circuiting return expression");
-    const tailIfBody = leanDef.slice(leanDef.indexOf("method tailIfReturn"), leanDef.indexOf("method flagTernaryAfterJoin"));
-    assert.match(tailIfBody, /assertGadget \(\(false\) = true\)\n\s+return \(default : Int\)/, "tail returning if-else after join point must emit typed fallback return");
-    const flagTernaryBody = leanDef.slice(leanDef.indexOf("method flagTernaryAfterJoin"), leanDef.indexOf("method boolAndAfterJoin"));
-    assert.match(flagTernaryBody, /if _h\d+ : \(arr\)\.isSome = true then\n\s+return \(if _h\d+ : \(flag\) = true/, "ternary under unrelated guard after join point must re-guard arr");
+    assert.doesNotMatch(pushThenCheckBody, /assertGadget/, "pushThenCheck must keep its unwrap inside the short-circuiting branch");
     const drainWhileBody = leanDef.slice(leanDef.indexOf("method drainWhile"), leanDef.indexOf("method first"));
-    assert.match(drainWhileBody, /while \(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)/, "while condition over loop-mutated optional must pattern-match rather than calling .get (by grind)");
+    assert.match(drainWhileBody, /assertGadget \(\(arr\)\.isSome = true\)\n\s+while \(\(LemmaScript\.optionGet! \(arr\)\)\)\.size > 0/, "while condition over optional must emit presence WF + optionGet!");
     const firstBody = leanDef.slice(leanDef.indexOf("method first"), leanDef.indexOf("method firstUndefined"));
     assert.match(firstBody, /assertGadget \(\(n = 0\) ∨ \(\(arr\)\.isSome = true\)\)/, "while condition with short-circuiting unwrap must check short-circuit presence WF");
-    assert.match(firstBody, /while \(n = 0\) \|\| \(\(match arr with \| \.some _lu\d+ => decide \(\(_lu\d+\)\.size > 0\) \| \.none => false\)\)/, "while condition must keep pattern-match inside the short-circuiting operand");
+    assert.match(firstBody, /while n = 0 \|\| \(\(LemmaScript\.optionGet! \(arr\)\)\)\.size > 0/, "while condition must preserve short-circuiting over optionGet!");
     const monadicKeyBody = leanDef.slice(leanDef.indexOf("method pushMapMonadicKey"), leanDef.indexOf("method siblingFieldCondAfterJoin"));
     assert.match(monadicKeyBody, /let _t\d+ ← getKey k\n\s+if m\.contains _t\d+ then/, "m.get(getKey(k))?.push(...) must lift monadic key call once before the presence check");
-    const siblingCondBody = leanDef.slice(leanDef.indexOf("method siblingFieldCondAfterJoin"), leanDef.indexOf("method pushUnion"));
-    assert.match(siblingCondBody, /if _h\d+ : \(b\.items\)\.isSome = true then\n\s+return \(match b\.other with/, "presence check on sibling field b.other must not suppress join-point re-guard on b.items");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
 
     // When Lean/lake is installed locally, verify all join-point & loop-header methods
@@ -554,7 +587,11 @@ test("review regressions (#49): union variant field/index assign, optional field
         `prove_correct truthyOptAndPush by\n  velvet_vcgen [truthyOptAndPush] with finish\n\n` +
         `prove_correct getKey by\n  velvet_vcgen [getKey] with finish\n\n` +
         `prove_correct pushMapMonadicKey by\n  velvet_vcgen [pushMapMonadicKey, getKey] with finish\n\n` +
-        `prove_correct siblingFieldCondAfterJoin by\n  velvet_vcgen [siblingFieldCondAfterJoin] with finish\n`,
+        `prove_correct siblingFieldCondAfterJoin by\n  velvet_vcgen [siblingFieldCondAfterJoin] with finish\n\n` +
+        `prove_correct pushAllPos by\n  velvet_vcgen [pushAllPos] with finish\n\n` +
+        `prove_correct shortCircuitAfterAssign by\n  velvet_vcgen [shortCircuitAfterAssign] with finish\n\n` +
+        `prove_correct makeSome by\n  velvet_vcgen [makeSome] with finish\n\n` +
+        `prove_correct bindReassignPush by\n  velvet_vcgen [bindReassignPush, makeSome] with finish\n`,
       );
       const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
         cwd: repoRoot,

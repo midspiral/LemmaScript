@@ -756,7 +756,7 @@ function promoteAssignedLets(stmts: Stmt[]): Stmt[] {
  *  the path). Each `field` step emits a record/union update and recurses on
  *  `recv.obj`; each `checkedUnwrap` step re-wraps in `Option.Some` /
  *  `Nullish.Value` and recurses on `recv.expr`. */
-function buildPlaceWrite(recv: TExpr, newVal: Expr): { target: string; value: Expr } | null {
+function buildPlaceWrite(recv: TExpr, newVal: Expr, binds: Stmt[] | null = null): { target: string; value: Expr } | null {
   if (recv.kind === "var") return { target: recv.name, value: newVal };
   if (recv.kind === "field") {
     const objTy = recv.obj.ty.kind === "optional" || recv.obj.ty.kind === "nullish"
@@ -767,15 +767,15 @@ function buildPlaceWrite(recv: TExpr, newVal: Expr): { target: string; value: Ex
       : undefined;
     const upd: Expr = {
       kind: "record",
-      spread: lowerExpr(recv.obj, null),
+      spread: lowerExpr(recv.obj, binds),
       fields: [{ name: recv.field, value: newVal }],
       ...(unionBase ? { ctor: recv.ofVariant, ctorOf: unionBase } : {}),
     };
-    return buildPlaceWrite(recv.obj, upd);
+    return buildPlaceWrite(recv.obj, upd, binds);
   }
   if (recv.kind === "checkedUnwrap") {
     const wrapped = wrapCheckedUnwrapValue(newVal, recv.expr.ty);
-    return buildPlaceWrite(recv.expr, wrapped);
+    return buildPlaceWrite(recv.expr, wrapped, binds);
   }
   return null;
 }
@@ -955,7 +955,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return {
           kind: "binop",
           op: e.op === "===" ? "=" : "≠",
-          left: transformExpr(e.left.obj),
+          left: lowerExpr(e.left.obj, binds),
           right: { kind: "constructor", name: e.right.value, type: objTy, args: [] },
         };
       }
@@ -1297,11 +1297,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "field":
       if (e.field === "length" && isArray(e.obj.ty))
-        return { kind: "field", obj: transformExpr(e.obj), field: "size" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "size" };
       if (e.field === "length" && e.obj.ty.kind === "string")
-        return { kind: "field", obj: transformExpr(e.obj), field: "length" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "length" };
       if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"))
-        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "collectionSize" };
       // Boolean discriminant bare access: `result.ok` where Result has variants
       // {ok: true, ...} | {ok: false, ...}. String discriminants are always used via
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
@@ -1310,7 +1310,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.isDiscriminant && e.obj.ty.kind === "user") {
         const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
         if (decl?.variants?.some(v => v.name === "true")) {
-          return { kind: "field", obj: transformExpr(e.obj), field: "true_?" };
+          return { kind: "field", obj: lowerExpr(e.obj, binds), field: "true_?" };
         }
         // Surviving string-discriminant read (`x.kind` used as a value —
         // compared against another union's tag, passed as an argument, …):
@@ -1347,29 +1347,29 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             );
           }
           const ctor = e.ofVariant;
-          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
+          return { kind: "field", obj: lowerExpr(e.obj, binds), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isDeclaredFieldOwner(e.obj.ty) };
+      return { kind: "field", obj: lowerExpr(e.obj, binds), field: e.field, datatypeField: isDeclaredFieldOwner(e.obj.ty) };
 
     case "index": {
       if (e.obj.ty.kind === "string") {
         return { kind: "stringIndex", str: lowerExpr(e.obj, binds), idx: lowerExpr(e.idx, binds) };
       }
-      const idx = transformExpr(e.idx);
+      const idx = lowerExpr(e.idx, binds);
       if (e.obj.ty.kind === "tuple") {
         // resolve guarantees a numeric-literal index here; project at that slot.
-        return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
+        return { kind: "tupleProj", obj: lowerExpr(e.obj, binds), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
         // Mirrors the .get() → .getDirect switch below: when resolve has
         // narrowed the key (via `k in m`), or the result type is already
         // non-optional/non-nullish, emit direct access; otherwise emit `get`.
         const method = (e.narrowedMapKey || (e.ty.kind !== "optional" && e.ty.kind !== "nullish")) ? "getDirect" : "get";
-        return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
+        return { kind: "methodCall", obj: lowerExpr(e.obj, binds), objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
-      return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
+      return { kind: "index", arr: lowerExpr(e.obj, binds), idx: wrappedIdx };
     }
 
     case "call": {
@@ -1906,7 +1906,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const scrutinee = lowerExpr(e.obj, binds);
         const binder = freshName(`_oc${_liftCounter++}_val`);
         const bodyT = applyChain({ kind: "var", name: binder, ty: e.obj.ty.inner }, e.chain);
-        let valBody = lowerExpr(bodyT, binds);
+        const valBinds: Stmt[] | null = binds ? [] : null;
+        let valBody = lowerExpr(bodyT, valBinds);
         let absentBody: Expr;
         if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, bodyT);
@@ -1914,6 +1915,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         } else {
           valBody = wrapOptionalBranch(valBody, bodyT);
           absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
+        }
+        if (binds && valBinds?.length) {
+          const name = freshName(`_branch${_branchCounter++}`);
+          binds.push({ kind: "let", name, type: e.ty, mutable: true,
+            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+          binds.push({ kind: "match", scrutinee, arms: [
+            { pattern: pCtor("nullishValue", binder), body: [...valBinds, { kind: "assign", target: name, value: valBody }] },
+            { pattern: pCtor("nullishNull"), body: [{ kind: "assign", target: name, value: absentBody }] },
+            { pattern: pCtor("nullishUndefined"), body: [{ kind: "assign", target: name, value: absentBody }] },
+          ] });
+          return { kind: "var", name };
         }
         return nullishMatch(scrutinee, binder, valBody, absentBody);
       }
@@ -1927,13 +1939,26 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const binder = freshName(`_oc${_liftCounter++}_val`);
         const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
         let valBody: Expr = { kind: "var", name: binder };
-        let rightBody = lowerExpr(e.right, binds);
+        const rightBinds: Stmt[] | null = binds ? [] : null;
+        let rightBody = lowerExpr(e.right, rightBinds);
         if (e.ty.kind === "optional") {
           valBody = wrapOptionalBranch(valBody, rawBinder);
           rightBody = wrapOptionalBranch(rightBody, e.right);
         } else if (e.ty.kind === "nullish") {
           valBody = wrapNullishBranch(valBody, rawBinder);
           rightBody = wrapNullishBranch(rightBody, e.right);
+        }
+        if (binds && rightBinds?.length) {
+          const name = freshName(`_branch${_branchCounter++}`);
+          binds.push({ kind: "let", name, type: e.ty, mutable: true,
+            value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+          const absentStmts: Stmt[] = [...rightBinds, { kind: "assign", target: name, value: rightBody }];
+          binds.push({ kind: "match", scrutinee, arms: [
+            { pattern: pCtor("nullishValue", binder), body: [{ kind: "assign", target: name, value: valBody }] },
+            { pattern: pCtor("nullishNull"), body: absentStmts },
+            { pattern: pCtor("nullishUndefined"), body: absentStmts },
+          ] });
+          return { kind: "var", name };
         }
         return nullishMatch(scrutinee, binder, valBody, rightBody);
       }
@@ -1950,8 +1975,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       }
       return { kind: "havoc", type: e.ty };
 
-    case "checkedUnwrap":
-      return { kind: "checkedUnwrap", expr: lowerExpr(e.expr, binds), ...(e.expr.ty.kind === "nullish" ? { isNullish: true } : {}) };
+    case "checkedUnwrap": {
+      const inner = lowerExpr(e.expr, binds);
+      const isNullish = e.expr.ty.kind === "nullish";
+      if (_opts.backend === "lean" && binds !== null) {
+        const name = freshName(`_u${_liftCounter++}`);
+        const fn = isNullish ? "LemmaScript.unwrapNullish" : "LemmaScript.unwrapOption";
+        binds.push({ kind: "let-bind", name, value: { kind: "app", fn, args: [inner] } });
+        return { kind: "var", name };
+      }
+      return { kind: "checkedUnwrap", expr: inner, ...(isNullish ? { isNullish: true } : {}) };
+    }
 
     case "seqDistinct":
       return { kind: "seqDistinct", expr: lowerExpr(e.expr, binds) };
@@ -2022,8 +2056,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const pathHint = varName ?? scrutineeHint(e.scrutinee);
       const wrapOpt = e.ty.kind === "optional";
       const wrapNullish = e.ty.kind === "nullish";
-      const lowered = e.cases.map(c => lowerExpr(c.body, binds));
-      const loweredFallthrough = e.fallthrough ? lowerExpr(e.fallthrough, binds) : null;
+      const caseBinds: (Stmt[] | null)[] = e.cases.map(() => binds ? [] : null);
+      const fallthroughBinds: Stmt[] | null = binds ? [] : null;
+      const lowered = e.cases.map((c, i) => lowerExpr(c.body, caseBinds[i]!));
+      const loweredFallthrough = e.fallthrough ? lowerExpr(e.fallthrough, fallthroughBinds) : null;
       // The arms may already read a binder minted for an enclosing narrowing
       // with the same hint (`u` and `m.u` both give `_u_arr`). Prime this
       // match's binders past those names so the arm does not capture them.
@@ -2031,6 +2067,28 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       for (const b of [...lowered, ...(loweredFallthrough ? [loweredFallthrough] : [])])
         anyExpr(b, x => { if (x.kind === "var") read.add(x.name); return false; });
       const taken = (n: string) => read.has(n);
+      const hasArmBinds = !!binds && (caseBinds.some(b => b && b.length > 0) || (fallthroughBinds?.length ?? 0) > 0);
+      if (hasArmBinds && binds) {
+        const name = freshName(`_branch${_branchCounter++}`);
+        binds.push({ kind: "let", name, type: e.ty, mutable: true,
+          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
+        const stmtArms: { pattern: MatchPattern; body: Stmt[] }[] = e.cases.map((c, i) => {
+          const variant = decl?.variants?.find(v => v.name === c.variant);
+          const fields = variant?.fields ?? [];
+          let body = lowered[i];
+          if (wrapOpt) body = wrapOptionalBranch(body, c.body);
+          else if (wrapNullish) body = wrapNullishBranch(body, c.body);
+          return { pattern: buildWildcardMatchPattern(c.variant, fields), body: [...(caseBinds[i] ?? []), { kind: "assign", target: name, value: body }] };
+        });
+        if (e.fallthrough && loweredFallthrough) {
+          let body = loweredFallthrough;
+          if (wrapOpt) body = wrapOptionalBranch(body, e.fallthrough);
+          else if (wrapNullish) body = wrapNullishBranch(body, e.fallthrough);
+          stmtArms.push({ pattern: pWild(), body: [...(fallthroughBinds ?? []), { kind: "assign", target: name, value: body }] });
+        }
+        binds.push({ kind: "match", scrutinee: varName !== undefined ? varE(varName) : scrutinee, arms: stmtArms, unionType: e.typeName });
+        return { kind: "var", name };
+      }
       const arms: MatchArm[] = e.cases.map((c, i) => {
         const variant = decl?.variants?.find(v => v.name === c.variant);
         const fields = variant?.fields ?? [];
@@ -2248,12 +2306,13 @@ function negateExpr(e: Expr): Expr {
  *  nonemptiness. Optional or discarded results still need an empty-array guard.
  *  Value callers evaluate `result` before `writeStmts` and only assign to the
  *  destination afterward so `t = t.children.shift()!` mutates the original `t`. */
-function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "pop" | "shift"; result: Expr; writeStmts: Stmt[] } | null {
+function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "pop" | "shift"; result: Expr; binds: Stmt[]; writeStmts: Stmt[] } | null {
   if (e.kind !== "call" || e.fn.kind !== "field" || e.fn.obj.ty.kind !== "array") return null;
   const method = e.fn.field;
   if (method !== "pop" && method !== "shift") return null;
   const obj = e.fn.obj;
-  const arrExpr = lowerExpr(obj, null);
+  const binds: Stmt[] = [];
+  const arrExpr = lowerExpr(obj, binds);
   const arrLen: Expr = { kind: "field", obj: arrExpr, field: "size" };
   const isNonEmpty: Expr = { kind: "binop", op: ">", left: arrLen, right: { kind: "num", value: 0 } };
   const index: Expr = method === "pop"
@@ -2270,11 +2329,12 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   const nextArr: Expr = needsEmptyGuard
     ? { kind: "if", cond: isNonEmpty, then: truncated, else: arrExpr }
     : truncated;
-  const write = buildPlaceWrite(obj, nextArr);
+  const write = buildPlaceWrite(obj, nextArr, binds);
   if (!write) return null;
   return {
     method,
     result,
+    binds,
     writeStmts: [{ kind: "assign", target: write.target, value: write.value }],
   };
 }
@@ -2573,7 +2633,8 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
     if (s.kind === "forof") {
       const headName = s.names[0];
       const headTy = s.nameTypes[0] ?? { kind: "unknown" as const };
-      const iterExpr = transformExpr(s.iterable);
+      const { binds: iterBinds, expr: iterExpr } = liftMethodCalls(s.iterable);
+      result.push(...iterBinds);
 
       // All for-of shapes lower to the same range loop `for idx in 0..seq.size`;
       // they differ only in (a) which indexable `seq` is iterated and (b) the
@@ -2883,6 +2944,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const popOrShiftLet = lowerArrayPopOrShift(s.init, "value");
       if (popOrShiftLet) {
         return [
+          ...popOrShiftLet.binds,
           { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: popOrShiftLet.result },
           ...popOrShiftLet.writeStmts,
         ];
@@ -2948,6 +3010,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const tmp = freshName(`_${popOrShiftAssign.method}${_liftCounter++}`);
         const assignTmp: TStmt = { ...s, value: { kind: "var", name: tmp, ty: s.value.ty } };
         return [
+          ...popOrShiftAssign.binds,
           { kind: "let", name: tmp, type: s.value.ty, mutable: false, value: popOrShiftAssign.result },
           ...popOrShiftAssign.writeStmts,
           ...transformStmt(assignTmp, typeDecls),
@@ -2971,7 +3034,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           : fieldTy?.kind === "optional"
             ? wrapOptionalBranch(expr, s.value)
             : expr;
-        const write = buildPlaceWrite(targetPlace, rhsExpr);
+        const write = buildPlaceWrite(targetPlace, rhsExpr, binds);
         if (write) {
           return [...binds, { kind: "assign", target: write.target, value: write.value }];
         }
@@ -3006,13 +3069,13 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       // Non-Place receivers (e.g. `getArr().push(1)`) fail closed instead of
       // silently discarding the updated collection.
       const popOrShiftExpr = lowerArrayPopOrShift(s.expr, "discard");
-      if (popOrShiftExpr) return popOrShiftExpr.writeStmts;
+      if (popOrShiftExpr) return [...popOrShiftExpr.binds, ...popOrShiftExpr.writeStmts];
       if (s.expr.kind === "call" && s.expr.fn.kind === "field") {
         const recv = s.expr.fn.obj;
         const f = s.expr.fn.field;
         if (isMutatingCollectionMethod(recv.ty, f)) {
           const { binds, expr } = liftMethodCalls(s.expr);
-          const write = buildPlaceWrite(recv, expr);
+          const write = buildPlaceWrite(recv, expr, binds);
           if (write) {
             return [...binds, { kind: "assign", target: write.target, value: write.value }];
           }
@@ -3043,7 +3106,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         const pushArgs = s.expr.someBody.args.map(a => lowerExpr(a, pushBinds));
         const pushed: Expr = { kind: "methodCall", obj: directGet, objTy: s.expr.someBody.fn.obj.ty, method: "push", args: pushArgs, monadic: false };
         const updated: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "set", args: [keyExpr, pushed], monadic: false };
-        const write = buildPlaceWrite(mapExpr, updated);
+        const write = buildPlaceWrite(mapExpr, updated, pushBinds);
         if (write) {
           const hasCond: Expr = { kind: "methodCall", obj: mapIr, objTy: mapExpr.ty, method: "has", args: [keyExpr], monadic: false };
           return [
@@ -3094,7 +3157,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       throw new Error("forof should be transformed to forin (range loop) in transformStmts");
 
     case "switch":
-      return [emitSwitchStmt(s, typeDecls)];
+      return emitSwitchStmt(s, typeDecls);
 
     case "ghostLet":
       return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
@@ -3112,8 +3175,10 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         _varTypes.set(s.binder, s.binderTy);
         const someBody = transformStmts(replaced, typeDecls);
         const noneBody = transformStmts(s.noneBody, typeDecls);
-        const scrutinee: Expr = path.fields.length === 0 ? varE(path.rootVar) : transformExpr(s.scrutinee);
-        return [{
+        const { binds: scrutBinds, expr: scrutinee } = path.fields.length === 0
+          ? { binds: [], expr: varE(path.rootVar) }
+          : liftMethodCalls(s.scrutinee);
+        return [...scrutBinds, {
           kind: "match", scrutinee,
           arms: [
             { pattern: pCtor("some", s.binder), body: someBody },
@@ -3125,7 +3190,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "tagMatch":
-      return [emitMatchStmt(s.scrutinee, s.typeName, s.cases, s.fallthrough, typeDecls)];
+      return emitMatchStmt(s.scrutinee, s.typeName, s.cases, s.fallthrough, typeDecls);
   }
 }
 
@@ -3191,7 +3256,7 @@ function emitMatchStmt(
   cases: { variant: string; body: TStmt[] }[],
   fallthrough: TStmt[],
   typeDecls: TypeDeclInfo[],
-): Stmt {
+): Stmt[] {
   const decl = declOf(typeDecls, typeName);
   const armCases = cases.map(c => ({ name: c.variant, body: c.body }));
   const arms = buildMatchArms(armCases, undefined, typeName, typeDecls,
@@ -3208,7 +3273,8 @@ function emitMatchStmt(
       arms.push({ pattern: pWild(), body: transformStmts(fallthrough, typeDecls) });
     }
   }
-  return { kind: "match", scrutinee: transformExpr(scrutinee), arms, unionType: typeName };
+  const { binds, expr } = liftMethodCalls(scrutinee);
+  return [...binds, { kind: "match", scrutinee: expr, arms, unionType: typeName }];
 }
 
 /** `switch(obj.field)` is stripped at extraction to scrutinee `obj` + discriminant
@@ -3218,7 +3284,7 @@ function emitMatchStmt(
  *  returns the scrutinee `obj.field` (+ its resolved type) to match directly; null
  *  for a genuine discriminant switch or `switch(localVar)`, which callers handle
  *  their usual way. Shared by emitSwitchStmt and transformPureSwitch. */
-function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): { scrutinee: Expr; fieldTy: Ty | undefined } | null {
+function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[], binds: Stmt[] | null = null): { scrutinee: Expr; fieldTy: Ty | undefined } | null {
   if (!s.discriminant) return null;
   const objDecl = declOfTy(typeDecls, unwrapAlias(s.expr.ty, resolveAliasInModule));
   if (objDecl?.kind === "discriminated-union" && objDecl.discriminant === s.discriminant) return null;
@@ -3226,7 +3292,7 @@ function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[
     ? objDecl.fields?.find(f => f.name === s.discriminant)?.type
     : classFieldsOfTy(s.expr.ty)?.find(f => f.name === s.discriminant)?.ty;
   return {
-    scrutinee: { kind: "field", obj: transformExpr(s.expr), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
+    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
     fieldTy,
   };
 }
@@ -3250,10 +3316,11 @@ function withExplicitVariantDefault(s: TStmt & { kind: "switch" }, typeDecls: Ty
   return remaining ? { ...s, cases: [...s.cases, { label: remaining.name, body: s.defaultBody }], defaultBody: [] } : s;
 }
 
-function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): Stmt {
+function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): Stmt[] {
   s = withExplicitVariantDefault(s, typeDecls);
   const cases = s.cases.map(c => ({ name: c.label, body: c.body }));
-  const ef = enumFieldSwitch(s, typeDecls);
+  const binds: Stmt[] = [];
+  const ef = enumFieldSwitch(s, typeDecls, binds);
   const matchTy = ef ? ef.fieldTy : s.expr.ty;
   const literalCases = matchTy?.kind === "string";
   const ctorDecl = switchCtorDecl(typeDecls, matchTy);
@@ -3266,8 +3333,8 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
   if (s.defaultBody.length > 0) arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
-  const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
-  return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
+  const scrutinee: Expr = ef ? ef.scrutinee : lowerExpr(s.expr, binds);
+  return [...binds, { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) }];
 }
 
 /** A pure access path — chain of field accesses rooted at a var. */

@@ -34,6 +34,7 @@ method incrementNullish (value : Nullish Int) returns (res : Nullish Int)
   ensures ensures_3: (∀ (_h2 : ((value).isValue) = true), (match res with | .value _value => _value == (((value).get (by grind)) + 1) | .null => false | .undefined => false) : Prop)
   do
     let mut result : Nullish Int := value
-    if _h3 : !((value).isNull) && !((value).isUndefined) then
-      result := Nullish.value (((value).get (by grind)) + 1)
+    if !((value).isNull) && !((value).isUndefined) then
+      let _u1 ← LemmaScript.unwrapNullish value
+      result := Nullish.value (_u1 + 1)
     return result

@@ -25,5 +25,4 @@ prove_correct incrementNullish by
   velvet_vcgen [incrementNullish] with
     (expose_names; tactic =>
       cases value <;>
-        simp_all [Nullish.isNull, Nullish.isUndefined, Nullish.isValue, Nullish.get] <;>
-        simp [Nullish.isNull, Nullish.isUndefined] at *)
+        simp_all [Nullish.isNull, Nullish.isUndefined, Nullish.isValue, Nullish.get])

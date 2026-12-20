@@ -11,9 +11,10 @@ method reassignInIf (input : Option Int) returns (res : Int)
   ensures ensures_1: (res = 5 : Prop)
   do
     let mut x : Option Int := input
-    if _h0 : ((match x with | .some _ => true | .none => false)) = true then
+    if (match x with | .some _ => true | .none => false) then
       x := some 5
-      return ((x).get (by grind))
+      let _u0 ← LemmaScript.unwrapOption x
+      return _u0
     return 0
 
 method reassignAfterEarlyReturn (input : Option Int) returns (res : Int)
@@ -21,18 +22,19 @@ method reassignAfterEarlyReturn (input : Option Int) returns (res : Int)
   ensures ensures_1: (res = 5 : Prop)
   do
     let mut x : Option Int := input
-    if _h1 : ((match x with | .some _ => false | .none => true)) = true then
+    if (match x with | .some _ => false | .none => true) then
       return 0
-    else
-      x := some 5
-      return ((x).get (by grind))
+    x := some 5
+    let _u1 ← LemmaScript.unwrapOption x
+    return _u1
 
 method reassignOptionalField (input : Box) returns (res : Int)
   requires require_1: ((match input.val with | .some _value => _value == 1 | .none => false) : Prop)
   ensures ensures_1: (res = 5 : Prop)
   do
     let mut box : Box := input
-    if _h2 : ((match box.val with | .some _ => true | .none => false)) = true then
+    if (match box.val with | .some _ => true | .none => false) then
       box := { box with val := some 5 }
-      return ((box.val).get (by grind))
+      let _u2 ← LemmaScript.unwrapOption box.val
+      return _u2
     return 0
