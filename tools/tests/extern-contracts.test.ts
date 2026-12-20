@@ -589,3 +589,273 @@ export function useCount2(n: Count2): number {
   const chainRes = verifyDafnyText(chainDafny);
   assert.equal(chainRes.status, 0, chainRes.output);
 });
+
+test("spec-referenced cross-file helpers are picked up as externs in Dafny and Lean (#307)", () => {
+  const lib = `
+export type Multiset = Map<string, number>;
+
+export function isBag(m: Multiset): boolean {
+  //@ verify
+  //@ pure
+  //@ ensures \\result <==> forall(k: string, m.has(k) ==> m.get(k) > 0)
+  for (const [k, c] of m) {
+    if (c <= 0) return false;
+  }
+  return true;
+}
+
+export function empty(): Multiset {
+  //@ verify
+  //@ ensures isBag(\\result)
+  //@ ensures \\result.size === 0
+  return new Map<string, number>();
+}
+
+export function add(m: Multiset, x: string): Multiset {
+  //@ verify
+  //@ requires isBag(m)
+  //@ ensures isBag(\\result)
+  const r = new Map<string, number>(m);
+  r.set(x, (r.get(x) ?? 0) + 1);
+  return r;
+}
+
+export function isPos(n: number): boolean {
+  //@ verify
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+
+export function bump(n: number): number {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures isPos(\\result)
+  return n + 1;
+}
+`;
+
+  const caller = `
+import { type Multiset, isBag, empty, add, bump } from "./lib";
+
+export function buildBag(n: number): Multiset {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures isBag(\\result)
+  let m: Multiset = empty();
+  for (let i = 0; i < n; i++) {
+    //@ invariant 0 <= i && i <= n
+    //@ invariant isBag(m)
+    m = add(m, "a");
+  }
+  return m;
+}
+
+export function twice(n: number): number {
+  //@ verify
+  //@ requires n >= 0
+  //@ ensures \\result > 0
+  return bump(bump(n));
+}
+`;
+
+  const mod = narrowModule(resolve(caller, { "lib.ts": lib }, true));
+  const dafnyOut = transformModuleDafny(mod);
+  const dafny = emitDafnyFile({
+    ...dafnyOut.defFile,
+    decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+  });
+  assert.match(dafny, /function \{:axiom\} isBag\(m: Multiset\): bool/);
+  assert.match(dafny, /function \{:axiom\} isPos\(n: int\): bool/);
+  const res = verifyDafnyText(dafny);
+  assert.equal(res.status, 0, res.output);
+
+  // Lean emission orders helper externs before lifted specs that call them.
+  const leanLib = `
+export function double(x: number): number {
+  //@ pure
+  //@ ensures \\result === x + x
+  return x + x;
+}
+
+export function twice(x: number): number {
+  //@ ensures \\result === double(x)
+  return x * 2;
+}
+`;
+  const leanCaller = `
+import { twice } from "./lib";
+export function check(): number {
+  //@ ensures \\result === 4
+  return twice(2);
+}
+`;
+  const leanMod = narrowModule(resolve(leanCaller, { "lib.ts": leanLib }, true));
+  const leanOut = transformModuleLean(leanMod);
+  resetLeanModule();
+  const leanTypes = emitLeanFile(leanOut.typesFile!);
+  const doublePos = leanTypes.indexOf("opaque double");
+  const twicePos = leanTypes.indexOf("opaque twice");
+  assert.ok(doublePos >= 0 && twicePos >= 0 && doublePos < twicePos, `double must precede twice in Lean:\n${leanTypes}`);
+});
+
+test("spec-referenced cross-file helpers fail closed on name, constant, extern, and type conflicts (#307)", () => {
+  const providerA = `
+export function tag(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n >= 0
+  return n >= 0;
+}
+export function read(): number {
+  //@ ensures tag(\\result)
+  return 1;
+}
+`;
+  const providerB = `
+export function tag(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+`;
+
+  // 1. Caller-local function shadowing provider's `tag`.
+  assert.throws(
+    () => resolve(
+      `
+import { read } from "./providerA";
+function tag(n: number): boolean {
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+export function bad(): number {
+  //@ ensures \\result < 0
+  return read();
+}
+`,
+      { "providerA.ts": providerA },
+      true,
+    ),
+    /conflicts with a different 'tag'/,
+  );
+
+  // 2. Two-module conflict in both call orders (`read` vs foreign `tag`).
+  for (const body of [
+    "const x = read(); const _ = tag(x); return x;",
+    "const _ = tag(0); return read();",
+  ]) {
+    assert.throws(
+      () => resolve(
+        `
+import { read } from "./providerA";
+import { tag } from "./providerB";
+export function bad(): number {
+  ${body}
+}
+`,
+        { "providerA.ts": providerA, "providerB.ts": providerB },
+        true,
+      ),
+      /conflicts with extern 'tag'/,
+    );
+  }
+
+  // 3. Explicit same-file `//@ extern` shadowing a different provider helper.
+  assert.throws(
+    () => resolve(
+      `
+import { read } from "./providerA";
+//@ extern
+//@ ensures \\result <==> n < 0
+declare function tag(n: number): boolean;
+export function bad(): number {
+  return read();
+}
+`,
+      { "providerA.ts": providerA },
+      true,
+    ),
+    /conflicts with extern 'tag'/,
+  );
+
+  // 4. Module constant conflict (`LIMIT` in provider vs different `LIMIT` in caller).
+  const constProvider = `
+const LIMIT = 10;
+export function getLimit(): number {
+  //@ ensures \\result === LIMIT
+  return LIMIT;
+}
+`;
+  assert.throws(
+    () => resolve(
+      `
+import { getLimit } from "./provider";
+const LIMIT = 20;
+export function bad(): number {
+  //@ ensures \\result === LIMIT
+  return getLimit();
+}
+`,
+      { "provider.ts": constProvider },
+      true,
+    ),
+    /conflicts with a different 'LIMIT'/,
+  );
+
+  // 5. Quantifier user type conflict (`Box` in provider vs different `Box` in caller).
+  const boxProvider = `
+export interface Box { x: number; }
+export function check(): boolean {
+  //@ ensures forall(b: Box, b.x === b.x)
+  return true;
+}
+`;
+  assert.throws(
+    () => resolve(
+      `
+import { check } from "./provider";
+interface Box { y: string; }
+export function use(b: Box): boolean {
+  return check();
+}
+`,
+      { "provider.ts": boxProvider },
+      true,
+    ),
+    /Type name collision/,
+  );
+
+  // 6. Same-declaration opaque predicate composition still verifies in both call orders.
+  const opaqueLib = `
+export function wellFormed(xs: number[]): boolean {
+  return xs.length >= 0;
+}
+export function initialSeq(): number[] {
+  //@ ensures wellFormed(\\result)
+  return [];
+}
+`;
+  for (const body of [
+    "const xs = initialSeq(); return wellFormed(xs);",
+    "const _ = wellFormed([]); const xs = initialSeq(); return wellFormed(xs);",
+  ]) {
+    const mod = narrowModule(resolve(
+      `
+import { initialSeq, wellFormed } from "./lib";
+export function run(): boolean {
+  //@ ensures \\result
+  ${body}
+}
+`,
+      { "lib.ts": opaqueLib },
+      true,
+    ));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({
+      ...dafnyOut.defFile,
+      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+    });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+});
