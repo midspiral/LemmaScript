@@ -6,7 +6,7 @@
  */
 
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
-import { forEachRawExprChild, walkRawStmts } from "./rawir.js";
+import { forEachRawExprChild, forEachRawStmtChild, walkRawStmts } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
 import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
@@ -2577,8 +2577,9 @@ function splitConj(e: RawExpr): RawExpr[] {
 
 /** True if `e` references any variable name in `names`. */
 function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
-  if (names.size === 0 || e.kind === "lambda") return false;
+  if (names.size === 0 || e.kind === "lambda" || e.kind === "recordMerge" || e.kind === "emptyCollection") return false;
   if (e.kind === "var") return names.has(e.name);
+  if (e.kind === "optChain") return rawExprMentionsAny(e.obj, names);
   let hit = false;
   forEachRawExprChild(e, c => { if (!hit && rawExprMentionsAny(c, names)) hit = true; });
   return hit;
@@ -3092,14 +3093,17 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Syntactic purity: no while, no for-of, no mutable let, no havoc. */
+/** Syntactic purity: no while, no for-of, no mutable let (in the function's
+ *  own statements), and no havoc anywhere (including inside lambdas). */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
-  walkRawStmts(
-    stmts,
-    s => { if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true; },
-    e => { if (e.kind === "havoc") impure = true; },
-  );
+  // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
+  walkRawStmts(stmts, undefined, e => { if (e.kind === "havoc") impure = true; });
+  if (impure) return false;
+  // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
+  walkRawStmts(stmts, s => {
+    if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true;
+  });
   return !impure;
 }
 
@@ -3107,9 +3111,15 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
 
 /** Collect all same-file function calls from statements (including inside lambdas). */
 function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
-  walkRawStmts(stmts, undefined, e => {
+  const visitExpr = (e: RawExpr): void => {
+    if (e.kind === "emptyCollection" || e.kind === "optChain") return;
     if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
-  });
+    forEachRawExprChild(e, visitExpr, visitStmt);
+  };
+  const visitStmt = (s: RawStmt): void => {
+    forEachRawStmtChild(s, visitExpr, visitStmt);
+  };
+  stmts.forEach(visitStmt);
 }
 
 /** Dotted/bare spelling of a raw call target, when statically named. */

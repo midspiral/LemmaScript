@@ -72,7 +72,9 @@ function mustHavoc(e: TExpr): boolean {
 // ── structural recursion helpers ────────────────────────────
 
 function forEachChildExpr(e: TExpr, f: (c: TExpr) => void): void {
-  forEachTExprChild(e, f, s => forEachChildExprInStmt(s, f));
+  if (e.kind === "optChain") { f(e.obj); return; }
+  if (e.kind === "lambda") { e.body.forEach(s => forEachChildExprInStmt(s, f)); return; }
+  forEachTExprChild(e, f);
 }
 
 function forEachChildExprInStmt(s: TStmt, f: (c: TExpr) => void): void {
@@ -150,8 +152,8 @@ function opaqueCallName(e: TExpr, locals: Set<string>): string | null {
 function localNames(stmts: TStmt[], seed: Set<string>): Set<string> {
   const out = new Set(seed);
   const inExpr = (e: TExpr): void => {
-    if (e.kind === "lambda") e.params.forEach(p => out.add(p.name));
-    forEachTExprChild(e, inExpr, inStmt);
+    if (e.kind === "lambda") { e.params.forEach(p => out.add(p.name)); e.body.forEach(inStmt); return; }
+    forEachChildExpr(e, inExpr);
   };
   const inStmt = (s: TStmt): void => {
     if (s.kind === "let" || s.kind === "ghostLet") out.add(s.name);
@@ -203,6 +205,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     }
     return { kind: "havoc", ty: e.ty };
   }
+  if (e.kind === "optChain") return { ...e, obj: rewriteExpr(e.obj, hoisted) };
   // A lambda body is its own statement scope; rewrite it independently
   // (its hoists belong inside the lambda, not the enclosing statement).
   if (e.kind === "lambda") return { ...e, body: rewriteStmts(e.body) };

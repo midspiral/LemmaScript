@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { anyTExpr, containsNat, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -153,7 +153,7 @@ function checkLeanWhileCondCalls(cond: TExpr): void {
       );
     }
     return false;
-  });
+  }, true);
 }
 
 /** Discriminated unions whose tag is read as a *value* (`x.kind` compared
@@ -2364,6 +2364,7 @@ function stmtsContainBreak(stmts: Stmt[]): boolean {
  */
 function requireDoneWithForBreaks(stmts: Stmt[], fnName: string): void {
   const walk = (s: Stmt): void => {
+    if (s.kind === "forin") return;
     if (s.kind === "while" && !s.doneWith && stmtsContainBreak(s.body)) {
       throw new Error(
         `${fnName}: loop with break needs //@ done_with on the Lean backend ` +
@@ -2677,12 +2678,15 @@ const TOTAL_PURE_BUILTINS = new Set([
 ]);
 
 function hasPreconditionExpr(e: TExpr): boolean {
-  if (e.kind === "optChain") return false;
-  return anyTExpr(e, x =>
-    x.kind === "index" || x.kind === "checkedUnwrap" ||
-    (x.kind === "binop" && (x.op === "/" || x.op === "%")) ||
-    (x.kind === "call" && !(x.builtinId && TOTAL_PURE_BUILTINS.has(x.builtinId)))
-  );
+  if (e.kind === "optChain" || e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
+  if (e.kind === "index" || e.kind === "checkedUnwrap" ||
+      (e.kind === "binop" && (e.op === "/" || e.op === "%")) ||
+      (e.kind === "call" && !(e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)))) {
+    return true;
+  }
+  let hit = false;
+  forEachTExprChild(e, c => { if (!hit && hasPreconditionExpr(c)) hit = true; });
+  return hit;
 }
 
 function liftMethodCalls(e: TExpr): { binds: Stmt[]; expr: Expr } {

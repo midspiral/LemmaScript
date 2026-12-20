@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
-import { anyTExpr, anyTStmt, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
+import { anyTStmt, forEachTExprChild, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -57,7 +57,8 @@ function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
   const re = (x: TExpr) => walkExpr(x, ctx);
   if (e.kind === "someMatch") return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
-  return mapTExprChildren(e, re, ss => walkStmts(ss, ctx));
+  if (e.kind === "lambda") return { ...e, body: walkStmts(e.body, ctx) };
+  return mapTExprChildren(e, re);
 }
 
 function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
@@ -507,10 +508,15 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
  *  (they lower to pure Dafny expressions: `x in arr`, `x in m`, `s.Keys`,
  *  …) are exempt even though they carry `callKind: "method"`. */
 function containsMethodCall(e: TExpr): boolean {
-  return anyTExpr(e, x =>
-    x.kind === "call" && x.callKind === "method" &&
-    !(x.builtinId !== undefined && builtinSpec(x.builtinId).pure),
-  true);
+  if (e.kind === "call" && e.callKind === "method" &&
+      !(e.builtinId !== undefined && builtinSpec(e.builtinId).pure)) {
+    return true;
+  }
+  if (e.kind === "lambda") return false;
+  if (e.kind === "optChain") return containsMethodCall(e.obj);
+  let hit = false;
+  forEachTExprChild(e, c => { if (!hit && containsMethodCall(c)) hit = true; });
+  return hit;
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
