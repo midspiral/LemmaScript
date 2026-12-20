@@ -154,7 +154,7 @@ export type TChainStep =
 // ── Expressions ──────────────────────────────────────────────
 
 export type TExpr =
-  | { kind: "var"; name: string; ty: Ty; freshClone?: true; topLevelFn?: true }
+  | { kind: "var"; name: string; ty: Ty; freshClone?: true }
   | { kind: "num"; value: number; ty: Ty }
   | { kind: "bigint"; value: string; ty: Ty }   // exact integer, canonical decimal
   | { kind: "str"; value: string; ty: Ty }

@@ -1664,14 +1664,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         throw new Error(`cannot materialize callback rest parameter '${e.name}'; use its length or a constant indexed read`);
       }
       entry?.onRead?.();
-      if (entry?.value) return entry.value;
-      const isTopLevelFn = !entry && ctx.fnReturns.has(e.name) && !ctx.externs.has(e.name);
-      return {
-        kind: "var",
-        name: entry?.emittedName ?? e.name,
-        ty: entry?.ty ?? { kind: "unknown" },
-        ...(isTopLevelFn ? { topLevelFn: true as const } : {}),
-      };
+      return entry?.value ?? { kind: "var", name: entry?.emittedName ?? e.name, ty: entry?.ty ?? { kind: "unknown" } };
     }
 
     case "num":
@@ -3140,19 +3133,11 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
 
 // ── Call graph ──────────────────────────────────────────────
 
-/** Collect all same-file function references from statements (including direct
- *  calls and function values passed by name, e.g. `xs.map(helper)`), skipping
- *  names shadowed by the enclosing function's parameters. */
-function collectCallsStmts(
-  stmts: RawStmt[],
-  fns: Set<string>,
-  shadowed: ReadonlySet<string>,
-  out: Set<string>,
-): void {
+/** Collect all same-file function calls from statements (including inside lambdas). */
+function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
   const visitExpr = (e: RawExpr): void => {
     if (e.kind === "emptyCollection" || e.kind === "optChain") return;
-    if (e.kind === "var" && fns.has(e.name) && !shadowed.has(e.name)) out.add(e.name);
-    if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name) && !shadowed.has(e.fn.name)) out.add(e.fn.name);
+    if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
     forEachRawExprChild(e, visitExpr, visitStmt);
   };
   const visitStmt = (s: RawStmt): void => {
@@ -3195,8 +3180,7 @@ function computePureFns(functions: RawFunction[], externDecls: import("./rawir.j
   const callGraph = new Map<string, Set<string>>();
   for (const fn of functions) {
     const calls = new Set<string>();
-    const shadowed = new Set(fn.params.map(p => p.name));
-    collectCallsStmts(fn.body, allFnNames, shadowed, calls);
+    collectCallsStmts(fn.body, allFnNames, calls);
     callGraph.set(fn.name, calls);
   }
 

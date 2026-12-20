@@ -1,8 +1,9 @@
 //@ backend dafny
 
 // Expression-bodied / single-return functions that call a same-file helper
-// emitted as a Dafny `method` (e.g. because it reassigns its parameters) must
-// be demoted to `method` rather than emitted as a `function` invoking a method.
+// containing non-pure statements (e.g. parameter reassignment or `//@ assert`)
+// must be classified as methods upfront so Dafny never sees a `function`
+// invoking a `method`.
 
 //@ extern
 export function wrapId(id: string): string {
@@ -33,34 +34,13 @@ export function moduleUrlToBrowserUrl(moduleUrl: string, base: string): string {
   return base ? joinUrlSegments(base, browserUrl) : browserUrl;
 }
 
-// Type-dependent pure-body fallback: immutable `let` initialized by `arr.pop()`.
-//@ requires xs.length > 0
-//@ ensures \result === xs[xs.length - 1]
-function last(xs: number[]): number {
-  const y = xs.pop();
-  return y!;
+//@ ensures \result >= 0
+function absWithAssert(x: number): number {
+  //@ assert x >= 0 || x < 0
+  return x < 0 ? -x : x;
 }
 
-//@ requires xs.length > 0
-//@ ensures \result === xs[xs.length - 1] + 1
-export function lastPlus(xs: number[]): number {
-  return last(xs) + 1;
-}
-
-// Type-dependent pure-body fallback: `switch` on a non-variable expression.
-//@ ensures s + "" === "a" ==> \result === 1
-//@ ensures s + "" !== "a" ==> \result === 0
-function code(s: string): number {
-  switch (s + "") {
-    case "a":
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-//@ ensures s + "" === "a" ==> \result === 2
-//@ ensures s + "" !== "a" ==> \result === 0
-export function codeTwice(s: string): number {
-  return code(s) + code(s);
+//@ ensures \result >= 0
+export function absTwice(x: number): number {
+  return absWithAssert(x) + absWithAssert(x);
 }
