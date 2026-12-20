@@ -828,14 +828,15 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst)
       return wrapNullability(inner, hasNull, hasUndef);
     }
 
-    // Multi-member union with a nullish arm (`A | B | undefined`).
-    if (hasNull || hasUndef) {
-      const restText = nonNullish
-        .map(a => ("syntheticBool" in a ? "boolean" : eraseTypeText(a.node.getText(), ctx.typeParamMap)))
-        .join(" | ");
-      return wrapNullability({ kind: "user", name: restText }, hasNull, hasUndef);
-    }
-    return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
+    // Multi-member union: normalize `|` spacing and erase generic bounds so
+    // record-union projection handles both `A|B` and `T | B` (`T extends Base`).
+    const erasedArms = nonNullish.map(a =>
+      "syntheticBool" in a ? "boolean" : eraseTypeText(unwrapParenTypeNode(a.node).getText().trim(), ctx.typeParamMap),
+    );
+    const uniqueArms = ctx.typeParamMap && ctx.typeParamMap.size > 0
+      ? [...new Set(erasedArms)]
+      : erasedArms;
+    return wrapNullability({ kind: "user", name: uniqueArms.join(" | ") }, hasNull, hasUndef);
   }
 
   if (Node.isArrayTypeNode(tn)) {

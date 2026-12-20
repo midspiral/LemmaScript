@@ -2263,7 +2263,7 @@ test("schema 2 review regressions: record-union spacing, Set<Exclude<...>>, nest
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-schema2-review-"));
   try {
-    // 1. Whitespace-insensitive record-union parameter projection (`x: A|B`)
+    // 1. Whitespace-insensitive and generic-bounded record-union parameter projection
     const unionPath = path.join(dir, "record-union.ts");
     writeFileSync(
       unionPath,
@@ -2273,6 +2273,17 @@ export function getN(x: A|B): number {
   //@ ensures \\result === x.n
   return x.n;
 }
+
+interface Connection { source: string; target: string; }
+interface EdgeBase { id: string; source: string; target: string; }
+export function addEdge<EdgeType extends EdgeBase>(edgeParams: EdgeType | Connection): string {
+  //@ ensures \\result === edgeParams.source
+  return edgeParams.source;
+}
+export function addEdgeCompact<EdgeType extends EdgeBase>(edgeParams: EdgeType|Connection): string {
+  //@ ensures \\result === edgeParams.target
+  return edgeParams.target;
+}
 `,
       "utf8",
     );
@@ -2280,7 +2291,10 @@ export function getN(x: A|B): number {
     assert.equal(unionCheck.status, 0, unionCheck.stdout + unionCheck.stderr);
     const unionDfy = readFileSync(path.join(dir, "record-union.dfy.gen"), "utf8");
     assert.match(unionDfy, /function getN\(x: A\): int/);
+    assert.match(unionDfy, /function addEdge\(edgeParams: Connection\): string/);
+    assert.match(unionDfy, /function addEdgeCompact\(edgeParams: Connection\): string/);
     assert.doesNotMatch(unionDfy, /type A\|B/);
+    assert.doesNotMatch(unionDfy, /type EdgeBase \| Connection/);
 
     // 2. `new Set<Exclude<string | number, string>>([1, 2]).size` falls back to checker Type
     const excludePath = path.join(dir, "set-exclude.ts");
@@ -2296,22 +2310,36 @@ export function getN(x: A|B): number {
     const excludeCheck = spawnSync("node", [lscBin, "check", "--backend=dafny", excludePath], { encoding: "utf8" });
     assert.equal(excludeCheck.status, 0, excludeCheck.stdout + excludeCheck.stderr);
 
-    // 3. Recursive `record` repr preservation across containers under `//@ type` overrides
+    // 3. Recursive `record` repr preservation across containers & dictionary shapes under `//@ type` overrides
     const overridePath = path.join(dir, "nested-override.ts");
     writeFileSync(
       overridePath,
-      `export function lookupAll(
+      `interface Dict { [key: string]: number; }
+interface SubMap extends Map<string, number> {}
+type Counts = Record<"a" | "b", number>;
+export function lookupAll(
   xs: Record<string, number>[],
   ys: Map<string, number>[],
   nested: Record<string, Map<string, number>>,
   mixed: [Record<string, number>, Map<string, number>],
+  dict: Dict,
+  counts: Counts,
+  dicts: Dict[],
+  countsList: Counts[],
+  subMap: SubMap,
   key: string,
 ): number {
   //@ type xs Map<string,nat>[]
   //@ type ys Record<string,nat>[]
   //@ type nested Map<string,Map<string,nat>>
   //@ type mixed [Map<string,nat>,Map<string,nat>]
-  return xs.length + ys.length + (nested[key]?.get(key) ?? 0) + (mixed[0][key] ?? 0) + (mixed[1].get(key) ?? 0);
+  //@ type dict Map<string,nat>
+  //@ type counts Map<string,nat>
+  //@ type dicts Map<string,nat>[]
+  //@ type countsList Map<string,nat>[]
+  //@ type subMap Record<string,nat>
+  return xs.length + ys.length + (nested[key]?.get(key) ?? 0) + (mixed[0][key] ?? 0) + (mixed[1].get(key) ?? 0)
+    + (dict[key] ?? 0) + (counts["a"] ?? 0) + dicts.length + countsList.length + (subMap.get(key) ?? 0);
 }
 `,
       "utf8",
@@ -2340,6 +2368,17 @@ export function getN(x: A|B): number {
         { kind: "map", key: { kind: "string" }, value: { kind: "nat" } },
       ],
     });
+    assert.deepEqual(overrideParams[4].ty, { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true });
+    assert.deepEqual(overrideParams[5].ty, { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true });
+    assert.deepEqual(overrideParams[6].ty, {
+      kind: "array",
+      elem: { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true },
+    });
+    assert.deepEqual(overrideParams[7].ty, {
+      kind: "array",
+      elem: { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true },
+    });
+    assert.deepEqual(overrideParams[8].ty, { kind: "map", key: { kind: "string" }, value: { kind: "nat" } });
 
     // 4. Mixed `[Map<string, number>, Record<string, number>]` tuple stays a tuple (preserves slot 2 `record: true`)
     const mixedTuplePath = path.join(dir, "mixed-tuple.ts");

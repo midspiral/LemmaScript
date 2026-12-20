@@ -708,6 +708,17 @@ function unwrapTupleElemTypeNode(tn: TypeNode | undefined): TypeNode | undefined
   return unwrapOuterTypeNode(tn);
 }
 
+function isJsMapType(t: Type, seen = new Set<Type>()): boolean {
+  if (seen.has(t)) return false;
+  seen.add(t);
+  const symTarget = unwrapAliasSymbol(t.getSymbol());
+  if (symTarget && isDefaultLibCollectionSymbol(symTarget)
+      && (symTarget.getName() === "Map" || symTarget.getName() === "ReadonlyMap")) {
+    return true;
+  }
+  return t.getBaseTypes().some(bt => isJsMapType(bt, seen));
+}
+
 /** Stamp `record: true` onto any `//@ type`-overridden `map` Ty (including inside
  *  arrays, tuples, sets, maps, optionals, functions, and generic args) when the
  *  underlying TS type is a plain-object `Record`/index-signature rather than a JS `Map`. */
@@ -768,13 +779,19 @@ function applyTsMapRepr(ty: Ty, pType: Type, tn: TypeNode | undefined): Ty {
     }
     case "map": {
       const nonNull = pType.getNonNullableType();
+      const isJsMap = isJsMapType(nonNull);
       const symTarget = unwrapAliasSymbol(nonNull.getSymbol());
-      const isJsMap = Boolean(symTarget && isDefaultLibCollectionSymbol(symTarget)
-        && (symTarget.getName() === "Map" || symTarget.getName() === "ReadonlyMap"));
-      const isIndexRecord = nonNull.isObject() && !nonNull.isInterface()
-        && (Boolean(nonNull.getStringIndexType()) || Boolean(nonNull.getNumberIndexType()));
+      const isNamedDefaultLib = Boolean(symTarget && symTarget.getName() !== "__type" && isDefaultLibSymbol(symTarget));
+      const hasIndexSig = Boolean(nonNull.getStringIndexType()) || Boolean(nonNull.getNumberIndexType());
+      const isPlainObject = nonNull.isObject()
+        && !nonNull.isClass()
+        && !isBuiltinArrayType(nonNull)
+        && !nonNull.isTuple()
+        && !isNamedDefaultLib
+        && nonNull.getCallSignatures().length === 0
+        && nonNull.getConstructSignatures().length === 0;
       const tnText = unwrappedNode?.getText().trim() ?? "";
-      const isTsRecord = !isJsMap && (isIndexRecord || tnText.startsWith("Record<") || tnText.startsWith("{"));
+      const isTsRecord = !isJsMap && (hasIndexSig || isPlainObject || tnText.startsWith("Record<") || tnText.startsWith("{"));
       const nextRecord = isJsMap ? false : isTsRecord ? true : !!ty.record;
       const typeArgs = isJsMap ? nonNull.getTypeArguments() : nonNull.getAliasTypeArguments();
       const kType = typeArgs.length === 2 ? typeArgs[0] : undefined;
@@ -786,7 +803,15 @@ function applyTsMapRepr(ty: Ty, pType: Type, tn: TypeNode | undefined): Ty {
         ? unwrappedNode.getMembers().find(Node.isIndexSignatureDeclaration)?.getReturnTypeNode()
         : undefined;
       const key = kType ? applyTsMapRepr(ty.key, kType, tnArgs?.[0]) : ty.key;
-      const value = vType ? applyTsMapRepr(ty.value, vType, tnArgs?.[1] ?? tnIndexVal) : ty.value;
+      let value = vType ? applyTsMapRepr(ty.value, vType, tnArgs?.[1] ?? tnIndexVal) : ty.value;
+      if (!vType && isPlainObject && hasMapTy(ty.value)) {
+        const loc = unwrappedNode ?? _currentSourceFile;
+        const props = loc ? nonNull.getProperties() : [];
+        if (props.length > 0 && loc) {
+          const mappedVals = props.map(pr => applyTsMapRepr(ty.value, pr.getTypeAtLocation(loc), undefined));
+          if (mappedVals.every(v => tyEqual(v, mappedVals[0]))) value = mappedVals[0];
+        }
+      }
       if (nextRecord === !!ty.record && key === ty.key && value === ty.value) return ty;
       return { kind: "map", key, value, ...(nextRecord ? { record: true } : {}) };
     }
@@ -3640,19 +3665,12 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
 
   // Resolve union param types: A | B → intersection of fields
   const typeDeclMap = new Map(typeDecls.map(d => [d.name, d]));
-  for (const { fn, node } of selected) {
+  for (const { fn } of selected) {
     const paramOverrides = effectiveTypeOverrides(fn);
-    const tsParamNodes = new Map(
-      node.getParameters().filter(tp => tp.getName() !== "this").map(tp => [tp.getName(), tp.getTypeNode()]),
-    );
     for (const p of fn.params) {
       if (paramOverrides.has(p.name)) continue;
-      if (p.type.kind !== "user") continue;
-      const tn = unwrapOuterTypeNode(tsParamNodes.get(p.name));
-      if (!tn || !Node.isUnionTypeNode(tn)) continue;
-      const armTys = tn.getTypeNodes().map(arm => extractTy(arm.getType(), arm, currentTypeCtx()));
-      if (armTys.some(t => t.kind !== "user" || !!t.args?.length)) continue;
-      const arms = armTys.map(t => (t as Extract<Ty, { kind: "user" }>).name);
+      if (p.type.kind !== "user" || !p.type.name.includes(" | ")) continue;
+      const arms = p.type.name.split(" | ").map(a => a.trim());
       const armDecls = arms.map(a => typeDeclMap.get(a)).filter((d): d is TypeDeclInfo => !!d && d.kind === "record");
       if (armDecls.length < 2 || armDecls.length !== arms.length) continue;
       // Compute field name intersection
