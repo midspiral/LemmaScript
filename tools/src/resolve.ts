@@ -1850,13 +1850,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
       }
-      // Extern dispatch: `NS.method(args)` where NS.method is declared via
-      // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
-      // rest of the pipeline sees an ordinary named call. Pure externs remain
-      // expressions; `//@ impure` externs are lifted as method calls.
-      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = ctx.externs.get(qualified);
+      // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
+      // callee is declared via `//@ extern` or cross-file auto-extern. Rewrite
+      // into a flat-name call (`a_b_method(args)`) so the rest of the pipeline
+      // sees an ordinary named call. Pure externs remain expressions; `//@ impure`
+      // externs are lifted as method calls.
+      if (e.fn.kind === "field") {
+        const qualified = rawCalleeName(e.fn);
+        const ext = qualified ? ctx.externs.get(qualified) : undefined;
         if (ext) {
           if (ext.impure && ctx.inSpec)
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
@@ -1935,7 +1936,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      const callKind: CallKind = fn.kind === "field" && fn.ty.kind === "fn" && !builtinId
+        ? "pure"
+        : classifyCall(e.fn, ctx);
+      return { kind: "call", fn, args, ty, callKind,
         ...(builtinId ? { builtinId } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
         ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };

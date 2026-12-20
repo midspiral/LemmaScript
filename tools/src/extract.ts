@@ -193,7 +193,14 @@ function detectCrossFileExtern(
   _validateDependency(externalDecl.getSourceFile());
   let qualified: string;
   if (Node.isPropertyAccessExpression(callee)) {
-    qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
+    const parts: string[] = [callee.getName()];
+    let cur: Expression = callee.getExpression();
+    while (Node.isPropertyAccessExpression(cur)) {
+      parts.unshift(cur.getName());
+      cur = cur.getExpression();
+    }
+    parts.unshift(Node.isIdentifier(cur) ? cur.getText() : cur.getText().replace(/\s+/g, ""));
+    qualified = parts.join(".");
   } else {
     qualified = callee.getText();
   }

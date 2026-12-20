@@ -468,6 +468,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       }
       const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
+      if (e.fnField) {
+        const fnArgs = e.args.map(emitExpr);
+        const target = `${receiver}.${escapeName(e.method)}`;
+        return fnArgs.length === 0 ? `(${target} ())` : `(${target} ${fnArgs.join(" ")})`;
+      }
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.
       // Usually Lean can coerce a decidable Prop-valued predicate. A predicate
