@@ -12,12 +12,14 @@ import type { Ty } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import {
   eraseTypeText,
+  extractBuiltinCollection,
   extractSetElemTy,
   extractTy,
   extractTyFromNode,
   hasIndexedAccessType,
   isAssertionSignature,
   isBuiltinArrayType,
+  isDefaultLibCollectionSymbol,
   isDefaultLibSymbol,
   isTrackableTypeSymbol,
   isVariadicOrRestTuple,
@@ -1012,7 +1014,8 @@ function extractExpr(node: Expression): RawExpr {
       // new Map(source) — clone existing map or build from entries
       if (name === "Map" && args && args.length === 1) {
         const argType = (args[0] as Expression).getType();
-        if (extractTy(argType, undefined, colCtx).kind === "map") {
+        if (extractTy(argType, undefined, colCtx).kind === "map"
+            || extractBuiltinCollection(argType, colCtx)?.kind === "map") {
           // new Map(existingMap) or new Map(record) — identity (Dafny maps are value types),
           // marked freshClone so alias analysis knows JS allocates a fresh Map.
           return markFreshClone(extractExpr(args[0] as Expression));
@@ -1029,7 +1032,8 @@ function extractExpr(node: Expression): RawExpr {
         }
         // new Set(existingSet) — identity (sets are value types), marked freshClone,
         // carrying the constructor's element type so resolve checks widening/equality.
-        if (extractTy(arg.getType(), undefined, colCtx).kind === "set") {
+        if (extractTy(arg.getType(), undefined, colCtx).kind === "set"
+            || extractBuiltinCollection(arg.getType(), colCtx)?.kind === "set") {
           return { kind: "setClone", expr: extractExpr(arg), elemType: setElemTy, freshClone: true };
         }
         // new Set(arr) — build a deduplicated set from the array's elements
@@ -1527,6 +1531,22 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
       aliasOf: `${typeToString(elem)}[]`,
       aliasOfTy: { kind: "array", elem: extractTy(elem, undefined, ctx) },
     };
+  }
+  // Map/Set/Record type aliases (`type Multiset = Map<string, number>`,
+  // `type Tags = Set<string>`, `type Counts = Record<string, number>`) also
+  // report as object types and must precede `extractRecord`, which would
+  // otherwise enumerate `Map.prototype` / `Set.prototype` methods as fields.
+  const builtinCol = extractBuiltinCollection(type, ctx, decl.getTypeNode());
+  if (builtinCol && (builtinCol.kind === "map" || builtinCol.kind === "set")) {
+    return {
+      name,
+      typeParams: tpField,
+      kind: "alias",
+      aliasOfTy: builtinCol,
+    };
+  }
+  if (isDefaultLibCollectionSymbol(type.getSymbol())) {
+    throw new Error(`Collection type alias '${name}' cannot preserve declared type arguments`);
   }
   if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
   // Primitive type alias: type TaskId = number → alias.
@@ -2029,13 +2049,16 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             const tsType = _eraseGenerics((annotationNode && annotationTypeText(annotationNode, declType))
               ?? annotationNode?.getText() ?? typeToString(declType));
             const varTy = extractTy(declType, annotationNode, stmtCtx);
-            if (varTy.kind === "optional" || varTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
-            else if (varTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
-            else if (varTy.kind === "map") init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: varTy };
-            else if (varTy.kind === "set") init = { kind: "emptyCollection" as const, collectionType: "Set", tsType, type: varTy };
-            else if (varTy.kind === "int" && !varTy.big) init = { kind: "num" as const, value: 0 };
-            else if (varTy.kind === "bool") init = { kind: "bool" as const, value: false };
-            else if (varTy.kind === "string") init = { kind: "str" as const, value: "" };
+            const effectiveVarTy = varTy.kind === "user"
+              ? (extractBuiltinCollection(declType, stmtCtx, annotationNode) ?? varTy)
+              : varTy;
+            if (effectiveVarTy.kind === "optional" || effectiveVarTy.kind === "nullish") init = { kind: "var" as const, name: "undefined" };
+            else if (effectiveVarTy.kind === "array") init = { kind: "arrayLiteral" as const, elems: [] };
+            else if (effectiveVarTy.kind === "map") init = { kind: "emptyCollection" as const, collectionType: "Map", tsType, type: effectiveVarTy };
+            else if (effectiveVarTy.kind === "set") init = { kind: "emptyCollection" as const, collectionType: "Set", tsType, type: effectiveVarTy };
+            else if (effectiveVarTy.kind === "int" && !effectiveVarTy.big) init = { kind: "num" as const, value: 0 };
+            else if (effectiveVarTy.kind === "bool") init = { kind: "bool" as const, value: false };
+            else if (effectiveVarTy.kind === "string") init = { kind: "str" as const, value: "" };
             else init = { kind: "var" as const, name: "default" };
           }
           _havocKey = null;
@@ -3611,10 +3634,23 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const v of d.variants ?? [])
         for (const f of v.fields)
           for (const m of f.tsType.matchAll(/\b([A-Z]\w*)\b/g)) markType(m[1]);
-      if (d.aliasOf) {
-        if (d.aliasOfTy?.kind === "user") markType(d.aliasOfTy.name);
-        for (const m of d.aliasOf.matchAll(/\b([A-Z]\w*)\b/g)) {
-          if (deferredTypeErrorsByName.has(m[1])) markType(m[1]);
+      if (d.aliasOf || d.aliasOfTy) {
+        const markTy = (ty: Ty | undefined): void => {
+          if (!ty) return;
+          switch (ty.kind) {
+            case "user": markType(ty.name); return;
+            case "array": case "set": markTy(ty.elem); return;
+            case "map": markTy(ty.key); markTy(ty.value); return;
+            case "optional": case "nullish": markTy(ty.inner); return;
+            case "tuple": ty.elems.forEach(markTy); return;
+            case "fn": ty.params.forEach(markTy); markTy(ty.result); return;
+          }
+        };
+        markTy(d.aliasOfTy);
+        if (d.aliasOf) {
+          for (const m of d.aliasOf.matchAll(/\b([A-Z]\w*)\b/g)) {
+            if (deferredTypeErrorsByName.has(m[1])) markType(m[1]);
+          }
         }
       }
     }
@@ -3729,6 +3765,19 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
     // Unwrap arrays and generics to find user-defined types
     if (isBuiltinArrayType(t)) { resolveType(t.getArrayElementTypeOrThrow(), locationNode); return; }
+    // Honor `//@ declare-type` shadowing on named interfaces/types before
+    // walking their index signatures (mirrors the alias check above).
+    const rawSym = preferLocalScriptSymbol(t.getSymbol(), activeTypeCtx);
+    const rawCanonSym = rawSym ? (unwrapAliasSymbol(rawSym) ?? rawSym) : undefined;
+    if (rawSym && !(rawCanonSym && isDefaultLibSymbol(rawCanonSym)) && declaredNames.has(resolveImportAliasName(rawSym))) {
+      return;
+    }
+    if (t.isObject() && !t.isIntersection() && t.getProperties().length === 0 && t.getCallSignatures().length === 0) {
+      const stringIndex = t.getStringIndexType();
+      if (stringIndex) resolveType(stringIndex, locationNode);
+      const numberIndex = t.getNumberIndexType();
+      if (numberIndex) resolveType(numberIndex, locationNode);
+    }
     if (t.isUnion()) {
       // Discover the same named inner type that typeToString preserves. Walking
       // only individual literals would leave an imported optional enum opaque.

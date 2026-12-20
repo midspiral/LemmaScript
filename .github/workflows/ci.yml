@@ -311,6 +311,8 @@ jobs:
             branch: lemmascript
           - repo: midspiral/string-split-example-lemmascript
             branch: main
+          - repo: midspiral/multiset-example-lemmascript
+            branch: main
     steps:
       - uses: actions/checkout@v6
 

@@ -93,6 +93,138 @@ export function isBuiltinArrayType(type: Type): boolean {
   return isDefaultLibSymbol(target);
 }
 
+type TypeNodeSubst = ReadonlyMap<string, { node: TypeNode; subst: TypeNodeSubst }>;
+
+/** Follow outer parens and user type-alias references (including generic
+ *  aliases with default parameters, using capture-avoiding lexical
+ *  substitution) to the underlying syntactic collection `TypeNode`, cycle-safe. */
+function resolveCollectionTypeNode(
+  tn: TypeNode,
+  ctx: ExtractTypeCtx,
+): { node: TypeNode; subst: TypeNodeSubst } {
+  let cur = unwrapParenTypeNode(tn);
+  let subst: TypeNodeSubst = new Map();
+  const seen = new Set<ts.Symbol>();
+  while (Node.isTypeReference(cur)) {
+    const args = cur.getTypeArguments();
+    if (args.length === 0) {
+      const bound = subst.get(cur.getTypeName().getText());
+      if (bound) {
+        cur = unwrapParenTypeNode(bound.node);
+        subst = bound.subst;
+        continue;
+      }
+    }
+    const target = unwrapAliasSymbol(resolveTypeRefSymbol(cur, ctx));
+    if (!target || isDefaultLibSymbol(target) || seen.has(target.compilerSymbol)) break;
+    const decl = target.getDeclarations().find(Node.isTypeAliasDeclaration);
+    const rhs = decl?.getTypeNode();
+    if (!decl || !rhs) break;
+    const tps = decl.getTypeParameters();
+    const nextSubst = new Map<string, { node: TypeNode; subst: TypeNodeSubst }>();
+    let missingRequiredArg = false;
+    for (let i = 0; i < tps.length; i++) {
+      const explicitArg = args[i];
+      const argNode = explicitArg ?? tps[i].getDefault();
+      if (!argNode) { missingRequiredArg = true; break; }
+      nextSubst.set(tps[i].getName(), {
+        node: argNode,
+        subst: explicitArg ? subst : new Map(nextSubst),
+      });
+    }
+    if (missingRequiredArg) break;
+    seen.add(target.compilerSymbol);
+    cur = unwrapParenTypeNode(rhs);
+    subst = nextSubst;
+  }
+  return { node: cur, subst };
+}
+
+function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; indexKeyTy?: Ty } | null {
+  if (isBuiltinArrayType(type)) return { kind: "array" };
+  const symTarget = unwrapAliasSymbol(type.getSymbol());
+  if (symTarget && isDefaultLibCollectionSymbol(symTarget) && type.getTypeArguments().length > 0) {
+    const n = symTarget.getName();
+    if (n === "Set" || n === "ReadonlySet") return { kind: "set" };
+    if (n === "Map" || n === "ReadonlyMap") return { kind: "map" };
+  }
+  if (type.isObject() && !type.isInterface() && !type.isIntersection()
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
+    if (type.getStringIndexType()) return { kind: "map", indexKeyTy: { kind: "string" } };
+    if (type.getNumberIndexType()) return { kind: "map", indexKeyTy: { kind: "int" } };
+  }
+  return null;
+}
+
+function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {
+  if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 2) {
+    const target = unwrapAliasSymbol(resolveTypeRefSymbol(tn, ctx));
+    if (!target || target.getDeclarations().length === 0
+        || (isDefaultLibSymbol(target) && target.getName() === "Record")) {
+      return tn.getTypeArguments()[1];
+    }
+  }
+  if (Node.isTypeLiteral(tn)) {
+    const members = tn.getMembers();
+    if (members.length === 1 && Node.isIndexSignatureDeclaration(members[0])) {
+      return members[0].getReturnTypeNode();
+    }
+  }
+  return undefined;
+}
+
+function hasBoundIndexedAccess(tn: TypeNode, subst: TypeNodeSubst): boolean {
+  if (subst.size === 0) return false;
+  for (const idx of [tn, ...tn.getDescendantsOfKind(SyntaxKind.IndexedAccessType)]) {
+    if (Node.isIndexedAccessTypeNode(idx) && idx.getFirstDescendant(n =>
+      Node.isTypeReference(n) && n.getTypeArguments().length === 0 && subst.has(n.getTypeName().getText()),
+    )) return true;
+  }
+  for (const ref of [tn, ...tn.getDescendantsOfKind(SyntaxKind.TypeReference)]) {
+    if (Node.isTypeReference(ref) && ref.getTypeArguments().length === 0) {
+      const bound = subst.get(ref.getTypeName().getText());
+      if (bound && hasBoundIndexedAccess(bound.node, bound.subst)) return true;
+    }
+  }
+  return false;
+}
+
+/** Extract a builtin collection `Ty` (`array`, `set`, or `map`), ignoring any
+ *  outer user type-alias wrapper. When `typeNode` is provided, unwraps aliases
+ *  syntactically and reuses `lowerTypeNode` so declared type arguments (such as
+ *  `| null` under non-strict null checks, or `real`/`nat`) are preserved;
+ *  returns `null` if the syntactic type arguments cannot be preserved rather
+ *  than falling back to checker types that may erase them. Returns `null` for
+ *  non-collections. */
+export function extractBuiltinCollection(
+  type: Type,
+  ctx: ExtractTypeCtx = EMPTY_CTX,
+  typeNode?: TypeNode,
+): Ty | null {
+  const info = builtinCollectionInfo(type);
+  if (!info) return null;
+  let ty: Ty | undefined;
+  if (typeNode) {
+    const resolved = resolveCollectionTypeNode(typeNode, ctx);
+    if (info.indexKeyTy) {
+      const valNode = extractIndexValueNode(resolved.node, ctx);
+      if (valNode && !hasBoundIndexedAccess(valNode, resolved.subst)) {
+        ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
+      }
+    } else if (!hasBoundIndexedAccess(resolved.node, resolved.subst)) {
+      const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
+      if (lowered.kind === info.kind) ty = lowered;
+    }
+    if (!ty) return null;
+  } else {
+    ty = lowerCheckerType(type, ctx, new Set(), true);
+    if (ty.kind !== info.kind) return null;
+  }
+  return ctx.typeParamMap && ctx.typeParamMap.size > 0
+    ? eraseGenericTy(ty, ctx.typeParamMap)
+    : ty;
+}
+
 /** Property names present on JS Array instances (own `length` plus
  *  `Array.prototype` / `Object.prototype`). Used to detect structural object
  *  types that can admit runtime arrays (`Array.isArray(v) === true`). */
@@ -629,11 +761,12 @@ function unwrapParenTypeNode(tn: TypeNode): TypeNode {
   return cur;
 }
 
-function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
-  if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx);
+function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst): Ty {
+  if (Node.isParenthesizedTypeNode(tn)) return lowerTypeNode(tn.getTypeNode(), ctx, subst);
+  if (Node.isIndexedAccessTypeNode(tn)) return extractTy(tn.getType(), undefined, ctx);
   // `readonly T[]`, `readonly [A, B]` — Readonly TypeOperator wrapping the inner type.
   if (Node.isTypeOperatorTypeNode(tn) && tn.getOperator() === SyntaxKind.ReadonlyKeyword) {
-    return lowerTypeNode(tn.getTypeNode(), ctx);
+    return lowerTypeNode(tn.getTypeNode(), ctx, subst);
   }
   if (Node.isTypePredicate(tn)) {
     if (tn.hasAssertsModifier()) {
@@ -698,7 +831,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     // Numeric literal unions (`0 | 1 | 2`, `-1 | 0 | 1`) lower to `int`.
     if (nonNullish.length >= 2 && nonNullish.every(a => {
       if ("syntheticBool" in a) return false;
-      const ty = lowerTypeNode(a.node, ctx);
+      const ty = lowerTypeNode(a.node, ctx, subst);
       return ty.kind === "int" && !ty.big;
     })) {
       return wrapNullability({ kind: "int" }, hasNull, hasUndef);
@@ -707,7 +840,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     // BigInt literal unions (`0n | 1n`, `-1n | 0n | 1n`) lower to `int (big: true)`.
     if (nonNullish.length >= 2 && nonNullish.every(a => {
       if ("syntheticBool" in a) return false;
-      const ty = lowerTypeNode(a.node, ctx);
+      const ty = lowerTypeNode(a.node, ctx, subst);
       return ty.kind === "int" && !!ty.big;
     })) {
       return wrapNullability({ kind: "int", big: true }, hasNull, hasUndef);
@@ -716,7 +849,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     // Deduplicate erased arms (e.g. `T | B` where `T extends B` erases to `B`).
     if (ctx.typeParamMap && ctx.typeParamMap.size > 0 && nonNullish.length >= 2) {
       const lowered = nonNullish.map(a =>
-        "syntheticBool" in a ? ({ kind: "bool" } as Ty) : eraseGenericTy(lowerTypeNode(a.node, ctx), ctx.typeParamMap!),
+        "syntheticBool" in a ? ({ kind: "bool" } as Ty) : eraseGenericTy(lowerTypeNode(a.node, ctx, subst), ctx.typeParamMap!),
       );
       if (lowered.every(t => tyEqual(t, lowered[0]))) {
         return wrapNullability(lowered[0], hasNull, hasUndef);
@@ -725,7 +858,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
 
     if (nonNullish.length === 1) {
       const sole = nonNullish[0];
-      const inner: Ty = "syntheticBool" in sole ? { kind: "bool" } : lowerTypeNode(sole.node, ctx);
+      const inner: Ty = "syntheticBool" in sole ? { kind: "bool" } : lowerTypeNode(sole.node, ctx, subst);
       return wrapNullability(inner, hasNull, hasUndef);
     }
 
@@ -740,7 +873,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
   }
 
   if (Node.isArrayTypeNode(tn)) {
-    return { kind: "array", elem: lowerTypeNode(tn.getElementTypeNode(), ctx) };
+    return { kind: "array", elem: lowerTypeNode(tn.getElementTypeNode(), ctx, subst) };
   }
   if (Node.isTupleTypeNode(tn)) {
     const elems = tn.getElements().map(e => {
@@ -751,26 +884,26 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
         if (e.getDotDotDotToken()) {
           throw new Error(`Variadic/rest tuple type '${tn.getText()}' is not supported`);
         }
-        const ty = lowerTypeNode(e.getTypeNode(), ctx);
+        const ty = lowerTypeNode(e.getTypeNode(), ctx, subst);
         return e.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
       }
       if (e.getKind() === SyntaxKind.OptionalType) {
         const inner = e.getFirstChild();
-        const ty: Ty = inner ? lowerTypeNode(inner as TypeNode, ctx) : { kind: "unknown" };
+        const ty: Ty = inner ? lowerTypeNode(inner as TypeNode, ctx, subst) : { kind: "unknown" };
         return wrapNullability(ty, false, true);
       }
-      return lowerTypeNode(e, ctx);
+      return lowerTypeNode(e, ctx, subst);
     });
     return tupleTyFromElems(elems);
   }
   if (Node.isFunctionTypeNode(tn)) {
     const params = tn.getParameters().map(p => {
       const ptn = p.getTypeNode();
-      const ty: Ty = ptn ? lowerTypeNode(ptn, ctx) : { kind: "unknown" };
+      const ty: Ty = ptn ? lowerTypeNode(ptn, ctx, subst) : { kind: "unknown" };
       return p.hasQuestionToken() ? wrapNullability(ty, false, true) : ty;
     });
     const rtn = tn.getReturnTypeNode();
-    const result: Ty = rtn ? lowerTypeNode(rtn, ctx) : { kind: "void" };
+    const result: Ty = rtn ? lowerTypeNode(rtn, ctx, subst) : { kind: "void" };
     return { kind: "fn", params, result };
   }
   if (Node.isLiteralTypeNode(tn)) {
@@ -803,6 +936,8 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     const rawName = typeName.getText();
     const args = tn.getTypeArguments();
     if (args.length === 0) {
+      const bound = subst?.get(rawName);
+      if (bound) return lowerTypeNode(bound.node, ctx, bound.subst);
       const erased = ctx.typeParamMap?.get(rawName);
       if (erased) return erased.ty;
       if (rawName === "nat") return { kind: "nat" };
@@ -811,7 +946,7 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx): Ty {
     }
     const sym = resolveTypeRefSymbol(tn, ctx);
     const target = unwrapAliasSymbol(sym);
-    const loweredArgs = args.map(a => lowerTypeNode(a, ctx));
+    const loweredArgs = args.map(a => lowerTypeNode(a, ctx, subst));
     // Gate builtin collection lowering on genuine default-lib provenance when a
     // symbol has a non-default-lib declaration so local or imported aliases
     // named `Array`/`Set`/`Map`/`Record` cannot be misclassified as builtin
@@ -916,7 +1051,7 @@ export function extractTy(
     : ty;
 }
 
-function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): Ty {
+function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, skipOuterAlias = false): Ty {
   if (ctx.isConstEnum?.(type)) return { kind: "int" };
   if (type.isUndefined()) return { kind: "void" };
   if (type.isNull()) return { kind: "null" };
@@ -930,7 +1065,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
   // shadowed by `//@ declare-type Foo`) as `isAny() === true` with `aliasSym`
   // carrying the imported name, and MUST check built-in collection aliases
   // (`Record<K, V>`) before returning `{ kind: "user" }`.
-  const aliasSym = type.getAliasSymbol();
+  const aliasSym = skipOuterAlias ? undefined : type.getAliasSymbol();
   if (aliasSym) {
     const aliasTarget = unwrapAliasSymbol(aliasSym);
     const args = type.getAliasTypeArguments();
@@ -1056,6 +1191,21 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>): 
     });
     const result = lowerCheckerType(sig.getReturnType(), ctx, nextVisited);
     return { kind: "fn", params, result };
+  }
+
+  if (skipOuterAlias && type.isObject() && !type.isIntersection()
+      && type.getProperties().length === 0 && type.getCallSignatures().length === 0) {
+    const strIdx = type.getStringIndexType();
+    const idx = strIdx ?? type.getNumberIndexType();
+    if (idx) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(type);
+      return {
+        kind: "map",
+        key: strIdx ? { kind: "string" } : { kind: "int" },
+        value: lowerCheckerType(idx, ctx, nextVisited),
+      };
+    }
   }
 
   const symbol = type.getSymbol();

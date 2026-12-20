@@ -3393,12 +3393,18 @@ export function resolveModule(raw: RawModule): TModule {
   // return type at resolution; dotted externs are handled in resolveExpr's
   // call case via the externs map directly.
   const externs = new Map<string, ExternSignature>();
-  // First pass: register signatures so spec resolution (below) can reference
-  // them — including the extern referring to itself, or specs that mention
-  // sibling externs.
+  const externDeclaredSigs = new Map<string, { params: Ty[]; returnTy: Ty }>();
+  // First pass: register expanded signatures for call-site typing and spec
+  // resolution (so collection aliases like `Multiset = Map<string, number>`
+  // expose `.has`/`.get` inside lifted contracts), while retaining the
+  // declared alias names (`AssistantMessage`, `Multiset`) for the emitted
+  // extern header so existing generated signatures stay stable.
   for (const ext of raw.externs ?? []) {
-    const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
-    const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
+    const declaredParams = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
+    const declaredReturnTy = ext.returnTy ?? parseSpecType(ext.returnType);
+    externDeclaredSigs.set(ext.qualified, { params: declaredParams, returnTy: declaredReturnTy });
+    const params = declaredParams.map(ty => expandAlias(ty, raw.typeDecls));
+    const returnTy = expandAlias(declaredReturnTy, raw.typeDecls);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) {
       fnReturns.set(ext.qualified, returnTy);
@@ -3409,6 +3415,7 @@ export function resolveModule(raw: RawModule): TModule {
   // extern's own param scope. `\result` is in scope under `ensures`.
   const tExterns = (raw.externs ?? []).map(ext => {
     const sig = externs.get(ext.qualified)!;
+    const declared = externDeclaredSigs.get(ext.qualified)!;
     let env: Env | null = null;
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
@@ -3427,8 +3434,8 @@ export function resolveModule(raw: RawModule): TModule {
       qualified: ext.qualified,
       flat: ext.flat,
       typeParams: ext.typeParams,
-      params: ext.params.map((p, i) => ({ name: p.name, ty: sig.params[i] })),
-      returnTy: sig.returnTy,
+      params: ext.params.map((p, i) => ({ name: p.name, ty: declared.params[i] })),
+      returnTy: declared.returnTy,
       requires: resolveClauses("requires", baseCtx),
       ensures: resolveClauses("ensures", ensuresCtx),
       impure: ext.impure,
