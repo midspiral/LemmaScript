@@ -362,7 +362,7 @@ function detectCrossFileExtern(
 
 interface SpecRefs {
   bareCalls: Set<string>;
-  dottedCalls: { root: string; qualified: string }[];
+  dottedCalls: { root: string; field: string; qualified: string }[];
   bareVars: Set<string>;
   typeNames: Set<string>;
 }
@@ -409,8 +409,8 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
         if (e.fn.kind === "var") {
           if (!bound.has(e.fn.name)) refs.bareCalls.add(e.fn.name);
         } else if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-          if (!bound.has(e.fn.obj.name)) {
-            refs.dottedCalls.push({ root: e.fn.obj.name, qualified: `${e.fn.obj.name}.${e.fn.field}` });
+          if (!bound.has(e.fn.obj.name) && e.fn.obj.name !== "\\result") {
+            refs.dottedCalls.push({ root: e.fn.obj.name, field: e.fn.field, qualified: `${e.fn.obj.name}.${e.fn.field}` });
           }
         } else {
           walk(e.fn, bound);
@@ -3693,15 +3693,13 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Value, false));
   const resolveTypeSym = (name: string, loc: Node): MorphSymbol | undefined =>
     unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Type, false));
-
-  const callerFunctionSymbols = new Map<string, ts.Symbol | undefined>();
-  for (const f of selected) {
-    callerFunctionSymbols.set(f.fn.name, unwrapAliasSymbol(f.node.getSymbol())?.compilerSymbol);
-  }
-  for (const cls of classes) {
-    const clsDecl = sourceFile.getClass(cls.name);
-    callerFunctionSymbols.set(cls.name, unwrapAliasSymbol(clsDecl?.getSymbol())?.compilerSymbol);
-  }
+  const resolveMemberSym = (rootSym: MorphSymbol | undefined, field: string, loc: Node): MorphSymbol | undefined => {
+    if (!rootSym) return undefined;
+    const raw =
+      rootSym.getExport(field) ??
+      checker.getTypeOfSymbolAtLocation(rootSym, loc).getProperty(field);
+    return unwrapAliasSymbol(raw);
+  };
 
   function collectStmtSpecs(stmts: RawStmt[], bound: ReadonlySet<string>, out: { spec: string; bound: ReadonlySet<string> }[]): void {
     const cur = new Set(bound);
@@ -3751,7 +3749,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       const refs = collectSpecRefs(spec, bound);
       if (!refs) continue;
       for (const calleeName of refs.bareCalls) {
-        if (SPEC_BUILTIN_CALLS.has(calleeName) || callerFunctionSymbols.has(calleeName) || _externs.has(calleeName)) continue;
+        if (SPEC_BUILTIN_CALLS.has(calleeName) || _externs.has(calleeName)) continue;
         const sym = resolveValueSym(calleeName, loc);
         const decl = resolveFunctionDeclFromSymbol(sym);
         if (!decl || !sym) continue;
@@ -3779,13 +3777,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
           const sym = resolveValueSym(calleeName, origin.sourceDecl);
           if (!sym) continue;
           const canonSym = sym.compilerSymbol;
-          if (callerFunctionSymbols.has(calleeName)) {
-            if (callerFunctionSymbols.get(calleeName) !== canonSym) {
-              throw new Error(
-                `Lifted contract on '${qualified}' references '${calleeName}', which conflicts with a different '${calleeName}' in '${sourceFile.getBaseName()}'`,
-              );
-            }
-            continue;
+          const callerSym = resolveValueSym(calleeName, sourceFile)?.compilerSymbol;
+          if (callerSym && callerSym !== canonSym) {
+            throw new Error(
+              `Lifted contract on '${qualified}' references '${calleeName}', which conflicts with a different '${calleeName}' in '${sourceFile.getBaseName()}'`,
+            );
           }
           const existing = _externOrigins.get(calleeName);
           if (existing) {
@@ -3976,12 +3972,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Pass 2b: validate that every free value/call/type reference in a lifted
   // cross-file contract resolves to the same TS declaration (or fails closed
   // on any collision with a different caller-local binding or extern).
-  const callerValueSymbols = new Map(callerFunctionSymbols);
-  for (const c of constants) {
-    if (!callerValueSymbols.has(c.name)) {
-      callerValueSymbols.set(c.name, resolveValueSym(c.name, sourceFile)?.compilerSymbol);
-    }
-  }
   for (const [qualified, ext] of _externs.entries()) {
     const origin = _externOrigins.get(qualified);
     if (!origin || origin.explicit) continue;
@@ -3993,7 +3983,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const calleeName of refs.bareCalls) {
         if (SPEC_BUILTIN_CALLS.has(calleeName)) continue;
         const providerSym = resolveValueSym(calleeName, origin.sourceDecl)?.compilerSymbol;
-        if (callerValueSymbols.has(calleeName) && (!providerSym || callerValueSymbols.get(calleeName) !== providerSym)) {
+        const callerSym = resolveValueSym(calleeName, sourceFile)?.compilerSymbol;
+        if (callerSym && (!providerSym || callerSym !== providerSym)) {
           throw new Error(
             `Lifted contract on '${qualified}' references '${calleeName}', which conflicts with a different '${calleeName}' in '${sourceFile.getBaseName()}'`,
           );
@@ -4008,7 +3999,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const varName of refs.bareVars) {
         if (SPEC_BUILTIN_GLOBALS.has(varName)) continue;
         const providerSym = resolveValueSym(varName, origin.sourceDecl)?.compilerSymbol;
-        if (callerValueSymbols.has(varName) && (!providerSym || callerValueSymbols.get(varName) !== providerSym)) {
+        const callerSym = resolveValueSym(varName, sourceFile)?.compilerSymbol;
+        if (callerSym && (!providerSym || callerSym !== providerSym)) {
           throw new Error(
             `Lifted contract on '${qualified}' references '${varName}', which conflicts with a different '${varName}' in '${sourceFile.getBaseName()}'`,
           );
@@ -4020,22 +4012,24 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
           );
         }
       }
-      for (const { root, qualified: dq } of refs.dottedCalls) {
+      for (const { root, field, qualified: dq } of refs.dottedCalls) {
         if (SPEC_BUILTIN_GLOBALS.has(root)) continue;
-        const providerRootSym = resolveValueSym(root, origin.sourceDecl)?.compilerSymbol;
-        if (callerValueSymbols.has(root) && (!providerRootSym || callerValueSymbols.get(root) !== providerRootSym)) {
-          throw new Error(
-            `Lifted contract on '${qualified}' references '${dq}', which conflicts with a different '${root}' in '${sourceFile.getBaseName()}'`,
-          );
-        }
-        const extOrigin = _externOrigins.get(dq);
-        if (extOrigin && !extOrigin.explicit) {
-          const callerRootSym = resolveValueSym(root, sourceFile)?.compilerSymbol;
-          if (!providerRootSym || (callerRootSym && callerRootSym !== providerRootSym)) {
+        const providerRootSym = resolveValueSym(root, origin.sourceDecl);
+        const providerMemberSym = resolveMemberSym(providerRootSym, field, origin.sourceDecl)?.compilerSymbol;
+        const callerRootSym = resolveValueSym(root, sourceFile);
+        if (callerRootSym) {
+          const callerMemberSym = resolveMemberSym(callerRootSym, field, sourceFile)?.compilerSymbol;
+          if (!providerMemberSym || callerMemberSym !== providerMemberSym) {
             throw new Error(
-              `Lifted contract on '${qualified}' references '${dq}', which conflicts with extern '${dq}' from another file`,
+              `Lifted contract on '${qualified}' references '${dq}', which conflicts with a different '${root}' in '${sourceFile.getBaseName()}'`,
             );
           }
+        }
+        const extOrigin = _externOrigins.get(dq);
+        if (extOrigin && (!providerMemberSym || (extOrigin.canonSym && extOrigin.canonSym !== providerMemberSym))) {
+          throw new Error(
+            `Lifted contract on '${qualified}' references '${dq}', which conflicts with extern '${dq}' from another declaration`,
+          );
         }
       }
       for (const typeName of refs.typeNames) {

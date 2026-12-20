@@ -670,7 +670,8 @@ export function twice(n: number): number {
   const res = verifyDafnyText(dafny);
   assert.equal(res.status, 0, res.output);
 
-  // Lean emission orders helper externs before lifted specs that call them.
+  // Lean emission orders helper externs before lifted specs that call them,
+  // while keeping externs in their original slots ahead of `namespace Pure`.
   const leanLib = `
 export function double(x: number): number {
   //@ pure
@@ -679,6 +680,7 @@ export function double(x: number): number {
 }
 
 export function twice(x: number): number {
+  //@ pure
   //@ ensures \\result === double(x)
   return x * 2;
 }
@@ -693,10 +695,17 @@ export function check(): number {
   const leanMod = narrowModule(resolve(leanCaller, { "lib.ts": leanLib }, true));
   const leanOut = transformModuleLean(leanMod);
   resetLeanModule();
-  const leanTypes = emitLeanFile(leanOut.typesFile!);
-  const doublePos = leanTypes.indexOf("opaque double");
-  const twicePos = leanTypes.indexOf("opaque twice");
-  assert.ok(doublePos >= 0 && twicePos >= 0 && doublePos < twicePos, `double must precede twice in Lean:\n${leanTypes}`);
+  const leanCombined = emitLeanFile({
+    ...leanOut.defFile,
+    decls: [...(leanOut.typesFile?.decls ?? []), ...leanOut.defFile.decls],
+  });
+  const doublePos = leanCombined.indexOf("opaque double");
+  const twicePos = leanCombined.indexOf("opaque twice");
+  const checkPos = leanCombined.indexOf("def check");
+  assert.ok(
+    doublePos >= 0 && twicePos >= 0 && checkPos >= 0 && doublePos < twicePos && twicePos < checkPos,
+    `externs must precede dependent externs and callers in Lean:\n${leanCombined}`,
+  );
 });
 
 test("spec-referenced cross-file helpers fail closed on name, constant, extern, and type conflicts (#307)", () => {
@@ -756,7 +765,7 @@ export function bad(): number {
         { "providerA.ts": providerA, "providerB.ts": providerB },
         true,
       ),
-      /conflicts with extern 'tag'/,
+      /conflicts with (a different|extern) 'tag'/,
     );
   }
 
@@ -775,8 +784,111 @@ export function bad(): number {
       { "providerA.ts": providerA },
       true,
     ),
-    /conflicts with extern 'tag'/,
+    /conflicts with (a different|extern) 'tag'/,
   );
+
+  // 3b. Brownfield mode: unselected caller-local `tag` must not be replaced by
+  // provider's `tag` (would let `return tag(read())` prove `ensures \result`).
+  assert.throws(
+    () => resolve(
+      `
+import { read } from "./providerA";
+function tag(n: number): boolean {
+  return n < 0;
+}
+//@ verify
+export function bad(): boolean {
+  //@ ensures \\result
+  return tag(read());
+}
+`,
+      { "providerA.ts": providerA },
+      true,
+    ),
+    /conflicts with a different 'tag'/,
+  );
+
+  // 3c. Class method `Checker.tag` is not a top-level `tag` binding and must
+  // not falsely conflict with provider's `tag`.
+  {
+    const mod = narrowModule(resolve(
+      `
+import { read } from "./providerA";
+export class Checker {
+  //@ verify
+  tag(n: number): boolean {
+    //@ ensures \\result <==> n < 0
+    return n < 0;
+  }
+}
+//@ verify
+export function ok(): number {
+  //@ ensures \\result >= 0
+  return read();
+}
+`,
+      { "providerA.ts": providerA },
+      true,
+    ));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({
+      ...dafnyOut.defFile,
+      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+    });
+    const res = verifyDafnyText(dafny);
+    assert.equal(res.status, 0, res.output);
+  }
+
+  // 3d. Two providers importing different `ns.good` predicates must not
+  // collapse into one `ns_good` extern even when the caller has no `ns` binding.
+  const posMod = `
+export function good(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n > 0
+  return n > 0;
+}
+`;
+  const negMod = `
+export function good(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+`;
+  const provPos = `
+import * as ns from "./pos";
+export function isPos(n: number): boolean {
+  //@ ensures \\result <==> ns.good(n)
+  return n > 0;
+}
+`;
+  const provNeg = `
+import * as ns from "./neg";
+export function isNeg(n: number): boolean {
+  //@ ensures \\result <==> ns.good(n)
+  return ns.good(n);
+}
+`;
+  for (const body of [
+    "const a = isNeg(-1); return isPos(-1) && a;",
+    "const a = isPos(-1); return isNeg(-1) && a;",
+  ]) {
+    assert.throws(
+      () => resolve(
+        `
+import { isPos } from "./provPos";
+import { isNeg } from "./provNeg";
+export function bad(): boolean {
+  //@ ensures \\result
+  ${body}
+}
+`,
+        { "pos.ts": posMod, "neg.ts": negMod, "provPos.ts": provPos, "provNeg.ts": provNeg },
+        true,
+      ),
+      /conflicts with extern 'ns\.good'/,
+    );
+  }
 
   // 4. Module constant conflict (`LIMIT` in provider vs different `LIMIT` in caller).
   const constProvider = `
