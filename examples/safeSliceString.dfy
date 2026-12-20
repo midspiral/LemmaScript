@@ -17,6 +17,16 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }
 
+function copyString(s: string): string
+{
+  s
+}
+
+lemma copyString_ensures(s: string)
+  ensures (copyString(s) == s)
+{
+}
+
 function tailAfterPrefix(s: string): string
 {
   SafeSlice(s, 2, |s|)
@@ -24,7 +34,7 @@ function tailAfterPrefix(s: string): string
 
 lemma tailAfterPrefix_ensures(s: string)
   ensures ((|s| <= 2) ==> (tailAfterPrefix(s) == ""))
-  ensures ((|s| > 2) ==> (|tailAfterPrefix(s)| == (|s| - 2)))
+  ensures ((|s| > 2) ==> ((|tailAfterPrefix(s)| == (|s| - 2)) && (|s| >= |tailAfterPrefix(s)| && s[|s|-|tailAfterPrefix(s)|..] == tailAfterPrefix(s))))
 {
 }
 
@@ -37,17 +47,47 @@ function stripTrailingSlash(s: string): string
 }
 
 lemma stripTrailingSlash_ensures(s: string)
-  ensures ((|s| >= |"/"| && s[|s|-|"/"|..] == "/") ==> (|stripTrailingSlash(s)| == (|s| - 1)))
+  ensures ((|s| >= |"/"| && s[|s|-|"/"|..] == "/") ==> ((stripTrailingSlash(s) + "/") == s))
   ensures (!((|s| >= |"/"| && s[|s|-|"/"|..] == "/")) ==> (stripTrailingSlash(s) == s))
 {
 }
 
-function clampedWindow(s: string, lo: int, hi: int): string
+function sliceNegativeStart(): string
 {
-  SafeSlice(s, lo, hi)
+  SafeSlice("abc", -2, |"abc"|)
 }
 
-lemma clampedWindow_ensures(s: string, lo: int, hi: int)
-  ensures (|clampedWindow(s, lo, hi)| <= |s|)
+lemma sliceNegativeStart_ensures()
+  ensures (sliceNegativeStart() == "bc")
+{
+}
+
+function sliceNegativeBounds(): string
+{
+  SafeSlice("abcd", -3, -1)
+}
+
+lemma sliceNegativeBounds_ensures()
+  ensures (sliceNegativeBounds() == "bc")
+{
+}
+
+function slicePastEnd(): string
+{
+  SafeSlice("ab", 5, |"ab"|)
+}
+
+lemma slicePastEnd_ensures()
+  ensures (slicePastEnd() == "")
+{
+}
+
+function sliceInvertedBounds(): string
+{
+  SafeSlice("abcd", 3, 1)
+}
+
+lemma sliceInvertedBounds_ensures()
+  ensures (sliceInvertedBounds() == "")
 {
 }

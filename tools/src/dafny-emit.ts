@@ -334,6 +334,29 @@ function emitScrutinee(s: Expr): string {
   return emitExpr(s);
 }
 
+/** Emit array or string `.slice(...)` (0, 1, or 2 args). No-arg returns `obj`
+ *  unchanged (Dafny `seq` / `string` are immutable value types); with
+ *  `safe-slice`, routes 1-/2-arg calls through `SafeSlice`; otherwise rewrites
+ *  literal negative bounds `-N` to `|obj|-N` and emits a direct Dafny slice. */
+function emitSlice(obj: string, args: string[], rawArgs: Expr[]): string | null {
+  if (args.length === 0) return obj;
+  if (args.length !== 1 && args.length !== 2) return null;
+  if (_useSafeSlice) {
+    needPreamble("SafeSlice");
+    return `SafeSlice(${obj}, ${args[0]}, ${args[1] ?? `|${obj}|`})`;
+  }
+  const negVal = (a: Expr): string | null => {
+    const v = exactIntegerLiteral(a);
+    return v !== null && v < 0n ? (-v).toString(10) : null;
+  };
+  const loN = negVal(rawArgs[0]);
+  const loEx = loN !== null ? `|${obj}|-${loN}` : args[0];
+  if (args.length === 1) return `${obj}[${loEx}..]`;
+  const hiN = negVal(rawArgs[1]);
+  const hiEx = hiN !== null ? `|${obj}|-${hiN}` : args[1];
+  return `${obj}[${loEx}..${hiEx}]`;
+}
+
 /** Collapse nested forall/exists into a single quantifier with multiple bound vars. */
 function emitQuantifier(e: Expr & { kind: "forall" | "exists" }, keyword: string): string {
   const vars: string[] = [];
@@ -415,29 +438,9 @@ function emitExpr(e: Expr): string {
           if (args.length === 0) { needPreamble("SeqSort"); return `SeqSort(${obj})`; }
           needPreamble("SeqSortBy"); return `SeqSortBy(${obj}, ${args[0]})`;
         }
-        // No-arg slice is a full copy; Dafny seq is an immutable value type, so
-        // the copy is just the seq itself (the idiom for "copy then mutate").
-        if (e.method === "slice" && args.length === 0) return obj;
-        if (e.method === "slice" && (args.length === 1 || args.length === 2)) {
-          // JS slice clamps both bounds; Dafny requires `0 <= lo <= hi <= |s|`.
-          // Direct slice is default (matches existing case studies that wrote
-          // bounded calls). Files needing JS clamping opt in via `//@ safe-slice`.
-          if (_useSafeSlice) {
-            needPreamble("SafeSlice");
-            return `SafeSlice(${obj}, ${args[0]}, ${args[1] ?? `|${obj}|`})`;
-          }
-          // JS negative index: xs.slice(0, -N) → xs[0..|xs|-N].
-          // Same rewrite the string branch uses.
-          const negVal = (a: typeof e.args[0]): string | null => {
-            const v = exactIntegerLiteral(a);
-            return v !== null && v < 0n ? (-v).toString(10) : null;
-          };
-          const loN = negVal(e.args[0]);
-          const loEx = loN !== null ? `|${obj}|-${loN}` : args[0];
-          if (args.length === 1) return `${obj}[${loEx}..]`;
-          const hiN = negVal(e.args[1]);
-          const hiEx = hiN !== null ? `|${obj}|-${hiN}` : args[1];
-          return `${obj}[${loEx}..${hiEx}]`;
+        if (e.method === "slice") {
+          const sliced = emitSlice(obj, args, e.args);
+          if (sliced !== null) return sliced;
         }
         if (e.method === "map") {
           // Always a seq comprehension: Seq.Map would hide the element access
@@ -572,25 +575,8 @@ function emitExpr(e: Expr): string {
           return `StringSplit(${obj}, ${args[0]})`;
         }
         if (e.method === "slice") {
-          if (args.length === 0) return obj;
-          if (_useSafeSlice && (args.length === 1 || args.length === 2)) {
-            needPreamble("SafeSlice");
-            return `SafeSlice(${obj}, ${args[0]}, ${args[1] ?? `|${obj}|`})`;
-          }
-          // JS negative index: arr.slice(0, -N) → arr[0..|arr|-N]. Transform
-          // folds unary minus on a numeric literal into a negative `num` node,
-          // but leaves a negated bigint structural — `exactIntegerLiteral`
-          // recognizes both.
-          const negVal = (a: typeof e.args[0]): string | null => {
-            const v = exactIntegerLiteral(a);
-            return v !== null && v < 0n ? (-v).toString(10) : null;
-          };
-          const loN = negVal(e.args[0]);
-          const loEx = loN !== null ? `|${obj}|-${loN}` : args[0];
-          if (args.length === 1) return `${obj}[${loEx}..]`;
-          const hiN = negVal(e.args[1]);
-          const hiEx = hiN !== null ? `|${obj}|-${hiN}` : args[1];
-          return `${obj}[${loEx}..${hiEx}]`;
+          const sliced = emitSlice(obj, args, e.args);
+          if (sliced !== null) return sliced;
         }
         if (e.method === "substring") {
           if (args.length === 1) return `${obj}[${args[0]}..]`;
