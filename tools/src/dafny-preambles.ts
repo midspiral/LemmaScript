@@ -255,6 +255,18 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+const SEQ_AT = `function SeqAt<T>(s: seq<T>, i: int): Option<T>
+{
+  var idx := if i < 0 then |s| + i else i;
+  if 0 <= idx < |s| then Some(s[idx]) else None
+}`;
+
+const STRING_AT = `function StringAt(s: string, i: int): Option<string>
+{
+  var idx := if i < 0 then |s| + i else i;
+  if 0 <= idx < |s| then Some([s[idx]]) else None
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -671,6 +683,8 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  SeqAt: SEQ_AT,
+  StringAt: STRING_AT,
   StringIndexOf: STRING_INDEX_OF,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
