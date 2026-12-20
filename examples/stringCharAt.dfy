@@ -9,6 +9,18 @@ function StringCharAt(s: string, i: int): string
 
 function MathMin(a: int, b: int): int { if a <= b then a else b }
 
+function firstChar(s: string): string
+{
+  StringCharAt(s, 0)
+}
+
+lemma firstChar_ensures(s: string)
+  ensures (firstChar(s) == StringCharAt(s, 0))
+  ensures ((|s| == 0) ==> (firstChar(s) == ""))
+  ensures ((|s| > 0) ==> (firstChar(s) == [s[0]]))
+{
+}
+
 function lastNthChar(str: string, n: int): string
   requires (0 <= n)
   requires (n < |str|)

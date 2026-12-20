@@ -2,6 +2,14 @@
 
 // `string.charAt(i)` lowers to total JS semantics (`[s[i]]` in bounds, `""` out of bounds).
 
+export function firstChar(s: string): string {
+  //@ verify
+  //@ ensures \result === s.charAt(0)
+  //@ ensures s.length === 0 ==> \result === ""
+  //@ ensures s.length > 0 ==> \result === s[0]
+  return s.charAt(0);
+}
+
 export function lastNthChar(str: string, n: number): string {
   //@ verify
   //@ requires 0 <= n && n < str.length

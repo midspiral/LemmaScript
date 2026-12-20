@@ -131,7 +131,7 @@ export const BUILTINS = {
   "string.startsWith": { ret: BOOL, pure: true },
   "string.endsWith": { ret: BOOL, pure: true },
   "string.indexOf": { ret: INT, pure: true },
-  "string.charAt": { ret: STRING, pure: true, intArgPositions: [0] },
+  "string.charAt": { ret: STRING, pure: true },
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,

@@ -164,3 +164,21 @@ test("Dafny rejects string.split with limit or missing separator (#430)", () => 
     }), "split.ts"), /string\.split\(\) requires exactly 1 argument/);
   }
 });
+
+test("Dafny lowers zero-argument string.charAt() to StringCharAt(s, 0)", () => {
+  const output = emitDafnyFile(moduleWith({
+    kind: "const",
+    name: "first",
+    type: { kind: "string" },
+    value: {
+      kind: "methodCall",
+      obj: { kind: "str", value: "abc" },
+      objTy: { kind: "string" },
+      method: "charAt",
+      args: [],
+      monadic: false,
+    },
+  }), "charAt.ts");
+  assert.match(output, /function StringCharAt\(/);
+  assert.match(output, /StringCharAt\("abc", 0\)/);
+});
