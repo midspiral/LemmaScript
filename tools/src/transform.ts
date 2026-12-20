@@ -252,10 +252,11 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
  *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
  *  may produce `undefined` at runtime, so only fold function-typed operands
  *  when they are already-bound variables. */
-function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
+function canFoldAlwaysTruthyExpr(e: TExpr, allowUnwrap = false): boolean {
   if (!isKnownAlwaysTruthy(e.ty)) return false;
   if (isFunctionTy(e.ty)) return e.kind === "var";
-  return !anyTExpr(e, x => x.kind === "index" || x.kind === "checkedUnwrap" || x.kind === "havoc");
+  return !anyTExpr(e, x =>
+    x.kind === "index" || x.kind === "call" || x.kind === "havoc" || (!allowUnwrap && x.kind === "checkedUnwrap"));
 }
 
 function isLeanInhabitedTy(ty: Ty): boolean {
@@ -579,6 +580,8 @@ function asCondition(e: TExpr): TExpr {
   // Undeclared/opaque user types are left un-folded so verification fails closed.
   if (canFoldAlwaysTruthyExpr(e))
     return { kind: "bool", value: true, ty: bool };
+  if (canFoldAlwaysTruthyExpr(e, true))
+    return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
   return e;
 }
 
@@ -967,8 +970,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Object truthiness: known always-truthy types (arrays, records, classes,
       // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
       // or opaque user types stay un-folded so Dafny rejects them (fail closed).
-      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
-        lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
+      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr, true)) {
+        const inner = lowerExpr(e.expr, binds);  // preserve lifted effects / unwrap checks
+        if (anyExpr(inner, x => x.kind === "checkedUnwrap")) {
+          const tmp = freshName(`_t${_liftCounter++}`);
+          if (binds) binds.push({ kind: "let", name: tmp, type: e.expr.ty, mutable: false, value: inner });
+          else return { kind: "let", name: tmp, type: e.expr.ty, value: inner, body: { kind: "bool", value: false } };
+        }
         return { kind: "bool", value: false };
       }
       const inner = lowerExpr(e.expr, binds);
@@ -1925,7 +1933,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const prevInWhileCond = _inWhileCond;
       const prevInPure = _inPureCtx;
       _inWhileCond = false;
-      if (binds === null) _inPureCtx = true;
+      _inPureCtx = true;
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);

@@ -567,6 +567,57 @@ test("review regressions (#49): union variant field/index assign, optional field
       "  }",
       "  return 1;",
       "}",
+      "export function branchLoop(flag: boolean): number {",
+      "  //@ ensures \\result === 1",
+      "  let xs: number[] | undefined = flag ? [1] : undefined;",
+      "  let ys: number[] | undefined = flag ? undefined : [1];",
+      "  let n = 0;",
+      "  while ((flag ? xs!.length : ys!.length) > 0) {",
+      "    //@ invariant (flag ? xs !== undefined : ys !== undefined)",
+      "    //@ invariant 0 <= n && n <= 1",
+      "    //@ invariant (n === 0 ==> (flag ? (xs !== undefined && xs.length === 1) : (ys !== undefined && ys.length === 1)))",
+      "    //@ invariant (n === 1 ==> (flag ? (xs !== undefined && xs.length === 0) : (ys !== undefined && ys.length === 0)))",
+      "    //@ decreases (flag ? (xs !== undefined ? xs.length : 0) : (ys !== undefined ? ys.length : 0))",
+      "    n = 1;",
+      "    if (flag) xs = []; else ys = [];",
+      "  }",
+      "  return n;",
+      "}",
+      "export function lambdaInLoop(xs: (number | undefined)[], arr?: number[]): number {",
+      "  //@ requires arr !== undefined",
+      "  //@ ensures \\result >= 0",
+      "  let n = 0;",
+      "  while (xs.some(x => x !== undefined && x > 0) && arr!.length > 0) {",
+      "    //@ invariant arr !== undefined && n >= 0",
+      "    //@ decreases arr !== undefined ? arr.length : 0",
+      "    arr!.pop();",
+      "    n = n + 1;",
+      "  }",
+      "  return n;",
+      "}",
+      "export function mapWithOffsetImpure(xs: number[]): number[] {",
+      "  //@ ensures \\result.length === xs.length",
+      "  const offset: number | undefined = 1;",
+      "  let tag = 0;",
+      "  tag = 1;",
+      "  const add = (x: number) => x + offset!;",
+      "  return xs.map(add);",
+      "}",
+      "export function nullishLoopInv(arr: number[] | null | undefined, n: number): number {",
+      "  //@ requires n >= 0 && arr !== null && arr !== undefined",
+      "  //@ ensures \\result === n",
+      "  if (arr !== null && arr !== undefined) {",
+      "    let i = 0;",
+      "    while (i < n) {",
+      "      //@ invariant 0 <= i && i <= n && arr !== null && arr !== undefined && arr.length >= i",
+      "      //@ decreases n - i",
+      "      arr.push(i);",
+      "      i = i + 1;",
+      "    }",
+      "    return i;",
+      "  }",
+      "  return 0;",
+      "}",
       "export function pushUnion(u: Item): number {",
       "  switch (u.kind) {",
       '    case "a": return u.v;',
@@ -615,8 +666,17 @@ test("review regressions (#49): union variant field/index assign, optional field
     assert.match(leanTypes, /opaque Token : Type/, "imported opaque type must emit opaque Token : Type without Inhabited");
     const pickOpaqueBody = leanDef.slice(leanDef.indexOf("method pickOpaque"), leanDef.indexOf("method loopOpaqueGuard"));
     assert.doesNotMatch(pickOpaqueBody, /\(default :/, "opaque branch bind must not emit (default : Token)");
-    const loopOpaqueBody = leanDef.slice(leanDef.indexOf("method loopOpaqueGuard"), leanDef.indexOf("method pushUnion"));
+    const loopOpaqueBody = leanDef.slice(leanDef.indexOf("method loopOpaqueGuard"), leanDef.indexOf("method branchLoop"));
     assert.doesNotMatch(loopOpaqueBody, /optionGet!|Inhabited/, "opaque loop guard must not require Inhabited via optionGet!");
+    const branchLoopBody = leanDef.slice(leanDef.indexOf("method branchLoop"), leanDef.indexOf("method lambdaInLoop"));
+    assert.match(branchLoopBody, /while \(if flag then \(\(match xs with .*else \(\(match ys with /, "conditional loop guard must keep each unwrap inside its branch");
+    const lambdaInLoopBody = leanDef.slice(leanDef.indexOf("method lambdaInLoop"), leanDef.indexOf("method mapWithOffsetImpure"));
+    assert.match(lambdaInLoopBody, /while \(xs\.any \(fun x =>/, "lambda inside loop guard must not hoist lambda-bound x outside fun x");
+    const mapOffsetBody = leanDef.slice(leanDef.indexOf("method mapWithOffsetImpure"), leanDef.indexOf("method nullishLoopInv"));
+    assert.match(mapOffsetBody, /let add := \(fun x => x \+ \(\(offset\)\.get \(by grind\)\)\)/, "imperative local callback must stay pure (no unwrapOption / Option return)");
+    const nullishLoopBody = leanDef.slice(leanDef.indexOf("method nullishLoopInv"), leanDef.indexOf("method pushUnion"));
+    assert.match(nullishLoopBody, /arr = Nullish\.value _lu\d+/, "nullish loop invariant must use Nullish.value (not LemmaScript.Nullish.value)");
+    assert.doesNotMatch(nullishLoopBody, /LemmaScript\.Nullish\.value/, "must not prefix Nullish.value with LemmaScript.");
     const pickGenericBody = leanDef.slice(leanDef.indexOf("method pickGeneric"), leanDef.indexOf("method loopGenericGuard"));
     assert.doesNotMatch(pickGenericBody, /\(default :/, "generic branch bind must not emit (default : T)");
     const loopGenericBody = leanDef.slice(leanDef.indexOf("method loopGenericGuard"));
@@ -631,12 +691,13 @@ test("review regressions (#49): union variant field/index assign, optional field
     if (lakeProbe.status === 0) {
       const leanVerifyFile = path.join(workDir, "OptionBLeanProof.lean");
       const typesBody = leanTypes.replace(/^import LemmaScript\n/m, "");
-      const defBody = leanDef
+      const defClean = leanDef
         .replace(/^import «lean_wb\.types»\n/m, "")
-        .slice(0, leanDef.replace(/^import «lean_wb\.types»\n/m, "").indexOf("method pushUnion"));
+        .replace(/^import LemmaScript\.Nullish\n/m, "");
+      const defBody = defClean.slice(0, defClean.indexOf("method pushUnion"));
       writeFileSync(
         leanVerifyFile,
-        `import LemmaScript\n${typesBody}\n${defBody}\n` +
+        `import LemmaScript\nimport LemmaScript.Nullish\n${typesBody}\n${defBody}\n` +
         `prove_correct pushOptJoin by\n  velvet_vcgen [pushOptJoin] with finish\n\n` +
         `prove_correct pushThenCheck by\n  velvet_vcgen [pushThenCheck] with finish\n\n` +
         `prove_correct tailIfReturn by\n  velvet_vcgen [tailIfReturn] with finish\n\n` +
@@ -660,7 +721,11 @@ test("review regressions (#49): union variant field/index assign, optional field
         `example : Pure.hasPosOpt #[none, some 2] = true := by simp [Pure.hasPosOpt]\n` +
         `example : Pure.hasPosOpt #[none, some 0] = false := by simp [Pure.hasPosOpt]\n\n` +
         `prove_correct pickOpaque by\n  velvet_vcgen [pickOpaque] with finish\n\n` +
-        `prove_correct loopOpaqueGuard by\n  velvet_vcgen [loopOpaqueGuard] with finish\n`,
+        `prove_correct loopOpaqueGuard by\n  velvet_vcgen [loopOpaqueGuard] with finish\n\n` +
+        `prove_correct branchLoop by\n  velvet_vcgen [branchLoop] with finish\n\n` +
+        `prove_correct lambdaInLoop by\n  velvet_vcgen [lambdaInLoop] with finish\n\n` +
+        `prove_correct mapWithOffsetImpure by\n  velvet_vcgen [mapWithOffsetImpure] with finish\n\n` +
+        `prove_correct nullishLoopInv by\n  velvet_vcgen [nullishLoopInv] with finish\n`,
       );
       const leanRes = spawnSync("lake", ["env", "lean", leanVerifyFile], {
         cwd: repoRoot,
@@ -1030,28 +1095,63 @@ test("Option B (#530): nested optional dotted writes, nested optional map push, 
       "}",
     ].join("\n"));
 
-    // 16. Indexed array truthiness must not fold `xs[0]` to `true` (erasing bounds/OOB falsiness).
-    for (const [name, guard, ens] of [
-      ["indexed_and_flag_false", "xs[0] && flag", "flag ==> \\result === 1"],
-      ["indexed_bare_false", "xs[0]", "\\result === 1"],
-    ] as const) {
-      const f = path.join(workDir, `${name}.ts`);
-      writeFileSync(f, [
+    // 16. Indexed array / helper-call truthiness must not fold to `true` (erasing bounds/preconditions).
+    for (const [name, src] of [
+      ["indexed_and_flag_false", [
         "export function f(xs: number[][], flag: boolean): number {",
-        `  //@ ensures ${ens}`,
+        "  //@ ensures flag ==> \\result === 1",
         "  let r = 0;",
-        `  if (${guard}) { r = 1; }`,
+        "  if (xs[0] && flag) { r = 1; }",
         "  return r;",
         "}",
-      ].join("\n"));
+      ].join("\n")],
+      ["indexed_bare_false", [
+        "export function f(xs: number[][], flag: boolean): number {",
+        "  //@ ensures \\result === 1",
+        "  let r = 0;",
+        "  if (xs[0]) { r = 1; }",
+        "  return r;",
+        "}",
+      ].join("\n")],
+      ["helper_call_and_flag_false", [
+        "export function first(xs: number[][]): number[] {",
+        "  //@ requires xs.length > 0",
+        "  return xs[0];",
+        "}",
+        "export function f(xs: number[][], flag: boolean): number {",
+        "  //@ ensures flag ==> \\result === 1",
+        "  let r = 0;",
+        "  if (first(xs) && flag) { r = 1; }",
+        "  return r;",
+        "}",
+      ].join("\n")],
+      ["negate_absent_unwrap_false", [
+        "export function f(): boolean {",
+        "  //@ ensures \\result === false",
+        "  let xs: number[] | undefined = undefined;",
+        "  return !(xs!);",
+        "}",
+      ].join("\n")],
+    ] as const) {
+      const f = path.join(workDir, `${name}.ts`);
+      writeFileSync(f, src);
       const res = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", f], {
         cwd: repoRoot,
         encoding: "utf8",
         env: { ...process.env, LSC_RUN_LOG: "false" },
         timeout: 60_000,
       });
-      assert.notEqual(res.status, 0, `Dafny must reject false postcondition on if (${guard})`);
+      assert.notEqual(res.status, 0, `Dafny must reject ${name}`);
     }
+
+    // 17. Negating a present unwrapped array (`!(xs!)`) preserves unwrap check and verifies as `false`.
+    checkDafny("negate_present_unwrap", [
+      "export function f(): boolean {",
+      "  //@ ensures \\result === false",
+      "  let xs: number[] | undefined = [1];",
+      "  return !(xs!);",
+      "}",
+    ].join("\n"));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -835,10 +835,102 @@ function stmtsAlwaysExitLoopIter(stmts: readonly Stmt[]): boolean {
     (s.kind === "match" && s.arms.length > 0 && s.arms.every(a => stmtsAlwaysExitLoopIter(a.body))));
 }
 
+/** Collect free `checkedUnwrap` targets in `e` (inner before outer), skipping
+ *  lambdas and any target mentioning a locally bound variable. */
+function collectFreeUnwraps(
+  e: Expr, bound: ReadonlySet<string>, out: { expr: Expr; isNullish: boolean }[],
+): void {
+  const rec = (x: Expr, b = bound) => collectFreeUnwraps(x, b, out);
+  const withB = (names: readonly string[]) => names.length ? new Set([...bound, ...names]) : bound;
+  switch (e.kind) {
+    case "checkedUnwrap":
+      if ([...bound].some(v => usesName(e.expr, v))) return;
+      rec(e.expr);
+      out.push({ expr: e.expr, isNullish: !!e.isNullish });
+      return;
+    case "lambda": return;
+    case "let": rec(e.value); rec(e.body, withB([e.name])); return;
+    case "forall": case "exists": rec(e.body, withB([e.var])); return;
+    case "match":
+      rec(e.scrutinee);
+      e.arms.forEach(a => rec(a.body, withB(patternBinders(a.pattern))));
+      return;
+    case "binop": rec(e.left); rec(e.right); return;
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedToNat": case "seqDistinct": rec(e.expr); return;
+    case "field": case "tupleProj": rec(e.obj); return;
+    case "index": rec(e.arr); rec(e.idx); return;
+    case "stringIndex": rec(e.str); rec(e.idx); return;
+    case "methodCall": rec(e.obj); e.args.forEach(a => rec(a)); return;
+    case "app": case "constructor": e.args.forEach(a => rec(a)); return;
+    case "arrayLiteral": case "tupleLiteral": e.elems.forEach(a => rec(a)); return;
+    case "arrayRange": rec(e.length); return;
+    case "record": if (e.spread) rec(e.spread); e.fields.forEach(f => rec(f.value)); return;
+    case "mapLiteral": e.entries.forEach(en => { rec(en.key); rec(en.value); }); return;
+    case "if": rec(e.cond); rec(e.then); rec(e.else); return;
+    case "implies": e.premises.forEach(p => rec(p)); rec(e.conclusion); return;
+    default: return;
+  }
+}
+
+function hasFreeUnwrap(e: Expr): boolean {
+  const out: { expr: Expr; isNullish: boolean }[] = [];
+  collectFreeUnwraps(e, new Set(), out);
+  return out.length > 0;
+}
+
+/** Lift the first inner `if`, `match`, or short-circuit `∧`/`∨` guarding a free
+ *  `checkedUnwrap` outward around `wrap` so each branch only unwraps values
+ *  reachable on that path. */
+function liftGuardedBranch(e: Expr, wrap: (x: Expr) => Expr, root: Expr): Expr | null {
+  if (e.kind === "if" && (hasFreeUnwrap(e.then) || hasFreeUnwrap(e.else))) {
+    return { kind: "if", cond: e.cond, then: wrap(e.then), else: wrap(e.else) };
+  }
+  if (e.kind === "match" && !hasFreeUnwrap(e.scrutinee) && e.arms.some(a => hasFreeUnwrap(a.body)) &&
+      e.arms.every(a => patternBinders(a.pattern).every(v => !usesName(root, v)))) {
+    return { kind: "match", scrutinee: e.scrutinee, arms: e.arms.map(a => ({ ...a, body: wrap(a.body) })) };
+  }
+  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨") && hasFreeUnwrap(e.right)) {
+    return e.op === "∧"
+      ? { kind: "if", cond: e.left, then: wrap(e.right), else: wrap({ kind: "bool", value: false }) }
+      : { kind: "if", cond: e.left, then: wrap({ kind: "bool", value: true }), else: wrap(e.right) };
+  }
+  const liftList = (xs: Expr[], rebuild: (ys: Expr[]) => Expr): Expr | null => {
+    for (let i = 0; i < xs.length; i++) {
+      const hit = liftGuardedBranch(xs[i], v => wrap(rebuild(xs.map((y, j) => j === i ? v : y))), root);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  switch (e.kind) {
+    case "binop":
+      return liftGuardedBranch(e.left, v => wrap({ ...e, left: v }), root)
+        ?? liftGuardedBranch(e.right, v => wrap({ ...e, right: v }), root);
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": case "checkedToNat": case "seqDistinct":
+      return liftGuardedBranch(e.expr, v => wrap({ ...e, expr: v }), root);
+    case "field": case "tupleProj":
+      return liftGuardedBranch(e.obj, v => wrap({ ...e, obj: v }), root);
+    case "index":
+      return liftGuardedBranch(e.arr, v => wrap({ ...e, arr: v }), root)
+        ?? liftGuardedBranch(e.idx, v => wrap({ ...e, idx: v }), root);
+    case "stringIndex":
+      return liftGuardedBranch(e.str, v => wrap({ ...e, str: v }), root)
+        ?? liftGuardedBranch(e.idx, v => wrap({ ...e, idx: v }), root);
+    case "methodCall":
+      return liftGuardedBranch(e.obj, v => wrap({ ...e, obj: v }), root)
+        ?? liftList(e.args, args => ({ ...e, args }));
+    case "app": case "constructor": return liftList(e.args, args => ({ ...e, args }));
+    case "arrayLiteral": case "tupleLiteral": return liftList(e.elems, elems => ({ ...e, elems }));
+    case "arrayRange": return liftGuardedBranch(e.length, v => wrap({ ...e, length: v }), root);
+    case "if": return liftGuardedBranch(e.cond, v => wrap({ ...e, cond: v }), root);
+    case "match": return liftGuardedBranch(e.scrutinee, v => wrap({ ...e, scrutinee: v }), root);
+    default: return null;
+  }
+}
+
 /** True when a loop header spec (`invariant`/`done_with`) should lower `checkedUnwrap`
  *  via total `match` rather than elaboration-time `(by grind)`. */
 function useTotalUnwrapInLoopSpec(e: Expr, loopMutated: ReadonlySet<string>): boolean {
-  if (loopMutated.size === 0 || !anyExpr(e, x => x.kind === "checkedUnwrap")) return false;
+  if (loopMutated.size === 0 || !hasFreeUnwrap(e)) return false;
   // Preserve `∀ (_h : guard), ...` invariants (e.g. `_loopRet.isSome → ...`)
   // whose premises already bind the mutated variable in Lean's local context.
   if (e.kind === "implies" && e.premises.some(p =>
@@ -850,7 +942,7 @@ function useTotalUnwrapInLoopSpec(e: Expr, loopMutated: ReadonlySet<string>): bo
  *  using total `match` on `checkedUnwrap` without requiring `Inhabited` on payloads,
  *  preserving short-circuiting across connectives, conditionals, matches, and quantifiers. */
 function emitLoopTotalExpr(e: Expr, mode: "bool" | "prop" | "nat"): string {
-  if (!anyExpr(e, x => x.kind === "checkedUnwrap")) return emitExpr(e);
+  if (!hasFreeUnwrap(e)) return emitExpr(e);
   const prevBool = _boolCtx;
   const run = <T>(b: boolean, fn: () => T) => { _boolCtx = b; try { return fn(); } finally { _boolCtx = prevBool; } };
   if (e.kind === "binop" && (e.op === "∧" || e.op === "∨")) {
@@ -865,7 +957,7 @@ function emitLoopTotalExpr(e: Expr, mode: "bool" | "prop" | "nat"): string {
     const c = run(true, () => emitLoopTotalExpr(e.cond, "bool"));
     const arm = (x: Expr) => {
       const s = emitLoopTotalExpr(x, mode);
-      return mode === "bool" && !anyExpr(x, n => n.kind === "checkedUnwrap") && isBoolCtxProp(x) ? `decide (${s})` : s;
+      return mode === "bool" && !hasFreeUnwrap(x) && isBoolCtxProp(x) ? `decide (${s})` : s;
     };
     return `(if ${c} then (${arm(e.then)}) else (${arm(e.else)}))`;
   }
@@ -876,13 +968,14 @@ function emitLoopTotalExpr(e: Expr, mode: "bool" | "prop" | "nat"): string {
       anyExpr(e.body, x => x.kind === "checkedUnwrap" && usesName(x.expr, e.var))) {
     return `(${e.kind === "forall" ? "∀" : "∃"} ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitLoopTotalExpr(e.body, "prop")})`;
   }
-  if (e.kind === "match" && !anyExpr(e.scrutinee, x => x.kind === "checkedUnwrap")) {
+  if (e.kind === "match" && !hasFreeUnwrap(e.scrutinee)) {
     const arms = e.arms.map(a => `| ${renderLeanPattern(a.pattern)} => ${emitLoopTotalExpr(a.body, mode)}`).join(" ");
     return `(match ${emitExpr(e.scrutinee)} with ${arms})`;
   }
+  const lifted = liftGuardedBranch(e, x => x, e);
+  if (lifted) return emitLoopTotalExpr(lifted, mode);
   const raw: { expr: Expr; isNullish: boolean }[] = [];
-  anyExpr(e, x => { if (x.kind === "checkedUnwrap") raw.push({ expr: x.expr, isNullish: !!x.isNullish }); return false; });
-  raw.reverse();
+  collectFreeUnwraps(e, new Set(), raw);
   const targets: string[] = [], binders: string[] = [], isNullish: boolean[] = [];
   let inner: string;
   try {
@@ -906,7 +999,7 @@ function emitLoopTotalExpr(e: Expr, mode: "bool" | "prop" | "nat"): string {
   for (let i = targets.length - 1; i >= 0; i--) {
     if (mode === "prop") {
       acc = isNullish[i]
-        ? `((${targets[i]}).isValue = true ∧ ∀ ${binders[i]}, ${targets[i]} = LemmaScript.Nullish.value ${binders[i]} → ${acc})`
+        ? `((${targets[i]}).isValue = true ∧ ∀ ${binders[i]}, ${targets[i]} = Nullish.value ${binders[i]} → ${acc})`
         : `((${targets[i]}).isSome = true ∧ ∀ ${binders[i]}, ${targets[i]} = some ${binders[i]} → ${acc})`;
     } else {
       acc = isNullish[i]
@@ -920,10 +1013,10 @@ function emitLoopTotalExpr(e: Expr, mode: "bool" | "prop" | "nat"): string {
 /** Exact short-circuit presence obligation for `checkedUnwrap`s in a `while` condition
  *  (called with `_boolCtx = false`). Requires no `Inhabited` instance on payloads. */
 function loopCondWfProp(e: Expr): string | null {
-  if (!anyExpr(e, x => x.kind === "checkedUnwrap")) return null;
+  if (!hasFreeUnwrap(e)) return null;
   const join = (a: string | null, b: string | null) => a && b ? `(${a}) ∧ (${b})` : a ?? b;
   const asProp = (x: Expr) => {
-    if (anyExpr(x, n => n.kind === "checkedUnwrap")) {
+    if (hasFreeUnwrap(x)) {
       const prev = _boolCtx;
       _boolCtx = true;
       try { return `(${emitLoopTotalExpr(x, "bool")}) = true`; } finally { _boolCtx = prev; }
@@ -939,7 +1032,7 @@ function loopCondWfProp(e: Expr): string | null {
         objTy: e.isNullish ? { kind: "nullish", inner: { kind: "unknown" } } : { kind: "optional", inner: { kind: "unknown" } },
         method: e.isNullish ? "isValue" : "isSome", args: [], monadic: false,
       };
-      const selfWf = anyExpr(e.expr, n => n.kind === "checkedUnwrap")
+      const selfWf = hasFreeUnwrap(e.expr)
         ? emitLoopTotalExpr(pred, "prop")
         : e.isNullish ? `(${emitExpr(e.expr)}).isValue = true` : `(${emitExpr(e.expr)}).isSome = true`;
       return join(loopCondWfProp(e.expr), selfWf);
@@ -1133,7 +1226,7 @@ function emitStmt(s: Stmt, indent: number): string {
         lines.push(`${pad}  invariant invariant_${++_invariantIndex}: (${text} : Prop)`);
       }
       if (s.decreasing) {
-        const dec = loopMutated.size > 0 && anyExpr(s.decreasing, x => x.kind === "checkedUnwrap")
+        const dec = loopMutated.size > 0 && hasFreeUnwrap(s.decreasing)
           ? emitLoopTotalExpr(s.decreasing, "nat") : emitExpr(s.decreasing);
         lines.push(`${pad}  decreasing ${dec}`);
       }
