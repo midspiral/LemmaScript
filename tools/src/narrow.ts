@@ -739,7 +739,7 @@ export function narrowModule(mod: TModule): TModule {
   };
   const narrowed: TModule = {
     ...mod,
-    constants: mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) })),
+    constants: mod.constants.map(c => c.value ? { ...c, value: walkExpr(c.value, ctx) } : c),
     functions: mod.functions.map(fn => narrowFunction(fn, ctx)),
     classes: mod.classes.map(cls => ({
       ...cls,

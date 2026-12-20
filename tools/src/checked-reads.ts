@@ -446,10 +446,10 @@ export function insertCheckedUnwraps(mod: TModule): TModule {
 
   return {
     ...mod,
-    constants: mod.constants.map(c => ({
+    constants: mod.constants.map(c => c.value ? ({
       ...c,
       value: rewriteExpr(c.value, { types: new Map(globals) }, mod),
-    })),
+    }) : c),
     functions: mod.functions.map(fn => rewriteFunction(fn, null, globals, mod)),
     classes: mod.classes.map(cls => ({
       ...cls,

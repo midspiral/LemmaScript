@@ -3351,6 +3351,10 @@ export function resolveModule(raw: RawModule): TModule {
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);
+    if (!c.value) {
+      constantEnv = extend(constantEnv, c.name, declaredTy);
+      return { name: c.name, ty: declaredTy };
+    }
     // Propagate the declared type into the value's resolution context so that
     // record literals on map-typed constants (e.g. `Record<string, number>`)
     // get their `ty` set to `map<...>` rather than `user("...")`.

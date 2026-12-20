@@ -98,6 +98,8 @@ const _externSigTypes: { type: Type; node: Node }[] = [];
 const _externTypeNodes: TypeNode[] = [];
 /** Imported closed constant arrays, keyed by local import binding name and emitted once. */
 const _importedArrays = new Map<string, RawConst>();
+/** Imported non-array runtime/extern constants, keyed by local import binding name. */
+const _importedConsts = new Map<string, RawConst>();
 let _currentSourceFile: SourceFile | null = null;
 /** True only while extracting a function body. Module-level constants that
  *  reference cross-file callees (e.g., `BusEvent.define(...)` inside a
@@ -800,6 +802,46 @@ function extractExpr(node: Expression): RawExpr {
           _importedArrays.set(localName, constant);
         }
         return { kind: "var", name: constant.name };
+      }
+      // Imported non-array const (e.g. runtime flag `export const isWindows: boolean = ...`
+      // or `//@ extern const ...`): auto-declare as an uninterpreted const (or literal
+      // value when the initializer is a simple primitive literal and not `//@ extern`).
+      const declList = decl.getParent();
+      const varStmt = declList && Node.isVariableDeclarationList(declList) ? declList.getParent() : undefined;
+      if (declList && Node.isVariableDeclarationList(declList) && (declList.getFlags() & 2 /* const */) &&
+          type.getCallSignatures().length === 0 && !typeToString(type).startsWith("__")) {
+        const localName = node.getText();
+        let constant = _importedConsts.get(localName);
+        if (!constant) {
+          const typeNode = decl.getTypeNode();
+          const constTy = extractTy(type, typeNode, currentTypeCtx());
+          if (constTy.kind !== "unknown" && constTy.kind !== "fn") {
+            const init = decl.getInitializer();
+            const isMarkedExtern = varStmt && Node.isVariableStatement(varStmt) &&
+              varStmt.getLeadingCommentRanges().some(r => r.getText().trim() === "//@ extern");
+            let litValue: RawExpr | undefined;
+            if (!isMarkedExtern && init) {
+              const unwrapped = unwrapParens(init);
+              if (Node.isTrueLiteral(unwrapped)) litValue = { kind: "bool", value: true };
+              else if (Node.isFalseLiteral(unwrapped)) litValue = { kind: "bool", value: false };
+              else if (Node.isStringLiteral(unwrapped) || Node.isNoSubstitutionTemplateLiteral(unwrapped)) {
+                litValue = { kind: "str", value: unwrapped.getLiteralValue() };
+              } else if (Node.isNumericLiteral(unwrapped)) {
+                litValue = { kind: "num", value: Number(unwrapped.getText()) };
+              }
+            }
+            if (constTy.kind === "user") _externSigTypes.push({ type, node: decl });
+            if (typeNode) _externTypeNodes.push(typeNode);
+            constant = {
+              name: localName,
+              tsType: (typeNode && annotationTypeText(typeNode, type)) ?? typeNode?.getText() ?? typeToString(type),
+              type: constTy,
+              ...(litValue ? { value: litValue } : {}),
+            };
+            _importedConsts.set(localName, constant);
+          }
+        }
+        if (constant) return { kind: "var", name: constant.name };
       }
     }
     return { kind: "var", name: sourceName(node) };
@@ -2962,6 +3004,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
+  _importedConsts.clear();
   _readLines.clear();
   _skippedSpans.length = 0;
 
@@ -3209,6 +3252,24 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   for (const stmt of sourceFile.getStatements()) {
     if (Node.isVariableStatement(stmt)) {
       if (hasLeadingDirective(stmt, "skip")) { skipSpan(stmt); continue; }
+      if (hasLeadingDirective(stmt, "extern")) {
+        for (const decl of stmt.getDeclarationList().getDeclarations()) {
+          if (stmt.getDeclarationList().getFlags() & 2 /* const */) {
+            const init = decl.getInitializer();
+            if (init && Node.isArrowFunction(init)) continue;
+            const declType = decl.getType();
+            const typeNode = decl.getTypeNode();
+            const rawConst: RawConst = {
+              name: decl.getName(),
+              tsType: (typeNode && annotationTypeText(typeNode, declType)) ?? typeNode?.getText() ?? typeToString(declType),
+              type: extractTy(declType, typeNode, currentTypeCtx()),
+            };
+            constants.push(rawConst);
+            constDeclTypes.set(rawConst, declType);
+          }
+        }
+        continue;
+      }
       for (const decl of stmt.getDeclarationList().getDeclarations()) {
         if (stmt.getDeclarationList().getFlags() & 2 /* const */) {
           const init = decl.getInitializer();
@@ -3633,8 +3694,10 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
   }
 
-  // Resolve imported constant arrays before local constants that reference them.
-  constants.unshift(..._importedArrays.values());
+  // Resolve imported constants before local constants that reference them.
+  const localConstNames = new Set(constants.map(c => c.name));
+  const extraImported = [..._importedConsts.values()].filter(c => !localConstNames.has(c.name));
+  constants.unshift(..._importedArrays.values(), ...extraImported);
 
   // Lift bare, named cross-file helpers referenced in caller specs (e.g.
   // imported `isBag` used only in `//@ invariant`) or in lifted cross-file
@@ -3891,7 +3954,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       for (const c of constants) {
         if (!referencedNames.has(c.name)) continue;
         const before = referencedNames.size;
-        collectNamesExpr(c.value);
+        if (c.value) collectNamesExpr(c.value);
         if (referencedNames.size !== before) grew = true;
       }
     }

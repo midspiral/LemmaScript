@@ -1172,7 +1172,9 @@ function emitDecl(d: Decl): string {
     }
 
     case "const": {
-      return `const ${escapeName(d.name)}: ${tyToDafny(d.type)} := ${emitExpr(d.value)}`;
+      return d.value
+        ? `const ${escapeName(d.name)}: ${tyToDafny(d.type)} := ${emitExpr(d.value)}`
+        : `const ${escapeName(d.name)}: ${tyToDafny(d.type)}`;
     }
 
     case "extern": {
