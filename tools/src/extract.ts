@@ -1545,7 +1545,9 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
       aliasOfTy: builtinCol,
     };
   }
-  if (isDefaultLibCollectionSymbol(type.getSymbol())) return null;
+  if (isDefaultLibCollectionSymbol(type.getSymbol())) {
+    throw new Error(`Collection type alias '${name}' cannot preserve declared type arguments`);
+  }
   if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
   // Primitive type alias: type TaskId = number → alias.
   // Skip self-referential fallback when a cross-file unmodelable alias (e.g.

@@ -589,22 +589,16 @@ test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) a
   assert.match(dfy, /r\.value/);
 });
 
-test("computed/utility collection aliases stay opaque instead of erasing nullability or real", () => {
-  // Pass-through uses and unrelated declarations do not crash extraction.
+test("unresolvable computed Map/Set aliases are rejected while Record/interface aliases stay opaque", () => {
+  // Pass-through Record/interface aliases stay opaque, and an unreferenced
+  // computed Map alias in a brownfield file does not block verifying other functions.
   const { raw, dfy } = emitDafnyFromTs(`
     interface DictIface { [k: string]: number; }
     type MyDictIface = DictIface;
     type ReadonlyRec = Readonly<Record<string, number | null>>;
-    type ComputedMap = ReturnType<() => Map<string, number | null>>;
-    type LookupMap<T extends { k: number | null }> = Map<string, T["k"]>;
-    type InstantiatedLookup = LookupMap<{ k: number | null }>;
+    type UnusedComputedMap = ReturnType<() => Map<string, number | null>>;
 
-    export function idAll(
-      d: MyDictIface,
-      r: ReadonlyRec,
-      m: ComputedMap,
-      l: InstantiatedLookup,
-    ): MyDictIface {
+    export function idAll(d: MyDictIface, r: ReadonlyRec): MyDictIface {
       //@ verify
       return d;
     }
@@ -613,31 +607,31 @@ test("computed/utility collection aliases stay opaque instead of erasing nullabi
   const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
   assert.equal(byName.get("MyDictIface"), undefined);
   assert.equal(byName.get("ReadonlyRec"), undefined);
-  assert.equal(byName.get("ComputedMap"), undefined);
-  assert.equal(byName.get("InstantiatedLookup"), undefined);
+  assert.equal(byName.get("UnusedComputedMap"), undefined);
   assert.match(dfy, /function idAll\(/);
 
   // Under strictNullChecks: false, `ReturnType<() => Map<string, number | null>>`
-  // must NOT erase `| null` to `int` and prove `m.get(k) !== null`.
+  // must be rejected even when bound through an unannotated local `const p = m`
+  // (no `.has()` precondition).
   assert.throws(
     () => emitDafnyFromTs(
       `
         type ComputedMap = ReturnType<() => Map<string, number | null>>;
         export function neverNull(m: ComputedMap, k: string): boolean {
           //@ verify
-          //@ requires m.has(k)
-          //@ ensures \\result === true
-          return m.get(k) !== null;
+          //@ ensures \\result
+          const p = m;
+          return p.get(k) !== null;
         }
       `,
       {},
       { strictNullChecks: false },
     ),
-    /Unsupported|Unknown|not supported/i,
+    /Collection type alias 'ComputedMap' cannot preserve declared type arguments/,
   );
 
-  // Even under strict: true, `ReturnType<() => Map<string, real>>` must NOT
-  // erase `real` to `int` via the checker fallback.
+  // Even under strict: true, `ReturnType<() => Map<string, real>>` and bound
+  // indexed-access generic aliases must be rejected rather than erasing `real`.
   assert.throws(
     () => emitDafnyFromTs(
       `
@@ -645,14 +639,32 @@ test("computed/utility collection aliases stay opaque instead of erasing nullabi
         type RealMap = ReturnType<() => Map<string, real>>;
         export function getReal(m: RealMap, k: string): number {
           //@ verify
-          //@ requires m.has(k)
-          return m.get(k)!;
+          const p = m;
+          return p.get(k)!;
         }
       `,
       {},
       { strictNullChecks: true },
     ),
-    /Unsupported|Unknown|not supported/i,
+    /Collection type alias 'RealMap' cannot preserve declared type arguments/,
+  );
+
+  assert.throws(
+    () => emitDafnyFromTs(
+      `
+        type LookupMap<T extends { k: number | null }> = Map<string, T["k"]>;
+        type InstantiatedLookup = LookupMap<{ k: number | null }>;
+        export function neverNull(m: InstantiatedLookup, k: string): boolean {
+          //@ verify
+          //@ ensures \\result
+          const p = m;
+          return p.get(k) !== null;
+        }
+      `,
+      {},
+      { strictNullChecks: false },
+    ),
+    /Collection type alias 'InstantiatedLookup' cannot preserve declared type arguments/,
   );
 });
 
