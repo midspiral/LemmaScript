@@ -2672,9 +2672,9 @@ function lookupFieldPathInfo(
  *  `None` match arm (#349), while leaving pure literal/variable comparisons
  *  untouched (zero churn on `pi-lemmascript` and existing `examples/`). */
 const TOTAL_PURE_BUILTINS = new Set([
-  "set.has", "map.has", "array.includes", "string.includes",
+  "set.has", "map.has", "array.includes", "array.at", "string.includes",
   "string.startsWith", "string.endsWith", "string.indexOf", "string.lastIndexOf",
-  "string.trim", "string.toLowerCase", "string.toUpperCase",
+  "string.trim", "string.toLowerCase", "string.toUpperCase", "string.at",
 ]);
 
 function hasPreconditionExpr(e: TExpr): boolean {

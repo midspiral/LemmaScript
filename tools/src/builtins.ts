@@ -115,7 +115,7 @@ export const BUILTINS = {
     } },
   "array.with": { ret: (objTy) => objTy, pure: true,
     intArgPositions: [0], argSlot: arrElemAt1 },
-  "array.at": { ret: optElem, pure: true, intArgPositions: [0] },
+  "array.at": { ret: optElem, pure: true },
 
   // ── string ────────────────────────────────────────────────
   "string.trim": { ret: STRING, pure: true },
@@ -132,7 +132,7 @@ export const BUILTINS = {
   "string.startsWith": { ret: BOOL, pure: true },
   "string.endsWith": { ret: BOOL, pure: true },
   "string.indexOf": { ret: INT, pure: true },
-  "string.at": { ret: () => ({ kind: "optional", inner: { kind: "string" } }), pure: true, intArgPositions: [0] },
+  "string.at": { ret: () => ({ kind: "optional", inner: { kind: "string" } }), pure: true },
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,

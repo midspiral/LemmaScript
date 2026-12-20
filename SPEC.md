@@ -477,6 +477,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `arr.length` | `arr.size` | `\|arr\|` |
 | `arr[e]` (Nat index) | `arr[e]!` | `arr[e]` |
 | `arr[e]` (Int index) | `arr[e.toNat]!` | `arr[e]` |
+| [`arr.at(i)`](examples/atMethod.ts) | — (rejected) | `SeqAt(arr, i)` (`Some` in bounds, counting from end for negative `i`; `None` out of range) |
 | `f(a, b)` | `f a b` | `f(a, b)` |
 | `x = f(a, b)` (method call) | `x ← f a b` | `x := f(a, b);` |
 | `Math.floor(a / b)` | `a / b` (Lean int div floors) | `JSFloorDiv(a, b)` |
@@ -507,6 +508,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
 | `s.substring(start)` / `s.substring(start, end)` | — | `s[start..]` / `s[start..end]` |
 | `s.charCodeAt(i)` | — | `(s[i] as int)` |
+| [`s.at(i)`](examples/atMethod.ts) | — (rejected) | `StringAt(s, i)` (`Some` one-element string in bounds, counting from end for negative `i`; `None` out of range) |
 | `s.trim()` | — | `StringTrim(s)` |
 | `s.trimEnd()` / `s.trimStart()` | — | `StringTrimRight(s)` / `StringTrimLeft(s)` |
 | `s.split(d)` (requires `\|d\| > 0`) | — | `StringSplit(s, d)` (axiomatic preamble: `1 <= \|res\| <= \|s\| + 1`) |
