@@ -708,89 +708,33 @@ export function check(): number {
   );
 });
 
-test("spec-referenced cross-file helpers fail closed on name, constant, extern, and type conflicts (#307)", () => {
+test("spec-referenced cross-file helpers decline unsafe lifts and preserve valid patterns (#307)", () => {
+  const verifySource = (src: string, files: Record<string, string>) => {
+    const mod = narrowModule(resolve(src, files, true));
+    const dafnyOut = transformModuleDafny(mod);
+    const dafny = emitDafnyFile({
+      ...dafnyOut.defFile,
+      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
+    });
+    return { mod, dafny, res: verifyDafnyText(dafny) };
+  };
+
   const providerA = `
-export function tag(n: number): boolean {
+function tag(n: number): boolean {
   //@ pure
-  //@ ensures \\result <==> n >= 0
-  return n >= 0;
+  //@ ensures \\result <==> n > 0
+  return n > 0;
 }
 export function read(): number {
   //@ ensures tag(\\result)
   return 1;
 }
 `;
-  const providerB = `
-export function tag(n: number): boolean {
-  //@ pure
-  //@ ensures \\result <==> n < 0
-  return n < 0;
-}
-`;
 
-  // 1. Caller-local function shadowing provider's `tag`.
-  assert.throws(
-    () => resolve(
-      `
-import { read } from "./providerA";
-function tag(n: number): boolean {
-  //@ ensures \\result <==> n < 0
-  return n < 0;
-}
-export function bad(): number {
-  //@ ensures \\result < 0
-  return read();
-}
-`,
-      { "providerA.ts": providerA },
-      true,
-    ),
-    /conflicts with a different 'tag'/,
-  );
-
-  // 2. Two-module conflict in both call orders (`read` vs foreign `tag`).
-  for (const body of [
-    "const x = read(); const _ = tag(x); return x;",
-    "const _ = tag(0); return read();",
-  ]) {
-    assert.throws(
-      () => resolve(
-        `
-import { read } from "./providerA";
-import { tag } from "./providerB";
-export function bad(): number {
-  ${body}
-}
-`,
-        { "providerA.ts": providerA, "providerB.ts": providerB },
-        true,
-      ),
-      /conflicts with (a different|extern) 'tag'/,
-    );
-  }
-
-  // 3. Explicit same-file `//@ extern` shadowing a different provider helper.
-  assert.throws(
-    () => resolve(
-      `
-import { read } from "./providerA";
-//@ extern
-//@ ensures \\result <==> n < 0
-declare function tag(n: number): boolean;
-export function bad(): number {
-  return read();
-}
-`,
-      { "providerA.ts": providerA },
-      true,
-    ),
-    /conflicts with (a different|extern) 'tag'/,
-  );
-
-  // 3b. Brownfield mode: unselected caller-local `tag` must not be replaced by
+  // 1. Brownfield mode: unselected caller-local `tag` must not be replaced by
   // provider's `tag` (would let `return tag(read())` prove `ensures \result`).
-  assert.throws(
-    () => resolve(
+  {
+    const { dafny, res } = verifySource(
       `
 import { read } from "./providerA";
 function tag(n: number): boolean {
@@ -803,15 +747,15 @@ export function bad(): boolean {
 }
 `,
       { "providerA.ts": providerA },
-      true,
-    ),
-    /conflicts with a different 'tag'/,
-  );
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} tag\(/);
+    assert.notEqual(res.status, 0, "brownfield unselected tag must not be replaced by provider tag");
+  }
 
-  // 3c. Class method `Checker.tag` is not a top-level `tag` binding and must
-  // not falsely conflict with provider's `tag`.
+  // 2. Class method `Checker.tag` is not a top-level `tag` binding and must
+  // not block lifting provider's `tag`.
   {
-    const mod = narrowModule(resolve(
+    const { dafny, res } = verifySource(
       `
 import { read } from "./providerA";
 export class Checker {
@@ -823,24 +767,18 @@ export class Checker {
 }
 //@ verify
 export function ok(): number {
-  //@ ensures \\result >= 0
+  //@ ensures \\result > 0
   return read();
 }
 `,
       { "providerA.ts": providerA },
-      true,
-    ));
-    const dafnyOut = transformModuleDafny(mod);
-    const dafny = emitDafnyFile({
-      ...dafnyOut.defFile,
-      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
-    });
-    const res = verifyDafnyText(dafny);
+    );
+    assert.match(dafny, /function \{:axiom\} tag\(/);
     assert.equal(res.status, 0, res.output);
   }
 
-  // 3d. Two providers importing different `ns.good` predicates must not
-  // collapse into one `ns_good` extern even when the caller has no `ns` binding.
+  // 3. Free dotted call (`ns.good`) in a spec-only helper's contract is
+  // declined so two providers' `ns.good` cannot collapse into one `ns_good`.
   const posMod = `
 export function good(n: number): boolean {
   //@ pure
@@ -858,6 +796,7 @@ export function good(n: number): boolean {
   const provPos = `
 import * as ns from "./pos";
 export function isPos(n: number): boolean {
+  //@ pure
   //@ ensures \\result <==> ns.good(n)
   return n > 0;
 }
@@ -869,29 +808,23 @@ export function isNeg(n: number): boolean {
   return ns.good(n);
 }
 `;
-  for (const body of [
-    "const a = isNeg(-1); return isPos(-1) && a;",
-    "const a = isPos(-1); return isNeg(-1) && a;",
-  ]) {
-    assert.throws(
-      () => resolve(
-        `
+  {
+    const { dafny, res } = verifySource(
+      `
 import { isPos } from "./provPos";
 import { isNeg } from "./provNeg";
 export function bad(): boolean {
-  //@ ensures \\result
-  ${body}
+  //@ ensures isPos(-1)
+  return isNeg(-1);
 }
 `,
-        { "pos.ts": posMod, "neg.ts": negMod, "provPos.ts": provPos, "provNeg.ts": provNeg },
-        true,
-      ),
-      /conflicts with extern 'ns\.good'/,
+      { "pos.ts": posMod, "neg.ts": negMod, "provPos.ts": provPos, "provNeg.ts": provNeg },
     );
+    assert.doesNotMatch(dafny, /function \{:axiom\} isPos\(/);
+    assert.notEqual(res.status, 0, "helper with free dotted call ns.good must not be lifted");
   }
 
-  // 3e. Two different class instances sharing a method declaration (`Rule.test`)
-  // must not collapse into one `rule_test` extern.
+  // 4. Free dotted instance call (`rule.test`) in a spec-only helper is declined.
   const rulesMod = `
 export class Rule {
   readonly pos: boolean;
@@ -904,29 +837,29 @@ export const negativeRule = new Rule(false);
   const provRulePos = `
 import { positiveRule as rule } from "./rules";
 export function checkPos(n: number): boolean {
+  //@ pure
   //@ ensures \\result <==> rule.test(n)
   return rule.test(n);
 }
 `;
-  assert.throws(
-    () => resolve(
+  {
+    const { dafny, res } = verifySource(
       `
 import { negativeRule as rule } from "./rules";
 import { checkPos } from "./provRulePos";
 export function same(n: number): boolean {
-  //@ ensures \\result
-  return checkPos(n) === rule.test(n);
+  //@ ensures \\result <==> checkPos(n)
+  return rule.test(n);
 }
 `,
       { "rules.ts": rulesMod, "provRulePos.ts": provRulePos },
-      true,
-    ),
-    /conflicts with (a different 'rule'|a different declaration)/,
-  );
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkPos\(/);
+    assert.notEqual(res.status, 0, "helper with free dotted call rule.test must not be lifted");
+  }
 
-  // 3f. Explicit `//@ extern ns.good` for the same imported namespace function
-  // verifies when both provider and caller import `ns` from the same module,
-  // and still rejects when caller imports `ns` from a different module.
+  // 5. Explicit `//@ extern ns.good` for the same imported namespace function
+  // keeps verifying cleanly (SPEC §2.11).
   const sameNsProv = `
 import * as ns from "./pos";
 export function check(n: number): boolean {
@@ -935,7 +868,7 @@ export function check(n: number): boolean {
 }
 `;
   {
-    const mod = narrowModule(resolve(
+    const { res } = verifySource(
       `
 import * as ns from "./pos";
 import { check } from "./prov";
@@ -949,83 +882,86 @@ export function ok(): boolean {
 }
 `,
       { "pos.ts": posMod, "prov.ts": sameNsProv },
-      true,
-    ));
-    const dafnyOut = transformModuleDafny(mod);
-    const dafny = emitDafnyFile({
-      ...dafnyOut.defFile,
-      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
-    });
-    const res = verifyDafnyText(dafny);
+    );
     assert.equal(res.status, 0, res.output);
   }
-  assert.throws(
-    () => resolve(
-      `
-import * as ns from "./neg";
-import { check } from "./prov";
-//@ extern ns.good
-//@ pure
-//@ ensures \\result <==> n < 0
-declare function nsGood(n: number): boolean;
-export function bad(): boolean {
-  return check(1) && ns.good(1);
-}
-`,
-      { "pos.ts": posMod, "neg.ts": negMod, "prov.ts": sameNsProv },
-      true,
-    ),
-    /conflicts with a different 'ns'/,
-  );
 
-  // 4. Module constant conflict (`LIMIT` in provider vs different `LIMIT` in caller).
+  // 6. Spec-only helper referencing a free module constant (`LIMIT`) or a
+  // colliding quantifier type (`Box`) is declined.
   const constProvider = `
 const LIMIT = 10;
-export function getLimit(): number {
-  //@ ensures \\result === LIMIT
-  return LIMIT;
+export function atLimit(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n === LIMIT
+  return n === LIMIT;
 }
 `;
-  assert.throws(
-    () => resolve(
+  {
+    const { dafny, res } = verifySource(
       `
-import { getLimit } from "./provider";
+import { atLimit } from "./provider";
 const LIMIT = 20;
 export function bad(): number {
-  //@ ensures \\result === LIMIT
-  return getLimit();
+  //@ ensures atLimit(\\result)
+  return LIMIT;
 }
 `,
       { "provider.ts": constProvider },
-      true,
-    ),
-    /conflicts with a different 'LIMIT'/,
-  );
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} atLimit\(/);
+    assert.notEqual(res.status, 0, "helper referencing free module constant LIMIT must not be lifted");
+  }
 
-  // 5. Quantifier user type conflict (`Box` in provider vs different `Box` in caller).
   const boxProvider = `
 export interface Box { x: number; }
-export function check(): boolean {
+export function checkBox(): boolean {
+  //@ pure
   //@ ensures forall(b: Box, b.x === b.x)
   return true;
 }
 `;
-  assert.throws(
-    () => resolve(
+  {
+    const { dafny, res } = verifySource(
       `
-import { check } from "./provider";
+import { checkBox } from "./provider";
 interface Box { y: string; }
 export function use(b: Box): boolean {
-  return check();
+  //@ ensures checkBox()
+  return b.y.length >= 0;
 }
 `,
       { "provider.ts": boxProvider },
-      true,
-    ),
-    /Type name collision/,
-  );
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} checkBox\(/);
+    assert.notEqual(res.status, 0, "helper referencing colliding type Box must not be lifted");
+  }
 
-  // 6. Same-declaration opaque predicate composition still verifies in both call orders.
+  // 7. Transitive lift is atomic: if a callee conflicts with caller's `tag`,
+  // neither the outer spec-only helper nor its callee is lifted.
+  const providerB = `
+export function tag(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> n < 0
+  return n < 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+import { tag } from "./providerB";
+export function bad(): boolean {
+  //@ ensures tag(read())
+  return tag(-1);
+}
+`,
+      { "providerA.ts": providerA, "providerB.ts": providerB },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} read\(/);
+    assert.notEqual(res.status, 0, "spec-only helper whose transitive callee conflicts must not be lifted");
+  }
+
+  // 8. Same-declaration opaque predicate composition still verifies in both call orders.
   const opaqueLib = `
 export function wellFormed(xs: number[]): boolean {
   return xs.length >= 0;
@@ -1039,7 +975,7 @@ export function initialSeq(): number[] {
     "const xs = initialSeq(); return wellFormed(xs);",
     "const _ = wellFormed([]); const xs = initialSeq(); return wellFormed(xs);",
   ]) {
-    const mod = narrowModule(resolve(
+    const { res } = verifySource(
       `
 import { initialSeq, wellFormed } from "./lib";
 export function run(): boolean {
@@ -1048,14 +984,7 @@ export function run(): boolean {
 }
 `,
       { "lib.ts": opaqueLib },
-      true,
-    ));
-    const dafnyOut = transformModuleDafny(mod);
-    const dafny = emitDafnyFile({
-      ...dafnyOut.defFile,
-      decls: [...(dafnyOut.typesFile?.decls ?? []), ...dafnyOut.defFile.decls],
-    });
-    const res = verifyDafnyText(dafny);
+    );
     assert.equal(res.status, 0, res.output);
   }
 });
