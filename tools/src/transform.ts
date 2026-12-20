@@ -8,7 +8,7 @@
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
 import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -3037,9 +3037,20 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         } finally {
           _writeBackFrames.pop();
         }
-        if (_opts.backend === "lean" && collectAssignedIrTargets(someBody).has(s.binder)) {
+        let patternBinder = s.binder;
+        if (collectAssignedIrTargets(someBody).has(s.binder)) {
+          // Newer Dafny (post-4.11) rejects assigning to match case binders
+          // (matching Lean's immutability rule) and forbids re-declaring the
+          // same name in the arm scope. Bind the pattern under a fresh name on
+          // Dafny and copy it into a mutable local `s.binder` so existing
+          // write-backs stay unchanged. Lean keeps its `let mut` shadow.
+          if (_opts.backend === "dafny") {
+            const base = `${s.binder.replace(/'+$/, "")}_in`;
+            patternBinder = freshNameWhere(base, n =>
+              isUserName(n) || _varTypes.has(n) || usesNameInStmts(someBody, n) || bindsNameInStmts(someBody, n));
+          }
           someBody = [
-            { kind: "let", name: s.binder, type: s.binderTy, mutable: true, value: varE(s.binder) },
+            { kind: "let", name: s.binder, type: s.binderTy, mutable: true, value: varE(patternBinder) },
             ...someBody,
           ];
         }
@@ -3048,7 +3059,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         return [{
           kind: "match", scrutinee,
           arms: [
-            { pattern: pCtor("some", s.binder), body: someBody },
+            { pattern: pCtor("some", patternBinder), body: someBody },
             { pattern: pCtor("none"), body: noneBody },
           ],
         }];
