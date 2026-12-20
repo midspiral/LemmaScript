@@ -3208,7 +3208,16 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     ? buildLiteralMatchArms(cases, (body) => transformStmts(body, typeDecls))!
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  if (s.defaultBody.length > 0) arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
+  if (s.defaultBody.length > 0) {
+    arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
+  } else {
+    const declaredCtors = ctorDecl?.kind === "discriminated-union"
+      ? ctorDecl.variants?.map(v => v.name)
+      : ctorDecl?.kind === "string-union" ? ctorDecl.values : undefined;
+    const coveredCases = new Set(cases.map(c => c.name));
+    const exhaustive = !literalCases && !!declaredCtors && declaredCtors.every(c => coveredCases.has(c));
+    if (!exhaustive) arms.push({ pattern: pWild(), body: [] });
+  }
   const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
 }
