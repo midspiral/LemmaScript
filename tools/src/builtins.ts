@@ -73,6 +73,8 @@ export const BUILTINS = {
   "array.pop": { ret: optElem, pure: false },
   "array.push": { ret: self, pure: false, argSlot: arrElemAll },
   "array.unshift": { ret: self, pure: false, argSlot: arrElemAll },
+  "array.splice": { ret: self, pure: false,
+    argSlot: (objTy, i) => i >= 2 && objTy.kind === "array" ? objTy.elem : null },
   "array.concat": { ret: self, pure: true },
   "array.sort": { ret: self, pure: false,
     hof: { shape: "comparator" } },

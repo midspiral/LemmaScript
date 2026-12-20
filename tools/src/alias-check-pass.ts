@@ -346,8 +346,8 @@ function mutationInfoOfStmt(s: TStmt): MutationInfo | null {
     const e = s.expr;
     if (e.kind === "call" && e.fn.kind === "field" && (
       isMutatingCollectionMethod(e.fn.obj.ty, e.fn.field) ||
-      ((e.fn.field === "pop" || e.fn.field === "shift") && e.fn.obj.ty.kind === "array") ||
-      (e.fn.obj.ty.kind === "unknown" && ["push", "unshift", "sort", "pop", "shift", "set", "add", "delete"].includes(e.fn.field))
+      ((e.fn.field === "pop" || e.fn.field === "shift" || e.fn.field === "splice") && e.fn.obj.ty.kind === "array") ||
+      (e.fn.obj.ty.kind === "unknown" && ["push", "unshift", "sort", "pop", "shift", "splice", "set", "add", "delete"].includes(e.fn.field))
     )) {
       const root = accessPathRoot(e.fn.obj);
       if (!root) return null;
@@ -382,13 +382,13 @@ function mutationInfoOfStmt(s: TStmt): MutationInfo | null {
     return null;
   }
   if (s.kind === "let" && s.init.kind === "call" && s.init.fn.kind === "field" &&
-      (s.init.fn.field === "pop" || s.init.fn.field === "shift") && s.init.fn.obj.ty.kind === "array") {
+      (s.init.fn.field === "pop" || s.init.fn.field === "shift" || s.init.fn.field === "splice") && s.init.fn.obj.ty.kind === "array") {
     const root = accessPathRoot(s.init.fn.obj);
     return root ? { root, nested: s.init.fn.obj.kind === "field" } : null;
   }
   if (s.kind === "assign") {
     if (s.value.kind === "call" && s.value.fn.kind === "field" &&
-        (s.value.fn.field === "pop" || s.value.fn.field === "shift") && s.value.fn.obj.ty.kind === "array") {
+        (s.value.fn.field === "pop" || s.value.fn.field === "shift" || s.value.fn.field === "splice") && s.value.fn.obj.ty.kind === "array") {
       const root = accessPathRoot(s.value.fn.obj);
       return root ? { root, nested: s.value.fn.obj.kind === "field" } : null;
     }

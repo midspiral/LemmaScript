@@ -410,6 +410,19 @@ function emitExpr(e: Expr): string {
         if (e.method === "indexOf") { needPreamble("SeqIndexOf"); return args.length > 1 ? `SeqIndexOfFrom(${obj}, ${args[0]}, ${args[1]})` : `SeqIndexOf(${obj}, ${args[0]})`; }
         if (e.method === "push")     return `(${obj} + [${args.join(", ")}])`;
         if (e.method === "unshift")  return `([${args.join(", ")}] + ${obj})`;
+        if (e.method === "splice") {
+          if (args.length === 0) return obj;
+          needPreamble("SeqSplice");
+          const del = args.length === 1 ? `|${obj}|` : args[1];
+          const items = args.length >= 3 ? `[${args.slice(2).join(", ")}]` : "[]";
+          return `SeqSplice(${obj}, ${args[0]}, ${del}, ${items})`;
+        }
+        if (e.method === "spliceRemoved") {
+          if (args.length === 0) return "[]";
+          needPreamble("SeqSpliceRemoved");
+          const del = args.length === 1 ? `|${obj}|` : args[1];
+          return `SeqSpliceRemoved(${obj}, ${args[0]}, ${del})`;
+        }
         if (e.method === "concat")   return `(${obj} + [${args.join(", ")}])`;
         if (e.method === "sort")     {
           if (args.length === 0) { needPreamble("SeqSort"); return `SeqSort(${obj})`; }

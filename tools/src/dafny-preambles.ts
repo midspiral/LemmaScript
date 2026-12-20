@@ -255,6 +255,22 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+const SEQ_SPLICE = `function SeqSplice<T>(s: seq<T>, start: int, deleteCount: int, items: seq<T>): seq<T>
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[..actualStart] + items + s[actualStart + actualDelete..]
+}`;
+
+const SEQ_SPLICE_REMOVED = `function SeqSpliceRemoved<T>(s: seq<T>, start: int, deleteCount: int): seq<T>
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[actualStart..actualStart + actualDelete]
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -671,6 +687,8 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  SeqSplice: SEQ_SPLICE,
+  SeqSpliceRemoved: SEQ_SPLICE_REMOVED,
   StringIndexOf: STRING_INDEX_OF,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
