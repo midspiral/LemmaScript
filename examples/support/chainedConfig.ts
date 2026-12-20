@@ -6,3 +6,11 @@ export interface RemoteConfig {
 export interface RemoteEnv {
   config: RemoteConfig;
 }
+
+export const remotePath = {
+  posix: {
+    normalize(p: string): string {
+      return p;
+    },
+  },
+};

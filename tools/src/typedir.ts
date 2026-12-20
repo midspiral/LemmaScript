@@ -163,6 +163,9 @@ export type TExpr =
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
+      /** True when calling a function-typed record/interface property field
+       *  (not a builtin method or class/interface method declaration). */
+      fnField?: true;
       /** Owning datatype of a compiler-inserted constructor application. */
       ctorOf?: string;
       /** Resolved parameter types for a named callee. Kept so nominal

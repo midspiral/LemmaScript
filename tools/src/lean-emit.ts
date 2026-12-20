@@ -159,11 +159,12 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
 const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
 
-// Types that transitively reference an `opaque` type can't derive `Repr` or
-// `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
-// (via the empty array / first constructor), so only those two are dropped.
-// "Unknown" (the `any`/`unknown` carrier) is opaque by construction.
-const _opaqueNames = new Set<string>(["Unknown"]);
+// Types that transitively reference an `opaque` type or function field can't
+// derive `Repr` or `DecidableEq` (neither provides them). `Inhabited` still
+// derives (via the empty array / first constructor / `fun _ => default`), so
+// only those two are dropped. "Unknown" (the `any`/`unknown` carrier) and
+// "__Fn" (function-typed fields) are tainted by construction.
+const _opaqueNames = new Set<string>(["Unknown", "__Fn"]);
 const _typeRefs = new Map<string, Set<string>>();
 const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
@@ -171,6 +172,7 @@ const _taintedTypes = new Set<string>();
 function collectUserRefs(ty: Ty, into: Set<string>): void {
   if (ty.kind === "user") into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name);
   else if (ty.kind === "unknown") into.add("Unknown");
+  else if (ty.kind === "fn") { into.add("__Fn"); forEachTyChild(ty, c => collectUserRefs(c, into)); }
   else forEachTyChild(ty, c => collectUserRefs(c, into));
 }
 
@@ -469,7 +471,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
       if (e.fnField) {
-        const fnArgs = e.args.map(emitExpr);
+        const fnArgs = e.args.map(a => {
+          const s = emitExpr(a);
+          return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+        });
         const target = `${receiver}.${escapeName(e.method)}`;
         return fnArgs.length === 0 ? `(${target} ())` : `(${target} ${fnArgs.join(" ")})`;
       }

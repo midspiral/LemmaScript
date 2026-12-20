@@ -16,6 +16,8 @@ export interface FieldInfo {
   type?: Ty;     // structured Ty populated by extract (or spec-type for //@ declare-type)
   /** Declared with `?` (`f?: T`): the key itself may be absent, not just the value. */
   optionalKey?: boolean;
+  /** Declared as a method (`MethodDeclaration` / `MethodSignature`), not a property. */
+  isMethod?: true;
 }
 
 export interface VariantInfo {

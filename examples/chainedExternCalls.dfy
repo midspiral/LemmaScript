@@ -3,7 +3,7 @@
 function {:axiom} path_posix_join(a: string, b: string): string
   ensures (|path_posix_join(a, b)| >= |a| && path_posix_join(a, b)[..|a|] == a)
 
-function {:axiom} env_config_fsDenyGlob(path: string): bool
+function {:axiom} remotePath_posix_normalize(p: string): string
 
 datatype LocalConfig = LocalConfig(strict: bool, deny: (string) -> bool)
 
@@ -23,14 +23,24 @@ lemma joinPosix_ensures(base: string, rel: string)
 {
 }
 
+function normalizeRemote(p: string): string
+{
+  remotePath_posix_normalize(p)
+}
+
+lemma normalizeRemote_ensures(p: string)
+  ensures (normalizeRemote(p) == remotePath_posix_normalize(p))
+{
+}
+
 function isRemoteAccessAllowed(env: RemoteEnv, filePath: string): bool
 {
-  (!(env.config.strict) || !(env_config_fsDenyGlob(filePath)))
+  (!(env.config.strict) || !((env.config.fsDenyGlob)(filePath)))
 }
 
 lemma isRemoteAccessAllowed_ensures(env: RemoteEnv, filePath: string)
   ensures (!(env.config.strict) ==> (isRemoteAccessAllowed(env, filePath) == true))
-  ensures (env.config.strict ==> env_config_fsDenyGlob(filePath) ==> (isRemoteAccessAllowed(env, filePath) == false))
+  ensures (env.config.strict ==> (env.config.fsDenyGlob)(filePath) ==> (isRemoteAccessAllowed(env, filePath) == false))
 {
 }
 

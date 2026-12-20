@@ -1,6 +1,6 @@
 //@ backend dafny
 
-import type { RemoteEnv } from "./support/chainedConfig.js";
+import { remotePath, type RemoteEnv } from "./support/chainedConfig.js";
 
 //@ skip
 const path = {
@@ -26,8 +26,17 @@ export function joinPosix(base: string, rel: string): string {
 }
 
 /**
- * Cross-file auto-externed chained member call (`env.config.fsDenyGlob(p)`),
- * referenced in both implementation and postcondition.
+ * Multi-level cross-file static namespace auto-extern (`remotePath.posix.normalize`).
+ */
+//@ ensures \result === remotePath.posix.normalize(p)
+export function normalizeRemote(p: string): string {
+  return remotePath.posix.normalize(p);
+}
+
+/**
+ * Cross-file interface function-typed record field call (`env.config.fsDenyGlob(p)`):
+ * must lower through the receiver `env.config.fsDenyGlob`, NOT a global extern
+ * that drops `env`.
  */
 //@ ensures !env.config.strict ==> \result === true
 //@ ensures env.config.strict && env.config.fsDenyGlob(filePath) ==> \result === false
