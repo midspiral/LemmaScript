@@ -32,40 +32,152 @@ return type, and `forEach*Child` via `default: { const _: never = ...; }`.
 Adding a new IR variant fails `tsc` in the IR module instead of silently falling
 through `default:` branches across passes.
 
+## Parameter conventions
+
+All three IR modules follow the same callback naming, with `E` / `S` standing
+for that IR's expression and statement types (`RawExpr`/`RawStmt`,
+`TExpr`/`TStmt`, or `Expr`/`Stmt`):
+
+- **`onExpr`** — invoked on each **direct** expression child:
+  - `(c: E) => void` in `forEach*Child` and `walkRawStmts`
+  - `(c: E) => E` in `map*Children` (returns the replacement child)
+  - `(e: E) => boolean` in `anyTStmt` (short-circuits on `true`; non-recursive
+    inside expressions unless your callback recurses, e.g. via `anyTExpr`)
+- **`onStmt` (singular)** — `(s: S) => void` (or `=> boolean` in `anyTStmt`),
+  invoked once per child statement in read-only walks.
+- **`onStmts` (plural)** — `(ss: S[]) => S[]`, invoked once per child statement
+  **block** (`then`, `else`, loop `body`, `switch`/`match` arms, `lambda.body`)
+  in `map*Children`. Taking the whole block lets passes splice 1 statement into
+  many (e.g. hoisting in `autohavoc`) or thread sequential `let` scopes across
+  a block (`checked-reads`).
+- **`onTy`** — `(c: Ty) => void`, invoked on each direct type child in
+  `forEachTyChild`.
+- **`f`** — `(e: E) => E | null` in top-down `mapExpr`/`mapStmt` and
+  `mapTExpr`/`mapTStmt`: return a replacement node to stop descending, or `null`
+  to recurse into children.
+- **`pred`** — `(e: E) => boolean` in `anyTExpr`/`anyExpr*`, tested on every
+  visited expression (short-circuits on `true`).
+
+### Optionality and parameter order
+
+Omitting an optional callback (or passing `undefined`) **skips** that category
+of children:
+
+- On **`forEach*ExprChild(e, onExpr, onStmt?)`** and
+  **`map*ExprChildren(e, onExpr, onStmts?)`**: `onExpr` is required; the
+  statement callback is optional and is used **only** for `lambda` bodies.
+  Omit it to stay out of lambda bodies.
+- On **`forEach*StmtChild(s, onExpr?, onStmt?, includeSpecs = true)`**: both
+  callbacks are optional so statement-only passes can write
+  `forEachStmtChild(s, undefined, visitStmt, false)` and expression-only passes
+  can write `forEachTStmtChild(s, visitExpr)`.
+- On **`map*StmtChildren(s, onExpr, onStmts, includeSpecs = true)`**: both
+  callbacks are required because rebuilding a statement must handle both its
+  expressions and its child blocks (pass `e => e` when rewriting statements
+  only).
+- On **`walkRawStmts(stmts, onStmt?, onExpr?)`** and
+  **`anyTStmt(stmts, onStmt, onExpr?, includeSpecs = false)`**: the **statement**
+  callback comes first because these are statement-list entry points. Passing
+  `undefined` for `onStmt` in `walkRawStmts(stmts, undefined, visitExpr)` visits
+  only expressions; omitting `onExpr` in `walkRawStmts(stmts, visitStmt)` visits
+  only statement blocks (never entering lambdas).
+
+### Usage patterns
+
+```ts
+// 1. Statement-only read walk (no expressions, no loop specs):
+const walk = (s: Stmt): void => {
+  if (s.kind === "assign") assigned.add(s.target);
+  forEachStmtChild(s, undefined, walk, false);
+};
+stmts.forEach(walk);
+
+// 2. Bottom-up rebuild with selective skip and block-level splicing:
+function rewriteStmt(s: TStmt): TStmt[] {
+  const hoisted: TStmt[] = [];
+  if (s.kind === "if") return [...hoisted, { ...s, cond: rewriteCond(s.cond, hoisted), then: rewriteStmts(s.then), else: rewriteStmts(s.else) }];
+  const next = mapTStmtChildren(s, e => rewriteExpr(e, hoisted), rewriteStmts, false);
+  return [...hoisted, next];
+}
+
+// 3. Expression-only recursive walk across Raw IR (including block lambdas):
+walkRawStmts(stmts, undefined, e => {
+  if (e.kind === "havoc") found = true;
+});
+```
+
 ## Available traversals
 
 ### Raw IR (`tools/src/rawir.ts`)
 
-| Helper | Shape | Notes |
-|---|---|---|
-| `forEachRawExprChild(e, onExpr, onStmt?)` | Shallow walk | Visits all child `RawExpr`s (including `optChain.chain`, `emptyCollection.initElems`, `lambda` param defaults); enters block-lambda bodies only when `onStmt` is provided. |
-| `forEachRawStmtChild(s, onExpr?, onStmt?)` | Shallow walk | Visits direct `RawExpr` and `RawStmt` children. Spec strings (`assert`, `ghostLet`, `ghostAssign`, loop specs) are strings on Raw IR, not `RawExpr`s. |
-| `walkRawStmts(stmts, onStmt?, onExpr?)` | Recursive walk | Visits every `RawStmt` in `stmts`. When `onExpr` is omitted, stays in statement blocks (never enters lambdas). When `onExpr` is provided, visits every `RawExpr` and descends into block-lambda bodies. |
+```ts
+forEachRawExprChild(e: RawExpr, onExpr: (c: RawExpr) => void, onStmt?: (s: RawStmt) => void): void
+forEachRawStmtChild(s: RawStmt, onExpr?: (e: RawExpr) => void, onStmt?: (c: RawStmt) => void): void
+walkRawStmts(stmts: readonly RawStmt[], onStmt?: (s: RawStmt) => void, onExpr?: (e: RawExpr) => void): void
+```
+
+- `forEachRawExprChild` visits all direct `RawExpr` children (including
+  `optChain.chain`, `emptyCollection.initElems`, and `lambda` param defaults);
+  enters block-lambda bodies only when `onStmt` is provided.
+- `forEachRawStmtChild` visits direct `RawExpr` and `RawStmt` children. Spec
+  annotations (`assert`, `ghostLet`, `ghostAssign`, loop specs) are strings on
+  Raw IR, not `RawExpr`s.
+- `walkRawStmts` walks `stmts` recursively. Without `onExpr`, it visits only
+  statement blocks; with `onExpr`, it visits every `RawExpr` and descends into
+  block-lambda bodies.
 
 ### Types and Typed IR (`tools/src/typedir.ts`)
 
-| Helper | Shape | Notes |
-|---|---|---|
-| `forEachTyChild(ty, onTy)` | Shallow walk | Visits direct `Ty` children (`array`, `set`, `tuple`, `map`, `optional`, `nullish`, `fn`). Exhaustive. |
-| `forEachTExprChild(e, onExpr, onStmt?)` | Shallow walk | Visits all direct `TExpr` children (including `optChain.chain` and `lambda` param defaults); enters `lambda.body` only when `onStmt` is provided. |
-| `forEachTStmtChild(s, onExpr?, onStmt?, includeSpecs = true)` | Shallow walk | Visits direct `TExpr` and `TStmt` children; skips loop `invariants`/`decreases`/`doneWith` when `includeSpecs` is `false`. |
-| `mapTExprChildren(e, onExpr, onStmts?)` | Shallow map | Rebuilds `e` by mapping every direct `TExpr` child (including `lambda` param defaults); maps `lambda.body` only when `onStmts` is provided. |
-| `mapTStmtChildren(s, onExpr, onStmts, includeSpecs = true)` | Shallow map | Rebuilds `s` by mapping every direct `TExpr` child and child `TStmt[]` block. |
-| `mapTExpr(e, f)` / `mapTStmt(s, f)` | Top-down map | Calls `f(e)`; returning non-null replaces `e` and stops recursion, `null` recurses into children (including `lambda` defaults and bodies). |
-| `anyTExpr(e, pred, enterQuantifiers = false)` | Recursive query | True if `pred` holds on `e` or any descendant. Skips `lambda`; enters `forall`/`exists` only when `enterQuantifiers` is `true`. |
-| `anyTStmt(stmts, onStmt, onExpr?, includeSpecs = false)` | Recursive query | Walks statement trees; tests `onStmt` on every `TStmt` and optional `onExpr` on direct `TExpr` children (not recursive inside expressions unless `onExpr` recurses, e.g. via `anyTExpr`). |
+```ts
+forEachTyChild(ty: Ty, onTy: (c: Ty) => void): void
+forEachTExprChild(e: TExpr, onExpr: (c: TExpr) => void, onStmt?: (s: TStmt) => void): void
+forEachTStmtChild(s: TStmt, onExpr?: (e: TExpr) => void, onStmt?: (c: TStmt) => void, includeSpecs = true): void
+mapTExprChildren(e: TExpr, onExpr: (c: TExpr) => TExpr, onStmts?: (ss: TStmt[]) => TStmt[]): TExpr
+mapTStmtChildren(s: TStmt, onExpr: (e: TExpr) => TExpr, onStmts: (ss: TStmt[]) => TStmt[], includeSpecs = true): TStmt
+mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr
+mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt
+anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean
+anyTStmt(stmts: readonly TStmt[], onStmt: (s: TStmt) => boolean, onExpr?: (e: TExpr) => boolean, includeSpecs = false): boolean
+```
+
+- `forEachTyChild` visits direct `Ty` children (`array`, `set`, `tuple`, `map`,
+  `optional`, `nullish`, `fn`).
+- `forEachTExprChild` / `mapTExprChildren` visit or rebuild every direct
+  `TExpr` child (including `optChain.chain` and `lambda` param defaults); they
+  touch `lambda.body` only when `onStmt` / `onStmts` is provided.
+- `forEachTStmtChild` / `mapTStmtChildren` skip loop `invariants`, `decreases`,
+  and `doneWith` when `includeSpecs` is `false`.
+- `mapTExpr` / `mapTStmt` perform top-down expression replacement across
+  expressions and statements, descending into `lambda` defaults and bodies.
+- `anyTExpr` skips `lambda`, and enters `forall`/`exists` only when
+  `enterQuantifiers` is `true`.
+- `anyTStmt` walks statements recursively and applies `onExpr` (if provided) to
+  each statement's direct `TExpr` children.
 
 ### Lowered IR (`tools/src/ir.ts`)
 
-| Helper | Shape | Notes |
-|---|---|---|
-| `forEachExprChild(e, onExpr, onStmt?)` | Shallow walk | Visits all direct `Expr` children; enters `lambda.body` only when `onStmt` is provided. |
-| `forEachStmtChild(s, onExpr?, onStmt?, includeSpecs = true)` | Shallow walk | Visits direct `Expr` and `Stmt` children; skips loop `invariants`/`decreasing`/`doneWith` when `includeSpecs` is `false`. |
-| `mapExprChildren(e, onExpr, onStmts?)` | Shallow map | Rebuilds `e` by mapping direct `Expr` children; maps `lambda.body` only when `onStmts` is provided. |
-| `mapStmtChildren(s, onExpr, onStmts, includeSpecs = true)` | Shallow map | Rebuilds `s` by mapping direct `Expr` children and child `Stmt[]` blocks. |
-| `mapExpr(e, f)` / `mapStmt(s, f)` | Top-down map | Like `mapTExpr`/`mapTStmt`, except `mapExpr` **does not** descend into `lambda` bodies (capture-avoiding substitutions handle `lambda` explicitly in `f`). |
-| `anyExpr(e, pred)` / `anyExprInStmt` / `anyExprInStmts` | Recursive query | Walks every `Expr` including inside `lambda` bodies and loop specs. |
-| `usesName`, `usesNameInStmts`, `capturesResult`, `bindsNameInStmts`, `usesNameInDecl` | Name queries | Hygiene queries shared by both emitters, built on `anyExpr` and `forEachStmtChild`. |
+```ts
+forEachExprChild(e: Expr, onExpr: (c: Expr) => void, onStmt?: (s: Stmt) => void): void
+forEachStmtChild(s: Stmt, onExpr?: (e: Expr) => void, onStmt?: (c: Stmt) => void, includeSpecs = true): void
+mapExprChildren(e: Expr, onExpr: (c: Expr) => Expr, onStmts?: (ss: Stmt[]) => Stmt[]): Expr
+mapStmtChildren(s: Stmt, onExpr: (e: Expr) => Expr, onStmts: (ss: Stmt[]) => Stmt[], includeSpecs = true): Stmt
+mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr
+mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt
+anyExpr(e: Expr, pred: (e: Expr) => boolean): boolean
+anyExprInStmt(s: Stmt, pred: (e: Expr) => boolean): boolean
+anyExprInStmts(stmts: Stmt[], pred: (e: Expr) => boolean): boolean
+```
+
+- `forEachExprChild` / `mapExprChildren` and `forEachStmtChild` /
+  `mapStmtChildren` mirror the Typed IR combinators (loop specs are
+  `invariants`, `decreasing`, and `doneWith`).
+- Unlike `mapTExpr`, **`mapExpr` does not descend into `lambda` bodies** —
+  capture-avoiding rewrites handle `lambda` explicitly in `f`.
+- `anyExpr` / `anyExprInStmt` / `anyExprInStmts` descend into `lambda` bodies
+  and loop specs.
+- Shared name-hygiene queries built on `anyExpr` and `forEachStmtChild`:
+  `usesName`, `usesNameInStmts`, `capturesResult`, `bindsNameInStmts`, and
+  `usesNameInDecl`.
 
 ## Traversal boundaries and gotchas
 
