@@ -9,7 +9,7 @@ import path from "path";
 import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
-import { forEachTyChild } from "./typedir.js";
+import { forEachTyChild, tyEqual } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import { parseExpr } from "./specparser.js";
 import {
@@ -669,26 +669,158 @@ function hasAnonType(ty: Ty): boolean {
   return found;
 }
 
-/** Stamp `record: true` onto a `//@ type`-overridden map Ty when the underlying
- *  TS parameter is a plain-object `Record`/index-signature rather than a JS `Map`. */
+function hasMapTy(ty: Ty): boolean {
+  if (ty.kind === "map") return true;
+  let found = false;
+  forEachTyChild(ty, c => { if (!found && hasMapTy(c)) found = true; });
+  return found;
+}
+
+function unwrapOuterTypeNode(tn: TypeNode | undefined): TypeNode | undefined {
+  let cur = tn;
+  while (cur) {
+    if (Node.isParenthesizedTypeNode(cur)) cur = cur.getTypeNode();
+    else if (Node.isTypeOperatorTypeNode(cur) && cur.getOperator() === SyntaxKind.ReadonlyKeyword) cur = cur.getTypeNode();
+    else break;
+  }
+  return cur;
+}
+
+function unwrapNonNullishTypeNode(tn: TypeNode | undefined): TypeNode | undefined {
+  const cur = unwrapOuterTypeNode(tn);
+  if (!cur || !Node.isUnionTypeNode(cur)) return cur;
+  const nonNullish = cur.getTypeNodes().filter(a => {
+    const u = unwrapOuterTypeNode(a)!;
+    return u.getKind() !== SyntaxKind.NullKeyword
+      && u.getKind() !== SyntaxKind.UndefinedKeyword
+      && !(Node.isLiteralTypeNode(u) && u.getLiteral().getKind() === SyntaxKind.NullKeyword);
+  });
+  return nonNullish.length === 1 ? unwrapOuterTypeNode(nonNullish[0]) : undefined;
+}
+
+function unwrapTupleElemTypeNode(tn: TypeNode | undefined): TypeNode | undefined {
+  if (!tn) return undefined;
+  if (Node.isNamedTupleMember(tn)) return unwrapOuterTypeNode(tn.getTypeNode());
+  if (tn.getKind() === SyntaxKind.OptionalType) {
+    const first = tn.getFirstChild();
+    return first ? unwrapOuterTypeNode(first as TypeNode) : undefined;
+  }
+  return unwrapOuterTypeNode(tn);
+}
+
+/** Stamp `record: true` onto any `//@ type`-overridden `map` Ty (including inside
+ *  arrays, tuples, sets, maps, optionals, functions, and generic args) when the
+ *  underlying TS type is a plain-object `Record`/index-signature rather than a JS `Map`. */
 function applyTsMapRepr(ty: Ty, pType: Type, tn: TypeNode | undefined): Ty {
-  if (ty.kind === "optional" || ty.kind === "nullish") {
-    const inner = applyTsMapRepr(ty.inner, pType.getNonNullableType(), tn);
-    return inner === ty.inner ? ty : { ...ty, inner };
+  if (!hasMapTy(ty)) return ty;
+  const unwrappedNode = unwrapOuterTypeNode(tn);
+  switch (ty.kind) {
+    case "optional":
+    case "nullish": {
+      const inner = applyTsMapRepr(ty.inner, pType.getNonNullableType(), unwrapNonNullishTypeNode(unwrappedNode));
+      return inner === ty.inner ? ty : { ...ty, inner };
+    }
+    case "array": {
+      const nonNull = pType.getNonNullableType();
+      if (nonNull.isTuple()) {
+        const pElems = nonNull.getTupleElements();
+        const tnElems = unwrappedNode && Node.isTupleTypeNode(unwrappedNode) ? unwrappedNode.getElements() : undefined;
+        if (pElems.length > 0) {
+          const mapped = pElems.map((pEl, i) => applyTsMapRepr(ty.elem, pEl, unwrapTupleElemTypeNode(tnElems?.[i])));
+          if (mapped.every(e => tyEqual(e, mapped[0]))) {
+            return mapped[0] === ty.elem ? ty : { kind: "array", elem: mapped[0] };
+          }
+          return { kind: "tuple", elems: mapped };
+        }
+      }
+      if (isBuiltinArrayType(nonNull)) {
+        const elemType = nonNull.getArrayElementType();
+        const elemNode = unwrappedNode && Node.isArrayTypeNode(unwrappedNode)
+          ? unwrappedNode.getElementTypeNode()
+          : (unwrappedNode && Node.isTypeReference(unwrappedNode) && unwrappedNode.getTypeArguments().length === 1
+            ? unwrappedNode.getTypeArguments()[0]
+            : undefined);
+        if (elemType) {
+          const elem = applyTsMapRepr(ty.elem, elemType, elemNode);
+          return elem === ty.elem ? ty : { kind: "array", elem };
+        }
+      }
+      return ty;
+    }
+    case "tuple": {
+      const nonNull = pType.getNonNullableType();
+      if (!nonNull.isTuple()) return ty;
+      const pElems = nonNull.getTupleElements();
+      if (pElems.length !== ty.elems.length) return ty;
+      const tnElems = unwrappedNode && Node.isTupleTypeNode(unwrappedNode) ? unwrappedNode.getElements() : undefined;
+      const elems = ty.elems.map((e, i) => applyTsMapRepr(e, pElems[i], unwrapTupleElemTypeNode(tnElems?.[i])));
+      return elems.every((e, i) => e === ty.elems[i]) ? ty : { kind: "tuple", elems };
+    }
+    case "set": {
+      const nonNull = pType.getNonNullableType();
+      const args = nonNull.getTypeArguments();
+      if (args.length !== 1) return ty;
+      const tnArg = unwrappedNode && Node.isTypeReference(unwrappedNode) && unwrappedNode.getTypeArguments().length === 1
+        ? unwrappedNode.getTypeArguments()[0]
+        : undefined;
+      const elem = applyTsMapRepr(ty.elem, args[0], tnArg);
+      return elem === ty.elem ? ty : { kind: "set", elem };
+    }
+    case "map": {
+      const nonNull = pType.getNonNullableType();
+      const symTarget = unwrapAliasSymbol(nonNull.getSymbol());
+      const isJsMap = Boolean(symTarget && isDefaultLibCollectionSymbol(symTarget)
+        && (symTarget.getName() === "Map" || symTarget.getName() === "ReadonlyMap"));
+      const isIndexRecord = nonNull.isObject() && !nonNull.isInterface()
+        && (Boolean(nonNull.getStringIndexType()) || Boolean(nonNull.getNumberIndexType()));
+      const tnText = unwrappedNode?.getText().trim() ?? "";
+      const isTsRecord = !isJsMap && (isIndexRecord || tnText.startsWith("Record<") || tnText.startsWith("{"));
+      const nextRecord = isJsMap ? false : isTsRecord ? true : !!ty.record;
+      const typeArgs = isJsMap ? nonNull.getTypeArguments() : nonNull.getAliasTypeArguments();
+      const kType = typeArgs.length === 2 ? typeArgs[0] : undefined;
+      const vType = typeArgs.length === 2 ? typeArgs[1] : (nonNull.getStringIndexType() ?? nonNull.getNumberIndexType());
+      const tnArgs = unwrappedNode && Node.isTypeReference(unwrappedNode) && unwrappedNode.getTypeArguments().length === 2
+        ? unwrappedNode.getTypeArguments()
+        : undefined;
+      const tnIndexVal = unwrappedNode && Node.isTypeLiteral(unwrappedNode)
+        ? unwrappedNode.getMembers().find(Node.isIndexSignatureDeclaration)?.getReturnTypeNode()
+        : undefined;
+      const key = kType ? applyTsMapRepr(ty.key, kType, tnArgs?.[0]) : ty.key;
+      const value = vType ? applyTsMapRepr(ty.value, vType, tnArgs?.[1] ?? tnIndexVal) : ty.value;
+      if (nextRecord === !!ty.record && key === ty.key && value === ty.value) return ty;
+      return { kind: "map", key, value, ...(nextRecord ? { record: true } : {}) };
+    }
+    case "fn": {
+      const sig = pType.getNonNullableType().getCallSignatures()[0];
+      if (!sig) return ty;
+      const pParams = sig.getParameters();
+      const fnNode = unwrappedNode && Node.isFunctionTypeNode(unwrappedNode) ? unwrappedNode : undefined;
+      const params = pParams.length === ty.params.length
+        ? ty.params.map((pt, i) => {
+            const decl = pParams[i].getValueDeclaration();
+            const t = decl ? pParams[i].getTypeAtLocation(decl) : pParams[i].getDeclaredType();
+            return applyTsMapRepr(pt, t, fnNode?.getParameters()[i]?.getTypeNode());
+          })
+        : ty.params;
+      const result = applyTsMapRepr(ty.result, sig.getReturnType(), fnNode?.getReturnTypeNode());
+      if (result === ty.result && params.every((p, i) => p === ty.params[i])) return ty;
+      return { kind: "fn", params, result };
+    }
+    case "user": {
+      if (!ty.args?.length) return ty;
+      const nonNull = pType.getNonNullableType();
+      const aliasArgs = nonNull.getAliasTypeArguments();
+      const pArgs = aliasArgs.length === ty.args.length ? aliasArgs : nonNull.getTypeArguments();
+      if (pArgs.length !== ty.args.length) return ty;
+      const tnArgs = unwrappedNode && Node.isTypeReference(unwrappedNode) && unwrappedNode.getTypeArguments().length === ty.args.length
+        ? unwrappedNode.getTypeArguments()
+        : undefined;
+      const args = ty.args.map((a, i) => applyTsMapRepr(a, pArgs[i], tnArgs?.[i]));
+      return args.every((a, i) => a === ty.args![i]) ? ty : { kind: "user", name: ty.name, args };
+    }
+    default:
+      return ty;
   }
-  if (ty.kind !== "map" || ty.record) return ty;
-  const nonNull = pType.getNonNullableType();
-  const symTarget = unwrapAliasSymbol(nonNull.getSymbol());
-  const isJsMap = symTarget && isDefaultLibCollectionSymbol(symTarget)
-    && (symTarget.getName() === "Map" || symTarget.getName() === "ReadonlyMap");
-  if (isJsMap) return ty;
-  const isIndexRecord = nonNull.isObject() && !nonNull.isInterface()
-    && (Boolean(nonNull.getStringIndexType()) || Boolean(nonNull.getNumberIndexType()));
-  const tnText = tn?.getText().trim() ?? "";
-  if (isIndexRecord || tnText.startsWith("Record<") || tnText.startsWith("{")) {
-    return { ...ty, record: true };
-  }
-  return ty;
 }
 
 function unwrapParens(expr: Expression): Expression {
@@ -2679,7 +2811,16 @@ function extractFunctionSignature(
   const returnTy: Ty = (() => {
     const retOverride = typeOverrideMap.get("\\result");
     if (retOverride) {
-      return parseSpecType(retOverride);
+      const parsed = parseSpecType(retOverride);
+      if (hasMapTy(parsed)) {
+        const signatureDecl = selected?.declaration ?? fn;
+        return applyTsMapRepr(
+          parsed,
+          selected?.signature.getReturnType() ?? fn.getReturnType(),
+          signatureTypeNode(signatureDecl.getReturnTypeNode()),
+        );
+      }
+      return parsed;
     }
     // `async` with no `await`: the `Promise<T>` wrapper is just the calling
     // convention (the body returns T-typed values), so unwrap to T. Gated on
@@ -3499,12 +3640,19 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
 
   // Resolve union param types: A | B → intersection of fields
   const typeDeclMap = new Map(typeDecls.map(d => [d.name, d]));
-  for (const { fn } of selected) {
+  for (const { fn, node } of selected) {
     const paramOverrides = effectiveTypeOverrides(fn);
+    const tsParamNodes = new Map(
+      node.getParameters().filter(tp => tp.getName() !== "this").map(tp => [tp.getName(), tp.getTypeNode()]),
+    );
     for (const p of fn.params) {
       if (paramOverrides.has(p.name)) continue;
-      if (p.type.kind !== "user" || !p.type.name.includes(" | ")) continue;
-      const arms = p.type.name.split(" | ").map(a => a.trim());
+      if (p.type.kind !== "user") continue;
+      const tn = unwrapOuterTypeNode(tsParamNodes.get(p.name));
+      if (!tn || !Node.isUnionTypeNode(tn)) continue;
+      const armTys = tn.getTypeNodes().map(arm => extractTy(arm.getType(), arm, currentTypeCtx()));
+      if (armTys.some(t => t.kind !== "user" || !!t.args?.length)) continue;
+      const arms = armTys.map(t => (t as Extract<Ty, { kind: "user" }>).name);
       const armDecls = arms.map(a => typeDeclMap.get(a)).filter((d): d is TypeDeclInfo => !!d && d.kind === "record");
       if (armDecls.length < 2 || armDecls.length !== arms.length) continue;
       // Compute field name intersection

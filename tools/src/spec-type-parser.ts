@@ -512,9 +512,9 @@ export function specTyEqual(a: SpecTy, b: SpecTy): boolean {
     case "nullish":
       return b.kind === "nullish" && specTyEqual(a.inner, b.inner);
     case "map":
-      return (b.kind === "map" || b.kind === "recordMap") && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
+      return b.kind === "map" && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
     case "recordMap":
-      return (b.kind === "map" || b.kind === "recordMap") && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
+      return b.kind === "recordMap" && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
     case "tuple":
       return b.kind === "tuple" && specTyListEqual(a.elems, b.elems);
     case "fn":

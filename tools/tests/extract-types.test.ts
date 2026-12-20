@@ -19,6 +19,7 @@ import { runInfo, runTypedInfo } from "../src/info-command.ts";
 import { DEFAULT_OPTIONS } from "../src/config.ts";
 import { tyToCanonical, type TypeDeclInfo } from "../src/types.ts";
 import { forEachTyChild, type Ty } from "../src/typedir.ts";
+import { parseSpecType } from "../src/spec-type.ts";
 import { narrowModule } from "../src/narrow.ts";
 import { transformModuleDafny, transformModule } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
@@ -2256,4 +2257,120 @@ test("schema 2: nested Map vs Record repr tags and structured Ty.user.args acros
     { ...leanMod.defFile, decls: [...(leanMod.typesFile?.decls ?? []), ...leanMod.defFile.decls] },
   );
   assert.match(lean, /def wrap \(n : Int\) : Result Int \(Array String\)/);
+});
+
+test("schema 2 review regressions: record-union spacing, Set<Exclude<...>>, nested //@ type map repr, mixed Map/Record tuple", () => {
+  const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-schema2-review-"));
+  try {
+    // 1. Whitespace-insensitive record-union parameter projection (`x: A|B`)
+    const unionPath = path.join(dir, "record-union.ts");
+    writeFileSync(
+      unionPath,
+      `type A = { n: number };
+type B = { n: number; s: string };
+export function getN(x: A|B): number {
+  //@ ensures \\result === x.n
+  return x.n;
+}
+`,
+      "utf8",
+    );
+    const unionCheck = spawnSync("node", [lscBin, "check", "--backend=dafny", unionPath], { encoding: "utf8" });
+    assert.equal(unionCheck.status, 0, unionCheck.stdout + unionCheck.stderr);
+    const unionDfy = readFileSync(path.join(dir, "record-union.dfy.gen"), "utf8");
+    assert.match(unionDfy, /function getN\(x: A\): int/);
+    assert.doesNotMatch(unionDfy, /type A\|B/);
+
+    // 2. `new Set<Exclude<string | number, string>>([1, 2]).size` falls back to checker Type
+    const excludePath = path.join(dir, "set-exclude.ts");
+    writeFileSync(
+      excludePath,
+      `export function excludedSetSize(): number {
+  //@ ensures \\result === 2
+  return new Set<Exclude<string | number, string>>([1, 2]).size;
+}
+`,
+      "utf8",
+    );
+    const excludeCheck = spawnSync("node", [lscBin, "check", "--backend=dafny", excludePath], { encoding: "utf8" });
+    assert.equal(excludeCheck.status, 0, excludeCheck.stdout + excludeCheck.stderr);
+
+    // 3. Recursive `record` repr preservation across containers under `//@ type` overrides
+    const overridePath = path.join(dir, "nested-override.ts");
+    writeFileSync(
+      overridePath,
+      `export function lookupAll(
+  xs: Record<string, number>[],
+  ys: Map<string, number>[],
+  nested: Record<string, Map<string, number>>,
+  mixed: [Record<string, number>, Map<string, number>],
+  key: string,
+): number {
+  //@ type xs Map<string,nat>[]
+  //@ type ys Record<string,nat>[]
+  //@ type nested Map<string,Map<string,nat>>
+  //@ type mixed [Map<string,nat>,Map<string,nat>]
+  return xs.length + ys.length + (nested[key]?.get(key) ?? 0) + (mixed[0][key] ?? 0) + (mixed[1].get(key) ?? 0);
+}
+`,
+      "utf8",
+    );
+    const overrideInfo = spawnSync("node", [lscBin, "info", "--typed", overridePath], { encoding: "utf8" });
+    assert.equal(overrideInfo.status, 0, overrideInfo.stdout + overrideInfo.stderr);
+    const overrideParams = JSON.parse(overrideInfo.stdout).functions[0].params;
+    assert.deepEqual(overrideParams[0].ty, {
+      kind: "array",
+      elem: { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true },
+    });
+    assert.deepEqual(overrideParams[1].ty, {
+      kind: "array",
+      elem: { kind: "map", key: { kind: "string" }, value: { kind: "nat" } },
+    });
+    assert.deepEqual(overrideParams[2].ty, {
+      kind: "map",
+      key: { kind: "string" },
+      value: { kind: "map", key: { kind: "string" }, value: { kind: "nat" } },
+      record: true,
+    });
+    assert.deepEqual(overrideParams[3].ty, {
+      kind: "tuple",
+      elems: [
+        { kind: "map", key: { kind: "string" }, value: { kind: "nat" }, record: true },
+        { kind: "map", key: { kind: "string" }, value: { kind: "nat" } },
+      ],
+    });
+
+    // 4. Mixed `[Map<string, number>, Record<string, number>]` tuple stays a tuple (preserves slot 2 `record: true`)
+    const mixedTuplePath = path.join(dir, "mixed-tuple.ts");
+    writeFileSync(
+      mixedTuplePath,
+      `export function readPair(p: [Map<string, number>, Record<string, number>], k: string): number {
+  return (p[0].get(k) ?? 0) + (p[1][k] ?? 0);
+}
+`,
+      "utf8",
+    );
+    const tupleInfo = spawnSync("node", [lscBin, "info", "--typed", mixedTuplePath], { encoding: "utf8" });
+    assert.equal(tupleInfo.status, 0, tupleInfo.stdout + tupleInfo.stderr);
+    const expectedMixedTuple: Ty = {
+      kind: "tuple",
+      elems: [
+        { kind: "map", key: { kind: "string" }, value: { kind: "int" } },
+        { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true },
+      ],
+    };
+    assert.deepEqual(JSON.parse(tupleInfo.stdout).functions[0].params[0].ty, expectedMixedTuple);
+    assert.deepEqual(parseSpecType("[Map<string, number>, Record<string, number>]"), expectedMixedTuple);
+    assert.deepEqual(
+      getVarType("declare const x: [Map<string, number>, Record<string, number>];", "x", { useTypeNode: true }).ty,
+      expectedMixedTuple,
+    );
+    assert.deepEqual(
+      getVarType("declare const x: [Map<string, number>, Record<string, number>];", "x", { useTypeNode: false }).ty,
+      expectedMixedTuple,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

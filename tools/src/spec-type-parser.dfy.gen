@@ -701,7 +701,7 @@ method specTyEqual(a: SpecTy, b: SpecTy) returns (res: bool)
       }
       return i_branch12;
     case map_(_, _) =>
-      var i_branch13 := (b.map_? || b.recordMap?);
+      var i_branch13 := b.map_?;
       if i_branch13 {
         var i_t33 := specTyEqual(a.key, b.key);
         i_branch13 := i_t33;
@@ -713,7 +713,7 @@ method specTyEqual(a: SpecTy, b: SpecTy) returns (res: bool)
       }
       return i_branch14;
     case recordMap(_, _) =>
-      var i_branch15 := (b.map_? || b.recordMap?);
+      var i_branch15 := b.recordMap?;
       if i_branch15 {
         var i_t35 := specTyEqual(a.key, b.key);
         i_branch15 := i_t35;

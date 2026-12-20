@@ -182,16 +182,49 @@ function withEnv(ctx: Ctx, env: Env | null): Ctx {
 
 // ── TS type → Ty ─────────────────────────────────────────────
 
-/** When a `//@ type` override replaces a TS type (e.g. `//@ type m Map<K,V>` on
- *  `m: Record<K,V>`), preserve the JS runtime `record` flag from the original TS type
- *  so satellites still know whether the runtime parameter is a plain object or Map. */
+/** When a `//@ type` override replaces a TS type (e.g. `//@ type xs Map<K,nat>[]`
+ *  on `xs: Record<K,number>[]`), preserve the JS runtime `record` flag from the
+ *  original TS type recursively across containers so satellites still know whether
+ *  each runtime map value is a plain object or JS `Map`. */
 function preserveMapRepr(overridden: Ty, orig: Ty): Ty {
-  if (overridden.kind === "map" && orig.kind === "map" && orig.record) {
-    return { ...overridden, record: true };
+  if (overridden.kind === "map" && orig.kind === "map") {
+    const key = preserveMapRepr(overridden.key, orig.key);
+    const value = preserveMapRepr(overridden.value, orig.value);
+    return { kind: "map", key, value, ...(orig.record ? { record: true } : {}) };
   }
   if ((overridden.kind === "optional" || overridden.kind === "nullish") &&
       (orig.kind === "optional" || orig.kind === "nullish")) {
     return { ...overridden, inner: preserveMapRepr(overridden.inner, orig.inner) };
+  }
+  if (overridden.kind === "array" && orig.kind === "array") {
+    return { kind: "array", elem: preserveMapRepr(overridden.elem, orig.elem) };
+  }
+  if (overridden.kind === "array" && orig.kind === "tuple" && orig.elems.length > 0) {
+    const elems = orig.elems.map(e => preserveMapRepr(overridden.elem, e));
+    return elems.every(e => tyEqual(e, elems[0]))
+      ? { kind: "array", elem: elems[0] }
+      : { kind: "tuple", elems };
+  }
+  if (overridden.kind === "set" && orig.kind === "set") {
+    return { kind: "set", elem: preserveMapRepr(overridden.elem, orig.elem) };
+  }
+  if (overridden.kind === "tuple" && orig.kind === "tuple" && overridden.elems.length === orig.elems.length) {
+    return { kind: "tuple", elems: overridden.elems.map((e, i) => preserveMapRepr(e, orig.elems[i])) };
+  }
+  if (overridden.kind === "fn" && orig.kind === "fn" && overridden.params.length === orig.params.length) {
+    return {
+      kind: "fn",
+      params: overridden.params.map((p, i) => preserveMapRepr(p, orig.params[i])),
+      result: preserveMapRepr(overridden.result, orig.result),
+    };
+  }
+  if (overridden.kind === "user" && orig.kind === "user" && overridden.name === orig.name &&
+      overridden.args?.length && orig.args?.length === overridden.args.length) {
+    return {
+      kind: "user",
+      name: overridden.name,
+      args: overridden.args.map((a, i) => preserveMapRepr(a, orig.args![i])),
+    };
   }
   return overridden;
 }

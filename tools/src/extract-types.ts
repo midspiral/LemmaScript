@@ -955,7 +955,7 @@ export function extractSetElemTy(
   ctx: ExtractTypeCtx = EMPTY_CTX,
 ): Ty {
   const syntactic = typeNode ? extractTyFromNode(typeNode, checkerType, ctx) : undefined;
-  const isPlainInner = (t: Ty) => t.kind !== "user" || PLAIN_USER_TYPE_RE.test(t.name);
+  const isPlainInner = (t: Ty) => t.kind !== "user" || (!t.args?.length && PLAIN_USER_TYPE_RE.test(t.name));
   if (checkerType.isUnion()) {
     const unionTypes = checkerType.getUnionTypes();
     const hasNull = unionTypes.some(t => t.isNull());
@@ -987,7 +987,7 @@ export function extractSetElemTy(
       if (checkerType.isNull()) return { kind: "null" };
       if (checkerType.isUndefined()) return { kind: "void" };
       if (checkerType.isUnknown() || checkerType.isAny()) return { kind: "unknown" };
-      if (!PLAIN_USER_TYPE_RE.test(syntactic.name)) {
+      if (!isPlainInner(syntactic)) {
         return extractTy(checkerType, undefined, ctx);
       }
     }
