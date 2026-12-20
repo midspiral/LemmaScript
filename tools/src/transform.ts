@@ -2150,7 +2150,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   const write = buildPlaceWrite(obj, nextArr);
   if (!write) {
     throw new Error(
-      `Unsupported in-place mutation \`${describeReceiver(obj)}.splice(...)\`: ` +
+      `Unsupported in-place mutation \`${describeReceiver(obj)}.${method}(...)\`: ` +
       `receiver is not a writable Place rooted at a variable (bind it to a variable or mutate through a field path).`,
     );
   }
