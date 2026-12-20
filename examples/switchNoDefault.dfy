@@ -47,3 +47,19 @@ method applyNonExhaustiveMode(x: int, m: Mode) returns (res: int)
   }
   return out;
 }
+
+method modeDelta(m: Mode) returns (res: int)
+  ensures (m.inc? ==> (res == 1))
+  ensures (m.dec? ==> (res == -1))
+  ensures (m.noop? ==> (res == 0))
+{
+  match m {
+    case inc =>
+      return 1;
+    case dec =>
+      return -1;
+    case _ =>
+
+  }
+  return 0;
+}

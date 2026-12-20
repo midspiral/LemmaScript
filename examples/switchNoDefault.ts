@@ -48,3 +48,17 @@ export function applyNonExhaustiveMode(x: number, m: Mode): number {
   }
   return out;
 }
+
+export function modeDelta(m: Mode): number {
+  //@ verify
+  //@ ensures m === "inc" ==> \result === 1
+  //@ ensures m === "dec" ==> \result === -1
+  //@ ensures m === "noop" ==> \result === 0
+  switch (m) {
+    case "inc":
+      return 1;
+    case "dec":
+      return -1;
+  }
+  return 0;
+}
