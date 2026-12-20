@@ -3590,6 +3590,47 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
   }
 
+  // Backstop for type-dependent pure-body fallbacks (e.g. `let y = xs.pop()`,
+  // `switch (s + "")`, or other `transformPureBody === null` shapes that resolve
+  // couldn't detect syntactically): any pure function referencing a local
+  // method-only function (via `var.topLevelFn`, which already excludes shadowed
+  // parameters/locals) must also be lowered as a method.
+  const methodOnlyNames = new Set(
+    mod.functions
+      .map(f => f.name)
+      .filter(name => !pureDefs.some(d => d.name === name) && !defByMethods.some(d => d.name === name)),
+  );
+  if (methodOnlyNames.size > 0 && pureDefs.length > 0) {
+    const fnByName = new Map(mod.functions.map(f => [f.name, f]));
+    const refsMethodOnly = (stmts: readonly TStmt[]): boolean => {
+      let hit = false;
+      const visitExpr = (e: TExpr): void => {
+        if (hit) return;
+        if (e.kind === "var" && e.topLevelFn && methodOnlyNames.has(e.name)) { hit = true; return; }
+        forEachTExprChild(e, visitExpr, visitStmt);
+      };
+      const visitStmt = (s: TStmt): void => {
+        if (hit) return;
+        forEachTStmtChild(s, visitExpr, visitStmt, false);
+      };
+      for (const s of stmts) visitStmt(s);
+      return hit;
+    };
+    let demoted = true;
+    while (demoted) {
+      demoted = false;
+      for (let i = pureDefs.length - 1; i >= 0; i--) {
+        const tfn = fnByName.get(pureDefs[i].name);
+        if (tfn && refsMethodOnly(tfn.body)) {
+          methodOnlyNames.add(tfn.name);
+          _pureDefNames.delete(tfn.name);
+          pureDefs.splice(i, 1);
+          demoted = true;
+        }
+      }
+    }
+  }
+
   if (_opts.backend === "lean") {
     // A pure mirror would erase the failure on an empty spread. Keep these
     // functions and their transitive callers as methods, where WP checks it.

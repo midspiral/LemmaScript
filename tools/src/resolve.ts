@@ -1664,7 +1664,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         throw new Error(`cannot materialize callback rest parameter '${e.name}'; use its length or a constant indexed read`);
       }
       entry?.onRead?.();
-      return entry?.value ?? { kind: "var", name: entry?.emittedName ?? e.name, ty: entry?.ty ?? { kind: "unknown" } };
+      if (entry?.value) return entry.value;
+      const isTopLevelFn = !entry && ctx.fnReturns.has(e.name) && !ctx.externs.has(e.name);
+      return {
+        kind: "var",
+        name: entry?.emittedName ?? e.name,
+        ty: entry?.ty ?? { kind: "unknown" },
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}),
+      };
     }
 
     case "num":
@@ -3096,7 +3103,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 /** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
  *  function's own statements, and no `havoc` anywhere (including inside lambdas).
  *  Matches the statement kinds `transformPureBody` can lower to pure expressions,
- *  so `computePureFns` propagates method-ness upfront to all callers. */
+ *  so `computePureFns` propagates method-ness upfront to all callers. Exhaustive
+ *  over `RawStmt` so any new statement kind must be classified explicitly. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
@@ -3104,10 +3112,27 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || s.kind === "assign" || s.kind === "expr"
-        || s.kind === "throw" || s.kind === "assert" || s.kind === "ghostLet" || s.kind === "ghostAssign"
-        || (s.kind === "let" && s.mutable)) {
-      impure = true;
+    switch (s.kind) {
+      case "return":
+      case "if":
+      case "switch":
+        return;
+      case "let":
+        if (s.mutable) impure = true;
+        return;
+      case "while":
+      case "forof":
+      case "assign":
+      case "expr":
+      case "break":
+      case "continue":
+      case "throw":
+      case "assert":
+      case "ghostLet":
+      case "ghostAssign":
+        impure = true;
+        return;
+      default: { const _: never = s; void _; }
     }
   });
   return !impure;
@@ -3115,11 +3140,19 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
 
 // ── Call graph ──────────────────────────────────────────────
 
-/** Collect all same-file function calls from statements (including inside lambdas). */
-function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
+/** Collect all same-file function references from statements (including direct
+ *  calls and function values passed by name, e.g. `xs.map(helper)`), skipping
+ *  names shadowed by the enclosing function's parameters. */
+function collectCallsStmts(
+  stmts: RawStmt[],
+  fns: Set<string>,
+  shadowed: ReadonlySet<string>,
+  out: Set<string>,
+): void {
   const visitExpr = (e: RawExpr): void => {
     if (e.kind === "emptyCollection" || e.kind === "optChain") return;
-    if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
+    if (e.kind === "var" && fns.has(e.name) && !shadowed.has(e.name)) out.add(e.name);
+    if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name) && !shadowed.has(e.fn.name)) out.add(e.fn.name);
     forEachRawExprChild(e, visitExpr, visitStmt);
   };
   const visitStmt = (s: RawStmt): void => {
@@ -3162,7 +3195,8 @@ function computePureFns(functions: RawFunction[], externDecls: import("./rawir.j
   const callGraph = new Map<string, Set<string>>();
   for (const fn of functions) {
     const calls = new Set<string>();
-    collectCallsStmts(fn.body, allFnNames, calls);
+    const shadowed = new Set(fn.params.map(p => p.name));
+    collectCallsStmts(fn.body, allFnNames, shadowed, calls);
     callGraph.set(fn.name, calls);
   }
 
