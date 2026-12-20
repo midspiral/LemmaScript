@@ -3319,9 +3319,6 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             const declTsType = typeToString(initType);
             const isAnonObject = declTsType.startsWith("__");
             if (isAnonObject) continue;
-            // Skip RegExp constants — Dafny has no RegExp value model, and
-            // `.test(s)` calls auto-extern to uninterpreted `string -> bool` predicates.
-            if (initType.getSymbol()?.getName() === "RegExp") continue;
             // Callbacks in the initializer get the same no-shadowing names
             // as those in a function body.
             _lexicalNames = new LexicalNames(init);

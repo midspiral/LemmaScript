@@ -1,7 +1,10 @@
 //@ backend dafny
 
+//@ skip
 const rawRE = /[?&]raw(?:&|$)/;
+//@ skip
 const urlRE = /[?&]url(?:&|$)/;
+//@ skip
 const statefulRE = /foo/g;
 
 /**
