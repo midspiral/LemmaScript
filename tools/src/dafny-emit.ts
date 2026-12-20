@@ -572,6 +572,11 @@ function emitExpr(e: Expr): string {
           return `StringSplit(${obj}, ${args[0]})`;
         }
         if (e.method === "slice") {
+          if (args.length === 0) return obj;
+          if (_useSafeSlice && (args.length === 1 || args.length === 2)) {
+            needPreamble("SafeSlice");
+            return `SafeSlice(${obj}, ${args[0]}, ${args[1] ?? `|${obj}|`})`;
+          }
           // JS negative index: arr.slice(0, -N) → arr[0..|arr|-N]. Transform
           // folds unary minus on a numeric literal into a negative `num` node,
           // but leaves a negated bigint structural — `exactIntegerLiteral`
