@@ -20,10 +20,10 @@ export function findCloseParen(code: string, openPos: number): number {
         break;
       }
       case ")": {
-        depth--;
-        if (depth === 0) {
+        if (depth === 1) {
           return pos;
         }
+        depth--;
         break;
       }
     }

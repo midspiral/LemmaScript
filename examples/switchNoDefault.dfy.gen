@@ -19,10 +19,10 @@ method findCloseParen(code: string, openPos: int) returns (res: int)
       case "(" =>
         depth := (depth + 1);
       case ")" =>
-        depth := (depth - 1);
-        if (depth == 0) {
+        if (depth == 1) {
           return pos;
         }
+        depth := (depth - 1);
       case _ =>
 
     }

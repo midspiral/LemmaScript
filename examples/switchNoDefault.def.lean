@@ -27,10 +27,10 @@ method findCloseParen (code : String) (openPos : Int) returns (res : Int)
       | "(" =>
         depth := depth + 1
       | ")" =>
-        depth := (depth : Int) - (1 : Int)
-        if depth = 0 then
+        if depth = 1 then
           _loopRet := some pos
           break
+        depth := (depth : Int) - (1 : Int)
       | _ =>
         pure ()
       pos := pos + 1
