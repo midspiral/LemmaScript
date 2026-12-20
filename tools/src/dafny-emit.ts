@@ -625,9 +625,9 @@ function emitExpr(e: Expr): string {
           return `(|${obj}| >= |${args[0]}| && ${obj}[..|${args[0]}|] == ${args[0]})`;
         }
         if (e.method === "charCodeAt") return `(${obj}[${args[0]}] as int)`;
-        if (e.method === "charAt") {
+        if (e.method === "charAt" && args.length === 1) {
           needPreamble("StringCharAt");
-          return `StringCharAt(${obj}, ${args[0] ?? "0"})`;
+          return `StringCharAt(${obj}, ${args[0]})`;
         }
         if (e.method === "repeat") { needPreamble("StringRepeat"); return `StringRepeat(${obj}, ${args[0]})`; }
       }

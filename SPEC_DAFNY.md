@@ -136,7 +136,7 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | `StringSplit` | `s.split(d)` | Axiomatic split (`1 <= \|res\| <= \|s\| + 1`) |
 | `StringTrim` | `s.trim()` / `s.trimEnd()` / `s.trimStart()` | Trim (also provides `StringTrimRight` / `StringTrimLeft`); strips the full ECMAScript whitespace set via `IsJSWhitespace`, not just `' '` |
 | `StringToLower` / `StringToUpper` | `s.toLowerCase()` / `s.toUpperCase()` | Axiomatic case conversion: equals `AsciiToLower(s)` / `AsciiToUpper(s)` when `StringIsAscii(s)`, otherwise unconstrained |
-| `StringCharAt` | `s.charAt(i)`, `s.charAt()` | Total single-character lookup (`[s[i]]` in bounds, `""` out of bounds; omitted index defaults to `0`) |
+| `StringCharAt` | `s.charAt(i)` | Total single-character lookup (`[s[i]]` in bounds, `""` out of bounds) |
 
 **String semantics.** Set `string-semantics` in `lemmascript.json` or a file's
 `//@ option` directive (SPEC.md §7.6). Proofs depend on the selected model:
