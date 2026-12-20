@@ -45,6 +45,8 @@ Backend-neutral intermediate representation. Produced by the transform from Type
 
 Type names: `Expr`, `Stmt`, `Module`, `MatchArm`, `StmtMatchArm`, and `Decl` = `Inductive` | `Structure` | `FnDef` | `FnDefByMethod` | `FnMethod` | `Namespace` | `ClassDecl` | `ConstDecl` | `TypeAlias` | `ExternDecl`. (`FnDefByMethod` is a `//@ pure` function whose body can't be a pure expression — emitted as a Dafny function-by-method.)
 
+Shared exhaustive traversal combinators for all three IRs (`forEach*Child`, `map*Children`, `walkRawStmts`, `map*`, `any*`) live in their respective IR modules; see [DESIGN_TRAVERSALS.md](DESIGN_TRAVERSALS.md).
+
 ## Phases
 
 **Extract** (`extract.ts`): ts-morph → Raw IR. Walks the TS AST, produces structured expression nodes. Only string outputs are `//@ ` annotation text. Two backend-neutral CLI commands stop here. `lsc extract foo.ts` dumps the Raw IR as JSON — external tools can consume it instead of re-parsing TS, e.g. [lemmascript-claimcheck](https://github.com/midspiral/lemmascript-claimcheck) reads each function's `//@ contract`, `requires`, and `ensures` to check the prose against the spec. `lsc info foo.ts` writes `foo.ts.json`, a per-function spec summary (`{ name: { sig, requires, ensures, decreases } }`, class methods keyed `Class.method`) — see `info-command.ts`. `lsc info --typed foo.ts` goes further — through resolve/narrow/autohavoc — and prints the machine-readable Typed IR contract (typed signatures, spec ASTs, flags, body-kind census, emitted-Dafny-name map) to stdout for satellites like [lemmascript-crosscheck](https://github.com/midspiral/lemmascript-crosscheck); see SPEC.md §7.5.
@@ -125,7 +127,7 @@ The specparser (`specparser.ts`) parses `//@ ` annotation expressions into `RawE
 
 ## Adding a New Feature
 
-1. **Extract**: add the TS construct to Raw IR.
+1. **Extract**: add the TS construct to Raw IR (and update the exhaustive child combinators in `rawir.ts` / `typedir.ts` / `ir.ts` for any new IR variants; see [DESIGN_TRAVERSALS.md](DESIGN_TRAVERSALS.md)).
 2. **Resolve**: add type resolution and classification for the new construct.
 3. **Narrow** (only if it introduces a narrowing pattern): add a rule that detects the pattern and rewrites to `someMatch`.
 4. **Transform**: add an IR lowering rule that pattern-matches on the typed node.
