@@ -2502,10 +2502,6 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
       }
 
-      if (s.indexParam) {
-        perIter.push({ kind: "let", name: s.indexParam, type: { kind: "nat" }, mutable: false, value: idxVar });
-      }
-
       const arrSize: Expr = { kind: "field", obj: seq, field: "size" };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };

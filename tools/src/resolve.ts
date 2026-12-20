@@ -3038,16 +3038,29 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       for (let j = 0; j < s.names.length; j++) {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
-      const specCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths, inSpec: true };
+      const shadowedNames = s.indexParam ? [...s.names, s.indexParam] : s.names;
+      const loopNarrowed = dropShadowedNarrowedPaths(loopInv.narrowedPaths, shadowedNames);
+      const specEnv: Env = s.indexParam
+        ? { name: s.indexParam, ty: { kind: "nat" }, emittedName: idxName, parent: env }
+        : env;
+      const specCtx: Ctx = { ...ctx, env: specEnv, narrowedPaths: loopNarrowed, inSpec: true };
       const bodyEnv = s.indexParam ? extend(env, s.indexParam, { kind: "nat" }) : env;
-      const bodyCtx: Ctx = { ...ctx, env: bodyEnv, narrowedPaths: loopInv.narrowedPaths };
+      const bodyCtx: Ctx = { ...ctx, env: bodyEnv, narrowedPaths: loopNarrowed };
+      const idxLet: TStmt[] = s.indexParam
+        ? [{
+          kind: "let",
+          name: s.indexParam,
+          ty: { kind: "nat" },
+          mutable: wholeRoots.has(s.indexParam),
+          init: { kind: "var", name: idxName, ty: { kind: "nat" } },
+        }]
+        : [];
       return [{
         kind: "forof", names: s.names, nameTypes,
-        ...(s.indexParam ? { indexParam: s.indexParam } : {}),
         iterable, idx: idxName,
         invariants: resolveSpecs(s.invariants, specCtx),
         doneWith: s.doneWith ? resolveSpec(s.doneWith, specCtx) : null,
-        body: resolveBlock(s.body, bodyCtx),
+        body: [...idxLet, ...resolveBlock(s.body, bodyCtx)],
       }, ctx.env];
     }
 

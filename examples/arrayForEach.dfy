@@ -2,6 +2,26 @@
 
 datatype Option<T> = None | Some(value: T)
 
+method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
+  ensures forall x :: x in s <==> x in res
+  ensures |res| == |s|
+  ensures forall i, j :: 0 <= i < j < |res| ==> res[i] != res[j]
+{
+  var remaining := s;
+  res := [];
+  while remaining != {}
+    invariant remaining <= s
+    invariant forall x :: x in res <==> (x in s && x !in remaining)
+    invariant |res| + |remaining| == |s|
+    invariant forall i, j :: 0 <= i < j < |res| ==> res[i] != res[j]
+    decreases remaining
+  {
+    var x :| x in remaining;
+    res := res + [x];
+    remaining := remaining - {x};
+  }
+}
+
 datatype Enforce = pre | post | normal
 
 datatype Plugin = Plugin(name: string, enforce: Enforce)
@@ -79,4 +99,21 @@ method copyWithForEach(xs: seq<int>) returns (res: seq<int>)
     i_x_idx := i_x_idx + 1;
   }
   return out;
+}
+
+method countSetForEach(items: set<int>) returns (res: int)
+  ensures (res == |items|)
+{
+  var n := 0;
+  var i_x_seq := SetToSeq(items);
+  var i_x_idx := 0;
+  while i_x_idx < |i_x_seq|
+    invariant (i_x_idx <= |i_x_seq|)
+    invariant (n == i_x_idx)
+  {
+    var x := i_x_seq[i_x_idx];
+    n := (n + 1);
+    i_x_idx := i_x_idx + 1;
+  }
+  return n;
 }

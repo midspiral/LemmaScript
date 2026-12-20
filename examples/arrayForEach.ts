@@ -42,14 +42,15 @@ export function partitionPlugins(
 
 /**
  * Collect indices of non-negative entries using 2-argument `.forEach((x, idx) => ...)`.
+ * Loop invariants can refer to the callback's `idx` parameter directly.
  */
 //@ ensures forall(j, 0 <= j && j < \result.length ==> 0 <= \result[j] && \result[j] < xs.length && xs[\result[j]] >= 0)
 //@ ensures \result.length <= xs.length
 export function nonNegativeIndices(xs: number[]): number[] {
   const out: number[] = [];
   xs.forEach((x, idx) => {
-    //@ invariant forall(j, 0 <= j && j < out.length ==> 0 <= out[j] && out[j] < _x_idx && xs[out[j]] >= 0)
-    //@ invariant out.length <= _x_idx
+    //@ invariant forall(j, 0 <= j && j < out.length ==> 0 <= out[j] && out[j] < idx && xs[out[j]] >= 0)
+    //@ invariant out.length <= idx
     if (x >= 0) {
       out.push(idx);
     }
@@ -68,4 +69,17 @@ export function copyWithForEach(xs: number[]): number[] {
   //@ invariant forall(i, 0 <= i && i < _x_idx ==> out[i] === xs[i])
   xs.forEach((x) => out.push(x));
   return out;
+}
+
+/**
+ * Count elements in a Set via `set.forEach((x) => ...)`.
+ */
+//@ ensures \result === items.size
+export function countSetForEach(items: Set<number>): number {
+  let n = 0;
+  items.forEach((x) => {
+    //@ invariant n === _x_idx
+    n = n + 1;
+  });
+  return n;
 }
