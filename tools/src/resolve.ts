@@ -3093,8 +3093,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Syntactic purity: no while, no for-of, no mutable let (in the function's
- *  own statements), and no havoc anywhere (including inside lambdas). */
+/** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
+ *  function's own statements, and no `havoc` anywhere (including inside lambdas).
+ *  Matches the statement kinds `transformPureBody` can lower to pure expressions,
+ *  so `computePureFns` propagates method-ness upfront to all callers. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
@@ -3102,7 +3104,11 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || s.kind === "assign" || (s.kind === "let" && s.mutable)) impure = true;
+    if (s.kind === "while" || s.kind === "forof" || s.kind === "assign" || s.kind === "expr"
+        || s.kind === "throw" || s.kind === "assert" || s.kind === "ghostLet" || s.kind === "ghostAssign"
+        || (s.kind === "let" && s.mutable)) {
+      impure = true;
+    }
   });
   return !impure;
 }

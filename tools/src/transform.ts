@@ -8,7 +8,7 @@
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
 import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachExprChild, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -3587,107 +3587,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         methodBody,
       });
-    }
-  }
-
-  // Any local function that fell back to a method (e.g. transformPureBody returned
-  // null without //@ pure) cannot be invoked from a pure Dafny function / Lean def.
-  // Demote transitive callers in pureDefs to methods as well, respecting lexical
-  // shadowing (parameters, lets, lambdas, match binders, quantifiers).
-  const methodOnlyNames = new Set(
-    mod.functions
-      .map(f => f.name)
-      .filter(name => !pureDefs.some(d => d.name === name) && !defByMethods.some(d => d.name === name)),
-  );
-  if (methodOnlyNames.size > 0 && pureDefs.length > 0) {
-    const referencesFreeMethod = (expr: Expr, bound: ReadonlySet<string>): boolean => {
-      if (expr.kind === "app") {
-        const bare = expr.fn.replace(/^Pure\./, "");
-        if (!expr.ctorOf && !bound.has(bare) && methodOnlyNames.has(bare)) return true;
-        return expr.args.some(a => referencesFreeMethod(a, bound));
-      }
-      if (expr.kind === "var") {
-        const bare = expr.name.replace(/^Pure\./, "");
-        return !bound.has(bare) && methodOnlyNames.has(bare);
-      }
-      if (expr.kind === "let") {
-        if (referencesFreeMethod(expr.value, bound)) return true;
-        const inner = new Set(bound);
-        inner.add(expr.name);
-        return referencesFreeMethod(expr.body, inner);
-      }
-      if (expr.kind === "forall" || expr.kind === "exists") {
-        const inner = new Set(bound);
-        inner.add(expr.var);
-        return referencesFreeMethod(expr.body, inner);
-      }
-      if (expr.kind === "match") {
-        if (referencesFreeMethod(expr.scrutinee, bound)) return true;
-        return expr.arms.some(arm => {
-          const inner = new Set(bound);
-          for (const b of patternBinders(arm.pattern)) inner.add(b);
-          return referencesFreeMethod(arm.body, inner);
-        });
-      }
-      if (expr.kind === "lambda") {
-        const inner = new Set(bound);
-        for (const p of expr.params) inner.add(p.name);
-        return stmtsReferenceFreeMethod(expr.body, inner);
-      }
-      let hit = false;
-      forEachExprChild(expr, c => { if (!hit && referencesFreeMethod(c, bound)) hit = true; });
-      return hit;
-    };
-    const stmtsReferenceFreeMethod = (stmts: Stmt[], bound: ReadonlySet<string>): boolean => {
-      let cur = bound;
-      for (const s of stmts) {
-        if (s.kind === "let" || s.kind === "ghostLet" || s.kind === "let-bind") {
-          if (referencesFreeMethod(s.value, cur)) return true;
-          const next = new Set(cur);
-          next.add(s.name);
-          cur = next;
-          continue;
-        }
-        if (s.kind === "match") {
-          if (referencesFreeMethod(s.scrutinee, cur)) return true;
-          for (const arm of s.arms) {
-            const armBound = new Set(cur);
-            for (const b of patternBinders(arm.pattern)) armBound.add(b);
-            if (stmtsReferenceFreeMethod(arm.body, armBound)) return true;
-          }
-          continue;
-        }
-        if (s.kind === "forin") {
-          if (referencesFreeMethod(s.bound, cur)) return true;
-          const loopBound = new Set(cur);
-          loopBound.add(s.idx);
-          if (stmtsReferenceFreeMethod(s.body, loopBound)) return true;
-          continue;
-        }
-        let hit = false;
-        forEachStmtChild(
-          s,
-          e => { if (!hit && referencesFreeMethod(e, cur)) hit = true; },
-          st => { if (!hit && stmtsReferenceFreeMethod([st], cur)) hit = true; },
-          false,
-        );
-        if (hit) return true;
-      }
-      return false;
-    };
-    let demoted = true;
-    while (demoted) {
-      demoted = false;
-      for (let i = pureDefs.length - 1; i >= 0; i--) {
-        const def = pureDefs[i];
-        const params = new Set(def.params.map(p => p.name));
-        if (referencesFreeMethod(def.body, params)) {
-          methodOnlyNames.add(def.name);
-          _pureDefNames.delete(def.name);
-          pureDefs.splice(i, 1);
-          demoted = true;
-        }
-      }
     }
   }
 
