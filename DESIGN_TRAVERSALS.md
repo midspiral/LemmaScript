@@ -65,8 +65,9 @@ of children:
 
 - On **`forEach*ExprChild(e, onExpr, onStmt?)`** and
   **`map*ExprChildren(e, onExpr, onStmts?)`**: `onExpr` is required; the
-  statement callback is optional and is used **only** for `lambda` bodies.
-  Omit it to stay out of lambda bodies.
+  statement callback is optional and is used **only** for block-bodied `lambda`
+  statements. Omit it to skip block-bodied lambdas' statements (in Raw IR,
+  `onExpr` still visits expression-bodied lambdas such as `x => x + 1`).
 - On **`forEach*StmtChild(s, onExpr?, onStmt?, includeSpecs = true)`**: both
   callbacks are optional so statement-only passes can write
   `forEachStmtChild(s, undefined, visitStmt, false)` and expression-only passes
@@ -95,7 +96,10 @@ stmts.forEach(walk);
 // 2. Bottom-up rebuild with selective skip and block-level splicing:
 function rewriteStmt(s: TStmt): TStmt[] {
   const hoisted: TStmt[] = [];
-  if (s.kind === "if") return [...hoisted, { ...s, cond: rewriteCond(s.cond, hoisted), then: rewriteStmts(s.then), else: rewriteStmts(s.else) }];
+  if (s.kind === "if") {
+    const cond = rewriteCond(s.cond, hoisted);
+    return [...hoisted, { ...s, cond, then: rewriteStmts(s.then), else: rewriteStmts(s.else) }];
+  }
   const next = mapTStmtChildren(s, e => rewriteExpr(e, hoisted), rewriteStmts, false);
   return [...hoisted, next];
 }
