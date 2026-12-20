@@ -19,6 +19,7 @@ import {
   hasIndexedAccessType,
   isAssertionSignature,
   isBuiltinArrayType,
+  isDefaultLibCollectionSymbol,
   isDefaultLibSymbol,
   isTrackableTypeSymbol,
   isVariadicOrRestTuple,
@@ -1541,10 +1542,10 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
       name,
       typeParams: tpField,
       kind: "alias",
-      aliasOf: decl.getTypeNode()?.getText(),
       aliasOfTy: builtinCol,
     };
   }
+  if (isDefaultLibCollectionSymbol(type.getSymbol())) return null;
   if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
   // Primitive type alias: type TaskId = number → alias.
   // Skip self-referential fallback when a cross-file unmodelable alias (e.g.

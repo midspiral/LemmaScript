@@ -589,49 +589,119 @@ test("non-collection default-lib generic aliases (e.g. PromiseFulfilledResult) a
   assert.match(dfy, /r\.value/);
 });
 
-test("utility/computed collection aliases fall back to checker types and interface index dicts stay records", () => {
+test("computed/utility collection aliases stay opaque instead of erasing nullability or real", () => {
+  // Pass-through uses and unrelated declarations do not crash extraction.
   const { raw, dfy } = emitDafnyFromTs(`
     interface DictIface { [k: string]: number; }
     type MyDictIface = DictIface;
     type ReadonlyRec = Readonly<Record<string, number | null>>;
     type ComputedMap = ReturnType<() => Map<string, number | null>>;
-    type DualDict = { [k: string]: number; [i: number]: number };
     type LookupMap<T extends { k: number | null }> = Map<string, T["k"]>;
     type InstantiatedLookup = LookupMap<{ k: number | null }>;
-    type Outer<T> = Map<string, T>;
-    type Mid<U extends { k: number | null }> = Outer<U["k"]>;
-    type NestedLookup = Mid<{ k: number | null }>;
 
-    export function idIface(d: MyDictIface): MyDictIface {
-      //@ verify
-      return d;
-    }
-
-    export function readUtility(
+    export function idAll(
+      d: MyDictIface,
       r: ReadonlyRec,
       m: ComputedMap,
-      d: DualDict,
       l: InstantiatedLookup,
-      n: NestedLookup,
-      k: string,
-    ): number {
+    ): MyDictIface {
       //@ verify
-      return (r[k] ?? 0) + (m.get(k) ?? 0) + (d[k] ?? 0) + (l.get(k) ?? 0) + (n.get(k) ?? 0);
+      return d;
     }
   `);
 
   const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
-  const optInt = { kind: "optional", inner: { kind: "int" }, absent: "null" };
   assert.equal(byName.get("MyDictIface"), undefined);
-  assert.deepEqual(byName.get("ReadonlyRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-  assert.deepEqual(byName.get("ComputedMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-  assert.deepEqual(byName.get("DualDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
-  assert.deepEqual(byName.get("InstantiatedLookup")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-  assert.deepEqual(byName.get("NestedLookup")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-  assert.match(dfy, /function idIface\(d: MyDictIface\): MyDictIface/);
-  assert.match(dfy, /type ReadonlyRec = map<string, Option<int>>/);
-  assert.match(dfy, /type ComputedMap = map<string, Option<int>>/);
-  assert.match(dfy, /type DualDict = map<string, int>/);
-  assert.match(dfy, /type InstantiatedLookup = map<string, Option<int>>/);
-  assert.match(dfy, /type NestedLookup = map<string, Option<int>>/);
+  assert.equal(byName.get("ReadonlyRec"), undefined);
+  assert.equal(byName.get("ComputedMap"), undefined);
+  assert.equal(byName.get("InstantiatedLookup"), undefined);
+  assert.match(dfy, /function idAll\(/);
+
+  // Under strictNullChecks: false, `ReturnType<() => Map<string, number | null>>`
+  // must NOT erase `| null` to `int` and prove `m.get(k) !== null`.
+  assert.throws(
+    () => emitDafnyFromTs(
+      `
+        type ComputedMap = ReturnType<() => Map<string, number | null>>;
+        export function neverNull(m: ComputedMap, k: string): boolean {
+          //@ verify
+          //@ requires m.has(k)
+          //@ ensures \\result === true
+          return m.get(k) !== null;
+        }
+      `,
+      {},
+      { strictNullChecks: false },
+    ),
+    /Unsupported|Unknown|not supported/i,
+  );
+
+  // Even under strict: true, `ReturnType<() => Map<string, real>>` must NOT
+  // erase `real` to `int` via the checker fallback.
+  assert.throws(
+    () => emitDafnyFromTs(
+      `
+        type real = number;
+        type RealMap = ReturnType<() => Map<string, real>>;
+        export function getReal(m: RealMap, k: string): number {
+          //@ verify
+          //@ requires m.has(k)
+          return m.get(k)!;
+        }
+      `,
+      {},
+      { strictNullChecks: true },
+    ),
+    /Unsupported|Unknown|not supported/i,
+  );
+});
+
+test("string-literal key in collection alias does not falsely trigger unrelated unsupported type error", () => {
+  const { raw, dfy } = emitDafnyFromTs(`
+    type Jet = [number, ...string[]];
+    type Fleet = Map<"Jet" | "Bus", number>;
+
+    export function fleetSize(m: Fleet): number {
+      //@ verify
+      //@ ensures \\result >= 0
+      return m.size;
+    }
+  `);
+
+  const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
+  assert.deepEqual(byName.get("Fleet")?.aliasOfTy, {
+    kind: "map",
+    key: { kind: "string", values: ["Jet", "Bus"] },
+    value: { kind: "int" },
+  });
+  assert.equal(byName.get("Fleet")?.aliasOf, undefined);
+  assert.match(dfy, /type Fleet = map<string, int>/);
+
+  const dir = mkdtempSync(path.join(tmpdir(), "lsc-strlit-key-"));
+  try {
+    const dfyPath = path.join(dir, "main.dfy");
+    writeFileSync(dfyPath, dfy, "utf8");
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit", "15", dfyPath], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Genuine reference to unsupported `Jet` in a collection alias still fails.
+  assert.throws(
+    () => emitDafnyFromTs(`
+      type Jet = [number, ...string[]];
+      type BadFleet = Map<string, Jet>;
+
+      export function badSize(m: BadFleet): number {
+        //@ verify
+        return m.size;
+      }
+    `),
+    /Variadic\/rest tuple/,
+  );
 });

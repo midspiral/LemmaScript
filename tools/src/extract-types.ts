@@ -191,10 +191,11 @@ function hasBoundIndexedAccess(tn: TypeNode, subst: TypeNodeSubst): boolean {
 
 /** Extract a builtin collection `Ty` (`array`, `set`, or `map`), ignoring any
  *  outer user type-alias wrapper. When `typeNode` is provided, unwraps aliases
- *  syntactically on a best-effort basis and reuses `lowerTypeNode` so declared
- *  type arguments (such as `| null` under non-strict null checks) are
- *  preserved, falling back to `lowerCheckerType` for computed/utility types.
- *  Returns `null` for non-collections. */
+ *  syntactically and reuses `lowerTypeNode` so declared type arguments (such as
+ *  `| null` under non-strict null checks, or `real`/`nat`) are preserved;
+ *  returns `null` if the syntactic type arguments cannot be preserved rather
+ *  than falling back to checker types that may erase them. Returns `null` for
+ *  non-collections. */
 export function extractBuiltinCollection(
   type: Type,
   ctx: ExtractTypeCtx = EMPTY_CTX,
@@ -214,8 +215,8 @@ export function extractBuiltinCollection(
       const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
       if (lowered.kind === info.kind) ty = lowered;
     }
-  }
-  if (!ty) {
+    if (!ty) return null;
+  } else {
     ty = lowerCheckerType(type, ctx, new Set(), true);
     if (ty.kind !== info.kind) return null;
   }
