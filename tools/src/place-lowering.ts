@@ -11,6 +11,7 @@
  */
 
 import type { Expr, Stmt } from "./ir.js";
+import { forEachStmtChild } from "./ir.js";
 import type { TExpr, Ty } from "./typedir.js";
 import {
   extendFieldPlace,
@@ -196,21 +197,13 @@ export function resolveWriteTargetThroughFrames(
  *  (both `assign` and Lean monadic `bind`). */
 export function collectAssignedIrTargets(stmts: readonly Stmt[]): Set<string> {
   const assigned = new Set<string>();
-  const walk = (ss: readonly Stmt[]) => {
-    for (const s of ss) {
-      if ((s.kind === "assign" || s.kind === "bind") && s.target !== "_" && !s.target.includes(".")) {
-        assigned.add(s.target);
-      } else if (s.kind === "if") {
-        walk(s.then);
-        walk(s.else);
-      } else if (s.kind === "while" || s.kind === "forin") {
-        walk(s.body);
-      } else if (s.kind === "match") {
-        for (const a of s.arms) walk(a.body);
-      }
+  const walk = (s: Stmt) => {
+    if ((s.kind === "assign" || s.kind === "bind") && s.target !== "_" && !s.target.includes(".")) {
+      assigned.add(s.target);
     }
+    forEachStmtChild(s, undefined, walk, false);
   };
-  walk(stmts);
+  stmts.forEach(walk);
   return assigned;
 }
 

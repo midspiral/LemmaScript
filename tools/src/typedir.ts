@@ -53,6 +53,20 @@ export function unwrapAlias(
   return cur;
 }
 
+/** Visit every direct `Ty` child of `ty`. */
+export function forEachTyChild(ty: Ty, onTy: (c: Ty) => void): void {
+  switch (ty.kind) {
+    case "bool": case "nat": case "int": case "real": case "string":
+    case "void": case "null": case "user": case "unknown": return;
+    case "array": case "set": onTy(ty.elem); return;
+    case "tuple": ty.elems.forEach(onTy); return;
+    case "map": onTy(ty.key); onTy(ty.value); return;
+    case "optional": case "nullish": onTy(ty.inner); return;
+    case "fn": ty.params.forEach(onTy); onTy(ty.result); return;
+    default: { const _: never = ty; void _; }
+  }
+}
+
 /** True when `ty` is `nat` or structurally contains a `nat` slot (e.g. `nat[]`,
  *  `Option<nat>`, or a named type alias expanding to `nat`). */
 export function containsNat(
@@ -60,6 +74,7 @@ export function containsNat(
   resolveAlias?: (name: string) => Ty | undefined,
   seen: ReadonlySet<string> = new Set(),
 ): boolean {
+  if (ty.kind === "nat") return true;
   if (ty.kind === "user") {
     if (seen.has(ty.name)) return false;
     const unwrapped = unwrapAlias(ty, resolveAlias);
@@ -68,14 +83,11 @@ export function containsNat(
     next.add(ty.name);
     return containsNat(unwrapped, resolveAlias, next);
   }
-  switch (ty.kind) {
-    case "nat": return true;
-    case "array": case "set": return containsNat(ty.elem, resolveAlias, seen);
-    case "tuple": return ty.elems.some(e => containsNat(e, resolveAlias, seen));
-    case "map": return containsNat(ty.key, resolveAlias, seen) || containsNat(ty.value, resolveAlias, seen);
-    case "optional": case "nullish": return containsNat(ty.inner, resolveAlias, seen);
-    default: return false;
+  let found = false;
+  if (ty.kind !== "fn") {
+    forEachTyChild(ty, c => { if (!found && containsNat(c, resolveAlias, seen)) found = true; });
   }
+  return found;
 }
 
 /** Which absent sentinel an `optional` type models (`"undefined"` by default). */
@@ -285,4 +297,218 @@ export interface TModule {
   constants: TConst[];
   functions: TFunction[];
   classes: TClass[];
+}
+
+// ── Traversal ────────────────────────────────────────────────
+
+/** Visit every direct `TExpr` child of `e` (and `TStmt` body children of
+ *  `lambda` when `onStmt` is provided). */
+export function forEachTExprChild(
+  e: TExpr,
+  onExpr: (c: TExpr) => void,
+  onStmt?: (s: TStmt) => void,
+): void {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool": case "havoc": return;
+    case "binop": case "nullish": onExpr(e.left); onExpr(e.right); return;
+    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
+      onExpr(e.expr); return;
+    case "field": onExpr(e.obj); return;
+    case "index": onExpr(e.obj); onExpr(e.idx); return;
+    case "call": onExpr(e.fn); e.args.forEach(onExpr); return;
+    case "record": if (e.spread) onExpr(e.spread); e.fields.forEach(f => onExpr(f.value)); return;
+    case "arrayLiteral": e.elems.forEach(onExpr); return;
+    case "conditional": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
+    case "optChain":
+      onExpr(e.obj);
+      for (const st of e.chain) {
+        if (st.kind === "call") st.args.forEach(onExpr);
+        else if (st.kind === "index") onExpr(st.idx);
+      }
+      return;
+    case "someMatch": onExpr(e.scrutinee); onExpr(e.someBody); onExpr(e.noneBody); return;
+    case "tagMatch":
+      onExpr(e.scrutinee);
+      e.cases.forEach(c => onExpr(c.body));
+      if (e.fallthrough) onExpr(e.fallthrough);
+      return;
+    case "forall": case "exists": onExpr(e.body); return;
+    case "lambda":
+      for (const p of e.params) if (p.defaultValue) onExpr(p.defaultValue);
+      if (onStmt) e.body.forEach(onStmt);
+      return;
+    default: { const _: never = e; void _; }
+  }
+}
+
+/** Visit every direct `TExpr` and `TStmt` child of `s`. When `includeSpecs` is
+ *  false, loop `invariants` / `decreases` / `doneWith` are skipped. */
+export function forEachTStmtChild(
+  s: TStmt,
+  onExpr?: (e: TExpr) => void,
+  onStmt?: (c: TStmt) => void,
+  includeSpecs = true,
+): void {
+  const ex = onExpr ?? (() => {});
+  const st = onStmt ?? (() => {});
+  switch (s.kind) {
+    case "let": case "ghostLet": ex(s.init); return;
+    case "assign": case "ghostAssign": case "return": ex(s.value); return;
+    case "expr": case "assert": ex(s.expr); return;
+    case "break": case "continue": case "throw": return;
+    case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
+    case "while":
+      ex(s.cond);
+      if (includeSpecs) {
+        s.invariants.forEach(ex);
+        if (s.decreases) ex(s.decreases);
+        if (s.doneWith) ex(s.doneWith);
+      }
+      s.body.forEach(st);
+      return;
+    case "forof":
+      ex(s.iterable);
+      if (includeSpecs) {
+        s.invariants.forEach(ex);
+        if (s.doneWith) ex(s.doneWith);
+      }
+      s.body.forEach(st);
+      return;
+    case "switch": ex(s.expr); s.cases.forEach(c => c.body.forEach(st)); s.defaultBody.forEach(st); return;
+    case "someMatch": ex(s.scrutinee); s.someBody.forEach(st); s.noneBody.forEach(st); return;
+    case "tagMatch":
+      ex(s.scrutinee);
+      s.cases.forEach(c => c.body.forEach(st));
+      s.fallthrough.forEach(st);
+      return;
+    default: { const _: never = s; void _; }
+  }
+}
+
+/** Rebuild `e` by mapping every direct `TExpr` child with `onExpr` (and
+ *  `lambda` bodies with `onStmts` when provided). */
+export function mapTExprChildren(
+  e: TExpr,
+  onExpr: (c: TExpr) => TExpr,
+  onStmts?: (ss: TStmt[]) => TStmt[],
+): TExpr {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool": case "havoc": return e;
+    case "binop": return { ...e, left: onExpr(e.left), right: onExpr(e.right) };
+    case "unop": case "checkedUnwrap": case "seqDistinct": case "nullishSentinel":
+      return { ...e, expr: onExpr(e.expr) };
+    case "call": return { ...e, fn: onExpr(e.fn), args: e.args.map(onExpr) };
+    case "index": return { ...e, obj: onExpr(e.obj), idx: onExpr(e.idx) };
+    case "field": return { ...e, obj: onExpr(e.obj) };
+    case "record":
+      return { ...e, spread: e.spread ? onExpr(e.spread) : null, fields: e.fields.map(f => ({ ...f, value: onExpr(f.value) })) };
+    case "arrayLiteral": return { ...e, elems: e.elems.map(onExpr) };
+    case "conditional": return { ...e, cond: onExpr(e.cond), then: onExpr(e.then), else: onExpr(e.else) };
+    case "optChain":
+      return {
+        ...e,
+        obj: onExpr(e.obj),
+        chain: e.chain.map(st =>
+          st.kind === "call" ? { ...st, args: st.args.map(onExpr) }
+            : st.kind === "index" ? { ...st, idx: onExpr(st.idx) }
+            : st,
+        ),
+      };
+    case "nullish": return { ...e, left: onExpr(e.left), right: onExpr(e.right) };
+    case "someMatch": return { ...e, scrutinee: onExpr(e.scrutinee), someBody: onExpr(e.someBody), noneBody: onExpr(e.noneBody) };
+    case "tagMatch":
+      return {
+        ...e,
+        scrutinee: onExpr(e.scrutinee),
+        cases: e.cases.map(c => ({ ...c, body: onExpr(c.body) })),
+        fallthrough: e.fallthrough ? onExpr(e.fallthrough) : null,
+      };
+    case "forall": case "exists": return { ...e, body: onExpr(e.body) };
+    case "lambda": {
+      const params = e.params.some(p => p.defaultValue)
+        ? e.params.map(p => p.defaultValue ? { ...p, defaultValue: onExpr(p.defaultValue) } : p)
+        : e.params;
+      return { ...e, params, body: onStmts ? onStmts(e.body) : e.body };
+    }
+  }
+}
+
+/** Rebuild `s` by mapping every direct `TExpr` child with `onExpr` and every
+ *  child statement block with `onStmts`. */
+export function mapTStmtChildren(
+  s: TStmt,
+  onExpr: (e: TExpr) => TExpr,
+  onStmts: (ss: TStmt[]) => TStmt[],
+  includeSpecs = true,
+): TStmt {
+  switch (s.kind) {
+    case "let": case "ghostLet": return { ...s, init: onExpr(s.init) };
+    case "assign": case "ghostAssign": case "return": return { ...s, value: onExpr(s.value) };
+    case "expr": case "assert": return { ...s, expr: onExpr(s.expr) };
+    case "break": case "continue": case "throw": return s;
+    case "if": return { ...s, cond: onExpr(s.cond), then: onStmts(s.then), else: onStmts(s.else) };
+    case "while":
+      return {
+        ...s,
+        cond: onExpr(s.cond),
+        ...(includeSpecs ? {
+          invariants: s.invariants.map(onExpr),
+          decreases: s.decreases ? onExpr(s.decreases) : null,
+          doneWith: s.doneWith ? onExpr(s.doneWith) : null,
+        } : {}),
+        body: onStmts(s.body),
+      };
+    case "forof":
+      return {
+        ...s,
+        iterable: onExpr(s.iterable),
+        ...(includeSpecs ? {
+          invariants: s.invariants.map(onExpr),
+          doneWith: s.doneWith ? onExpr(s.doneWith) : null,
+        } : {}),
+        body: onStmts(s.body),
+      };
+    case "switch":
+      return { ...s, expr: onExpr(s.expr), cases: s.cases.map(c => ({ ...c, body: onStmts(c.body) })), defaultBody: onStmts(s.defaultBody) };
+    case "someMatch": return { ...s, scrutinee: onExpr(s.scrutinee), someBody: onStmts(s.someBody), noneBody: onStmts(s.noneBody) };
+    case "tagMatch":
+      return { ...s, scrutinee: onExpr(s.scrutinee), cases: s.cases.map(c => ({ ...c, body: onStmts(c.body) })), fallthrough: onStmts(s.fallthrough) };
+  }
+}
+
+/** Top-down expression rewrite over `TExpr` (including lambda defaults/bodies).
+ *  `f` returns a replacement to stop recursion, or `null` to recurse into children. */
+export function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
+  return f(e) ?? mapTExprChildren(e, x => mapTExpr(x, f), ss => ss.map(s => mapTStmt(s, f)));
+}
+
+/** Top-down expression rewrite across a `TStmt` tree. */
+export function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
+  return mapTStmtChildren(s, x => mapTExpr(x, f), ss => ss.map(t => mapTStmt(t, f)));
+}
+
+export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean {
+  if (pred(e)) return true;
+  if (e.kind === "lambda") return false;
+  if ((e.kind === "forall" || e.kind === "exists") && !enterQuantifiers) return false;
+  let hit = false;
+  forEachTExprChild(e, c => { if (!hit && anyTExpr(c, pred, enterQuantifiers)) hit = true; });
+  return hit;
+}
+
+export function anyTStmt(
+  stmts: readonly TStmt[],
+  onStmt: (s: TStmt) => boolean,
+  onExpr?: (e: TExpr) => boolean,
+  includeSpecs = false,
+): boolean {
+  let hit = false;
+  const ex = onExpr ? (e: TExpr) => { if (!hit && onExpr(e)) hit = true; } : undefined;
+  const walk = (s: TStmt): void => {
+    if (hit) return;
+    if (onStmt(s)) { hit = true; return; }
+    forEachTStmtChild(s, ex, walk, includeSpecs);
+  };
+  for (const s of stmts) { walk(s); if (hit) return true; }
+  return false;
 }

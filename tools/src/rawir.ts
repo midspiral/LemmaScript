@@ -309,3 +309,83 @@ export interface RawModule {
   functions: RawFunction[];
   classes: RawClass[];
 }
+
+// ── Traversal ────────────────────────────────────────────────
+
+/** Visit every direct `RawExpr` child of `e` (and `RawStmt` children of block
+ *  lambdas when `onStmt` is provided). */
+export function forEachRawExprChild(
+  e: RawExpr,
+  onExpr: (c: RawExpr) => void,
+  onStmt?: (s: RawStmt) => void,
+): void {
+  switch (e.kind) {
+    case "var": case "num": case "bigint": case "str": case "bool":
+    case "result": case "havoc": return;
+    case "binop": case "nullish": onExpr(e.left); onExpr(e.right); return;
+    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone":
+      onExpr(e.expr); return;
+    case "field": onExpr(e.obj); return;
+    case "index": onExpr(e.obj); onExpr(e.idx); return;
+    case "call": onExpr(e.fn); e.args.forEach(onExpr); return;
+    case "record": if (e.spread) onExpr(e.spread); e.fields.forEach(f => onExpr(f.value)); return;
+    case "recordMerge": onExpr(e.base); onExpr(e.override); return;
+    case "arrayLiteral": e.elems.forEach(onExpr); return;
+    case "emptyCollection": e.initElems?.forEach(onExpr); return;
+    case "conditional": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
+    case "optChain":
+      onExpr(e.obj);
+      for (const st of e.chain) {
+        if (st.kind === "call") st.args.forEach(onExpr);
+        else if (st.kind === "index") onExpr(st.idx);
+      }
+      return;
+    case "lambda":
+      for (const p of e.params) if (p.defaultValue) onExpr(p.defaultValue);
+      if (Array.isArray(e.body)) { if (onStmt) e.body.forEach(onStmt); }
+      else onExpr(e.body);
+      return;
+    case "forall": case "exists": onExpr(e.body); return;
+    default: { const _: never = e; void _; }
+  }
+}
+
+/** Visit every direct `RawExpr` and `RawStmt` child of `s`. */
+export function forEachRawStmtChild(
+  s: RawStmt,
+  onExpr?: (e: RawExpr) => void,
+  onStmt?: (c: RawStmt) => void,
+): void {
+  const ex = onExpr ?? (() => {});
+  const st = onStmt ?? (() => {});
+  switch (s.kind) {
+    case "let": ex(s.init); return;
+    case "assign": case "return": ex(s.value); return;
+    case "expr": ex(s.expr); return;
+    case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
+    case "while": ex(s.cond); s.body.forEach(st); return;
+    case "forof": ex(s.iterable); s.body.forEach(st); return;
+    case "switch": ex(s.expr); s.cases.forEach(c => c.body.forEach(st)); s.defaultBody.forEach(st); return;
+    case "break": case "continue": case "throw":
+    case "ghostLet": case "ghostAssign": case "assert": return;
+    default: { const _: never = s; void _; }
+  }
+}
+
+/** Walk every `RawStmt` in `stmts` (and, when `onExpr` is provided, every
+ *  `RawExpr` including block-lambda bodies). */
+export function walkRawStmts(
+  stmts: readonly RawStmt[],
+  onStmt?: (s: RawStmt) => void,
+  onExpr?: (e: RawExpr) => void,
+): void {
+  const visitExpr = (e: RawExpr): void => {
+    onExpr!(e);
+    forEachRawExprChild(e, visitExpr, visitStmt);
+  };
+  const visitStmt = (s: RawStmt): void => {
+    onStmt?.(s);
+    forEachRawStmtChild(s, onExpr ? visitExpr : undefined, visitStmt);
+  };
+  stmts.forEach(visitStmt);
+}

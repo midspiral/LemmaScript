@@ -9,6 +9,7 @@ import path from "path";
 import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
+import { forEachTyChild } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import {
   eraseTypeText,
@@ -36,7 +37,7 @@ import {
   type ExtractTypeCtx,
 } from "./extract-types.js";
 import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
-import { foldObjectLiteral, normalizeBigIntLiteral } from "./rawir.js";
+import { foldObjectLiteral, forEachRawExprChild, forEachRawStmtChild, normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName, isUserName, reserveName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
 import { DEFAULT_OPTIONS, fileCommentLines, isOptionDirective, type LscOptions } from "./config.js";
@@ -3508,65 +3509,32 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (!spec) return;
       for (const m of spec.matchAll(/\b([a-zA-Z_]\w*)\b/g)) referencedNames.add(m[1]);
     }
+    function collectTyNames(ty: Ty | undefined) {
+      if (!ty) return;
+      if (ty.kind === "user") referencedNames.add(ty.name);
+      else forEachTyChild(ty, collectTyNames);
+    }
     function collectNames(stmts: RawStmt[]) {
-      for (const s of stmts) {
+      const visitStmt = (s: RawStmt) => {
         if (s.kind === "let") {
           if (s.tsType) referencedNames.add(s.tsType);
           if (s.type?.kind === "user") referencedNames.add(s.type.name);
-          collectNamesExpr(s.init);
-        }
-        if (s.kind === "assign") { collectSpecNames(s.target); collectNamesExpr(s.value); }
-        if (s.kind === "return") { collectNamesExpr(s.value); }
-        if (s.kind === "if") { collectNamesExpr(s.cond); collectNames(s.then); collectNames(s.else); }
-        if (s.kind === "while") {
-          collectNamesExpr(s.cond); collectNames(s.body);
-          s.invariants.forEach(collectSpecNames); collectSpecNames(s.decreases); collectSpecNames(s.doneWith);
-        }
-        if (s.kind === "forof") {
-          collectNamesExpr(s.iterable); collectNames(s.body);
-          s.invariants.forEach(collectSpecNames); collectSpecNames(s.doneWith);
-        }
-        if (s.kind === "switch") {
-          collectNamesExpr(s.expr); s.cases.forEach(c => collectNames(c.body)); collectNames(s.defaultBody);
-        }
-        if (s.kind === "expr") { collectNamesExpr(s.expr); }
-        if (s.kind === "assert") collectSpecNames(s.expr);
-        if (s.kind === "ghostLet") { collectSpecNames(s.tsType); collectSpecNames(s.init); }
-        if (s.kind === "ghostAssign") { collectSpecNames(s.target); collectSpecNames(s.value); }
-      }
-    }
-    function collectTyNames(ty: Ty | undefined) {
-      if (!ty) return;
-      switch (ty.kind) {
-        case "user": referencedNames.add(ty.name); return;
-        case "optional": case "nullish": collectTyNames(ty.inner); return;
-        case "array": case "set": collectTyNames(ty.elem); return;
-        case "map": collectTyNames(ty.key); collectTyNames(ty.value); return;
-        case "tuple": ty.elems.forEach(collectTyNames); return;
-        case "fn": ty.params.forEach(collectTyNames); collectTyNames(ty.result); return;
-      }
+        } else if (s.kind === "assign") { collectSpecNames(s.target); }
+        else if (s.kind === "while") { s.invariants.forEach(collectSpecNames); collectSpecNames(s.decreases); collectSpecNames(s.doneWith); }
+        else if (s.kind === "forof") { s.invariants.forEach(collectSpecNames); collectSpecNames(s.doneWith); }
+        else if (s.kind === "assert") collectSpecNames(s.expr);
+        else if (s.kind === "ghostLet") { collectSpecNames(s.tsType); collectSpecNames(s.init); }
+        else if (s.kind === "ghostAssign") { collectSpecNames(s.target); collectSpecNames(s.value); }
+        forEachRawStmtChild(s, collectNamesExpr, visitStmt);
+      };
+      stmts.forEach(visitStmt);
     }
     function collectNamesExpr(e: RawExpr) {
       if (e.kind === "var") referencedNames.add(e.name);
-      if (e.kind === "binop") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
-      if (e.kind === "unop") { collectNamesExpr(e.expr); }
-      if (e.kind === "call") { collectNamesExpr(e.fn); e.args.forEach(collectNamesExpr); }
-      if (e.kind === "field") { collectNamesExpr(e.obj); }
-      if (e.kind === "index") { collectNamesExpr(e.obj); collectNamesExpr(e.idx); }
-      if (e.kind === "record") { if (e.spread) collectNamesExpr(e.spread); e.fields.forEach(f => collectNamesExpr(f.value)); }
-      if (e.kind === "recordMerge") { collectNamesExpr(e.base); collectNamesExpr(e.override); }
-      if (e.kind === "arrayLiteral") { e.elems.forEach(collectNamesExpr); }
-      if (e.kind === "emptyCollection") { collectSpecNames(e.tsType); collectTyNames(e.type); e.initElems?.forEach(collectNamesExpr); }
-      if (e.kind === "conditional") { collectNamesExpr(e.cond); collectNamesExpr(e.then); collectNamesExpr(e.else); }
-      if (e.kind === "nullish") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
-      if (e.kind === "nonNull" || e.kind === "spread") { collectNamesExpr(e.expr); }
-      if (e.kind === "setFromArray" || e.kind === "setClone") { collectTyNames(e.elemType); collectNamesExpr(e.expr); }
-      if (e.kind === "optChain") { collectNamesExpr(e.obj); for (const c of e.chain) { if (c.kind === "call") c.args.forEach(collectNamesExpr); if (c.kind === "index") collectNamesExpr(c.idx); } }
-      if (e.kind === "lambda") {
-        e.params.forEach(p => { if (p.defaultValue) collectNamesExpr(p.defaultValue); });
-        if (Array.isArray(e.body)) collectNames(e.body); else collectNamesExpr(e.body);
-      }
-      if (e.kind === "forall" || e.kind === "exists") { collectSpecNames(e.varType); collectNamesExpr(e.body); }
+      else if (e.kind === "emptyCollection") { collectSpecNames(e.tsType); collectTyNames(e.type); }
+      else if (e.kind === "setFromArray" || e.kind === "setClone") { collectTyNames(e.elemType); }
+      else if (e.kind === "forall" || e.kind === "exists") { collectSpecNames(e.varType); }
+      forEachRawExprChild(e, collectNamesExpr, s => collectNames([s]));
     }
     // Signature types (params + return) get base-name stripping below; body /
     // spec references stay exact-match (so a body `let xs: Hunk[]` doesn't pull

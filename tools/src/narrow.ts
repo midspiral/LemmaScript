@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
-import { isTerminatorKind } from "./typedir.js";
+import { anyTExpr, anyTStmt, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -56,35 +56,8 @@ function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
   const re = (x: TExpr) => walkExpr(x, ctx);
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-    case "havoc":
-      return e;
-    case "binop": return { ...e, left: re(e.left), right: re(e.right) };
-    case "unop": return { ...e, expr: re(e.expr) };
-    case "call": return { ...e, fn: re(e.fn), args: e.args.map(re) };
-    case "index": return { ...e, obj: re(e.obj), idx: re(e.idx) };
-    case "field": return { ...e, obj: re(e.obj) };
-    case "record": return { ...e, spread: e.spread ? re(e.spread) : null,
-      fields: e.fields.map(f => ({ ...f, value: re(f.value) })) };
-    case "arrayLiteral": return { ...e, elems: e.elems.map(re) };
-    case "lambda": return { ...e, body: walkStmts(e.body, ctx) };
-    case "conditional": return { ...e, cond: re(e.cond), then: re(e.then), else: re(e.else) };
-    case "optChain": return { ...e, obj: re(e.obj),
-      chain: e.chain.map(s => s.kind === "call" ? { ...s, args: s.args.map(re) }
-        : s.kind === "index" ? { ...s, idx: re(s.idx) }
-        : s) };
-    case "nullish": return { ...e, left: re(e.left), right: re(e.right) };
-    case "forall": return { ...e, body: re(e.body) };
-    case "exists": return { ...e, body: re(e.body) };
-    case "someMatch": return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
-    case "checkedUnwrap": return { ...e, expr: re(e.expr) };
-    case "seqDistinct": return { ...e, expr: re(e.expr) };
-    case "nullishSentinel": return { ...e, expr: re(e.expr) };
-    case "tagMatch": return { ...e, scrutinee: re(e.scrutinee),
-      cases: e.cases.map(c => ({ ...c, body: re(c.body) })),
-      fallthrough: e.fallthrough ? re(e.fallthrough) : null };
-  }
+  if (e.kind === "someMatch") return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
+  return mapTExprChildren(e, re, ss => walkStmts(ss, ctx));
 }
 
 function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
@@ -131,35 +104,9 @@ function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
 }
 
 function recurseStmt(s: TStmt, ctx: CondCtx): TStmt {
-  const re = (x: TExpr) => walkExpr(x, ctx);
   const rs = (x: TStmt[]) => walkStmts(x, ctx);
-  switch (s.kind) {
-    case "let": return { ...s, init: re(s.init) };
-    case "assign": return { ...s, value: re(s.value) };
-    case "return": return { ...s, value: re(s.value) };
-    case "break": case "continue": case "throw": return s;
-    case "expr": return { ...s, expr: re(s.expr) };
-    case "if": return { ...s, cond: re(s.cond), then: rs(s.then), else: rs(s.else) };
-    case "while": return { ...s, cond: re(s.cond),
-      invariants: s.invariants.map(re),
-      decreases: s.decreases ? re(s.decreases) : null,
-      doneWith: s.doneWith ? re(s.doneWith) : null,
-      body: rs(s.body) };
-    case "switch": return { ...s, expr: re(s.expr),
-      cases: s.cases.map(c => ({ ...c, body: rs(c.body) })),
-      defaultBody: rs(s.defaultBody) };
-    case "forof": return { ...s, iterable: re(s.iterable),
-      invariants: s.invariants.map(re),
-      doneWith: s.doneWith ? re(s.doneWith) : null,
-      body: rs(s.body) };
-    case "ghostLet": return { ...s, init: re(s.init) };
-    case "ghostAssign": return { ...s, value: re(s.value) };
-    case "assert": return { ...s, expr: re(s.expr) };
-    case "someMatch": return { ...s, someBody: rs(s.someBody), noneBody: rs(s.noneBody) };
-    case "tagMatch": return { ...s, scrutinee: re(s.scrutinee),
-      cases: s.cases.map(c => ({ ...c, body: rs(c.body) })),
-      fallthrough: rs(s.fallthrough) };
-  }
+  if (s.kind === "someMatch") return { ...s, someBody: rs(s.someBody), noneBody: rs(s.noneBody) };
+  return mapTStmtChildren(s, x => walkExpr(x, ctx), rs);
 }
 
 function isTerminating(stmts: TStmt[]): boolean {
@@ -186,24 +133,7 @@ function exprPathStr(e: TExpr): string | null {
  *  either assign to an immutable Dafny match binder or leave the binder stale;
  *  deferring to `if` + `checkedUnwrap` keeps all reads and writes on live storage. */
 function stmtsMayReassignPath(stmts: readonly TStmt[], pathStr: string): boolean {
-  for (const s of stmts) {
-    if (s.kind === "assign") {
-      if (s.target === pathStr || pathStr.startsWith(`${s.target}.`)) {
-        return true;
-      }
-    } else if (s.kind === "if") {
-      if (stmtsMayReassignPath(s.then, pathStr) || stmtsMayReassignPath(s.else, pathStr)) return true;
-    } else if (s.kind === "while" || s.kind === "forof") {
-      if (stmtsMayReassignPath(s.body, pathStr)) return true;
-    } else if (s.kind === "switch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.defaultBody, pathStr)) return true;
-    } else if (s.kind === "someMatch") {
-      if (stmtsMayReassignPath(s.someBody, pathStr) || stmtsMayReassignPath(s.noneBody, pathStr)) return true;
-    } else if (s.kind === "tagMatch") {
-      if (s.cases.some(c => stmtsMayReassignPath(c.body, pathStr)) || stmtsMayReassignPath(s.fallthrough, pathStr)) return true;
-    }
-  }
-  return false;
+  return anyTStmt(stmts, s => s.kind === "assign" && (s.target === pathStr || pathStr.startsWith(`${s.target}.`)));
 }
 
 function scrutineeMayBeReassigned(scrutinee: TExpr, stmts: readonly TStmt[]): boolean {
@@ -577,38 +507,10 @@ function ruleLetCondAndOptional(s: TStmt, ctx: CondCtx): TStmt[] | null {
  *  (they lower to pure Dafny expressions: `x in arr`, `x in m`, `s.Keys`,
  *  …) are exempt even though they carry `callKind: "method"`. */
 function containsMethodCall(e: TExpr): boolean {
-  if (e.kind === "call" && e.callKind === "method" &&
-      !(e.builtinId !== undefined && builtinSpec(e.builtinId).pure)) {
-    return true;
-  }
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-    case "havoc":
-      return false;
-    case "binop": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "unop": return containsMethodCall(e.expr);
-    case "checkedUnwrap": return containsMethodCall(e.expr);
-    case "seqDistinct": return containsMethodCall(e.expr);
-    case "nullishSentinel": return containsMethodCall(e.expr);
-    case "call": return containsMethodCall(e.fn) || e.args.some(containsMethodCall);
-    case "index": return containsMethodCall(e.obj) || containsMethodCall(e.idx);
-    case "field": return containsMethodCall(e.obj);
-    case "record":
-      return (e.spread ? containsMethodCall(e.spread) : false) ||
-        e.fields.some(f => containsMethodCall(f.value));
-    case "arrayLiteral": return e.elems.some(containsMethodCall);
-    case "lambda": return false;  // body is its own scope
-    case "conditional":
-      return containsMethodCall(e.cond) || containsMethodCall(e.then) || containsMethodCall(e.else);
-    case "optChain": return containsMethodCall(e.obj);
-    case "nullish": return containsMethodCall(e.left) || containsMethodCall(e.right);
-    case "forall": case "exists": return containsMethodCall(e.body);
-    case "someMatch": return containsMethodCall(e.scrutinee) ||
-      containsMethodCall(e.someBody) || containsMethodCall(e.noneBody);
-    case "tagMatch": return containsMethodCall(e.scrutinee) ||
-      e.cases.some(c => containsMethodCall(c.body)) ||
-      (e.fallthrough ? containsMethodCall(e.fallthrough) : false);
-  }
+  return anyTExpr(e, x =>
+    x.kind === "call" && x.callKind === "method" &&
+    !(x.builtinId !== undefined && builtinSpec(x.builtinId).pure),
+  true);
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in

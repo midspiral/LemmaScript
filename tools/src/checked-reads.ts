@@ -15,6 +15,7 @@
  */
 
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
+import { mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { builtinSpec } from "./builtins.js";
 import { declOfDotted, tyBaseName } from "./typedecls.js";
@@ -230,14 +231,6 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       }
       return e;
     }
-    case "num": case "bigint": case "str": case "bool": case "havoc":
-      return e;
-    case "checkedUnwrap":
-      return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
-    case "seqDistinct":
-      return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
-    case "nullishSentinel":
-      return { ...e, expr: rewriteExpr(e.expr, scope, mod) };
     case "field": {
       // Rewrite receiver first (so an optional/nullish receiver `box` becomes `checkedUnwrap(box)`).
       const obj = rewriteExpr(e.obj, scope, mod);
@@ -329,39 +322,10 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       }
       return { ...e, fn, args };
     }
-    case "record":
-      return {
-        ...e,
-        spread: e.spread ? rewriteExpr(e.spread, scope, mod) : null,
-        fields: e.fields.map(f => ({ ...f, value: rewriteExpr(f.value, scope, mod) })),
-      };
-    case "arrayLiteral":
-      return { ...e, elems: e.elems.map(el => rewriteExpr(el, scope, mod)) };
     case "lambda": {
       const inner = extendScope(scope, e.params.map(p => ({ name: p.name, ty: p.ty })));
       return { ...e, body: rewriteStmts(e.body, inner, mod) };
     }
-    case "conditional":
-      return {
-        ...e,
-        cond: rewriteExpr(e.cond, scope, mod),
-        then: rewriteExpr(e.then, scope, mod),
-        else: rewriteExpr(e.else, scope, mod),
-      };
-    case "optChain":
-      return {
-        ...e,
-        obj: rewriteExpr(e.obj, scope, mod),
-        chain: e.chain.map(st =>
-          st.kind === "call"
-            ? { ...st, args: st.args.map(a => rewriteExpr(a, scope, mod)) }
-            : st.kind === "index"
-              ? { ...st, idx: rewriteExpr(st.idx, scope, mod) }
-              : st,
-        ),
-      };
-    case "nullish":
-      return { ...e, left: rewriteExpr(e.left, scope, mod), right: rewriteExpr(e.right, scope, mod) };
     case "someMatch": {
       // Do NOT unwrap the scrutinee itself (it is supposed to remain Option<T>),
       // but DO rewrite subexpressions inside non-var scrutinees (e.g. `box.inner`
@@ -393,6 +357,8 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       const inner = extendScope(scope, [{ name: e.var, ty: e.varTy }]);
       return { ...e, body: rewriteExpr(e.body, inner, mod) };
     }
+    default:
+      return mapTExprChildren(e, c => rewriteExpr(c, scope, mod));
   }
 }
 
@@ -401,56 +367,13 @@ function rewriteStmts(stmts: TStmt[], scope: Scope, mod: TModule): TStmt[] {
   const out: TStmt[] = [];
   for (const s of stmts) {
     switch (s.kind) {
-      case "let": {
-        const init = rewriteExpr(s.init, cur, mod);
-        out.push({ ...s, init });
-        cur = extendScope(cur, [{ name: s.name, ty: s.ty }]);
-        break;
-      }
+      case "let":
       case "ghostLet": {
         const init = rewriteExpr(s.init, cur, mod);
         out.push({ ...s, init });
         cur = extendScope(cur, [{ name: s.name, ty: s.ty }]);
         break;
       }
-      case "assign":
-        out.push({ ...s, value: rewriteExpr(s.value, cur, mod) });
-        break;
-      case "ghostAssign":
-        out.push({ ...s, value: rewriteExpr(s.value, cur, mod) });
-        break;
-      case "return":
-        out.push({ ...s, value: rewriteExpr(s.value, cur, mod) });
-        break;
-      case "expr":
-        out.push({ ...s, expr: rewriteExpr(s.expr, cur, mod) });
-        break;
-      case "assert":
-        out.push({ ...s, expr: rewriteExpr(s.expr, cur, mod) });
-        break;
-      case "break":
-      case "continue":
-      case "throw":
-        out.push(s);
-        break;
-      case "if":
-        out.push({
-          ...s,
-          cond: rewriteExpr(s.cond, cur, mod),
-          then: rewriteStmts(s.then, cur, mod),
-          else: rewriteStmts(s.else, cur, mod),
-        });
-        break;
-      case "while":
-        out.push({
-          ...s,
-          cond: rewriteExpr(s.cond, cur, mod),
-          invariants: s.invariants.map(inv => rewriteExpr(inv, cur, mod)),
-          decreases: s.decreases ? rewriteExpr(s.decreases, cur, mod) : null,
-          doneWith: s.doneWith ? rewriteExpr(s.doneWith, cur, mod) : null,
-          body: rewriteStmts(s.body, cur, mod),
-        });
-        break;
       case "forof": {
         const iterable = rewriteExpr(s.iterable, cur, mod);
         const loopScope = extendScope(cur, [
@@ -466,14 +389,6 @@ function rewriteStmts(stmts: TStmt[], scope: Scope, mod: TModule): TStmt[] {
         });
         break;
       }
-      case "switch":
-        out.push({
-          ...s,
-          expr: rewriteExpr(s.expr, cur, mod),
-          cases: s.cases.map(c => ({ ...c, body: rewriteStmts(c.body, cur, mod) })),
-          defaultBody: rewriteStmts(s.defaultBody, cur, mod),
-        });
-        break;
       case "someMatch": {
         const scrutinee = s.scrutinee.kind === "field"
           ? { ...s.scrutinee, obj: rewriteExpr(s.scrutinee.obj, cur, mod) }
@@ -496,6 +411,9 @@ function rewriteStmts(stmts: TStmt[], scope: Scope, mod: TModule): TStmt[] {
           cases: s.cases.map(c => ({ ...c, body: rewriteStmts(c.body, cur, mod) })),
           fallthrough: rewriteStmts(s.fallthrough, cur, mod),
         });
+        break;
+      default:
+        out.push(mapTStmtChildren(s, x => rewriteExpr(x, cur, mod), ss => rewriteStmts(ss, cur, mod)));
         break;
     }
   }

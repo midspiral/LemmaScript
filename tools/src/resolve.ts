@@ -6,6 +6,7 @@
  */
 
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
+import { forEachRawExprChild, walkRawStmts } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
 import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
@@ -2576,45 +2577,17 @@ function splitConj(e: RawExpr): RawExpr[] {
 
 /** True if `e` references any variable name in `names`. */
 function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
-  if (names.size === 0) return false;
-  switch (e.kind) {
-    case "var": return names.has(e.name);
-    case "num": case "bigint": case "str": case "bool": case "havoc": return false;
-    case "binop": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": return rawExprMentionsAny(e.expr, names);
-    case "field": return rawExprMentionsAny(e.obj, names);
-    case "index": return rawExprMentionsAny(e.obj, names) || rawExprMentionsAny(e.idx, names);
-    case "call": return rawExprMentionsAny(e.fn, names) || e.args.some(a => rawExprMentionsAny(a, names));
-    case "record":
-      return (e.spread ? rawExprMentionsAny(e.spread, names) : false) ||
-        e.fields.some(f => rawExprMentionsAny(f.value, names));
-    case "arrayLiteral": return e.elems.some(el => rawExprMentionsAny(el, names));
-    case "conditional":
-      return rawExprMentionsAny(e.cond, names) || rawExprMentionsAny(e.then, names) || rawExprMentionsAny(e.else, names);
-    case "nullish": return rawExprMentionsAny(e.left, names) || rawExprMentionsAny(e.right, names);
-    case "optChain": return rawExprMentionsAny(e.obj, names);
-    case "forall": case "exists": return rawExprMentionsAny(e.body, names);
-    case "lambda": return false;
-    default: return false;
-  }
+  if (names.size === 0 || e.kind === "lambda") return false;
+  if (e.kind === "var") return names.has(e.name);
+  let hit = false;
+  forEachRawExprChild(e, c => { if (!hit && rawExprMentionsAny(c, names)) hit = true; });
+  return hit;
 }
 
 /** Collect root variable names assigned anywhere in `stmts` (both direct
  *  assignments `x = ...` and dotted field writes `x.f = ...`). */
 function collectAssignedRootsRaw(stmts: RawStmt[], out = new Set<string>()): Set<string> {
-  for (const s of stmts) {
-    if (s.kind === "assign") {
-      out.add(s.target.split(".")[0]!);
-    } else if (s.kind === "if") {
-      collectAssignedRootsRaw(s.then, out);
-      collectAssignedRootsRaw(s.else, out);
-    } else if (s.kind === "while" || s.kind === "forof") {
-      collectAssignedRootsRaw(s.body, out);
-    } else if (s.kind === "switch") {
-      for (const c of s.cases) collectAssignedRootsRaw(c.body, out);
-      collectAssignedRootsRaw(s.defaultBody, out);
-    }
-  }
+  walkRawStmts(stmts, s => { if (s.kind === "assign") out.add(s.target.split(".")[0]!); });
   return out;
 }
 
@@ -2639,20 +2612,12 @@ function collectAssignedTargetsRaw(
   wholeRoots = new Set<string>(),
   dottedTargets = new Set<string>(),
 ): { wholeRoots: Set<string>; dottedTargets: Set<string> } {
-  for (const s of stmts) {
+  walkRawStmts(stmts, s => {
     if (s.kind === "assign") {
       if (s.target.includes(".")) dottedTargets.add(s.target);
       else wholeRoots.add(s.target);
-    } else if (s.kind === "if") {
-      collectAssignedTargetsRaw(s.then, wholeRoots, dottedTargets);
-      collectAssignedTargetsRaw(s.else, wholeRoots, dottedTargets);
-    } else if (s.kind === "while" || s.kind === "forof") {
-      collectAssignedTargetsRaw(s.body, wholeRoots, dottedTargets);
-    } else if (s.kind === "switch") {
-      for (const c of s.cases) collectAssignedTargetsRaw(c.body, wholeRoots, dottedTargets);
-      collectAssignedTargetsRaw(s.defaultBody, wholeRoots, dottedTargets);
     }
-  }
+  });
   return { wholeRoots, dottedTargets };
 }
 
@@ -3127,94 +3092,24 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Whether a raw statement or expression tree contains a havoc anywhere. */
-function containsHavoc(v: unknown): boolean {
-  if (Array.isArray(v)) return v.some(containsHavoc);
-  if (v === null || typeof v !== "object") return false;
-  if ((v as { kind?: string }).kind === "havoc") return true;
-  return Object.values(v).some(containsHavoc);
-}
-
 /** Syntactic purity: no while, no for-of, no mutable let, no havoc. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
-  for (const s of stmts) {
-    // Havoc lowers to Dafny's `*`, which is only valid in a method.
-    if (containsHavoc(s)) return false;
-    switch (s.kind) {
-      case "while": case "forof": return false;
-      case "let": if (s.mutable) return false; break;
-      case "if": if (!isSyntacticallyPure(s.then) || !isSyntacticallyPure(s.else)) return false; break;
-      case "switch": if (!s.cases.every(c => isSyntacticallyPure(c.body)) || !isSyntacticallyPure(s.defaultBody)) return false; break;
-    }
-  }
-  return true;
+  let impure = false;
+  walkRawStmts(
+    stmts,
+    s => { if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true; },
+    e => { if (e.kind === "havoc") impure = true; },
+  );
+  return !impure;
 }
 
 // ── Call graph ──────────────────────────────────────────────
 
-/** Collect all same-file function calls from expressions (including inside lambdas). */
-function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void {
-  switch (e.kind) {
-    case "call":
-      if (e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
-      collectCallsExpr(e.fn, fns, out);
-      for (const a of e.args) collectCallsExpr(a, fns, out);
-      return;
-    case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "nullish": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": case "nonNull": case "spread": case "setFromArray": case "setClone": collectCallsExpr(e.expr, fns, out); return;
-    case "field": collectCallsExpr(e.obj, fns, out); return;
-    case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
-    case "record":
-      if (e.spread) collectCallsExpr(e.spread, fns, out);
-      for (const f of e.fields) collectCallsExpr(f.value, fns, out);
-      return;
-    case "recordMerge":
-      collectCallsExpr(e.base, fns, out);
-      collectCallsExpr(e.override, fns, out);
-      return;
-    case "arrayLiteral": for (const el of e.elems) collectCallsExpr(el, fns, out); return;
-    case "lambda":
-      for (const p of e.params) if (p.defaultValue) collectCallsExpr(p.defaultValue, fns, out);
-      if (Array.isArray(e.body)) collectCallsStmts(e.body, fns, out);
-      else collectCallsExpr(e.body, fns, out);
-      return;
-    case "forall": case "exists": collectCallsExpr(e.body, fns, out); return;
-    case "conditional":
-      collectCallsExpr(e.cond, fns, out);
-      collectCallsExpr(e.then, fns, out);
-      collectCallsExpr(e.else, fns, out);
-      return;
-  }
-}
-
+/** Collect all same-file function calls from statements (including inside lambdas). */
 function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
-  for (const s of stmts) {
-    switch (s.kind) {
-      case "let": collectCallsExpr(s.init, fns, out); break;
-      case "assign": collectCallsExpr(s.value, fns, out); break;
-      case "return": collectCallsExpr(s.value, fns, out); break;
-      case "expr": collectCallsExpr(s.expr, fns, out); break;
-      case "if":
-        collectCallsExpr(s.cond, fns, out);
-        collectCallsStmts(s.then, fns, out);
-        collectCallsStmts(s.else, fns, out);
-        break;
-      case "while":
-        collectCallsExpr(s.cond, fns, out);
-        collectCallsStmts(s.body, fns, out);
-        break;
-      case "forof":
-        collectCallsExpr(s.iterable, fns, out);
-        collectCallsStmts(s.body, fns, out);
-        break;
-      case "switch":
-        collectCallsExpr(s.expr, fns, out);
-        for (const c of s.cases) collectCallsStmts(c.body, fns, out);
-        collectCallsStmts(s.defaultBody, fns, out);
-        break;
-    }
-  }
+  walkRawStmts(stmts, undefined, e => {
+    if (e.kind === "call" && e.fn.kind === "var" && fns.has(e.fn.name)) out.add(e.fn.name);
+  });
 }
 
 /** Dotted/bare spelling of a raw call target, when statically named. */
@@ -3228,15 +3123,15 @@ function rawCalleeName(e: RawExpr): string | null {
 }
 
 /** Whether a raw function body invokes any extern resolved as impure. */
-function containsImpureExternCall(v: unknown, names: Set<string>): boolean {
-  if (Array.isArray(v)) return v.some(x => containsImpureExternCall(x, names));
-  if (v === null || typeof v !== "object") return false;
-  const node = v as { kind?: string; fn?: RawExpr };
-  if (node.kind === "call" && node.fn) {
-    const callee = rawCalleeName(node.fn);
-    if (callee && names.has(callee)) return true;
-  }
-  return Object.values(v).some(x => containsImpureExternCall(x, names));
+function containsImpureExternCall(stmts: RawStmt[], names: Set<string>): boolean {
+  if (names.size === 0) return false;
+  let hit = false;
+  walkRawStmts(stmts, undefined, e => {
+    if (hit || e.kind !== "call") return;
+    const callee = rawCalleeName(e.fn);
+    if (callee && names.has(callee)) hit = true;
+  });
+  return hit;
 }
 
 function computePureFns(functions: RawFunction[], externDecls: import("./rawir.js").RawExtern[]): Set<string> {
