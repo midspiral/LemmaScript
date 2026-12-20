@@ -12,8 +12,7 @@ import type { Ty } from "./typedir.js";
 
 export interface FieldInfo {
   name: string;
-  tsType: string;
-  type?: Ty;     // structured Ty populated by extract (or spec-type for //@ declare-type)
+  type: Ty;      // structured Ty populated by extract (or spec-type for //@ declare-type)
   /** Declared with `?` (`f?: T`): the key itself may be absent, not just the value. */
   optionalKey?: boolean;
 }
@@ -34,9 +33,8 @@ export interface TypeDeclInfo {
   variants?: VariantInfo[];
   /** For records: the fields */
   fields?: FieldInfo[];
-  /** For alias: the underlying type string */
-  aliasOf?: string;
-  aliasOfTy?: Ty;  // pre-computed Ty for aliasOf
+  /** For alias: the underlying type */
+  aliasOfTy?: Ty;
   /** Numeric const enum: integer semantics; members exist only on value bindings.
    * A type-only alias has an empty member list. */
   constEnumMembers?: { name: string; value: number }[];
@@ -60,7 +58,7 @@ export function tyToCanonical(ty: Ty): string {
     case "set":    return `set<${tyToCanonical(ty.elem)}>`;
     case "optional": return `Option<${tyToCanonical(ty.inner)}>`;
     case "nullish":  return `Nullish<${tyToCanonical(ty.inner)}>`;
-    case "user":   return ty.name;
+    case "user":   return ty.args?.length ? `${ty.name}<${ty.args.map(tyToCanonical).join(", ")}>` : ty.name;
     case "fn":     return `(${ty.params.map(tyToCanonical).join(", ")}) -> ${tyToCanonical(ty.result)}`;
   }
 }

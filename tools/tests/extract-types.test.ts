@@ -10,7 +10,6 @@ import {
   extractTy,
   extractTyFromNode,
   eraseGenericTy,
-  typeToTsString,
   wrapNullability,
   type ExtractTypeCtx,
 } from "../src/extract-types.ts";
@@ -18,7 +17,12 @@ import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { runInfo, runTypedInfo } from "../src/info-command.ts";
 import { DEFAULT_OPTIONS } from "../src/config.ts";
-import type { TypeDeclInfo } from "../src/types.ts";
+import { tyToCanonical, type TypeDeclInfo } from "../src/types.ts";
+import { forEachTyChild, type Ty } from "../src/typedir.ts";
+import { narrowModule } from "../src/narrow.ts";
+import { transformModuleDafny, transformModule } from "../src/transform.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
 function makeProject(strictNullChecks = true) {
   return new Project({
@@ -45,7 +49,6 @@ function getVarType(
     type,
     tn,
     ty: extractTy(type, tn, opts.ctx),
-    tsText: typeToTsString(type, opts.ctx),
   };
 }
 
@@ -80,7 +83,7 @@ test("built-in collection aliases (Record, ReadonlyArray, ReadonlySet, ReadonlyM
   for (const useTypeNode of [false, true]) {
     assert.deepEqual(
       getVarType("declare const x: Record<string, number>;", "x", { useTypeNode }).ty,
-      { kind: "map", key: { kind: "string" }, value: { kind: "int" } },
+      { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true },
     );
     assert.deepEqual(
       getVarType("declare const x: Map<string, bigint>;", "x", { useTypeNode }).ty,
@@ -342,7 +345,7 @@ test("TypeOperatorTypeNode only unwraps readonly, not keyof", () => {
   });
 });
 
-test("extractModule populates structured Ty while lsc info --typed preserves Map vs Record tsType", () => {
+test("extractModule populates structured Ty and lsc info --typed schema 2 distinguishes Map vs Record via ty.record", () => {
   const code = `
     export function lookup(m: Map<string, number>, r: Record<string, number>): number {
       const a = m.get("k") ?? 0;
@@ -356,10 +359,8 @@ test("extractModule populates structured Ty while lsc info --typed preserves Map
   const fn = raw.functions.find(f => f.name === "lookup");
   assert.ok(fn);
   assert.deepEqual(fn.params[0].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
-  assert.deepEqual(fn.params[1].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(fn.params[1].type, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   assert.deepEqual(fn.returnTy, { kind: "int" });
-  assert.equal(fn.params[0].tsType, "Map<string, number>");
-  assert.equal(fn.params[1].tsType, "Record<string, number>");
 
   // Verify runInfo renders canonical signature from structured Ty
   const tmp = mkdtempSync(path.join(tmpdir(), "lsc-info-test-"));
@@ -380,10 +381,10 @@ test("extractModule populates structured Ty while lsc info --typed preserves Map
       console.log = origLog;
     }
     const typedJson = JSON.parse(typedOutput);
-    assert.equal(typedJson.functions[0].params[0].tsType, "Map<string, number>");
-    assert.equal(typedJson.functions[0].params[1].tsType, "Record<string, number>");
+    assert.equal(typedJson.schema, 2);
+    assert.equal("tsType" in typedJson.functions[0].params[0], false);
     assert.deepEqual(typedJson.functions[0].params[0].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
-    assert.deepEqual(typedJson.functions[0].params[1].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+    assert.deepEqual(typedJson.functions[0].params[1].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -439,7 +440,7 @@ test("inferLambdaParamTypes propagates complex Ty directly without string round-
   ]);
 });
 
-test("module-level const resolves primitive type alias consistently with tsType", () => {
+test("module-level const resolves primitive type alias consistently", () => {
   const code = `
     type UserId = string;
     const INITIAL_OWNER: UserId = "__initial__";
@@ -452,7 +453,6 @@ test("module-level const resolves primitive type alias consistently with tsType"
   const raw = extractModule(sf);
   const c = raw.constants.find(x => x.name === "INITIAL_OWNER");
   assert.ok(c);
-  assert.equal(c.tsType, "string");
   assert.deepEqual(c.type, { kind: "string" });
   const typed = resolveModule(raw);
   const tc = typed.constants.find(x => x.name === "INITIAL_OWNER");
@@ -512,11 +512,11 @@ test("optional function params, optional tuple elements, and non-erased Readonly
     // must not be erased to T.
     assert.deepEqual(
       getVarType("interface Foo { a: number } declare const x: Readonly<Foo>;", "x", { useTypeNode }).ty,
-      { kind: "user", name: "Readonly<Foo>" },
+      { kind: "user", name: "Readonly", args: [{ kind: "user", name: "Foo" }] },
     );
     assert.deepEqual(
       getVarType("interface Fn { (x: number): number } declare const x: Readonly<Fn>;", "x", { useTypeNode }).ty,
-      { kind: "user", name: "Readonly<Fn>" },
+      { kind: "user", name: "Readonly", args: [{ kind: "user", name: "Fn" }] },
     );
   }
 });
@@ -617,7 +617,6 @@ test("brownfield pruning retains synthesized T[] | U declared on an annotated lo
   assert.ok(fn);
   const letStmt = fn.body[0];
   assert.equal(letStmt.kind, "let");
-  assert.equal(letStmt.tsType, "ArrayOf_Part_Or_string");
   assert.deepEqual(letStmt.type, { kind: "user", name: "ArrayOf_Part_Or_string" });
 });
 
@@ -847,6 +846,7 @@ export function truthy(x: Readonly<Fn>): boolean {
   }
 });
 
+
 test("renamed type imports (named alias, default import, type alias) preserve local names with and without declare-type", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-renamed-import-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
@@ -962,6 +962,7 @@ export function relay(s: LocalStatus): LocalStatus {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("distinct type symbols sharing an emitted name fail closed across aliases, local types, declare-type, and cross-file modules", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-type-collision-"));
@@ -1180,6 +1181,7 @@ function readEntryParam(entry: ScriptEntry): string {
   }
 });
 
+
 test("shadowed builtin collection names and undeclared/opaque user truthiness fail closed", () => {
   // Syntactic TypeNode and checker Type must not lower module-locally shadowed
   // builtin collection names (type aliases OR interfaces) to builtin array/set/map.
@@ -1353,6 +1355,7 @@ export function count(xs: Array<Box>, m: Map<string, number>): number {
   }
 });
 
+
 test("selective //@ verify prunes unreachable unsupported top-level types while rejecting reachable, unskipped const, and whole-file uses", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-selective-prune-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
@@ -1515,6 +1518,7 @@ export function id(x: number): number {
   }
 });
 
+
 test("resolveTypeNodeRefs preserves imported type emission order and declare-type shadowing", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-import-order-"));
   try {
@@ -1591,6 +1595,7 @@ export function takeShadowed(s: Shadowed): Shadowed {
   }
 });
 
+
 test("double-underscore named declarations participate in type-name collision checking", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-dunder-collision-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
@@ -1657,6 +1662,7 @@ export function check(x: Local): boolean { return !!read().value; }
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Array.isArray union synthesis skips non-array arms that can admit runtime arrays", () => {
   // Both syntactic (useTypeNode: true) and checker-based (useTypeNode: false) extraction
@@ -1769,6 +1775,7 @@ export function good(xs: Box[] | Array): boolean {
   }
 });
 
+
 test("optional callback truthiness guards verify in Dafny for direct callbacks, aliases, and double negation", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-opt-cb-truthy-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
@@ -1867,7 +1874,8 @@ export function present(fs: Cb[]): boolean {
   }
 });
 
-test("lsc info --typed preserves original tsType when //@ type overrides a parameter", () => {
+
+test("lsc info --typed schema 2 preserves record repr when //@ type overrides a Record parameter", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-info-override-"));
   const lscBin = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
   try {
@@ -1888,15 +1896,14 @@ test("lsc info --typed preserves original tsType when //@ type overrides a param
     });
     assert.equal(r.status, 0, `lsc info --typed failed (stdout=${r.stdout}, stderr=${r.stderr})`);
     const typedJson = JSON.parse(r.stdout);
+    assert.equal(typedJson.schema, 2);
     const params = typedJson.functions[0].params;
     assert.equal(params[0].name, "m");
-    assert.equal(params[0].tsType, "Record<string, number>");
-    assert.deepEqual(params[0].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+    assert.equal("tsType" in params[0], false);
+    assert.deepEqual(params[0].ty, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
     assert.equal(params[1].name, "i");
-    assert.equal(params[1].tsType, "number");
     assert.deepEqual(params[1].ty, { kind: "nat" });
     assert.equal(params[2].name, "k");
-    assert.equal(params[2].tsType, "number");
     assert.deepEqual(params[2].ty, { kind: "nat" });
     assert.equal("body" in typedJson.functions[0], false, "default --typed omits function bodies");
 
@@ -1915,6 +1922,7 @@ test("lsc info --typed preserves original tsType when //@ type overrides a param
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("//@ type \\result override bypasses return-type synthesis for hidden unsupported aliases", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-result-override-"));
@@ -1974,6 +1982,7 @@ export function exposed(v: Validator): Validator { return v; }
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("overloaded callables fail closed instead of keeping only the first signature", () => {
   // Unit check: multi-signature callables do not lower to `fn`, while single-signature callables still do.
@@ -2040,6 +2049,7 @@ export function present(f: Overloaded): boolean {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("local //@ type overrides bypass eager TS extraction for initialized bindings without fabricating defaults for uninitialized ones", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-local-override-"));
@@ -2108,6 +2118,7 @@ export function initialized(): boolean {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("string-union constructor order follows source order across shared-Project batch and single-file runs, including shared alias diamonds", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-enum-order-"));
@@ -2184,7 +2195,65 @@ export function fb(x: B): B { return x; }
   }
 });
 
+test("schema 2: nested Map vs Record repr tags and structured Ty.user.args across both backends", () => {
+  for (const useTypeNode of [false, true]) {
+    assert.deepEqual(
+      getVarType("declare const x: Map<string, Record<string, number>>;", "x", { useTypeNode }).ty,
+      {
+        kind: "map",
+        key: { kind: "string" },
+        value: { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true },
+      },
+    );
+    assert.deepEqual(
+      getVarType("declare const x: Record<string, Map<string, number>>[];", "x", { useTypeNode }).ty,
+      {
+        kind: "array",
+        elem: {
+          kind: "map",
+          key: { kind: "string" },
+          value: { kind: "map", key: { kind: "string" }, value: { kind: "int" } },
+          record: true,
+        },
+      },
+    );
+  }
 
+  const code = `
+    type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+    export function wrap(n: number): Result<number, string[]> {
+      return { ok: true, value: n };
+    }
+  `;
+  const project = makeProject(true);
+  const sf = project.createSourceFile("generic-args.ts", code, { overwrite: true });
+  const raw = extractModule(sf);
+  const fn = raw.functions.find(f => f.name === "wrap");
+  assert.ok(fn);
+  const expectedRet: Ty = {
+    kind: "user",
+    name: "Result",
+    args: [{ kind: "int" }, { kind: "array", elem: { kind: "string" } }],
+  };
+  assert.deepEqual(fn.returnTy, expectedRet);
+  assert.equal(tyToCanonical(fn.returnTy), "Result<int, seq<string>>");
 
+  const visited: string[] = [];
+  forEachTyChild(expectedRet, c => visited.push(c.kind));
+  assert.deepEqual(visited, ["int", "array"]);
 
+  const narrowed = narrowModule(resolveModule(raw));
+  const dafnyMod = transformModuleDafny(narrowed);
+  const dafny = emitDafnyFile(
+    { ...dafnyMod.defFile, decls: [...(dafnyMod.typesFile?.decls ?? []), ...dafnyMod.defFile.decls] },
+    "generic-args.ts",
+  );
+  assert.match(dafny, /function wrap\(n: int\): Result<int, seq<string>>/);
 
+  resetLeanModule();
+  const leanMod = transformModule(narrowed);
+  const lean = emitLeanFile(
+    { ...leanMod.defFile, decls: [...(leanMod.typesFile?.decls ?? []), ...leanMod.defFile.decls] },
+  );
+  assert.match(lean, /def wrap \(n : Int\) : Result Int \(Array String\)/);
+});

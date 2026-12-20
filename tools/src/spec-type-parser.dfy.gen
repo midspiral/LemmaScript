@@ -16,7 +16,7 @@ datatype TokenizeResult = ok(tokens: seq<SpecTypeToken>) | err(error: string)
 
 datatype SpecStringEscapeResult = ok(codePoint: int, next: int) | err(error: string)
 
-datatype SpecTy = bool_ | nat_ | int_ | bigint | real_ | string_ | stringUnion(values: seq<string>) | void | null_ | array_(elem: SpecTy) | tuple(elems: seq<SpecTy>) | map_(key: SpecTy, value: SpecTy) | set_(elem: SpecTy) | optionalUndef(inner: SpecTy) | optionalNull(inner: SpecTy) | nullish(inner: SpecTy) | user(name: string) | fn(params: seq<SpecTy>, result: SpecTy) | unknown
+datatype SpecTy = bool_ | nat_ | int_ | bigint | real_ | string_ | stringUnion(values: seq<string>) | void | null_ | array_(elem: SpecTy) | tuple(elems: seq<SpecTy>) | map_(key: SpecTy, value: SpecTy) | recordMap(key: SpecTy, value: SpecTy) | set_(elem: SpecTy) | optionalUndef(inner: SpecTy) | optionalNull(inner: SpecTy) | nullish(inner: SpecTy) | user(name: string) | genericUser(name: string, args: seq<SpecTy>) | fn(params: seq<SpecTy>, result: SpecTy) | unknown
 
 datatype SpecParseResult = ok(ty: SpecTy, raw: string, nextPos: int) | err(error: string)
 
@@ -49,6 +49,8 @@ function SpecTy_kind(t: SpecTy): string
       "tuple"
     case map_(i_0, i_1) =>
       "map"
+    case recordMap(i_0, i_1) =>
+      "recordMap"
     case set_(i_0) =>
       "set"
     case optionalUndef(i_0) =>
@@ -59,6 +61,8 @@ function SpecTy_kind(t: SpecTy): string
       "nullish"
     case user(i_0) =>
       "user"
+    case genericUser(i_0, i_1) =>
+      "genericUser"
     case fn(i_0, i_1) =>
       "fn"
     case unknown =>
@@ -654,72 +658,91 @@ method specTyEqual(a: SpecTy, b: SpecTy) returns (res: bool)
       return i_branch6;
     case user(_) =>
       return (b.user? && (a.name == b.name));
-    case array_(_) =>
-      var i_branch7 := b.array_?;
+    case genericUser(_, _) =>
+      var i_branch7 := (b.genericUser? && (a.name == b.name));
       if i_branch7 {
-        var i_t27 := specTyEqual(a.elem, b.elem);
+        var i_t27 := specTyListEqual(a.args, b.args);
         i_branch7 := i_t27;
       }
       return i_branch7;
-    case set_(_) =>
-      var i_branch8 := b.set_?;
+    case array_(_) =>
+      var i_branch8 := b.array_?;
       if i_branch8 {
         var i_t28 := specTyEqual(a.elem, b.elem);
         i_branch8 := i_t28;
       }
       return i_branch8;
-    case optionalUndef(_) =>
-      var i_branch9 := b.optionalUndef?;
+    case set_(_) =>
+      var i_branch9 := b.set_?;
       if i_branch9 {
-        var i_t29 := specTyEqual(a.inner, b.inner);
+        var i_t29 := specTyEqual(a.elem, b.elem);
         i_branch9 := i_t29;
       }
       return i_branch9;
-    case optionalNull(_) =>
-      var i_branch10 := b.optionalNull?;
+    case optionalUndef(_) =>
+      var i_branch10 := b.optionalUndef?;
       if i_branch10 {
         var i_t30 := specTyEqual(a.inner, b.inner);
         i_branch10 := i_t30;
       }
       return i_branch10;
-    case nullish(_) =>
-      var i_branch11 := b.nullish?;
+    case optionalNull(_) =>
+      var i_branch11 := b.optionalNull?;
       if i_branch11 {
         var i_t31 := specTyEqual(a.inner, b.inner);
         i_branch11 := i_t31;
       }
       return i_branch11;
-    case map_(_, _) =>
-      var i_branch12 := b.map_?;
+    case nullish(_) =>
+      var i_branch12 := b.nullish?;
       if i_branch12 {
-        var i_t32 := specTyEqual(a.key, b.key);
+        var i_t32 := specTyEqual(a.inner, b.inner);
         i_branch12 := i_t32;
       }
-      var i_branch13 := i_branch12;
+      return i_branch12;
+    case map_(_, _) =>
+      var i_branch13 := (b.map_? || b.recordMap?);
       if i_branch13 {
-        var i_t33 := specTyEqual(a.value, b.value);
+        var i_t33 := specTyEqual(a.key, b.key);
         i_branch13 := i_t33;
       }
-      return i_branch13;
-    case tuple(_) =>
-      var i_branch14 := b.tuple?;
+      var i_branch14 := i_branch13;
       if i_branch14 {
-        var i_t34 := specTyListEqual(a.elems, b.elems);
+        var i_t34 := specTyEqual(a.value, b.value);
         i_branch14 := i_t34;
       }
       return i_branch14;
-    case fn(_, _) =>
-      var i_branch15 := b.fn?;
+    case recordMap(_, _) =>
+      var i_branch15 := (b.map_? || b.recordMap?);
       if i_branch15 {
-        var i_t35 := specTyListEqual(a.params, b.params);
+        var i_t35 := specTyEqual(a.key, b.key);
         i_branch15 := i_t35;
       }
       var i_branch16 := i_branch15;
       if i_branch16 {
-        var i_t36 := specTyEqual(a.result, b.result);
+        var i_t36 := specTyEqual(a.value, b.value);
         i_branch16 := i_t36;
       }
       return i_branch16;
+    case tuple(_) =>
+      var i_branch17 := b.tuple?;
+      if i_branch17 {
+        var i_t37 := specTyListEqual(a.elems, b.elems);
+        i_branch17 := i_t37;
+      }
+      return i_branch17;
+    case fn(_, _) =>
+      var i_branch18 := b.fn?;
+      if i_branch18 {
+        var i_t38 := specTyListEqual(a.params, b.params);
+        i_branch18 := i_t38;
+      }
+      var i_branch19 := i_branch18;
+      if i_branch19 {
+        var i_t39 := specTyEqual(a.result, b.result);
+        i_branch19 := i_t39;
+      }
+      return i_branch19;
   }
 }
 
@@ -735,8 +758,8 @@ method specTyListEqual(a: seq<SpecTy>, b: seq<SpecTy>) returns (res: bool)
     invariant (i <= |a|)
     decreases (|a| - i)
   {
-    var i_t37 := specTyEqual(a[i], b[i]);
-    if !(i_t37) {
+    var i_t40 := specTyEqual(a[i], b[i]);
+    if !(i_t40) {
       return false;
     }
     i := (i + 1);
@@ -855,13 +878,13 @@ method parseType(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParseRe
   if (pos >= |tokens|) {
     return SpecParseResult.err("Unexpected end of type annotation");
   }
-  var i_t38 := isFunctionTypeStart(tokens, pos);
-  if i_t38 {
-    var i_t39 := parseFnType(tokens, pos);
-    return i_t39;
+  var i_t41 := isFunctionTypeStart(tokens, pos);
+  if i_t41 {
+    var i_t42 := parseFnType(tokens, pos);
+    return i_t42;
   }
-  var i_t40 := parseUnion(tokens, pos);
-  return i_t40;
+  var i_t43 := parseUnion(tokens, pos);
+  return i_t43;
 }
 
 method parseFnType(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParseResult)
@@ -897,20 +920,20 @@ method parseFnType(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParse
       var pRaw := (pName + optMark);
       if ((cur < |tokens|) && tokens[cur].kind.colon?) {
         cur := (cur + 1);
-        var i_t41 := parseType(tokens, cur);
-        var tRes := i_t41;
+        var i_t44 := parseType(tokens, cur);
+        var tRes := i_t44;
         match tRes {
           case err(_) =>
             return tRes;
           case ok(_, _, _) =>
-            var i_branch17: SpecTy := *;
+            var i_branch20: SpecTy := *;
             if (optMark == "?") {
-              var i_t42 := wrapNullability(tRes.ty, false, true);
-              i_branch17 := i_t42;
+              var i_t45 := wrapNullability(tRes.ty, false, true);
+              i_branch20 := i_t45;
             } else {
-              i_branch17 := tRes.ty;
+              i_branch20 := tRes.ty;
             }
-            pTy := i_branch17;
+            pTy := i_branch20;
             pRaw := (((pName + optMark) + ": ") + tRes.raw);
             cur := tRes.nextPos;
         }
@@ -937,14 +960,14 @@ method parseFnType(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParse
     return SpecParseResult.err("Expected '=>' in function type");
   }
   cur := (cur + 1);
-  var i_t43 := parseType(tokens, cur);
-  var retRes := i_t43;
+  var i_t46 := parseType(tokens, cur);
+  var retRes := i_t46;
   match retRes {
     case err(_) =>
       return retRes;
     case ok(_, _, _) =>
-      var i_t44 := joinWith(paramRaws, ", ");
-      var raw := ((("(" + i_t44) + ") => ") + retRes.raw);
+      var i_t47 := joinWith(paramRaws, ", ");
+      var raw := ((("(" + i_t47) + ") => ") + retRes.raw);
       return SpecParseResult.ok(fn(params, retRes.ty), raw, retRes.nextPos);
   }
 }
@@ -1022,8 +1045,8 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
     return SpecTy.void;
   }
   if (|nonNullish| == 1) {
-    var i_t45 := wrapNullability(nonNullish[0].ty, hasNull, hasUndef);
-    return i_t45;
+    var i_t48 := wrapNullability(nonNullish[0].ty, hasNull, hasUndef);
+    return i_t48;
   }
   var allStr := true;
   var strVals: seq<string> := [];
@@ -1041,8 +1064,8 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
     i := (i + 1);
   }
   if allStr {
-    var i_t46 := wrapNullability(stringUnion(strVals), hasNull, hasUndef);
-    return i_t46;
+    var i_t49 := wrapNullability(stringUnion(strVals), hasNull, hasUndef);
+    return i_t49;
   }
   var allInt := true;
   i := 0;
@@ -1057,8 +1080,8 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
     i := (i + 1);
   }
   if allInt {
-    var i_t47 := wrapNullability(SpecTy.int_, hasNull, hasUndef);
-    return i_t47;
+    var i_t50 := wrapNullability(SpecTy.int_, hasNull, hasUndef);
+    return i_t50;
   }
   var allBigInt := true;
   i := 0;
@@ -1073,8 +1096,8 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
     i := (i + 1);
   }
   if allBigInt {
-    var i_t48 := wrapNullability(SpecTy.bigint, hasNull, hasUndef);
-    return i_t48;
+    var i_t51 := wrapNullability(SpecTy.bigint, hasNull, hasUndef);
+    return i_t51;
   }
   if (hasNull || hasUndef) {
     var innerRaws: seq<string> := [];
@@ -1087,9 +1110,9 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
       innerRaws := (innerRaws + [nonNullish[i].raw]);
       i := (i + 1);
     }
-    var i_t50 := joinWith(innerRaws, " | ");
-    var i_t49 := wrapNullability(user(i_t50), hasNull, hasUndef);
-    return i_t49;
+    var i_t53 := joinWith(innerRaws, " | ");
+    var i_t52 := wrapNullability(user(i_t53), hasNull, hasUndef);
+    return i_t52;
   }
   var allRaws: seq<string> := [];
   i := 0;
@@ -1101,8 +1124,8 @@ method resolveUnionArms(arms: seq<UnionArm>) returns (res: SpecTy)
     allRaws := (allRaws + [arms[i].raw]);
     i := (i + 1);
   }
-  var i_t51 := joinWith(allRaws, " | ");
-  return user(i_t51);
+  var i_t54 := joinWith(allRaws, " | ");
+  return user(i_t54);
 }
 
 method parseUnion(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParseResult)
@@ -1119,14 +1142,14 @@ method parseUnion(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParseR
     }
   }
   var firstStart := cur;
-  var i_t52 := parsePostfix(tokens, cur);
-  var first := i_t52;
+  var i_t55 := parsePostfix(tokens, cur);
+  var first := i_t55;
   match first {
     case err(_) =>
       return first;
     case ok(_, _, _) =>
-      var i_t53 := makeUnionArm(tokens, firstStart, first.nextPos, first.ty, first.raw);
-      var arms := [i_t53];
+      var i_t56 := makeUnionArm(tokens, firstStart, first.nextPos, first.ty, first.raw);
+      var arms := [i_t56];
       var raws := [first.raw];
       cur := first.nextPos;
       while ((cur < |tokens|) && tokens[cur].kind.pipe?)
@@ -1140,22 +1163,22 @@ method parseUnion(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParseR
           return SpecParseResult.err("Expected type after '|'");
         }
         var armStart := cur;
-        var i_t54 := parsePostfix(tokens, cur);
-        var arm := i_t54;
+        var i_t57 := parsePostfix(tokens, cur);
+        var arm := i_t57;
         match arm {
           case err(_) =>
             return arm;
           case ok(_, _, _) =>
-            var i_t55 := makeUnionArm(tokens, armStart, arm.nextPos, arm.ty, arm.raw);
-            arms := (arms + [i_t55]);
+            var i_t58 := makeUnionArm(tokens, armStart, arm.nextPos, arm.ty, arm.raw);
+            arms := (arms + [i_t58]);
             raws := (raws + [arm.raw]);
             cur := arm.nextPos;
         }
       }
-      var i_t56 := resolveUnionArms(arms);
-      var ty := i_t56;
-      var i_t57 := joinWith(raws, " | ");
-      return SpecParseResult.ok(ty, i_t57, cur);
+      var i_t59 := resolveUnionArms(arms);
+      var ty := i_t59;
+      var i_t60 := joinWith(raws, " | ");
+      return SpecParseResult.ok(ty, i_t60, cur);
   }
 }
 
@@ -1169,8 +1192,8 @@ method parsePostfix(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
     if ((pos + 1) >= |tokens|) {
       return SpecParseResult.err("Expected type after 'readonly'");
     }
-    var i_t58 := parsePostfix(tokens, (pos + 1));
-    var inner := i_t58;
+    var i_t61 := parsePostfix(tokens, (pos + 1));
+    var inner := i_t61;
     match inner {
       case err(_) =>
         return inner;
@@ -1178,8 +1201,8 @@ method parsePostfix(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
         return SpecParseResult.ok(inner.ty, ("readonly " + inner.raw), inner.nextPos);
     }
   }
-  var i_t59 := parsePrimary(tokens, pos);
-  var base := i_t59;
+  var i_t62 := parsePrimary(tokens, pos);
+  var base := i_t62;
   match base {
     case err(_) =>
       return base;
@@ -1208,8 +1231,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
 {
   var tok := tokens[pos];
   if tok.kind.lparen? {
-    var i_t60 := parseType(tokens, (pos + 1));
-    var inner := i_t60;
+    var i_t63 := parseType(tokens, (pos + 1));
+    var inner := i_t63;
     match inner {
       case err(_) =>
         return inner;
@@ -1242,8 +1265,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
             cur := (cur + 3);
           }
         }
-        var i_t61 := parseType(tokens, cur);
-        var elemRes := i_t61;
+        var i_t64 := parseType(tokens, cur);
+        var elemRes := i_t64;
         match elemRes {
           case err(_) =>
             return elemRes;
@@ -1275,8 +1298,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
     if ((cur >= |tokens|) || (!tokens[cur].kind.rbracket?)) {
       return SpecParseResult.err("Expected ']' in tuple type");
     }
-    var i_t62 := joinWith(elemRaws, ", ");
-    var raw := (("[" + i_t62) + "]");
+    var i_t65 := joinWith(elemRaws, ", ");
+    var raw := (("[" + i_t65) + "]");
     if (|elems| == 0) {
       return SpecParseResult.ok(array_(SpecTy.unknown), raw, (cur + 1));
     }
@@ -1287,8 +1310,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
       invariant (i <= |elems|)
       decreases (|elems| - i)
     {
-      var i_t63 := specTyEqual(elems[i], elems[0]);
-      if !(i_t63) {
+      var i_t66 := specTyEqual(elems[i], elems[0]);
+      if !(i_t66) {
         homogeneous := false;
       }
       i := (i + 1);
@@ -1345,8 +1368,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
         invariant (cur <= |tokens|)
         decreases (|tokens| - cur)
       {
-        var i_t64 := parseType(tokens, cur);
-        var argRes := i_t64;
+        var i_t67 := parseType(tokens, cur);
+        var argRes := i_t67;
         match argRes {
           case err(_) =>
             return argRes;
@@ -1368,8 +1391,8 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
         return SpecParseResult.err((("Expected '>' to close type arguments for '" + name_2) + "'"));
       }
       cur := (cur + 1);
-      var i_t65 := joinWith(argRaws, ", ");
-      var fullRaw := (((name_2 + "<") + i_t65) + ">");
+      var i_t68 := joinWith(argRaws, ", ");
+      var fullRaw := (((name_2 + "<") + i_t68) + ">");
       if !(hasDot) {
         if ((name_2 == "Array") || (name_2 == "ReadonlyArray")) {
           if (|args| != 1) {
@@ -1383,14 +1406,20 @@ method parsePrimary(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecPars
           }
           return SpecParseResult.ok(set_(args[0]), fullRaw, cur);
         }
-        if (((name_2 == "Map") || (name_2 == "ReadonlyMap")) || (name_2 == "Record")) {
+        if ((name_2 == "Map") || (name_2 == "ReadonlyMap")) {
           if (|args| != 2) {
             return SpecParseResult.err((name_2 + " expects exactly 2 type arguments"));
           }
           return SpecParseResult.ok(map_(args[0], args[1]), fullRaw, cur);
         }
+        if (name_2 == "Record") {
+          if (|args| != 2) {
+            return SpecParseResult.err((name_2 + " expects exactly 2 type arguments"));
+          }
+          return SpecParseResult.ok(recordMap(args[0], args[1]), fullRaw, cur);
+        }
       }
-      return SpecParseResult.ok(user(fullRaw), fullRaw, cur);
+      return SpecParseResult.ok(genericUser(name_2, args), fullRaw, cur);
     }
     if !(hasDot) {
       if ((name_2 == "number") || (name_2 == "int")) {
@@ -1433,8 +1462,8 @@ method parseSpecTypeTokens(tokens: seq<SpecTypeToken>) returns (res': SpecParseR
   if (|tokens| == 0) {
     return SpecParseResult.err("Empty type annotation");
   }
-  var i_t66 := parseType(tokens, 0);
-  var res := i_t66;
+  var i_t69 := parseType(tokens, 0);
+  var res := i_t69;
   match res {
     case err(_) =>
       return res;
@@ -1448,13 +1477,13 @@ method parseSpecTypeTokens(tokens: seq<SpecTypeToken>) returns (res': SpecParseR
 
 method parseSpecTypeKernel(input: string) returns (res: SpecParseResult)
 {
-  var i_t67 := tokenizeSpecType(input);
-  var tokRes := i_t67;
+  var i_t70 := tokenizeSpecType(input);
+  var tokRes := i_t70;
   match tokRes {
     case err(_) =>
       return SpecParseResult.err(tokRes.error);
     case ok(_) =>
-      var i_t68 := parseSpecTypeTokens(tokRes.tokens);
-      return i_t68;
+      var i_t71 := parseSpecTypeTokens(tokRes.tokens);
+      return i_t71;
   }
 }

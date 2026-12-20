@@ -209,7 +209,7 @@ export function extractBuiltinCollection(
     if (info.indexKeyTy) {
       const valNode = extractIndexValueNode(resolved.node, ctx);
       if (valNode && !hasBoundIndexedAccess(valNode, resolved.subst)) {
-        ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst) };
+        ty = { kind: "map", key: info.indexKeyTy, value: lowerTypeNode(valNode, ctx, resolved.subst), record: true };
       }
     } else if (!hasBoundIndexedAccess(resolved.node, resolved.subst)) {
       const lowered = lowerTypeNode(resolved.node, ctx, resolved.subst);
@@ -437,8 +437,8 @@ export function registerSynthArrayUnion(
     kind: "discriminated-union",
     discriminant: "__isArray__",
     variants: [
-      { name: "ArrayBranch", fields: [{ name: "arr", tsType: `${elemName}[]`, type: arrayTy }] },
-      { name: "NonArrayBranch", fields: [{ name: "val", tsType: otherName, type: otherTy }] },
+      { name: "ArrayBranch", fields: [{ name: "arr", type: arrayTy }] },
+      { name: "NonArrayBranch", fields: [{ name: "val", type: otherTy }] },
     ],
   };
   synthesizedArrayUnions.add(decl);
@@ -495,9 +495,12 @@ export function eraseGenericTy(ty: Ty, typeParamMap: ReadonlyMap<string, ErasedT
   if (typeParamMap.size === 0) return ty;
   switch (ty.kind) {
     case "user": {
-      const hit = typeParamMap.get(ty.name);
-      if (hit) return hit.ty;
-      return ty;
+      if (!ty.args?.length) {
+        const hit = typeParamMap.get(ty.name);
+        if (hit) return hit.ty;
+        return ty;
+      }
+      return { kind: "user", name: ty.name, args: ty.args.map(a => eraseGenericTy(a, typeParamMap)) };
     }
     case "array":
       return { kind: "array", elem: eraseGenericTy(ty.elem, typeParamMap) };
@@ -508,6 +511,7 @@ export function eraseGenericTy(ty: Ty, typeParamMap: ReadonlyMap<string, ErasedT
         kind: "map",
         key: eraseGenericTy(ty.key, typeParamMap),
         value: eraseGenericTy(ty.value, typeParamMap),
+        ...(ty.record ? { record: true } : {}),
       };
     case "optional":
       return ty.absent === "null"
@@ -586,10 +590,36 @@ function lowerBuiltinCollection(name: string, args: Ty[]): Ty | null {
   if ((name === "Set" || name === "ReadonlySet") && args.length === 1) {
     return { kind: "set", elem: args[0] };
   }
-  if ((name === "Map" || name === "ReadonlyMap" || name === "Record") && args.length === 2) {
+  if ((name === "Map" || name === "ReadonlyMap") && args.length === 2) {
     return { kind: "map", key: args[0], value: args[1] };
   }
+  if (name === "Record" && args.length === 2) {
+    return { kind: "map", key: args[0], value: args[1], record: true };
+  }
   return null;
+}
+
+/** Render a `Ty` as a TS-like identifier fragment for synthetic union/opaque names
+ *  (`ArrayOf_<Elem>_Or_<Other>`, `Opaque_<A>_or_<B>`). */
+export function tyNameFragment(ty: Ty): string {
+  switch (ty.kind) {
+    case "bool": return "boolean";
+    case "nat": return "nat";
+    case "int": return ty.big ? "bigint" : "number";
+    case "real": return "real";
+    case "string": return ty.values ? ty.values.map(v => JSON.stringify(v)).join(" | ") : "string";
+    case "void": return "undefined";
+    case "null": return "null";
+    case "unknown": return "unknown";
+    case "array": return `${tyNameFragment(ty.elem)}[]`;
+    case "tuple": return `[${ty.elems.map(tyNameFragment).join(", ")}]`;
+    case "map": return `${ty.record ? "Record" : "Map"}<${tyNameFragment(ty.key)}, ${tyNameFragment(ty.value)}>`;
+    case "set": return `Set<${tyNameFragment(ty.elem)}>`;
+    case "optional": return `${tyNameFragment(ty.inner)} | ${optAbsent(ty)}`;
+    case "nullish": return `${tyNameFragment(ty.inner)} | null | undefined`;
+    case "user": return ty.args?.length ? `${ty.name}<${ty.args.map(tyNameFragment).join(", ")}>` : ty.name;
+    case "fn": return `(${ty.params.map((p, i) => `_p${i}: ${tyNameFragment(p)}`).join(", ")}) => ${tyNameFragment(ty.result)}`;
+  }
 }
 
 /** Synthesize `ArrayOf_<Elem>_Or_<Other>` for a 2-arm syntactic union `T[] | U`
@@ -605,22 +635,20 @@ export function trySynthArrayUnionFromNodes(arms: TypeNode[], ctx: ExtractTypeCt
   if (isBuiltinArrayType(ot) || ot.isUndefined() || ot.isNull() || canContainRuntimeArray(ot)) return null;
   const arrNode = arms[arrIdx];
   const elemNode = Node.isArrayTypeNode(arrNode) ? arrNode.getElementTypeNode() : undefined;
-  const rawElemName = elemNode
-    ? elemNode.getText()
-    : typeToTsString(arrNode.getType().getArrayElementTypeOrThrow(), ctx);
   const rawElemTy = elemNode
     ? lowerTypeNode(elemNode, ctx)
     : lowerCheckerType(arrNode.getType().getArrayElementTypeOrThrow(), ctx, new Set());
-  const rawOtherName = other.getText();
   const rawOtherTy = lowerTypeNode(other, ctx);
-  const elemName = eraseTypeText(rawElemName, ctx.typeParamMap);
-  const otherName = eraseTypeText(rawOtherName, ctx.typeParamMap);
   const elemTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawElemTy, ctx.typeParamMap)
     : rawElemTy;
   const otherTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawOtherTy, ctx.typeParamMap)
     : rawOtherTy;
+  const elemName = elemNode
+    ? eraseTypeText(elemNode.getText(), ctx.typeParamMap)
+    : tyNameFragment(elemTy);
+  const otherName = eraseTypeText(other.getText(), ctx.typeParamMap);
   return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy, ctx.isSynthNameReserved);
 }
 
@@ -641,84 +669,22 @@ function trySynthArrayUnionFromTypes(
     return null;
   }
   const elemType = arrayMember.getArrayElementTypeOrThrow();
-  const rawElemName = typeToTsString(elemType, ctx);
-  const rawOtherName = typeToTsString(otherMember, ctx);
   const rawElemTy = lowerCheckerType(elemType, ctx, visited);
   const rawOtherTy = lowerCheckerType(otherMember, ctx, visited);
-  const elemName = eraseTypeText(rawElemName, ctx.typeParamMap);
-  const otherName = eraseTypeText(rawOtherName, ctx.typeParamMap);
   const elemTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawElemTy, ctx.typeParamMap)
     : rawElemTy;
   const otherTy = ctx.typeParamMap && ctx.typeParamMap.size > 0
     ? eraseGenericTy(rawOtherTy, ctx.typeParamMap)
     : rawOtherTy;
-  return registerSynthArrayUnion(ctx.synthArrayUnions, elemName, elemTy, otherName, otherTy, ctx.isSynthNameReserved);
-}
-
-/** Format a checker `Type` as a TS type string (used for `RawIR` `tsType` metadata,
- *  generic user-type spellings like `Foo<A, B>`, and `Opaque_*` naming). */
-export function typeToTsString(type: Type, ctx: ExtractTypeCtx = EMPTY_CTX): string {
-  if (ctx.isConstEnum?.(type)) return "number";
-  if (type.isUndefined()) return "undefined";
-  if (type.isNull()) return "null";
-  if (type.isNumber() || type.isNumberLiteral()) return "number";
-  if (type.isBigInt() || type.isBigIntLiteral()) return "bigint";
-  if (type.isString() || type.isStringLiteral()) return "string";
-  // TS expands `boolean` to `false | true`; normalize back so union deduping
-  // keeps a single `boolean`.
-  if (type.isBoolean() || type.isBooleanLiteral()) return "boolean";
-  const aliasSym = type.getAliasSymbol();
-  if (aliasSym) {
-    const name = resolveSymbolName(aliasSym, ctx);
-    const args = type.getAliasTypeArguments();
-    if (args.length > 0) return `${name}<${args.map(t => typeToTsString(t, ctx)).join(", ")}>`;
-    return name;
-  }
-  if (type.isUnion()) {
-    const unionTypes = type.getUnionTypes();
-    const nullish = unionTypes.filter(t => t.isNull() || t.isUndefined());
-    if (nullish.length > 0) {
-      const inner = type.getNonNullableType();
-      if (inner.isUnion() && inner.getAliasSymbol()) {
-        return [typeToTsString(inner, ctx), ...nullish.map(t => typeToTsString(t, ctx))].join(" | ");
-      }
-    }
-    const synth = trySynthArrayUnionFromTypes(unionTypes, ctx, new Set());
-    if (synth) return synth;
-    const parts = [...new Set(unionTypes.map(t => typeToTsString(t, ctx)))];
-    const real = parts.filter(p => p !== "undefined" && p !== "null");
-    if (real.length <= 1) return parts.join(" | ");
-    const opaque = registerSynthOpaque(real, ctx.synthArrayUnions);
-    const hasNull = parts.includes("null");
-    const hasUndef = parts.includes("undefined");
-    if (hasNull && hasUndef) return `${opaque} | null | undefined`;
-    if (hasNull) return `${opaque} | null`;
-    if (hasUndef) return `${opaque} | undefined`;
-    return opaque;
-  }
-  if (type.isTuple()) {
-    return `[${type.getTupleElements().map(t => typeToTsString(t, ctx)).join(", ")}]`;
-  }
-  if (isBuiltinArrayType(type)) {
-    const elem = type.getArrayElementTypeOrThrow();
-    return `${typeToTsString(elem, ctx)}[]`;
-  }
-  const symbol = type.getSymbol() ?? type.getAliasSymbol();
-  if (symbol) {
-    const name = resolveSymbolName(symbol, ctx);
-    if (name === "__type" && ctx.collapsedUnionMap && ctx.collapsedUnionMap.size > 0) {
-      const props = type.getProperties().map(p => p.getName()).sort().join(",");
-      const alias = ctx.collapsedUnionMap.get(props);
-      if (alias) return alias;
-    }
-    const typeArgs = type.getTypeArguments();
-    if (typeArgs.length > 0) {
-      return `${name}<${typeArgs.map(t => typeToTsString(t, ctx)).join(", ")}>`;
-    }
-    return name;
-  }
-  return type.getText();
+  return registerSynthArrayUnion(
+    ctx.synthArrayUnions,
+    tyNameFragment(elemTy),
+    elemTy,
+    tyNameFragment(otherTy),
+    otherTy,
+    ctx.isSynthNameReserved,
+  );
 }
 
 /** Extract a canonical `Ty` directly from a syntactic ts-morph `TypeNode`.
@@ -745,7 +711,7 @@ export function extractTyFromNode(
     : ty;
 }
 
-export function eraseTypeText(text: string, typeParamMap?: ReadonlyMap<string, ErasedTypeParam>): string {
+function eraseTypeText(text: string, typeParamMap?: ReadonlyMap<string, ErasedTypeParam>): string {
   if (!typeParamMap || typeParamMap.size === 0) return text;
   if (text.includes(" | ")) {
     const arms = [...new Set(text.split(" | ").map(a => eraseTypeText(a.trim(), typeParamMap)))];
@@ -961,14 +927,14 @@ function lowerTypeNode(tn: TypeNode, ctx: ExtractTypeCtx, subst?: TypeNodeSubst)
     if (sym) {
       const resolvedName = resolveSymbolName(sym, ctx);
       if (Node.isIdentifier(typeName)) {
-        if (args.length > 0) {
-          const argText = args.map(a => eraseTypeText(a.getText(), ctx.typeParamMap)).join(", ");
-          return { kind: "user", name: `${resolvedName}<${argText}>` };
-        }
-        return { kind: "user", name: resolvedName };
+        return loweredArgs.length > 0
+          ? { kind: "user", name: resolvedName, args: loweredArgs }
+          : { kind: "user", name: resolvedName };
       }
     }
-    return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
+    return loweredArgs.length > 0
+      ? { kind: "user", name: rawName, args: loweredArgs }
+      : { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
   }
   return { kind: "user", name: eraseTypeText(tn.getText(), ctx.typeParamMap) };
 }
@@ -1079,7 +1045,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, s
         if (builtin) return builtin;
       }
       const name = resolveSymbolName(aliasSym, ctx);
-      return { kind: "user", name: `${name}<${args.map(t => typeToTsString(t, ctx)).join(", ")}>` };
+      return { kind: "user", name, args: loweredArgs };
     }
     return { kind: "user", name: resolveSymbolName(aliasSym, ctx) };
   }
@@ -1144,7 +1110,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, s
     }
 
     // Multi-member unmodelable union -> opaque type, preserving outer null/undefined.
-    const realNames = [...new Set(nonNullish.map(t => typeToTsString(t, ctx)))]
+    const realNames = [...new Set(loweredArms.map(tyNameFragment))]
       .filter(p => p !== "undefined" && p !== "null");
     const opaqueName = registerSynthOpaque(realNames, ctx.synthArrayUnions);
     return wrapNullability({ kind: "user", name: opaqueName }, hasNull, hasUndef);
@@ -1204,6 +1170,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, s
         kind: "map",
         key: strIdx ? { kind: "string" } : { kind: "int" },
         value: lowerCheckerType(idx, ctx, nextVisited),
+        record: true,
       };
     }
   }
@@ -1230,7 +1197,7 @@ function lowerCheckerType(type: Type, ctx: ExtractTypeCtx, visited: Set<Type>, s
         if (builtin) return builtin;
       }
       const name = resolveSymbolName(symbol, ctx);
-      return { kind: "user", name: `${name}<${typeArgs.map(t => typeToTsString(t, ctx)).join(", ")}>` };
+      return { kind: "user", name, args: loweredArgs };
     }
     return { kind: "user", name: resolveSymbolName(symbol, ctx) };
   }

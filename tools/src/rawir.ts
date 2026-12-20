@@ -88,14 +88,14 @@ export type RawExpr =
   | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
-  | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }
+  | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedType?: Ty }
   | { kind: "recordMerge"; base: RawExpr; override: RawExpr }   // { ...base, ...override } — field-wise merge; resolve expands to a record using the result type's fields
   | { kind: "arrayLiteral"; elems: RawExpr[] }
-  | { kind: "lambda"; params: RawLambdaParam[]; body: RawExpr | RawStmt[]; returnTsType?: string; returnTy?: Ty }
+  | { kind: "lambda"; params: RawLambdaParam[]; body: RawExpr | RawStmt[]; returnTy?: Ty }
   | { kind: "conditional"; cond: RawExpr; then: RawExpr; else: RawExpr }  // ternary ? :
   | { kind: "optChain"; obj: RawExpr; chain: RawChainStep[] }   // obj?.field, obj?.foo(), obj?.[i], obj?.foo.bar — single-eval
   | { kind: "nullish"; left: RawExpr; right: RawExpr }   // a ?? b — single-eval; narrow rewrites to someMatch
-  | { kind: "emptyCollection"; collectionType: "Map" | "Set"; tsType: string; type?: Ty; initElems?: RawExpr[]; fromSpec?: true }  // new Map<K,V>() / new Set<T>()
+  | { kind: "emptyCollection"; collectionType: "Map" | "Set"; type: Ty; initElems?: RawExpr[]; fromSpec?: true }  // new Map<K,V>() / new Set<T>()
   | { kind: "setFromArray"; expr: RawExpr; elemType?: Ty; freshClone?: true }  // new Set(arr)
   | { kind: "setClone"; expr: RawExpr; elemType?: Ty; freshClone?: true }      // new Set(existingSet)
   | { kind: "spread"; expr: RawExpr; freshClone?: true }        // ...expr inside [...] or Math.max/min(...)
@@ -105,33 +105,29 @@ export type RawExpr =
   | { kind: "forall"; var: string; varType: string; body: RawExpr }
   | { kind: "exists"; var: string; varType: string; body: RawExpr }
   // Havoc — nondeterministic value (from //@ havoc annotation):
-  | { kind: "havoc"; tsType: string; type?: Ty }
+  | { kind: "havoc"; type: Ty }
 
 // ── Statements ───────────────────────────────────────────────
 
 /** Preserve source binding operations until a call supplies its arguments. */
 export interface RawLambdaParam {
   name: string;
-  tsType?: string;
   type?: Ty;
   /** Parameter-scope type, available before default initializers are resolved. */
-  inferredTsType?: string;
   inferredType?: Ty;
   rest?: true;
   defaultValue?: RawExpr;
 }
 
 export interface RawLet {
-  // tsType: explicit source annotation when present (`const x: T = ...`),
-  // otherwise null — resolve infers from the initializer. Letting ts-morph's
-  // inferred type string leak in here was unsafe for brownfield code where
-  // the imported declaration's shape collapses to `any` (e.g. complex
-  // schema-derived unions), losing the LS-visible structure.
+  // type: explicit or non-`any` inferred type when present, otherwise null —
+  // resolve infers from the initializer. Leaving `any` as null avoids losing
+  // LS-visible structure in brownfield code where an imported declaration
+  // collapses to `any`.
   kind: "let";
   name: string;
   mutable: boolean;
-  tsType: string | null;
-  type?: Ty;
+  type: Ty | null;
   init: RawExpr;
   line: number;
 }
@@ -209,7 +205,7 @@ export interface RawThrow {
 export interface RawGhostLet {
   kind: "ghostLet";
   name: string;
-  tsType: string | null;   // explicit type annotation, or null to infer
+  type: Ty | null;         // explicit type annotation, or null to infer
   init: string;            // spec expression string (parsed later)
   line: number;
 }
@@ -234,8 +230,7 @@ export type RawStmt = RawLet | RawAssign | RawReturn | RawBreak | RawContinue | 
 
 export interface RawParam {
   name: string;
-  tsType: string;
-  type?: Ty;
+  type: Ty;
 }
 
 /** One original TS parameter, before `params` flattens it for the provers
@@ -253,8 +248,7 @@ export interface RawFunction {
   params: RawParam[];
   tsParams: RawTsParam[]; // original TS signature grouping (params = flatten of this); see RawTsParam
 
-  returnType: string;
-  returnTy?: Ty;
+  returnTy: Ty;
   requires: string[];     // //@ annotation strings
   ensures: string[];
   contract: string[];     // //@ contract — natural-language description of intent (NOT a spec; provers ignore it)
@@ -269,14 +263,13 @@ export interface RawFunction {
 
 export interface RawClass {
   name: string;
-  fields: { name: string; tsType: string; type?: Ty }[];
+  fields: { name: string; type: Ty }[];
   methods: RawFunction[];
 }
 
 export interface RawConst {
   name: string;
-  tsType: string;
-  type?: Ty;
+  type: Ty;
   value: RawExpr;
 }
 
@@ -291,10 +284,9 @@ export interface RawConst {
 export interface RawExtern {
   qualified: string;       // dotted source name, e.g. "Wildcard.match"
   flat: string;            // emission name, e.g. "Wildcard_match"
-  typeParams: string[];    // generic type parameters, e.g. ["S", "A"] (referenced by params/returnType)
-  params: RawParam[];      // typed parameter list (names + TS type strings)
-  returnType: string;      // TS type string
-  returnTy?: Ty;
+  typeParams: string[];    // generic type parameters, e.g. ["S", "A"] (referenced by params/returnTy)
+  params: RawParam[];      // typed parameter list
+  returnTy: Ty;
   requires: string[];      // copied `//@ requires` annotation strings
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)

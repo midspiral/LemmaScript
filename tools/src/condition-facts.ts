@@ -24,7 +24,7 @@ import type { TExpr, TStmt, Ty } from "./typedir.js";
 import { isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
-import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
+import { unionDeclOfTy, discriminantOf, declOfDotted, isAlwaysTruthyTy } from "./typedecls.js";
 
 /** Explicit context: declarations, optChain counter, and scope-local binders. */
 export interface CondCtx {
@@ -344,7 +344,7 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
     case "unknown":
       return false;
     case "user": {
-      const base = tyBaseName(ty.name);
+      const base = ty.name;
       if (typeParams?.has(base)) return false;
       const decl = declOfDotted(decls, base);
       if (decl?.kind === "alias" && decl.aliasOfTy) {

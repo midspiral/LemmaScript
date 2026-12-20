@@ -3,26 +3,19 @@
  * (DESIGN_LS_IN_LS.md §5.2).
  *
  * One home for the lookup idioms formerly re-spelled at each use site.
- * Three name semantics exist, and call sites deliberately differ:
- *   - exact:  `declOf` — the name as written;
+ * Two name semantics exist, and call sites deliberately differ:
+ *   - exact:  `declOf` / `declOfTy` — the name as written (generic arguments
+ *     live in `Ty.user.args`, so `ty.name` is already the base name);
  *   - dotted: `declOfDotted` — exact, else the last dotted segment
- *     (`Agent.Info` matches `//@ declare-type Info`);
- *   - sliced: `declOfTy`/`tyBaseName` — generic arguments stripped
- *     (`Foo<Bar>` looks up `Foo`).
+ *     (`Agent.Info` matches `//@ declare-type Info`).
  * Preserve a site's semantics when changing its lookup; do not "upgrade"
- * an exact site to dotted or sliced in passing.
+ * an exact site to dotted in passing.
  */
 
 import type { Ty } from "./typedir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 
 export type TypeDecls = readonly TypeDeclInfo[];
-
-/** `Foo<Bar>` → `Foo`. The single home of the generic-base slice; §5.1
- *  (structured generic args) retires it. */
-export function tyBaseName(name: string): string {
-  return name.includes("<") ? name.slice(0, name.indexOf("<")) : name;
-}
 
 /** Declaration by exact name. */
 export function declOf(decls: TypeDecls, name: string): TypeDeclInfo | undefined {
@@ -45,10 +38,10 @@ export function declOfDotted(decls: TypeDecls, name: string): TypeDeclInfo | und
   return undefined;
 }
 
-/** Declaration for a user-typed value: generic-base sliced, exact match.
+/** Declaration for a user-typed value (exact match on `ty.name`).
  *  Undefined for non-user types. */
 export function declOfTy(decls: TypeDecls, ty: Ty): TypeDeclInfo | undefined {
-  return ty.kind === "user" ? declOf(decls, tyBaseName(ty.name)) : undefined;
+  return ty.kind === "user" ? declOf(decls, ty.name) : undefined;
 }
 
 /** The discriminated-union declaration of a user-typed value, if any. */
@@ -86,7 +79,7 @@ export function isAlwaysTruthyTy(
     return true;
   }
   if (ty.kind !== "user") return false;
-  const base = tyBaseName(ty.name);
+  const base = ty.name;
   if (classNames?.has(base)) return true;
   const decl = declOf(decls, base);
   if (!decl) return false;

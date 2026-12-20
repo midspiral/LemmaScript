@@ -14,7 +14,7 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { applyChain, excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
-import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
+import { declOf, declOfKind, declOfTy, unionDeclOfTy, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -108,7 +108,7 @@ function isKnownAlwaysTruthy(ty: Ty): boolean {
 function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
   if (ty.kind === "fn") return true;
   if (ty.kind !== "user") return false;
-  const base = tyBaseName(ty.name);
+  const base = ty.name;
   if (seen.has(base)) return false;
   seen.add(base);
   const decl = declOf(_typeDecls, base);
@@ -232,11 +232,11 @@ function isRecordType(ty: Ty): boolean {
 }
 function isClassType(ty: Ty): boolean {
   const resolved = unwrapAlias(ty, resolveAliasInModule);
-  return resolved.kind === "user" && _classNames.has(tyBaseName(resolved.name));
+  return resolved.kind === "user" && _classNames.has(resolved.name);
 }
 function classFieldsOfTy(ty: Ty): readonly { name: string; ty: Ty }[] | undefined {
   const resolved = unwrapAlias(ty, resolveAliasInModule);
-  return resolved.kind === "user" ? _classFields.get(tyBaseName(resolved.name)) : undefined;
+  return resolved.kind === "user" ? _classFields.get(resolved.name) : undefined;
 }
 function isDeclaredFieldOwner(ty: Ty): boolean {
   return isRecordType(ty) || isClassType(ty);
@@ -642,8 +642,8 @@ function placeRootVar(recv: TExpr): string | null {
 function buildNestedFieldUpdate(recv: TExpr, newVal: Expr): { root: string; value: Expr } | null {
   if (recv.kind !== "field") return null;
   const objTy = recv.obj.ty.kind === "optional" || recv.obj.ty.kind === "nullish" ? recv.obj.ty.inner : recv.obj.ty;
-  const unionBase = objTy.kind === "user" && declOfKind(_typeDecls, tyBaseName(objTy.name), "discriminated-union")
-    ? tyBaseName(objTy.name)
+  const unionBase = objTy.kind === "user" && declOfKind(_typeDecls, objTy.name, "discriminated-union")
+    ? objTy.name
     : undefined;
   const upd: Expr = {
     kind: "record",
@@ -965,8 +965,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           const sentinel = isSentinel(e.left) ? e.left : e.right;
           const other = isSentinel(e.left) ? e.right : e.left;
           const k = other.ty.kind;
-          if (k === "user" && _typeParams.has(tyBaseName(other.ty.name))) {
-            throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
+          if (k === "user" && _typeParams.has(other.ty.name)) {
+            throw new Error(`Cannot compare unconstrained type parameter '${other.ty.name}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
@@ -1200,7 +1200,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // directly; Lean has no field projection on a multi-ctor inductive, so tag
       // the node with the union's base name and let the Lean emitter `match`.
       if (e.obj.ty.kind === "user") {
-        const baseName = tyBaseName(e.obj.ty.name);
+        const baseName = e.obj.ty.name;
         const decl = declOfKind(_typeDecls, baseName, "discriminated-union");
         const owners = decl?.variants?.filter(v => v.fields.some(f => f.name === e.field)) ?? [];
         if (owners.length > 0) {
@@ -1526,7 +1526,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.ty.kind === "user" && !e.spread) {
         const tyName = e.ty.name;
         // Match base type name (strip generic args: "Result<Model, Err>" → "Result")
-        const baseName = tyBaseName(tyName);
+        const baseName = tyName;
         const decl = declOfKind(_typeDecls, baseName, "discriminated-union", "string-union");
         if (decl && decl.discriminant) {
           const discField = e.fields.find(f => f.name === decl.discriminant);
@@ -1551,7 +1551,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.spread) {
         const spreadTy = e.spread.ty.kind === "optional" ? e.spread.ty.inner : e.spread.ty;
         const structName = spreadTy.kind === "user" ? spreadTy.name : undefined;
-        const baseName = structName ? tyBaseName(structName) : undefined;
+        const baseName = structName;
         const structDecl = baseName ? declOfKind(_typeDecls, baseName, "record") : undefined;
         // Also check discriminated-union variants for field types
         const unionDecl = baseName ? declOfKind(_typeDecls, baseName, "discriminated-union") : undefined;
@@ -1697,7 +1697,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Carry the resolved record type so the emitter can pick the right
       // constructor when two datatypes share a field-name set (Event vs
       // SparseEvent) — structural matching alone would take the first-declared.
-      const recName = e.ty.kind === "user" ? tyBaseName(e.ty.name) : undefined;
+      const recName = e.ty.kind === "user" ? e.ty.name : undefined;
       const ctor = recName && declOfKind(_typeDecls, recName, "record") ? recName : undefined;
       return { kind: "record", spread: null, ctor, fields: e.fields.map(f => ({ name: f.name, value: lowerExpr(f.value, binds) })) };
     }
@@ -1909,7 +1909,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const fields = variant?.fields ?? [];
         let body = lowered[i];
         if (varName && fields.length > 0) {
-          body = replaceFieldAccess(body, varName, fields, c.variant, tyBaseName(e.typeName), taken);
+          body = replaceFieldAccess(body, varName, fields, c.variant, e.typeName, taken);
           if (isSynthArrayUnion && fields.length === 1) {
             body = replaceVarInExpr(body, varName, matchBinder(fields[0].name, varName, taken));
           }
@@ -2006,7 +2006,7 @@ function substIntoMatch(x: Expr & { kind: "match" }, oldName: string, introduced
   }) };
 }
 
-function replaceFieldAccess(e: Expr, varName: string, fields: { name: string; tsType: string }[], ctorName?: string, ctorOf?: string,
+function replaceFieldAccess(e: Expr, varName: string, fields: { name: string }[], ctorName?: string, ctorOf?: string,
                             taken?: (name: string) => boolean): Expr {
   const introduced = fields.map(f => matchBinder(f.name, varName, taken));
   const fn = (x: Expr): Expr | null => {
@@ -2294,7 +2294,7 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
     // Only user-union matches carry `unionType` (from `emitMatchStmt` / `emitSwitchStmt`);
     // leave `Option` matches and other non-union matches alone even if a user union
     // happens to define `"some"` / `"none"` variants.
-    const decl = s.unionType ? declOf(_typeDecls, tyBaseName(s.unionType)) : undefined;
+    const decl = s.unionType ? declOf(_typeDecls, s.unionType) : undefined;
     if (!decl) return [{ ...s, arms }];
 
     const scrutExpr: Expr = s.scrutinee;
@@ -2543,7 +2543,7 @@ function transformSpecExpr(e: TExpr): Expr {
 
 /** Resolve a named type alias in `typeDecls` to its underlying type. */
 function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
-  const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+  const decl = declOf(typeDecls, name);
   return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
 }
 
@@ -3087,7 +3087,7 @@ interface Chain {
 function buildMatchArms<T>(
   cases: { name: string; body: TStmt[] }[],
   varName: string | undefined, typeName: string, typeDecls: TypeDeclInfo[],
-  transformBody: (body: TStmt[], varName: string | undefined, fields: { name: string; tsType: string }[], ctorName?: string) => T | null,
+  transformBody: (body: TStmt[], varName: string | undefined, fields: { name: string }[], ctorName?: string) => T | null,
   wildcard = false,
 ): { pattern: MatchPattern; body: T }[] | null {
   const decl = declOf(typeDecls, typeName);
@@ -3352,7 +3352,7 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
     (body, vn, fields, ctorName) => {
       let result = transformPureBody(body, typeDecls);
       if (!result) return null;
-      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(typeName));
+      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, typeName);
       return result;
     });
   if (!arms) return null;
@@ -3377,7 +3377,7 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
     (body, vn, fields, ctorName) => {
       let result = transformPureBody(body, typeDecls);
       if (!result) return null;
-      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(chain.typeName));
+      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, chain.typeName);
       if (isSynthArrayUnion && fields.length === 1 && vn) {
         result = replaceVarInExpr(result, vn, matchBinder(fields[0].name, vn));
       }
@@ -3394,7 +3394,7 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
       // Exactly one variant left — destructure for variant-specific field access.
       let body = transformPureBody(chain.fallthrough, typeDecls);
       if (!body) return null;
-      if (remaining.fields.length > 0) body = replaceFieldAccess(body, chain.varName, remaining.fields, remaining.name, tyBaseName(chain.typeName));
+      if (remaining.fields.length > 0) body = replaceFieldAccess(body, chain.varName, remaining.fields, remaining.name, chain.typeName);
       if (isSynthArrayUnion && remaining.fields.length === 1) {
         body = replaceVarInExpr(body, chain.varName, matchBinder(remaining.fields[0].name, chain.varName));
       }
@@ -3792,8 +3792,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // reference to an undeclared type still errors in the backend.
   const referenced = new Set<string>();
   const collectTy = (ty: Ty): void => {
-    if (ty.kind === "user") referenced.add(tyBaseName(ty.name));
-    else forEachTyChild(ty, collectTy);
+    if (ty.kind === "user") referenced.add(ty.name);
+    forEachTyChild(ty, collectTy);
   };
   const knownTypeNames = new Set<string>(typeDecls.map(d => (d as { name: string }).name));
   for (const cls of mod.classes ?? []) knownTypeNames.add(cls.name);
