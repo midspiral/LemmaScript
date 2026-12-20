@@ -626,13 +626,12 @@ function emitExpr(e: Expr): string {
         }
         if (e.method === "charCodeAt") return `(${obj}[${args[0]}] as int)`;
         if (e.method === "replace" && args.length === 2) {
-          if (e.args[1].kind === "lambda") {
-            throw new Error("Dafny string.replace() does not support replacer callback functions");
-          }
-          if (e.args[1].kind === "str" && e.args[1].value.includes("$")) {
-            throw new Error("Dafny string.replace() does not support '$' replacement patterns");
-          }
           needPreamble("StringIndexOf");
+          if (e.args[1].kind === "str" && !e.args[1].value.includes("$")) {
+            needPreamble("StringReplaceLiteral");
+            return `StringReplaceLiteral(${obj}, ${args[0]}, ${args[1]})`;
+          }
+          needPreamble("StringSubst");
           needPreamble("StringReplace");
           return `StringReplace(${obj}, ${args[0]}, ${args[1]})`;
         }

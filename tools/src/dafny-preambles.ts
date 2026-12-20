@@ -255,12 +255,37 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
-// Plain first-occurrence string-to-string replacement (no RegExp or `$` patterns).
-const STRING_REPLACE = `function StringReplace(s: string, search: string, replacement: string): string
+// First-occurrence string-to-string replacement when the replacement is a
+// `$`-free literal (avoids scanning the replacement for `$` substitutions).
+const STRING_REPLACE_LITERAL = `function StringReplaceLiteral(s: string, search: string, replacement: string): string
 {
   var idx := StringIndexOf(s, search);
   if idx < 0 then s
   else s[..idx] + replacement + s[idx + |search|..]
+}`;
+
+// ECMA-262 GetSubstitution for plain string search (no capture groups):
+// only `$$`, `$&`, `$\``, and `$'` expand; all other `$` sequences stay literal.
+const STRING_SUBST = `function StringSubst(rep: string, m: string, pre: string, post: string): string
+  decreases |rep|
+  ensures '$' !in rep ==> StringSubst(rep, m, pre, post) == rep
+{
+  if |rep| == 0 then ""
+  else if rep[0] == '$' && |rep| >= 2 && rep[1] in "$&\`'" then
+    (if rep[1] == '$' then "$"
+     else if rep[1] == '&' then m
+     else if rep[1] == '\`' then pre
+     else post)
+    + StringSubst(rep[2..], m, pre, post)
+  else [rep[0]] + StringSubst(rep[1..], m, pre, post)
+}`;
+
+// General first-occurrence string-to-string replacement with JS `$` substitution.
+const STRING_REPLACE = `function StringReplace(s: string, search: string, replacement: string): string
+{
+  var idx := StringIndexOf(s, search);
+  if idx < 0 then s
+  else s[..idx] + StringSubst(replacement, search, s[..idx], s[idx + |search|..]) + s[idx + |search|..]
 }`;
 
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
@@ -679,8 +704,10 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
-  StringReplace: STRING_REPLACE,
   StringIndexOf: STRING_INDEX_OF,
+  StringReplaceLiteral: STRING_REPLACE_LITERAL,
+  StringSubst: STRING_SUBST,
+  StringReplace: STRING_REPLACE,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
   StringStartsWithAt: STRING_STARTS_WITH_AT,

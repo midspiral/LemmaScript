@@ -1,10 +1,13 @@
 //@ backend dafny
 
 // Plain string-to-string `s.replace(search, replacement)` replaces the first
-// occurrence of `search` (via `StringIndexOf`), leaving `s` unchanged if absent.
+// occurrence of `search` (via `StringIndexOf`), expanding JS `$$`, `$&`, `` $` ``,
+// and `$'` patterns via `StringSubst` (using `StringReplaceLiteral` for `$`-free
+// string literals).
 
 const VALID_ID_PREFIX = "/@id/";
 const NULL_BYTE_PLACEHOLDER = "__x00__";
+const DUP_MATCH = "$&$&";
 
 export function wrapId(id: string): string {
   //@ verify
@@ -36,4 +39,39 @@ export function replaceAbsent(s: string, search: string, rep: string): string {
   //@ requires !s.includes(search)
   //@ ensures \result === s
   return s.replace(search, rep);
+}
+
+// Positive first-occurrence literal replacement (`StringReplaceLiteral`).
+export function replaceFirstDash(): string {
+  //@ verify
+  //@ ensures \result === "a+b-c"
+  return "a-b-c".replace("-", "+");
+}
+
+// Non-literal `$` substitution via module constant (`StringReplace` + `StringSubst`).
+export function dupMatchConst(): string {
+  //@ verify
+  //@ ensures \result === "aa"
+  return "a".replace("a", DUP_MATCH);
+}
+
+// All four ECMA-262 substitution patterns (`$` + `` ` ``, `&`, `'`, `$`).
+export function substAllPatterns(): string {
+  //@ verify
+  //@ ensures \result === "x[x|a|y|$]y"
+  return "xay".replace("a", "[$`|$&|$'|$$]");
+}
+
+// Empty search string still expands `$'` against the trailing substring.
+export function emptySearchPost(): string {
+  //@ verify
+  //@ ensures \result === "abcabc"
+  return "abc".replace("", "$'");
+}
+
+// Non-special `$` sequences remain literal for plain string searches.
+export function literalDollarSequences(): string {
+  //@ verify
+  //@ ensures \result === "$1/$<x>/$x/$"
+  return "a".replace("a", "$1/$<x>/$x/$");
 }
