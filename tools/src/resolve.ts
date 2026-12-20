@@ -3038,11 +3038,15 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       for (let j = 0; j < s.names.length; j++) {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
-      const bodyCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths };
+      const specCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths, inSpec: true };
+      const bodyEnv = s.indexParam ? extend(env, s.indexParam, { kind: "nat" }) : env;
+      const bodyCtx: Ctx = { ...ctx, env: bodyEnv, narrowedPaths: loopInv.narrowedPaths };
       return [{
-        kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
-        invariants: resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }),
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...bodyCtx, inSpec: true }) : null,
+        kind: "forof", names: s.names, nameTypes,
+        ...(s.indexParam ? { indexParam: s.indexParam } : {}),
+        iterable, idx: idxName,
+        invariants: resolveSpecs(s.invariants, specCtx),
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, specCtx) : null,
         body: resolveBlock(s.body, bodyCtx),
       }, ctx.env];
     }

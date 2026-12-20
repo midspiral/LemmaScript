@@ -37,7 +37,7 @@ import {
   type ErasedTypeParam,
   type ExtractTypeCtx,
 } from "./extract-types.js";
-import type { RawExpr, RawObjectEntry, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
+import type { RawExpr, RawObjectEntry, RawStmt, RawForOf, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
 import { foldObjectLiteral, forEachRawExprChild, forEachRawStmtChild, normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName, isUserName, reserveName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
@@ -1873,6 +1873,141 @@ function desugarStmtExpr(expr: Expression, line: number): RawStmt | null {
   return null;
 }
 
+/** True if `stmts` contains a `return` anywhere (used to guard `.forEach()`
+ *  desugaring against `return` inside a nested loop, where `continue` would
+ *  target the inner loop instead of the `.forEach()` iteration). */
+function hasReturnInRawStmts(stmts: RawStmt[]): boolean {
+  for (const s of stmts) {
+    if (s.kind === "return") return true;
+    if (s.kind === "if" && (hasReturnInRawStmts(s.then) || hasReturnInRawStmts(s.else))) return true;
+    if (s.kind === "while" && hasReturnInRawStmts(s.body)) return true;
+    if (s.kind === "forof" && hasReturnInRawStmts(s.body)) return true;
+    if (s.kind === "switch" && (s.cases.some(c => hasReturnInRawStmts(c.body)) || hasReturnInRawStmts(s.defaultBody))) return true;
+  }
+  return false;
+}
+
+/** Rewrite callback-level bare `return;` in a `.forEach()` body to `continue`.
+ *  Returns null if the body contains a value-returning `return expr` or a
+ *  `return` inside a nested loop (cannot be lowered to `continue`). */
+function rewriteForEachReturn(stmts: RawStmt[]): RawStmt[] | null {
+  const out: RawStmt[] = [];
+  for (const s of stmts) {
+    if (s.kind === "return") {
+      if (s.value.kind === "var" && s.value.name === "undefined") {
+        out.push({ kind: "continue", line: s.line });
+        continue;
+      }
+      return null;
+    }
+    if (s.kind === "if") {
+      const thenB = rewriteForEachReturn(s.then);
+      const elseB = rewriteForEachReturn(s.else);
+      if (!thenB || !elseB) return null;
+      out.push({ ...s, then: thenB, else: elseB });
+      continue;
+    }
+    if (s.kind === "switch") {
+      const cases = [];
+      for (const c of s.cases) {
+        const b = rewriteForEachReturn(c.body);
+        if (!b) return null;
+        cases.push({ ...c, body: b });
+      }
+      const defB = rewriteForEachReturn(s.defaultBody);
+      if (!defB) return null;
+      out.push({ ...s, cases, defaultBody: defB });
+      continue;
+    }
+    if (s.kind === "while" || s.kind === "forof") {
+      if (hasReturnInRawStmts(s.body)) return null;
+      out.push(s);
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
+}
+
+/** Desugar statement-position `arr.forEach((x[, i]) => { ... })` (and
+ *  `set.forEach((x) => { ... })`) into a `RawForOf` loop. Supports both block
+ *  bodies (with bare `return;` lowered to `continue`) and expression bodies,
+ *  plus `//@ invariant` / `//@ done-with` before the call or inside the block. */
+function desugarForEachStmt(stmtNode: Node, expr: Expression, line: number): RawForOf | null {
+  if (!Node.isCallExpression(expr)) return null;
+  const callee = expr.getExpression();
+  if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== "forEach") return null;
+  const callArgs = expr.getArguments();
+  if (callArgs.length !== 1) return null;
+  const recv = callee.getExpression();
+  const recvTy = extractTy(recv.getType(), undefined, currentTypeCtx({ eraseGenerics: true }));
+  if (recvTy.kind !== "array" && recvTy.kind !== "set") return null;
+
+  const arg0 = unwrapParens(callArgs[0] as Expression);
+  if (!Node.isArrowFunction(arg0) && !Node.isFunctionExpression(arg0)) return null;
+  const params = arg0.getParameters();
+  if (params.some(p => p.isRestParameter() || p.hasInitializer())) return null;
+  const maxParams = recvTy.kind === "array" ? 2 : 1;
+  if (params.length > maxParams) return null;
+
+  const names: string[] = [];
+  if (params.length === 0) {
+    names.push("_");
+  } else {
+    const p0Name = params[0]!.getNameNode();
+    if (Node.isArrayBindingPattern(p0Name)) {
+      for (const elem of p0Name.getElements()) {
+        if (Node.isOmittedExpression(elem)) names.push("_");
+        else if (Node.isBindingElement(elem)) names.push(sourceName(elem.getNameNode()));
+      }
+    } else if (Node.isIdentifier(p0Name)) {
+      names.push(sourceName(p0Name));
+    } else {
+      return null;
+    }
+  }
+  let indexParam: string | undefined;
+  if (params.length === 2) {
+    const p1Name = params[1]!.getNameNode();
+    if (!Node.isIdentifier(p1Name)) return null;
+    indexParam = sourceName(p1Name);
+  }
+
+  const cbBody = arg0.getBody();
+  const stmtAnnots = (scopeNode: Node): Annotation[] =>
+    parseAnnotations(stmtNode).map(a =>
+      ["invariant", "decreases", "done_with"].includes(a.kind)
+        ? { ...a, expr: _lexicalNames?.spec(a.expr, scopeNode) ?? a.expr } : a);
+
+  let annots: Annotation[];
+  let body: RawStmt[];
+  if (Node.isBlock(cbBody)) {
+    const bodyStmts = cbBody.getStatements();
+    const scopeNode = bodyStmts.length > 0 ? bodyStmts[0]! : cbBody;
+    annots = [...stmtAnnots(scopeNode), ...collectLoopAnnotations(bodyStmts)];
+    const rewritten = rewriteForEachReturn(extractStmts(bodyStmts));
+    if (!rewritten) return null;
+    body = rewritten;
+  } else {
+    const bodyExpr = cbBody as Expression;
+    annots = stmtAnnots(bodyExpr);
+    const bodyLine = bodyExpr.getStartLineNumber();
+    const asAssign = desugarStmtExpr(bodyExpr, bodyLine);
+    body = [asAssign ?? { kind: "expr", expr: extractExpr(bodyExpr), line: bodyLine }];
+  }
+
+  return {
+    kind: "forof",
+    names,
+    ...(indexParam ? { indexParam } : {}),
+    iterable: extractExpr(recv),
+    invariants: annotExprs(annots, "invariant"),
+    doneWith: firstAnnotExpr(annots, "done_with"),
+    body,
+    line,
+  };
+}
+
 // ── Statement extraction ─────────────────────────────────────
 
 /** Parse ghost and assert annotations in their original lexical scope. */
@@ -2593,7 +2728,12 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         continue;
       }
       const asAssign = desugarStmtExpr(expr, line);
-      result.push(asAssign ?? { kind: "expr", expr: extractExpr(expr), line });
+      if (asAssign) {
+        result.push(asAssign);
+        continue;
+      }
+      const asForEach = desugarForEachStmt(s, expr, line);
+      result.push(asForEach ?? { kind: "expr", expr: extractExpr(expr), line });
       continue;
     }
 

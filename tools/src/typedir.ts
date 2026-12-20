@@ -222,7 +222,7 @@ export type TStmt =
       // Labels are decoded source string-literal values.
       cases: { label: string; body: TStmt[] }[];
       defaultBody: TStmt[] }
-  | { kind: "forof"; names: string[]; nameTypes: Ty[]; iterable: TExpr;
+  | { kind: "forof"; names: string[]; nameTypes: Ty[]; indexParam?: string; iterable: TExpr;
       // Loop counter name, minted once by resolve; specs may name it.
       idx: string;
       invariants: TExpr[]; doneWith: TExpr | null; body: TStmt[] }
