@@ -354,7 +354,7 @@ function detectCrossFileExtern(
 
 interface SpecRefs {
   bareCalls: Set<string>;
-  hasFreeDottedOrVar: boolean;
+  freeVars: Set<string>;
   typeNames: Set<string>;
 }
 
@@ -383,12 +383,12 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
   } catch {
     return null;
   }
-  const refs: SpecRefs = { bareCalls: new Set(), hasFreeDottedOrVar: false, typeNames: new Set() };
+  const refs: SpecRefs = { bareCalls: new Set(), freeVars: new Set(), typeNames: new Set() };
   const walk = (e: RawExpr, bound: ReadonlySet<string>): void => {
     switch (e.kind) {
       case "var":
-        if (!bound.has(e.name) && e.name !== "undefined" && e.name !== "null" && !SPEC_BUILTIN_GLOBALS.has(e.name)) {
-          refs.hasFreeDottedOrVar = true;
+        if (!bound.has(e.name) && e.name !== "undefined" && e.name !== "null") {
+          refs.freeVars.add(e.name);
         }
         return;
       case "call":
@@ -3674,6 +3674,81 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   const resolveTypeSym = (name: string, loc: Node): MorphSymbol | undefined =>
     unwrapAliasSymbol(checker.resolveName(name, loc, ts.SymbolFlags.Type, false));
 
+  function collectStmtSpecs(stmts: RawStmt[], bound: ReadonlySet<string>, out: { spec: string; bound: ReadonlySet<string> }[]): void {
+    const cur = new Set(bound);
+    for (const s of stmts) {
+      if (s.kind === "let" || s.kind === "ghostLet") {
+        cur.add(s.name);
+      } else if (s.kind === "while") {
+        for (const inv of s.invariants) out.push({ spec: inv, bound: new Set(cur) });
+        if (s.decreases) out.push({ spec: s.decreases, bound: new Set(cur) });
+        if (s.doneWith) out.push({ spec: s.doneWith, bound: new Set(cur) });
+        collectStmtSpecs(s.body, cur, out);
+      } else if (s.kind === "forof") {
+        const loopBound = new Set(cur);
+        for (const n of s.names) loopBound.add(n);
+        for (const inv of s.invariants) out.push({ spec: inv, bound: loopBound });
+        if (s.doneWith) out.push({ spec: s.doneWith, bound: loopBound });
+        collectStmtSpecs(s.body, loopBound, out);
+      } else if (s.kind === "if") {
+        collectStmtSpecs(s.then, cur, out);
+        collectStmtSpecs(s.else, cur, out);
+      } else if (s.kind === "switch") {
+        for (const c of s.cases) collectStmtSpecs(c.body, cur, out);
+        collectStmtSpecs(s.defaultBody, cur, out);
+      } else if (s.kind === "assert") {
+        out.push({ spec: s.expr, bound: new Set(cur) });
+      }
+    }
+  }
+
+  // Collect every bare identifier referenced by caller specs and already-copied
+  // extern contracts so a newly lifted helper cannot capture a reference that
+  // resolved to a different declaration.
+  const callerSpecSources: { fn: RawFunction; loc: Node }[] = [
+    ...selected.map(f => ({ fn: f.fn, loc: f.node as Node })),
+    ...classes.flatMap(cls => {
+      const clsDecl = sourceFile.getClass(cls.name);
+      return cls.methods.map(m => ({ fn: m, loc: (clsDecl?.getMethod(m.name) ?? sourceFile) as Node }));
+    }),
+  ];
+  const allBareRefs = new Map<string, Set<ts.Symbol | undefined>>();
+  const recordBareRef = (name: string, loc: Node) => {
+    let syms = allBareRefs.get(name);
+    if (!syms) { syms = new Set(); allBareRefs.set(name, syms); }
+    syms.add(resolveValueSym(name, loc)?.compilerSymbol);
+  };
+  const callerParsedSpecs: { loc: Node; refs: SpecRefs }[] = [];
+  for (const { fn, loc } of callerSpecSources) {
+    const baseBound = new Set(fn.params.map(p => p.name));
+    const specs: { spec: string; bound: ReadonlySet<string> }[] = [
+      ...fn.requires.map(spec => ({ spec, bound: baseBound })),
+      ...fn.ensures.map(spec => ({ spec, bound: baseBound })),
+      ...(fn.decreases ? [{ spec: fn.decreases, bound: baseBound }] : []),
+    ];
+    collectStmtSpecs(fn.body, baseBound, specs);
+    for (const { spec, bound } of specs) {
+      const refs = collectSpecRefs(spec, bound);
+      if (!refs) continue;
+      callerParsedSpecs.push({ loc, refs });
+      for (const n of refs.bareCalls) recordBareRef(n, loc);
+      for (const n of refs.freeVars) recordBareRef(n, loc);
+    }
+  }
+  const existingExternSpecs: { origin: ExternOrigin; refs: SpecRefs }[] = [];
+  for (const [qualified, ext] of _externs.entries()) {
+    const origin = _externOrigins.get(qualified);
+    if (!origin) continue;
+    const bound = new Set(ext.params.map(p => p.name));
+    for (const clause of [...ext.requires, ...ext.ensures]) {
+      const refs = collectSpecRefs(clause, bound);
+      if (!refs) continue;
+      if (!origin.explicit) existingExternSpecs.push({ origin, refs });
+      for (const n of refs.bareCalls) recordBareRef(n, origin.sourceDecl);
+      for (const n of refs.freeVars) recordBareRef(n, origin.sourceDecl);
+    }
+  }
+
   type PendingHelper = {
     decl: FunctionDeclaration;
     canonSym: ts.Symbol;
@@ -3689,6 +3764,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     if (decl.getSourceFile().getFilePath() === sourceFile.getFilePath()) return false;
     const callerSym = resolveValueSym(name, sourceFile)?.compilerSymbol;
     if (callerSym && callerSym !== canonSym) return false;
+    const seenSyms = allBareRefs.get(name);
+    if (seenSyms && [...seenSyms].some(s => s !== canonSym)) return false;
     const existing = _externOrigins.get(name);
     if (existing) return existing.canonSym === canonSym;
 
@@ -3703,7 +3780,14 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
 
     for (const clause of clauses) {
       const refs = collectSpecRefs(clause, paramNames);
-      if (!refs || refs.hasFreeDottedOrVar) return false;
+      if (!refs) return false;
+      for (const v of refs.freeVars) {
+        if (!SPEC_BUILTIN_GLOBALS.has(v)) return false;
+        const sym = resolveValueSym(v, decl);
+        if (!sym || !isDefaultLibSymbol(sym)) return false;
+        const callerBuiltin = resolveValueSym(v, sourceFile);
+        if (callerBuiltin && callerBuiltin.compilerSymbol !== sym.compilerSymbol) return false;
+      }
       for (const typeName of refs.typeNames) {
         if (typeParamNames.has(typeName)) continue;
         const providerTypeSym = resolveTypeSym(typeName, decl);
@@ -3746,78 +3830,25 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
   }
 
-  function collectStmtSpecs(stmts: RawStmt[], bound: ReadonlySet<string>, out: { spec: string; bound: ReadonlySet<string> }[]): void {
-    const cur = new Set(bound);
-    for (const s of stmts) {
-      if (s.kind === "let" || s.kind === "ghostLet") {
-        cur.add(s.name);
-      } else if (s.kind === "while") {
-        for (const inv of s.invariants) out.push({ spec: inv, bound: new Set(cur) });
-        if (s.decreases) out.push({ spec: s.decreases, bound: new Set(cur) });
-        if (s.doneWith) out.push({ spec: s.doneWith, bound: new Set(cur) });
-        collectStmtSpecs(s.body, cur, out);
-      } else if (s.kind === "forof") {
-        const loopBound = new Set(cur);
-        for (const n of s.names) loopBound.add(n);
-        for (const inv of s.invariants) out.push({ spec: inv, bound: loopBound });
-        if (s.doneWith) out.push({ spec: s.doneWith, bound: loopBound });
-        collectStmtSpecs(s.body, loopBound, out);
-      } else if (s.kind === "if") {
-        collectStmtSpecs(s.then, cur, out);
-        collectStmtSpecs(s.else, cur, out);
-      } else if (s.kind === "switch") {
-        for (const c of s.cases) collectStmtSpecs(c.body, cur, out);
-        collectStmtSpecs(s.defaultBody, cur, out);
-      } else if (s.kind === "assert") {
-        out.push({ spec: s.expr, bound: new Set(cur) });
-      }
-    }
-  }
-
   // Pass 1: caller-side //@ specs referencing imported cross-file functions.
-  const callerSpecSources: { fn: RawFunction; loc: Node }[] = [
-    ...selected.map(f => ({ fn: f.fn, loc: f.node as Node })),
-    ...classes.flatMap(cls => {
-      const clsDecl = sourceFile.getClass(cls.name);
-      return cls.methods.map(m => ({ fn: m, loc: (clsDecl?.getMethod(m.name) ?? sourceFile) as Node }));
-    }),
-  ];
-  for (const { fn, loc } of callerSpecSources) {
-    const baseBound = new Set(fn.params.map(p => p.name));
-    const specs: { spec: string; bound: ReadonlySet<string> }[] = [
-      ...fn.requires.map(spec => ({ spec, bound: baseBound })),
-      ...fn.ensures.map(spec => ({ spec, bound: baseBound })),
-      ...(fn.decreases ? [{ spec: fn.decreases, bound: baseBound }] : []),
-    ];
-    collectStmtSpecs(fn.body, baseBound, specs);
-    for (const { spec, bound } of specs) {
-      const refs = collectSpecRefs(spec, bound);
-      if (!refs) continue;
-      for (const calleeName of refs.bareCalls) {
-        if (_externs.has(calleeName)) continue;
-        const sym = resolveValueSym(calleeName, loc);
-        const decl = resolveFunctionDeclFromSymbol(sym);
-        if (!decl || !sym) continue;
-        tryLiftSpecHelper(calleeName, decl, sym.compilerSymbol);
-      }
+  for (const { loc, refs } of callerParsedSpecs) {
+    for (const calleeName of refs.bareCalls) {
+      if (_externs.has(calleeName)) continue;
+      const sym = resolveValueSym(calleeName, loc);
+      const decl = resolveFunctionDeclFromSymbol(sym);
+      if (!decl || !sym) continue;
+      tryLiftSpecHelper(calleeName, decl, sym.compilerSymbol);
     }
   }
 
   // Pass 2: cross-file bare helpers referenced by lifted runtime extern contracts.
-  for (const [qualified, ext] of [..._externs.entries()]) {
-    const origin = _externOrigins.get(qualified);
-    if (!origin || origin.explicit) continue;
-    const bound = new Set(ext.params.map(p => p.name));
-    for (const clause of [...ext.requires, ...ext.ensures]) {
-      const refs = collectSpecRefs(clause, bound);
-      if (!refs) continue;
-      for (const calleeName of refs.bareCalls) {
-        if (_externs.has(calleeName)) continue;
-        const sym = resolveValueSym(calleeName, origin.sourceDecl);
-        const decl = resolveFunctionDeclFromSymbol(sym);
-        if (!decl || !sym) continue;
-        tryLiftSpecHelper(calleeName, decl, sym.compilerSymbol);
-      }
+  for (const { origin, refs } of existingExternSpecs) {
+    for (const calleeName of refs.bareCalls) {
+      if (_externs.has(calleeName)) continue;
+      const sym = resolveValueSym(calleeName, origin.sourceDecl);
+      const decl = resolveFunctionDeclFromSymbol(sym);
+      if (!decl || !sym) continue;
+      tryLiftSpecHelper(calleeName, decl, sym.compilerSymbol);
     }
   }
 

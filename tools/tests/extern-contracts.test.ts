@@ -936,8 +936,8 @@ export function use(b: Box): boolean {
     assert.notEqual(res.status, 0, "helper referencing colliding type Box must not be lifted");
   }
 
-  // 7. Transitive lift is atomic: if a callee conflicts with caller's `tag`,
-  // neither the outer spec-only helper nor its callee is lifted.
+  // 7. Caller-spec helper (`B.tag`) must not be lifted when an already-copied
+  // contract (`A.read`) references a different `tag` (`A.tag`) — and vice versa.
   const providerB = `
 export function tag(n: number): boolean {
   //@ pure
@@ -945,6 +945,21 @@ export function tag(n: number): boolean {
   return n < 0;
 }
 `;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { read } from "./providerA";
+import { tag } from "./providerB";
+export function bad(): number {
+  //@ ensures tag(\\result) && \\result < 0
+  return read();
+}
+`,
+      { "providerA.ts": providerA, "providerB.ts": providerB },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} tag\(/);
+    assert.notEqual(res.status, 0, "B.tag must not be lifted when A.read's contract references A.tag");
+  }
   {
     const { dafny, res } = verifySource(
       `
@@ -959,6 +974,31 @@ export function bad(): boolean {
     );
     assert.doesNotMatch(dafny, /function \{:axiom\} read\(/);
     assert.notEqual(res.status, 0, "spec-only helper whose transitive callee conflicts must not be lifted");
+  }
+
+  // 7b. A namespace imported under a builtin spelling (`import * as Map`) must
+  // not receive the default-lib builtin exemption.
+  const shadowedBuiltinProv = `
+import * as Map from "./pos";
+export function isPosMap(n: number): boolean {
+  //@ pure
+  //@ ensures \\result <==> Map.good(n)
+  return n > 0;
+}
+`;
+  {
+    const { dafny, res } = verifySource(
+      `
+import { isPosMap } from "./prov";
+export function bad(): boolean {
+  //@ ensures isPosMap(1)
+  return true;
+}
+`,
+      { "pos.ts": posMod, "prov.ts": shadowedBuiltinProv },
+    );
+    assert.doesNotMatch(dafny, /function \{:axiom\} isPosMap\(/);
+    assert.notEqual(res.status, 0, "namespace imported as Map must not bypass free-dotted-call decline");
   }
 
   // 8. Same-declaration opaque predicate composition still verifies in both call orders.
