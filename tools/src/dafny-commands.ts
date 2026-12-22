@@ -316,6 +316,10 @@ export function readDafnyProofFiles(files: string[], dfyPath: string, log?: RunL
   }
 }
 
+export const TIME_LIMIT_HINT =
+  "lsc: verification timed out. Raise the limit with --time-limit=<seconds> " +
+  "(lsc's flag for Dafny's --verification-time-limit).";
+
 export function dafnyVerify(
   dfyPath: string,
   dir: string,
@@ -351,6 +355,8 @@ export function dafnyVerify(
     }
     // Dafny writes no results when it stops at parsing or resolution.
     const results = log?.readResults() ?? null;
+    // Dafny's own message names `--verification-time-limit`, which `lsc` does not accept.
+    if (log?.timedOut()) console.error(TIME_LIMIT_HINT);
     log?.finish({ stage: results ? "verify" : "resolve", exit: 1, dfyPath, results });
     return false;
   }

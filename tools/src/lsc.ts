@@ -223,7 +223,11 @@ async function main(): Promise<void> {
   // or be silently ignored (which would e.g. verify with the wrong backend).
   const stray = args.find(a => a.startsWith("-"));
   if (stray) {
-    console.error(`Unknown flag: ${stray} (flags take the form --flag=value, e.g. --backend=dafny)`);
+    // Dafny's timeout message names its own flag; point at lsc's spelling of it.
+    const hint = /^--verification-time-limit\b/.test(stray)
+      ? "lsc's flag for Dafny's --verification-time-limit is --time-limit=<seconds>"
+      : "flags take the form --flag=value, e.g. --backend=dafny";
+    console.error(`Unknown flag: ${stray} (${hint})`);
     process.exit(1);
   }
 

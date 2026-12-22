@@ -217,6 +217,14 @@ for (const flags of [
   });
 }
 
+test("Dafny's --verification-time-limit is rejected with a pointer to --time-limit", posixOnly, () => {
+  const result = runCli(["a.ts"], ["check", "--verification-time-limit=100"]);
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes("Unknown flag: --verification-time-limit=100"));
+  assert.ok(result.stderr.includes("--time-limit=<seconds>"));
+  assert.deepEqual(result.calls, []);
+});
+
 for (const cmd of ["regen", "extract"]) {
   test(`rejects unsupported batch command ${cmd}`, posixOnly, () => {
     const result = runCli(["a.ts"], [cmd, "--time-limit=120"]);

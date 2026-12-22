@@ -520,6 +520,18 @@ test("a failing verification is recorded as verify with the failed member", posi
     assert.deepEqual(r.failed, ["L"]);
   }));
 
+for (const [outcome, hinted] of [["TimedOut", true], ["Errors", false]] as const) {
+  test(`a verification ending in ${outcome} ${hinted ? "names" : "does not name"} --time-limit`, posixOnly, (t) => {
+    const error = t.mock.method(console, "error", () => {});
+    withFakeDafny({ log: `Results for L (correctness)\n  Overall outcome: ${outcome}\n`, exit: 4 }, root => {
+      assert.equal(verifyWithLog(root), false);
+      assert.deepEqual(records(root)[0].failed, ["L"]);
+    });
+    const printed = error.mock.calls.map(call => call.arguments.join(" ")).join("\n");
+    assert.equal(printed.includes("--time-limit=<seconds>"), hinted);
+  });
+}
+
 test("a Dafny run that writes no results is recorded as resolve", posixOnly, () =>
   withFakeDafny({ exit: 2 }, root => {
     assert.equal(verifyWithLog(root), false);
