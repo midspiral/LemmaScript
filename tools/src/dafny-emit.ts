@@ -425,6 +425,9 @@ function emitExpr(e: Expr): string {
     case "methodCall": {
       const obj = emitExpr(e.obj);
       const args = e.args.map(emitExpr);
+      if (e.fnField) {
+        return `(${obj}.${escapeName(e.method)})(${args.join(", ")})`;
+      }
       const ty = e.objTy.kind;
       // Array methods
       if (ty === "array") {

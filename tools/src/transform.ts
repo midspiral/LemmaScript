@@ -1463,7 +1463,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const needsMonadic = _opts.monadic && args.some(a => a.kind === "lambda" && isMonadicBody(a.body));
         const indexed = spec?.hof ? lowerIndexedCallback(recv, e.fn.obj.ty, method, args,
           spec.hof.shape, needsMonadic, _callbackCounter++) : null;
-        const result: Expr = indexed ?? { kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method, args, monadic: needsMonadic };
+        const isFnField = !!e.fnField;
+        const result: Expr = indexed ?? {
+          kind: "methodCall", obj: recv, objTy: e.fn.obj.ty, method, args, monadic: needsMonadic,
+          ...(isFnField ? { fnField: true as const } : {}),
+        };
         // Monadic HOF call is itself monadic — lift via binds like a method call
         if (_opts.monadic && needsMonadic && binds) {
           const name = freshName(`_t${_liftCounter++}`);

@@ -1862,13 +1862,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
       }
-      // Extern dispatch: `NS.method(args)` where NS.method is declared via
-      // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
-      // rest of the pipeline sees an ordinary named call. Pure externs remain
-      // expressions; `//@ impure` externs are lifted as method calls.
-      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = ctx.externs.get(qualified);
+      // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
+      // callee is declared via `//@ extern` or cross-file auto-extern, and the
+      // root identifier is not shadowed by a local or parameter binding. Rewrite
+      // into a flat-name call (`a_b_method(args)`) so the rest of the pipeline
+      // sees an ordinary named call. Pure externs remain expressions; `//@ impure`
+      // externs are lifted as method calls.
+      if (e.fn.kind === "field") {
+        const qualified = rawCalleeName(e.fn);
+        const root = rawCalleeRoot(e.fn);
+        const ext = qualified && root && !binding(ctx.env, root) ? ctx.externs.get(qualified) : undefined;
         if (ext) {
           if (ext.impure && ctx.inSpec)
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
@@ -1952,8 +1955,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      const isFnField = fn.kind === "field" && fn.ty.kind === "fn" && !builtinId &&
+        !isMethodField(fn.obj.ty, fn.field, fn.ofVariant, ctx);
+      const callKind: CallKind = isFnField ? "pure" : classifyCall(e.fn, ctx);
+      return { kind: "call", fn, args, ty, callKind,
         ...(builtinId ? { builtinId } : {}),
+        ...(isFnField ? { fnField: true as const } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
         ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
     }
@@ -3162,6 +3169,22 @@ function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>)
   stmts.forEach(visitStmt);
 }
 
+function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, ctx: Ctx): boolean {
+  const expanded = expandAlias(objTy, ctx.typeDecls);
+  if (expanded.kind !== "user") return false;
+  const decl = findDecl(ctx, tyBaseName(expanded.name));
+  if (decl?.kind === "record") {
+    return decl.fields?.find(f => f.name === field)?.isMethod === true;
+  }
+  if (decl?.kind === "discriminated-union" && decl.variants) {
+    if (ofVariant) {
+      return decl.variants.find(v => v.name === ofVariant)?.fields.find(f => f.name === field)?.isMethod === true;
+    }
+    return decl.variants.some(v => v.fields.find(f => f.name === field)?.isMethod === true);
+  }
+  return false;
+}
+
 /** Dotted/bare spelling of a raw call target, when statically named. */
 function rawCalleeName(e: RawExpr): string | null {
   if (e.kind === "var") return e.name;
@@ -3169,6 +3192,12 @@ function rawCalleeName(e: RawExpr): string | null {
     const obj = rawCalleeName(e.obj);
     return obj ? `${obj}.${e.field}` : null;
   }
+  return null;
+}
+
+function rawCalleeRoot(e: RawExpr): string | null {
+  if (e.kind === "var") return e.name;
+  if (e.kind === "field") return rawCalleeRoot(e.obj);
   return null;
 }
 
