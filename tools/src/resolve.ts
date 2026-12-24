@@ -2609,13 +2609,6 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
   return hit;
 }
 
-/** Collect root variable names assigned anywhere in `stmts` (both direct
- *  assignments `x = ...` and dotted field writes `x.f = ...`). */
-function collectAssignedRootsRaw(stmts: RawStmt[], out = new Set<string>()): Set<string> {
-  walkRawStmts(stmts, s => { if (s.kind === "assign") out.add(s.target.split(".")[0]!); });
-  return out;
-}
-
 /** True when `npPath` is at or below dotted `target` (e.g. target `"b.count"`
  *  invalidates `b.count` and `b.count.x`, but preserves `b` itself). */
 function pathAtOrBelowTarget(npPath: AccessPath, target: string): boolean {
@@ -2678,68 +2671,218 @@ function invalidateNarrowings(
   return { env: nextEnv, narrowedPaths: nextPaths };
 }
 
-/** True if `stmts` definitely assigns a non-optional/non-nullish value
- *  to `varName` (without subsequently clearing or shadowing it) on every
- *  non-terminating exit path. Used for `#340` assignment narrowing:
- *  `if (v === undefined) { v = 6; } return v + 3;`. */
-function definitelyAssignsNonOptional(stmts: RawStmt[], varName: string, ctx: Ctx): boolean {
-  let assigned = false;
-  let env = ctx.env;
-  const targetStorage = storageLookup(env, varName);
-  for (const st of stmts) {
-    if (isTerminatorKind(st.kind)) return true;
-    if (st.kind === "let") {
-      // Inner `let` shadowing `varName` prevents outer assignment tracking.
-      if (st.name === varName) return assigned;
-      const [, nextEnv] = resolveStmt(st, { ...ctx, env });
-      env = nextEnv;
-      continue;
-    }
-    if (st.kind === "assign" && st.target === varName) {
-      if (st.value.kind === "var" && (st.value.name === "undefined" || st.value.name === "null")) {
-        assigned = false;
-      } else {
-        const rhsCtx: Ctx = { ...ctx, env, returnTy: targetStorage ?? ctx.returnTy };
-        const rhsTy = resolveExpr(st.value, rhsCtx).ty;
-        assigned = rhsTy.kind !== "optional" && rhsTy.kind !== "nullish" &&
-          rhsTy.kind !== "void" && rhsTy.kind !== "null" && rhsTy.kind !== "unknown";
-      }
-    } else if (st.kind === "if") {
-      const subCtx: Ctx = { ...ctx, env };
-      if (st.else.length > 0 &&
-          definitelyAssignsNonOptional(st.then, varName, subCtx) &&
-          definitelyAssignsNonOptional(st.else, varName, subCtx)) {
-        assigned = true;
-      } else if (collectAssignedRootsRaw(st.then).has(varName) || collectAssignedRootsRaw(st.else).has(varName)) {
-        assigned = false;
-      }
-    } else if (st.kind === "while" || st.kind === "forof") {
-      if (collectAssignedRootsRaw(st.body).has(varName)) assigned = false;
-    } else if (st.kind === "switch") {
-      const swAssigned = sHasRootAssignSwitch(st, varName);
-      if (swAssigned) assigned = false;
-    }
-  }
-  return assigned;
+/** Flow-sensitive narrowing state at the end of a non-terminating block.
+ *  `declared` and `shadowedOuterTy` keep inner `let`/`ghostLet` declarations
+ *  scoped to the block when projecting its exit state back to the enclosing
+ *  block in `joinFlow`. */
+interface FlowState {
+  env: Env | null;
+  narrowedPaths: NarrowedPath[];
+  narrowedIndices: NarrowedIndex[];
+  declared: Set<string>;
+  shadowedOuterTy: Map<string, Ty>;
 }
 
-function sHasRootAssignSwitch(s: Extract<RawStmt, { kind: "switch" }>, varName: string): boolean {
-  for (const c of s.cases) {
-    if (collectAssignedRootsRaw(c.body).has(varName)) return true;
+type BlockExit = FlowState | "terminated";
+
+interface MergedFlow {
+  env: Env | null;
+  narrowedPaths: NarrowedPath[];
+  narrowedIndices: NarrowedIndex[];
+}
+
+function flowFromCtx(ctx: Ctx): FlowState {
+  return {
+    env: ctx.env,
+    narrowedPaths: ctx.narrowedPaths,
+    narrowedIndices: ctx.narrowedIndices,
+    declared: new Set(),
+    shadowedOuterTy: new Map(),
+  };
+}
+
+function outerExitTy(br: FlowState, name: string): Ty | undefined {
+  return br.shadowedOuterTy.get(name) ?? lookup(br.env, name);
+}
+
+function filterOuterPaths(paths: NarrowedPath[], declared: ReadonlySet<string>): NarrowedPath[] {
+  return declared.size === 0 ? paths : dropShadowedNarrowedPaths(paths, declared);
+}
+
+function filterOuterIndices(indices: NarrowedIndex[], declared: ReadonlySet<string>): NarrowedIndex[] {
+  if (declared.size === 0 || indices.length === 0) return indices;
+  return indices.filter(ni => {
+    for (const v of accessPathVars(ni.obj)) if (declared.has(v)) return false;
+    for (const v of accessPathVars(ni.idx)) if (declared.has(v)) return false;
+    return true;
+  });
+}
+
+function latestNarrowedPath(
+  paths: NarrowedPath[],
+  target: AccessPath,
+  requireVariant?: boolean,
+): NarrowedPath | undefined {
+  for (let i = paths.length - 1; i >= 0; i--) {
+    const cand = paths[i]!;
+    if (!accessPathsEqual(cand.path, target)) continue;
+    if (requireVariant === true && !cand.variant) continue;
+    if (requireVariant === false && cand.variant) continue;
+    return cand;
   }
-  return collectAssignedRootsRaw(s.defaultBody).has(varName);
+  return undefined;
+}
+
+function joinNarrowedPaths(aPaths: NarrowedPath[], bPaths: NarrowedPath[]): NarrowedPath[] {
+  if (aPaths.length === 0 || bPaths.length === 0) return [];
+  const seen: AccessPath[] = [];
+  const joined: NarrowedPath[] = [];
+  for (const np of aPaths) {
+    if (seen.some(p => accessPathsEqual(p, np.path))) continue;
+    seen.push(np.path);
+    const la = latestNarrowedPath(aPaths, np.path);
+    const lb = latestNarrowedPath(bPaths, np.path);
+    if (!la || !lb) continue;
+    const va = latestNarrowedPath(aPaths, np.path, true);
+    const vb = latestNarrowedPath(bPaths, np.path, true);
+    if (va && vb && va.variant === vb.variant && tyEqual(la.narrowedTy, lb.narrowedTy)) {
+      joined.push({ path: np.path, narrowedTy: la.narrowedTy, variant: va.variant });
+    } else {
+      const na = latestNarrowedPath(aPaths, np.path, false);
+      const nb = latestNarrowedPath(bPaths, np.path, false);
+      if (na && nb && tyEqual(na.narrowedTy, nb.narrowedTy)) {
+        joined.push({ path: np.path, narrowedTy: na.narrowedTy });
+      }
+    }
+  }
+  return joined;
+}
+
+function joinNarrowedIndices(aIndices: NarrowedIndex[], bIndices: NarrowedIndex[]): NarrowedIndex[] {
+  if (aIndices.length === 0 || bIndices.length === 0) return [];
+  return aIndices.filter(ai =>
+    bIndices.some(bi => accessPathsEqual(ai.obj, bi.obj) && accessPathsEqual(ai.idx, bi.idx)));
+}
+
+function projectExitToOuter(surv: FlowState, outerEnv: Env | null): MergedFlow {
+  let mergedEnv = outerEnv;
+  const outerVars = new Set<string>();
+  for (let e = outerEnv; e; e = e.parent) outerVars.add(e.name);
+  for (const name of outerVars) {
+    const curTy = lookup(outerEnv, name);
+    const exitTy = outerExitTy(surv, name);
+    if (exitTy && (!curTy || !tyEqual(exitTy, curTy))) {
+      mergedEnv = refine(mergedEnv, name, exitTy);
+    }
+  }
+  return {
+    env: mergedEnv,
+    narrowedPaths: filterOuterPaths(surv.narrowedPaths, surv.declared),
+    narrowedIndices: filterOuterIndices(surv.narrowedIndices, surv.declared),
+  };
+}
+
+/** Post-`if` dataflow join:
+ *  - both branches terminate → enclosing block terminates
+ *  - one branch terminates → project the surviving branch's exit state onto outer scope
+ *  - neither terminates → keep variable/path/index narrowings that agree on both exits,
+ *    falling back to declared storage types where the branches diverge. */
+function joinFlow(a: BlockExit, b: BlockExit, outerEnv: Env | null): MergedFlow | "terminated" {
+  if (a === "terminated") return b === "terminated" ? "terminated" : projectExitToOuter(b, outerEnv);
+  if (b === "terminated") return projectExitToOuter(a, outerEnv);
+
+  let mergedEnv = outerEnv;
+  const outerVars = new Set<string>();
+  for (let e = outerEnv; e; e = e.parent) outerVars.add(e.name);
+  for (const name of outerVars) {
+    const curTy = lookup(outerEnv, name);
+    const storageTy = storageLookup(outerEnv, name);
+    const ta = outerExitTy(a, name);
+    const tb = outerExitTy(b, name);
+    const targetTy = ta && tb && tyEqual(ta, tb) ? ta : storageTy;
+    if (targetTy && (!curTy || !tyEqual(targetTy, curTy))) {
+      mergedEnv = refine(mergedEnv, name, targetTy);
+    }
+  }
+
+  return {
+    env: mergedEnv,
+    narrowedPaths: joinNarrowedPaths(
+      filterOuterPaths(a.narrowedPaths, a.declared),
+      filterOuterPaths(b.narrowedPaths, b.declared),
+    ),
+    narrowedIndices: joinNarrowedIndices(
+      filterOuterIndices(a.narrowedIndices, a.declared),
+      filterOuterIndices(b.narrowedIndices, b.declared),
+    ),
+  };
+}
+
+function resolveIfWithFlow(
+  s: Extract<RawStmt, { kind: "if" }>,
+  ctx: Ctx,
+): { stmt: TStmt; merged: MergedFlow | "terminated" } {
+  // Narrow optional<T> → T when checking !== undefined or undefined !==.
+  // For &&-chains, all positive optional checks narrow the then-branch;
+  // earlier checks are in scope when resolving later ones.
+  // Negated presence / discriminant / synth-array checks narrow the else-branch.
+  const resolvedCond = resolveExpr(s.cond, ctx);
+  const thenCtx = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
+  const elseCtx = narrowWhenFalse(resolvedCond, ctx);
+  const thenRes = resolveBlockWithFlow(s.then, thenCtx);
+  const elseRes = s.else.length > 0
+    ? resolveBlockWithFlow(s.else, elseCtx)
+    : { stmts: [] as TStmt[], exit: flowFromCtx(elseCtx) };
+  return {
+    stmt: { kind: "if", cond: resolvedCond, then: thenRes.stmts, else: elseRes.stmts },
+    merged: joinFlow(thenRes.exit, elseRes.exit, ctx.env),
+  };
 }
 
 function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
+  return resolveBlockWithFlow(stmts, ctx).stmts;
+}
+
+function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exit: BlockExit } {
   const result: TStmt[] = [];
   let env = ctx.env;
   let narrowedIndices = ctx.narrowedIndices;
   let narrowedPaths = ctx.narrowedPaths;
+  const declared = new Set<string>();
+  const shadowedOuterTy = new Map<string, Ty>();
+  let terminated = false;
+
   for (const s of stmts) {
     const currentCtx = { ...ctx, env, narrowedIndices, narrowedPaths };
+    if (s.kind === "if") {
+      const { stmt, merged } = resolveIfWithFlow(s, currentCtx);
+      result.push(stmt);
+      if (merged === "terminated") {
+        terminated = true;
+      } else {
+        env = merged.env;
+        narrowedPaths = merged.narrowedPaths;
+        narrowedIndices = merged.narrowedIndices;
+      }
+      continue;
+    }
+
     const [typed, nextEnv] = resolveStmt(s, currentCtx);
     result.push(typed);
+    if (s.kind === "let" || s.kind === "ghostLet") {
+      if (!declared.has(s.name)) {
+        const prevTy = lookup(env, s.name);
+        if (prevTy) shadowedOuterTy.set(s.name, prevTy);
+        declared.add(s.name);
+      }
+      narrowedPaths = dropShadowedNarrowedPaths(narrowedPaths, [s.name]);
+      narrowedIndices = narrowedIndices.filter(ni =>
+        !accessPathVars(ni.obj).has(s.name) && !accessPathVars(ni.idx).has(s.name));
+    }
     env = nextEnv;
+    if (isTerminatorKind(s.kind)) {
+      terminated = true;
+    }
     // Assignment narrowing (#340) & union reassignment tracking (#405):
     // assigning a non-optional value to an optional variable or field narrows it;
     // assigning a variant literal / same-variant spread / synth array-union
@@ -2816,35 +2959,14 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
         }
       }
     }
-    // Control-flow invalidation: if an `if`/`while`/`forof`/`switch` may assign
+    // Control-flow invalidation: if a `while`/`forof`/`switch` may assign
     // a narrowed variable or path, restore its declared storage type before
-    // subsequent statements (definite-assignment guards re-narrow below).
-    if (s.kind === "if" || s.kind === "while" || s.kind === "forof" || s.kind === "switch") {
+    // subsequent statements. (`if` is merged directly above via `joinFlow`.)
+    if (s.kind === "while" || s.kind === "forof" || s.kind === "switch") {
       const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw([s]);
       const inv = invalidateNarrowings(env, narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
       env = inv.env;
       narrowedPaths = inv.narrowedPaths;
-    }
-    // Definite-assignment guard (#340): `if (v === undefined) { v = nonOpt; }`
-    // guarantees `v` is present after the `if` on both branches.
-    if (s.kind === "if" && typed.kind === "if" && s.else.length === 0) {
-      const neg = negatedVarPresence(typed.cond);
-      if (neg && definitelyAssignsNonOptional(s.then, neg.varName, currentCtx)) {
-        env = refine(env, neg.varName, neg.innerTy);
-      }
-    }
-    // Flow narrowing: if (x === undefined) { return } narrows x for rest of block.
-    // Also handles compound: if (x === undefined || y === undefined) { return }
-    // Any terminator counts (return/throw/break/continue — same set as narrow's
-    // isTerminating): each exits the current block, so the rest of the block
-    // only runs when the guard was false.
-    if (s.kind === "if" && s.then.length > 0 && isTerminatorKind(s.then[s.then.length - 1].kind) && s.else.length === 0) {
-      if (typed.kind === "if") {
-        const narrowed = narrowWhenFalse(typed.cond, { ...currentCtx, env, narrowedPaths, narrowedIndices });
-        env = narrowed.env;
-        narrowedPaths = narrowed.narrowedPaths;
-        narrowedIndices = narrowed.narrowedIndices;
-      }
     }
     // Assert narrowing: `//@ assert k in m` adds atoms for the rest of the block.
     if (typed.kind === "assert") {
@@ -2854,7 +2976,10 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
       }
     }
   }
-  return result;
+  return {
+    stmts: result,
+    exit: terminated ? "terminated" : { env, narrowedPaths, narrowedIndices, declared, shadowedOuterTy },
+  };
 }
 
 function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
@@ -2990,16 +3115,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
     case "expr":
       return [{ kind: "expr", expr: resolveExpr(s.expr, ctx) }, ctx.env];
 
-    case "if": {
-      // Narrow optional<T> → T when checking !== undefined or undefined !==.
-      // For &&-chains, all positive optional checks narrow the then-branch;
-      // earlier checks are in scope when resolving later ones.
-      // Single-check === undefined narrows the else-branch.
-      const resolvedCond = resolveExpr(s.cond, ctx);
-      const thenCtx = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
-      const elseCtx = narrowWhenFalse(resolvedCond, ctx);
-      return [{ kind: "if", cond: resolvedCond, then: resolveBlock(s.then, thenCtx), else: resolveBlock(s.else, elseCtx) }, ctx.env];
-    }
+    case "if":
+      return [resolveIfWithFlow(s, ctx).stmt, ctx.env];
 
     case "while": {
       // Any variable or path mutated inside the loop body cannot keep a pre-loop
