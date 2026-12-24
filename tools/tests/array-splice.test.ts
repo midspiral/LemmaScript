@@ -44,7 +44,7 @@ export function f(): void {
   ${call};
 }
 `),
-      new RegExp(`Unsupported in-place mutation \`mk\\(\\.\\.\\.\\)\\.${method}\\(\\.\\.\\.\\)\``),
+      new RegExp(`Cannot mutate \`mk\\(\\.\\.\\.\\)\\.${method}\\(\\.\\.\\.\\)\` in place: receiver must be a variable or field path`),
     );
   }
 });

@@ -627,6 +627,14 @@ function buildPlaceWrite(recv: TExpr, newVal: Expr): { target: string; value: Ex
   return null;
 }
 
+/** Reject an in-place mutating call whose receiver is not a variable or field path. */
+function unsupportedInPlaceMutation(recv: TExpr, method: string): never {
+  throw new Error(
+    `Cannot mutate \`${describeReceiver(recv)}.${method}(...)\` in place: ` +
+    `receiver must be a variable or field path (bind it to a variable first).`,
+  );
+}
+
 /** Root variable of a writable Place receiver (`var`, `field` chain, or `checkedUnwrap`). */
 function placeRootVar(recv: TExpr): string | null {
   if (recv.kind === "var") return recv.name;
@@ -2148,12 +2156,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
     ? { kind: "if", cond: isNonEmpty, then: truncated, else: arrExpr }
     : truncated;
   const write = buildPlaceWrite(obj, nextArr);
-  if (!write) {
-    throw new Error(
-      `Unsupported in-place mutation \`${describeReceiver(obj)}.${method}(...)\`: ` +
-      `receiver is not a writable Place rooted at a variable (bind it to a variable or mutate through a field path).`,
-    );
-  }
+  if (!write) unsupportedInPlaceMutation(obj, method);
   return {
     method,
     result,
@@ -2183,12 +2186,7 @@ function lowerArraySplice(e: TExpr): { binds: Stmt[]; result: Expr; writeStmts: 
   const nextArr: Expr = { kind: "methodCall", obj: arrExpr, objTy: obj.ty, method: "splice", args: loweredArgs, monadic: false };
   const result: Expr = { kind: "methodCall", obj: arrExpr, objTy: obj.ty, method: "spliceRemoved", args: loweredArgs.slice(0, 2), monadic: false };
   const write = buildPlaceWrite(obj, nextArr);
-  if (!write) {
-    throw new Error(
-      `Unsupported in-place mutation \`${describeReceiver(obj)}.splice(...)\`: ` +
-      `receiver is not a writable Place rooted at a variable (bind it to a variable or mutate through a field path).`,
-    );
-  }
+  if (!write) unsupportedInPlaceMutation(obj, "splice");
   return {
     binds,
     result,
@@ -3016,10 +3014,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
               }
             }
           }
-          throw new Error(
-            `Unsupported in-place mutation \`${describeReceiver(recv)}.${f}(...)\`: ` +
-            `receiver is not a writable Place rooted at a variable (bind it to a variable or mutate through a field path).`,
-          );
+          unsupportedInPlaceMutation(recv, f);
         }
       }
       // Optional chaining on map.get at statement level: m.get(k)?.push(v)
