@@ -195,7 +195,7 @@ for (const args of [["--help"], ["-h"], ["gen", "--help"], ["check", "-h"]]) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
     assert.match(result.stdout, /^Usage: lsc <gen\|gen-check\|check\|regen\|extract\|info>/);
-    assert.match(result.stdout, /Default backend: dafny/);
+    assert.match(result.stdout, /Default backend: dafny \(gen-check and regen are Dafny-only\)/);
     assert.deepEqual(result.files, ["source.ts"]);
   });
 }

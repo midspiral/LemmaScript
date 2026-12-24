@@ -72,7 +72,7 @@ function printUsage(write: (line: string) => void): void {
   write("       lsc version");
   write("       lsc --help | -h");
   write("");
-  write("Default backend: dafny. Flags take the form --flag=value (e.g. --backend=lean).");
+  write("Default backend: dafny (gen-check and regen are Dafny-only). Flags take the form --flag=value (e.g. --backend=lean).");
 }
 
 async function main(): Promise<void> {
