@@ -1431,6 +1431,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ty = left.ty.inner;
         }
       }
+      else if (e.op === "||" && (
+        left.ty.kind === "int" || left.ty.kind === "nat" ||
+        left.ty.kind === "string" || left.ty.kind === "bool" ||
+        (left.kind === "index" && left.obj.ty.kind === "map" && left.ty.kind !== "unknown")
+      ) && e.right.kind === "var" && (e.right.name === "undefined" || e.right.name === "null")) {
+        ty = e.right.name === "null"
+          ? { kind: "optional", inner: left.ty, absent: "null" }
+          : { kind: "optional", inner: left.ty };
+      }
       else if (e.op === "||") ty = right.ty;
       else if (e.op === "/") {
         // `number / number` is real (floating-point) division: 3 / 2 === 1.5,

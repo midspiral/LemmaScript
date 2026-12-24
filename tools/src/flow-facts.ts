@@ -27,7 +27,7 @@
  * to `condition-facts.ts` so `resolve` and `narrow` stay in lockstep.
  */
 
-import type { RawExpr, RawStmt } from "./rawir.js";
+import type { RawChainStep, RawExpr, RawStmt } from "./rawir.js";
 import { forEachRawExprChild, walkRawStmts } from "./rawir.js";
 import type { TExpr, Ty } from "./typedir.js";
 import { tyEqual } from "./typedir.js";
@@ -523,7 +523,19 @@ export function invalidate(
     return e;
   };
 
-  // Static dotted spelling (`a.b`) through transparent `!` assertions.
+  // Reconstruct the receiver expression for the first `len` steps of an `optChain`.
+  const chainPrefix = (obj: RawExpr, chain: readonly RawChainStep[], len: number): RawExpr => {
+    let cur = obj;
+    for (let j = 0; j < len; j++) {
+      const step = chain[j]!;
+      if (step.kind === "field") cur = { kind: "field", obj: cur, field: step.name };
+      else if (step.kind === "index") cur = { kind: "index", obj: cur, idx: step.idx };
+      else cur = { kind: "call", fn: cur, args: step.args };
+    }
+    return cur;
+  };
+
+  // Static dotted spelling (`a.b`) through transparent `!` assertions and `?.` chains.
   const staticPath = (e: RawExpr): string | null => {
     const cur = unwrapNonNull(e);
     if (cur.kind === "var") return cur.name;
@@ -531,14 +543,17 @@ export function invalidate(
       const obj = staticPath(cur.obj);
       return obj ? `${obj}.${cur.field}` : null;
     }
+    if (cur.kind === "optChain") {
+      return staticPath(chainPrefix(cur.obj, cur.chain, cur.chain.length));
+    }
     return null;
   };
 
   // Record mutated target(s) of a receiver expression:
-  // - Pure var/field chains (through `!`) → exact root or dotted target.
+  // - Pure var/field chains (through `!` and `?.`) → exact root or dotted target.
   // - Branching receivers (`c ? m1 : m2`, `m1 ?? m2`, `m1 && m2`) → both sides.
-  // - Optional chains (`box?.m`), chained mutators (`m.set(...).delete(...)`),
-  //   and subscripted receivers (`grid[i].pop()`) → underlying object/root var.
+  // - Chained mutators (`m.set(...).delete(...)`) and subscripted receivers
+  //   (`grid[i].pop()`) → underlying object/root var.
   // - Fresh-value receivers (`[...xs].sort()`, `xs.slice().push(...)`) → ignored.
   const recordTarget = (recv: RawExpr, roots: Set<string>, dotted: Set<string>): void => {
     const cur = unwrapNonNull(recv);
@@ -559,7 +574,7 @@ export function invalidate(
       return;
     }
     if (cur.kind === "optChain") {
-      recordTarget(cur.obj, roots, dotted);
+      recordTarget(chainPrefix(cur.obj, cur.chain, cur.chain.length), roots, dotted);
       return;
     }
     if (cur.kind === "call" && !cur.nonMutating) {
@@ -582,15 +597,33 @@ export function invalidate(
     if (isResizingMethodName(method)) recordTarget(recv, resizeWholeRoots, resizeDottedTargets);
   };
 
+  const recordCalleeCall = (rawFn: RawExpr): void => {
+    const fn = unwrapNonNull(rawFn);
+    if (fn.kind === "field") {
+      recordMethodCall(fn.obj, fn.field);
+    } else if (fn.kind === "optChain" && fn.chain.length > 0) {
+      const last = fn.chain[fn.chain.length - 1]!;
+      if (last.kind === "field") {
+        recordMethodCall(chainPrefix(fn.obj, fn.chain, fn.chain.length - 1), last.name);
+      }
+    }
+  };
+
   const visitExpr = (e: RawExpr): void => {
     if (e.kind === "call" && !e.nonMutating) {
-      const fn = unwrapNonNull(e.fn);
-      if (fn.kind === "field") recordMethodCall(fn.obj, fn.field);
+      recordCalleeCall(e.fn);
     } else if (e.kind === "optChain") {
       for (let i = 0; i < e.chain.length; i++) {
         const st = e.chain[i]!;
-        if (st.kind !== "field" || e.chain[i + 1]?.kind !== "call") continue;
-        recordMethodCall(e.obj, st.name);
+        if (st.kind !== "call") continue;
+        if (i === 0) {
+          recordCalleeCall(e.obj);
+        } else {
+          const prev = e.chain[i - 1]!;
+          if (prev.kind === "field") {
+            recordMethodCall(chainPrefix(e.obj, e.chain, i - 1), prev.name);
+          }
+        }
       }
     }
   };

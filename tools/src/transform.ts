@@ -1028,6 +1028,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           ],
         };
       }
+      // Helper for `a || b`: wrap the truthy `a` branch when the `||` expression
+      // produces `Option<T>` or `Nullish<T>` (e.g. `x || null`, `m[k] || null`,
+      // `x || optFallback`).
+      const wrapOrPresent = (val: Expr): Expr => {
+        if (e.ty.kind === "nullish") {
+          return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [val] };
+        }
+        const rightIsAbsent = e.right.kind === "var" && (e.right.name === "undefined" || e.right.name === "null");
+        if (e.ty.kind === "optional" || rightIsAbsent) {
+          return { kind: "app", fn: "Some", args: [val] };
+        }
+        return val;
+      };
       // || on optional → match Some/None with default. JS `||` tests falsiness of
       // the *unwrapped* value, so when the inner type can be falsy the Some arm must
       // re-test (`Some(0) || 1 === 1`); array/user inners are always truthy and
@@ -1037,9 +1050,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const defaultExpr = lowerExpr(e.right, binds);
         const bound = matchBinder("value");
         const truthy = valueTruthyCond({ kind: "var", name: bound }, e.left.ty.inner);
+        const present = wrapOrPresent({ kind: "var", name: bound });
         const someBody: Expr = truthy
-          ? { kind: "if", cond: truthy, then: { kind: "var", name: bound }, else: defaultExpr }
-          : { kind: "var", name: bound };
+          ? { kind: "if", cond: truthy, then: present, else: defaultExpr }
+          : present;
         return {
           kind: "match", scrutinee: optExpr,
           arms: [
@@ -1058,10 +1072,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const right = lowerExpr(e.right, binds);
         const got: Expr = { kind: "index", arr: map, idx: key };
         const truthy = valueTruthyCond(got, e.left.obj.ty.value);
+        const present = wrapOrPresent(got);
         return {
           kind: "if",
           cond: { kind: "binop", op: "in", left: key, right: map },
-          then: truthy ? { kind: "if", cond: truthy, then: got, else: right } : got,
+          then: truthy ? { kind: "if", cond: truthy, then: present, else: right } : present,
           else: right,
         };
       }
@@ -1078,14 +1093,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           (e.left.ty.kind === "user" && e.right.ty.kind === "string"))) {
         const left = lowerExpr(e.left, binds);
         const right = lowerExpr(e.right, binds);
-        // `s || undefined` / `s || null` produces `Option<string>` — wrap the truthy branch in Some.
-        const rightIsUndef = e.right.kind === "var" && (e.right.name === "undefined" || e.right.name === "null");
         return {
           kind: "if",
           // strings carry the `length` marker — it renders to `|x|` in Dafny and
           // `.length` in Lean (whose String has no `.size` field).
           cond: { kind: "binop", op: ">", left: { kind: "field", obj: left, field: e.left.ty.kind === "string" ? "length" : "size" }, right: { kind: "num", value: 0 } },
-          then: rightIsUndef ? { kind: "app", fn: "Some", args: [left] } : left,
+          then: wrapOrPresent(left),
           else: right,
         };
       }
@@ -1108,7 +1121,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const left = lowerExpr(e.left, binds);
         const right = lowerExpr(e.right, binds);
         const truthy = valueTruthyCond(left, e.left.ty)!;
-        return { kind: "if", cond: truthy, then: left, else: right };
+        return { kind: "if", cond: truthy, then: wrapOrPresent(left), else: right };
       }
       // String concatenation: `+` with a string operand. Stringify int/nat
       // operands (Dafny NatToString, Lean toString) and join with arrayConcat

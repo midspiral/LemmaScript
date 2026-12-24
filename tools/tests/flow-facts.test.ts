@@ -525,6 +525,56 @@ test("review regressions: collection mutations, ghostAssign, associative path jo
       }
       return sum;
     }`],
+    ["b?.xs.push(1) preserves unrelated b.k in m", String.raw`
+    type Box = { xs: number[]; k: string };
+    //@ requires b.k in m
+    export function f(m: Record<string, number>, b: Box): number {
+      b?.xs.push(1);
+      return m[b.k] + 1;
+    }`],
+    ["narrowed optional number || null after if verifies", String.raw`
+    export function f(x: number | undefined): number | null {
+      if (x === undefined) { x = 0; }
+      return x || null;
+    }`],
+    ["narrowed optional number || null after switch verifies", String.raw`
+    type U = { kind: "a"; v: number } | { kind: "b"; v: number };
+    export function f(u: U): number | null {
+      let x: number | undefined = undefined;
+      switch (u.kind) {
+        case "a": x = u.v; break;
+        case "b": x = u.v; break;
+      }
+      return x || null;
+    }`],
+    ["chained while invariant with map lookup || null verifies", String.raw`
+    //@ requires k in m && m[k] === 0 && n >= 0
+    export function f(m: Record<string, number>, k: string, n: number): number {
+      let i = 0;
+      let cur = k;
+      while (i < n) {
+        //@ invariant 0 <= i && i <= n
+        //@ invariant cur in m
+        //@ invariant (m[cur] || null) === null
+        //@ decreases n - i
+        cur = k;
+        i = i + 1;
+      }
+      return i;
+    }`],
+    ["chained for-of invariant with map lookup || null verifies", String.raw`
+    //@ requires k in m && m[k] === 0
+    export function f(m: Record<string, number>, k: string, ks: number[]): number {
+      let cur = k;
+      let sum = 0;
+      for (const q of ks) {
+        //@ invariant cur in m
+        //@ invariant (m[cur] || null) === null
+        cur = k;
+        sum = sum + q;
+      }
+      return sum;
+    }`],
   ];
 
   for (const [label, src] of verified) {
@@ -575,6 +625,27 @@ test("review regressions: collection mutations, ghostAssign, associative path jo
         return 0;
       }
       return m[xs.length] === undefined ? 1 : 0;
+    }`],
+    ["xs?.push!(0) must invalidate xs.length in m", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, xs: number[]): number {
+      if (xs.length in m) {
+        xs?.push!(0);
+      } else {
+        return 0;
+      }
+      return m[xs.length] === undefined ? 1 : 0;
+    }`],
+    ["b?.xs.push(1) must invalidate b.xs.length in m", String.raw`
+    type Box = { xs: number[]; k: string };
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, b: Box): number {
+      if (b.xs.length in m) {
+        b?.xs.push(1);
+      } else {
+        return 0;
+      }
+      return m[b.xs.length] === undefined ? 1 : 0;
     }`],
   ];
   for (const [label, src] of rejectedSoundness) {
