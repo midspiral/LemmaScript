@@ -155,7 +155,7 @@ The resolve pass uses linked environments (Scheme-style). Each binding is a fram
 interface Env { name: string; ty: Ty; parent: Env | null }
 ```
 
-`let` extends the chain. Lookup walks it; extending a scope does not mutate or copy existing frames. `resolveStmt` returns `[TStmt, Env]` so bindings thread through a block. Block-creating constructs (`if`, `while`, `forof`, `switch`) call `resolveBlock`; inner bindings don't leak out. `let x = init` resolves init before adding x to the env. [Callback](#callback-binding-and-lowering) frames add an `onRead` hook, a replacement value, or a symbolic rest pack; shadowing is unchanged.
+`let` extends the chain. Lookup walks it; extending a scope does not mutate or copy existing frames. `resolveStmt` returns `[TStmt, Env]` so bindings thread through a block. `while`, `forof`, and `switch` resolve their bodies with `resolveBlock` so inner bindings don't leak out. `if`/`else` uses `resolveBlockWithFlow` and `joinFlow` to keep inner bindings scoped while merging surviving narrowings on outer variables, paths, and map indices after the `if`. `let x = init` resolves init before adding x to the env. [Callback](#callback-binding-and-lowering) frames add an `onRead` hook, a replacement value, or a symbolic rest pack; shadowing is unchanged.
 
 ## Known Limitations
 
