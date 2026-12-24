@@ -255,6 +255,77 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+const SEQ_SPLICE = `function SeqSplice<T>(s: seq<T>, start: int, deleteCount: int, items: seq<T>): seq<T>
+  ensures |SeqSplice(s, start, deleteCount, items)| <= |s| + |items|
+  ensures deleteCount <= 0 ==> |SeqSplice(s, start, deleteCount, items)| == |s| + |items|
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[..actualStart] + items + s[actualStart + actualDelete..]
+}`;
+
+const SEQ_SPLICE_REMOVED = `function SeqSpliceRemoved<T>(s: seq<T>, start: int, deleteCount: int): seq<T>
+  ensures |SeqSpliceRemoved(s, start, deleteCount)| <= |s|
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[actualStart..actualStart + actualDelete]
+}`;
+
+const SEQ_AT = `function SeqAt<T>(s: seq<T>, i: int): Option<T>
+{
+  var idx := if i < 0 then |s| + i else i;
+  if 0 <= idx < |s| then Some(s[idx]) else None
+}`;
+
+const STRING_AT = `function StringAt(s: string, i: int): Option<string>
+{
+  var idx := if i < 0 then |s| + i else i;
+  if 0 <= idx < |s| then Some([s[idx]]) else None
+}`;
+
+const STRING_CHAR_AT = `function StringCharAt(s: string, i: int): string
+  ensures 0 <= i < |s| ==> StringCharAt(s, i) == [s[i]]
+  ensures (i < 0 || i >= |s|) ==> StringCharAt(s, i) == ""
+{
+  if 0 <= i < |s| then [s[i]] else ""
+}`;
+
+// First-occurrence string-to-string replacement when the replacement is a
+// `$`-free literal (avoids scanning the replacement for `$` substitutions).
+const STRING_REPLACE_LITERAL = `function StringReplaceLiteral(s: string, search: string, replacement: string): string
+{
+  var idx := StringIndexOf(s, search);
+  if idx < 0 then s
+  else s[..idx] + replacement + s[idx + |search|..]
+}`;
+
+// ECMA-262 GetSubstitution for plain string search (no capture groups):
+// only `$$`, `$&`, `$\``, and `$'` expand; all other `$` sequences stay literal.
+const STRING_SUBST = `function StringSubst(rep: string, m: string, pre: string, post: string): string
+  decreases |rep|
+  ensures '$' !in rep ==> StringSubst(rep, m, pre, post) == rep
+{
+  if |rep| == 0 then ""
+  else if rep[0] == '$' && |rep| >= 2 && rep[1] in "$&\`'" then
+    (if rep[1] == '$' then "$"
+     else if rep[1] == '&' then m
+     else if rep[1] == '\`' then pre
+     else post)
+    + StringSubst(rep[2..], m, pre, post)
+  else [rep[0]] + StringSubst(rep[1..], m, pre, post)
+}`;
+
+// General first-occurrence string-to-string replacement with JS `$` substitution.
+const STRING_REPLACE = `function StringReplace(s: string, search: string, replacement: string): string
+{
+  var idx := StringIndexOf(s, search);
+  if idx < 0 then s
+  else s[..idx] + StringSubst(replacement, search, s[..idx], s[idx + |search|..]) + s[idx + |search|..]
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -671,7 +742,15 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  SeqSplice: SEQ_SPLICE,
+  SeqSpliceRemoved: SEQ_SPLICE_REMOVED,
+  SeqAt: SEQ_AT,
+  StringAt: STRING_AT,
+  StringCharAt: STRING_CHAR_AT,
   StringIndexOf: STRING_INDEX_OF,
+  StringReplaceLiteral: STRING_REPLACE_LITERAL,
+  StringSubst: STRING_SUBST,
+  StringReplace: STRING_REPLACE,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
   StringStartsWithAt: STRING_STARTS_WITH_AT,

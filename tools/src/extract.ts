@@ -349,14 +349,43 @@ function detectCrossFileExtern(
   if (isAssertionSignature(sig)) {
     throw new Error(`Imported assertion function '${callee.getText()}' is not supported`);
   }
-  // Includes global declarations selected by TypeScript without an import edge.
-  _validateDependency(externalDecl.getSourceFile());
+  // Replacing a receiver by an extern name must preserve its evaluation.
+  const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
+    || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
+      && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
+      && isStaticCallee(n.getExpression()));
+  if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
+    if (overloaded) {
+      throw new Error(`Imported overload '${callee.getText()}' requires a static, non-optional callee`);
+    }
+    return null;
+  }
+  // Skip interface/type-literal member signatures (they belong to record values,
+  // not static cross-file functions) and any dotted call rooted at a parameter
+  // or local variable (whose behavior depends on that value, not a global).
+  if (Node.isPropertySignature(externalDecl) || Node.isMethodSignature(externalDecl)) {
+    return null;
+  }
   let qualified: string;
   if (Node.isPropertyAccessExpression(callee)) {
-    qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
+    const parts: string[] = [callee.getName()];
+    let cur: Expression = callee.getExpression();
+    while (Node.isPropertyAccessExpression(cur)) {
+      parts.unshift(cur.getName());
+      cur = cur.getExpression();
+    }
+    const rootDecls = cur.getSymbol()?.getDeclarations() ?? [];
+    if (rootDecls.some(d => Node.isParameterDeclaration(d) || Node.isBindingElement(d) ||
+        (Node.isVariableDeclaration(d) && !Node.isSourceFile(d.getVariableStatement()?.getParent())))) {
+      return null;
+    }
+    parts.unshift(cur.getText());
+    qualified = parts.join(".");
   } else {
     qualified = callee.getText();
   }
+  // Includes global declarations selected by TypeScript without an import edge.
+  _validateDependency(externalDecl.getSourceFile());
   // An explicit caller-side extern remains authoritative.
   const explicit = _externs.get(qualified);
   if (explicit) return { extern: explicit, source: externalDecl };
@@ -364,14 +393,6 @@ function detectCrossFileExtern(
   let signatureSource = externalDecl;
   let callSignature: ImportedCallSignature | undefined;
   if (overloaded) {
-    // Replacing a receiver by an extern name must preserve its evaluation.
-    const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
-      || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
-        && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
-        && isStaticCallee(n.getExpression()));
-    if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
-      throw new Error(`Imported overload '${qualified}' requires a static, non-optional callee`);
-    }
     // TypeScript returns a recovery signature even when overload resolution
     // fails. Do not turn that signature into a trusted extern.
     const callSource = call.getSourceFile();
@@ -1751,7 +1772,9 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
               else if (!tsType.includes(" | undefined")) tsType = `${tsType} | undefined`;
               fieldTy = wrapNullability(fieldTy, false, true);
             }
-            fields.push({ name: prop.getName(), tsType, type: fieldTy });
+            const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+              ? { isMethod: true as const } : {};
+            fields.push({ name: prop.getName(), tsType, type: fieldTy, ...isMethod });
           }
           return { name: tag, fields };
         });
@@ -1776,8 +1799,11 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const fields: FieldInfo[] = [];
           for (const prop of type.getProperties()) {
             if (prop.getName() === disc) continue;
+            const propDecl = prop.getDeclarations()[0];
+            const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+              ? { isMethod: true as const } : {};
             const propType = prop.getTypeAtLocation(decl);
-            fields.push({ name: prop.getName(), tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) });
+            fields.push({ name: prop.getName(), tsType: typeToString(propType), type: extractTy(propType, undefined, ctx), ...isMethod });
           }
           return { name, typeParams: tpField, kind: "discriminated-union", discriminant: disc, variants: [{ name: tag, fields }] };
         }
@@ -1895,8 +1921,10 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
   for (const prop of props) {
     const propDecl = prop.getDeclarations()[0];
     const optionalKey = propDecl && (propDecl as any).hasQuestionToken?.() ? { optionalKey: true } : {};
+    const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+      ? { isMethod: true as const } : {};
     const override = overrides?.get(prop.getName());
-    if (override) { fields.push({ name: prop.getName(), tsType: override, type: parseSpecType(override), ...optionalKey }); continue; }
+    if (override) { fields.push({ name: prop.getName(), tsType: override, type: parseSpecType(override), ...optionalKey, ...isMethod }); continue; }
 
     const propType = prop.getTypeAtLocation(locationNode);
     let tsType = typeToString(propType);
@@ -1939,7 +1967,7 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
       }
     }
 
-    fields.push({ name: prop.getName(), tsType, type: fieldTy, ...optionalKey });
+    fields.push({ name: prop.getName(), tsType, type: fieldTy, ...optionalKey, ...isMethod });
   }
   return { name, kind: "record", fields };
 }

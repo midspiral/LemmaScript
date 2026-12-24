@@ -73,6 +73,8 @@ export const BUILTINS = {
   "array.pop": { ret: optElem, pure: false },
   "array.push": { ret: self, pure: false, argSlot: arrElemAll },
   "array.unshift": { ret: self, pure: false, argSlot: arrElemAll },
+  "array.splice": { ret: self, pure: false,
+    argSlot: (objTy, i) => i >= 2 && objTy.kind === "array" ? objTy.elem : null },
   "array.concat": { ret: self, pure: true },
   "array.sort": { ret: self, pure: false,
     hof: { shape: "comparator" } },
@@ -115,6 +117,7 @@ export const BUILTINS = {
     } },
   "array.with": { ret: (objTy) => objTy, pure: true,
     intArgPositions: [0], argSlot: arrElemAt1 },
+  "array.at": { ret: optElem, pure: true },
 
   // ── string ────────────────────────────────────────────────
   "string.trim": { ret: STRING, pure: true },
@@ -131,6 +134,9 @@ export const BUILTINS = {
   "string.startsWith": { ret: BOOL, pure: true },
   "string.endsWith": { ret: BOOL, pure: true },
   "string.indexOf": { ret: INT, pure: true },
+  "string.at": { ret: () => ({ kind: "optional", inner: { kind: "string" } }), pure: true },
+  "string.charAt": { ret: STRING, pure: true },
+  "string.replace": { ret: STRING, pure: true },
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,

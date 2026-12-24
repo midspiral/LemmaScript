@@ -647,6 +647,18 @@ function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     }
     return ctx;
   }
+  // Bare optional chain in truthy position (`opt?.startsWith(p)`, `opt?.flag`):
+  // when `opt` is absent the chain evaluates to `undefined` (falsy), so inside
+  // the truthy branch `opt` is definitely present.
+  if (cond.kind === "optChain" && cond.obj.ty.kind === "optional" && !cond.obj.ty.fromNullish) {
+    if (cond.obj.kind === "var") {
+      return withEnv(ctx, refine(ctx.env, cond.obj.name, cond.obj.ty.inner));
+    }
+    const path = asTExprAccessPath(cond.obj, ctx.inSpec);
+    if (path) {
+      return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: cond.obj.ty.inner }] };
+    }
+  }
   // Positive discriminant check (`x.kind === "bool"`, `"bool" === x.kind`, or
   // `x.kind !== "other"` on a 2-variant union): record the variant so field
   // reads on the path resolve against that variant's field types.
@@ -1850,13 +1862,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
         return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
       }
-      // Extern dispatch: `NS.method(args)` where NS.method is declared via
-      // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
-      // rest of the pipeline sees an ordinary named call. Pure externs remain
-      // expressions; `//@ impure` externs are lifted as method calls.
-      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = !binding(ctx.env, e.fn.obj.name) ? ctx.externs.get(qualified) : undefined;
+      // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
+      // callee is declared via `//@ extern` or cross-file auto-extern, and the
+      // root identifier is not shadowed by a local or parameter binding. Rewrite
+      // into a flat-name call (`a_b_method(args)`) so the rest of the pipeline
+      // sees an ordinary named call. Pure externs remain expressions; `//@ impure`
+      // externs are lifted as method calls.
+      if (e.fn.kind === "field") {
+        const qualified = rawCalleeName(e.fn);
+        const root = rawCalleeRoot(e.fn);
+        const ext = qualified && root && !binding(ctx.env, root) ? ctx.externs.get(qualified) : undefined;
         if (ext) {
           if (ext.impure && ctx.inSpec)
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
@@ -1909,6 +1924,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           args = [{ ...args[0], ty: storage }];
         }
       }
+      if (builtinId === "string.replace") {
+        if (args.length !== 2 || args[0].ty.kind !== "string" || args[1].ty.kind !== "string") {
+          throw new Error("string.replace() requires two string arguments (RegExp searches and replacer functions are not supported)");
+        }
+      }
       let ty = inferMethodReturnTy(fn, args, ctx);
       // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
@@ -1935,8 +1955,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      const isFnField = fn.kind === "field" && fn.ty.kind === "fn" && !builtinId &&
+        !isMethodField(fn.obj.ty, fn.field, fn.ofVariant, ctx);
+      const callKind: CallKind = isFnField ? "pure" : classifyCall(e.fn, ctx);
+      return { kind: "call", fn, args, ty, callKind,
         ...(builtinId ? { builtinId } : {}),
+        ...(isFnField ? { fnField: true as const } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
         ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
     }
@@ -3093,8 +3117,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Syntactic purity: no while, no for-of, no mutable let (in the function's
- *  own statements), and no havoc anywhere (including inside lambdas). */
+/** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
+ *  function's own statements, and no `havoc` anywhere (including inside lambdas).
+ *  Exhaustive over `RawStmt` so any new statement kind must be classified
+ *  explicitly; `computePureFns` propagates syntactic impurity to callers. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
@@ -3102,7 +3128,28 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true;
+    switch (s.kind) {
+      case "return":
+      case "if":
+      case "switch":
+        return;
+      case "let":
+        if (s.mutable) impure = true;
+        return;
+      case "while":
+      case "forof":
+      case "assign":
+      case "expr":
+      case "break":
+      case "continue":
+      case "throw":
+      case "assert":
+      case "ghostLet":
+      case "ghostAssign":
+        impure = true;
+        return;
+      default: { const _: never = s; void _; }
+    }
   });
   return !impure;
 }
@@ -3122,6 +3169,22 @@ function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>)
   stmts.forEach(visitStmt);
 }
 
+function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, ctx: Ctx): boolean {
+  const expanded = expandAlias(objTy, ctx.typeDecls);
+  if (expanded.kind !== "user") return false;
+  const decl = findDecl(ctx, tyBaseName(expanded.name));
+  if (decl?.kind === "record") {
+    return decl.fields?.find(f => f.name === field)?.isMethod === true;
+  }
+  if (decl?.kind === "discriminated-union" && decl.variants) {
+    if (ofVariant) {
+      return decl.variants.find(v => v.name === ofVariant)?.fields.find(f => f.name === field)?.isMethod === true;
+    }
+    return decl.variants.some(v => v.fields.find(f => f.name === field)?.isMethod === true);
+  }
+  return false;
+}
+
 /** Dotted/bare spelling of a raw call target, when statically named. */
 function rawCalleeName(e: RawExpr): string | null {
   if (e.kind === "var") return e.name;
@@ -3129,6 +3192,12 @@ function rawCalleeName(e: RawExpr): string | null {
     const obj = rawCalleeName(e.obj);
     return obj ? `${obj}.${e.field}` : null;
   }
+  return null;
+}
+
+function rawCalleeRoot(e: RawExpr): string | null {
+  if (e.kind === "var") return e.name;
+  if (e.kind === "field") return rawCalleeRoot(e.obj);
   return null;
 }
 

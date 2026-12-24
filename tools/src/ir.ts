@@ -36,7 +36,7 @@ export type Expr =
   | { kind: "emptyMap" }
   | { kind: "emptySet" }
   | { kind: "mapLiteral"; entries: MapEntry[] }
-  | { kind: "methodCall"; obj: Expr; objTy: Ty; method: string; args: Expr[]; monadic: boolean }
+  | { kind: "methodCall"; obj: Expr; objTy: Ty; method: string; args: Expr[]; monadic: boolean; fnField?: true }
   | { kind: "lambda"; params: Param[]; body: Stmt[]; typedParams?: boolean }
   | { kind: "if"; cond: Expr; then: Expr; else: Expr }
   | { kind: "match"; scrutinee: Expr; arms: MatchArm[] }

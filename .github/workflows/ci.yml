@@ -25,12 +25,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOC_CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ -n "$PR_BASE" ]; then
-            git fetch --no-tags --depth=1 origin "$PR_BASE"
-            node .github/scripts/loc-report.mjs --base "$PR_BASE" --github-check | tee -a "$GITHUB_STEP_SUMMARY"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+          # On pull_request, actions/checkout checks out the synthetic merge of
+          # current main (HEAD^1) and the PR head (HEAD^2), so HEAD~1 is always
+          # the exact base merged into HEAD — unlike pull_request.base.sha, which
+          # goes stale once other PRs land on main. On push, HEAD~1 is the prior
+          # commit on main.
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             node .github/scripts/loc-report.mjs --base HEAD~1 --github-check | tee -a "$GITHUB_STEP_SUMMARY"
           else
             node .github/scripts/loc-report.mjs --github-check | tee -a "$GITHUB_STEP_SUMMARY"
