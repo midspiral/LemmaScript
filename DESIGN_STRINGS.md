@@ -38,7 +38,7 @@ Character-sensitive helpers use the selected Dafny character representation.
 
 | Operation | Unicode-scalar | UTF-16 |
 |---|---|---|
-| Length, indexing, slicing, `charAt`, `charCodeAt`, search offsets | Scalar positions and values | Code-unit positions and values |
+| Length, indexing, `at`, slicing, `charAt`, `charCodeAt`, search offsets | Scalar positions and values | Code-unit positions and values |
 | Concatenation, equality, prefixes/suffixes, `repeat`, `trim*` | Preserves the operation's meaning on well-formed scalar strings | Preserves the operation's meaning on code-unit strings |
 | `String.fromCharCode(n)` | Requires a Unicode scalar value | Requires `0 <= n < 0x10000`; wrapping is not modeled |
 | `toLowerCase`, `toUpperCase` | Axiomatic; specified only for all-ASCII input | Same restriction |

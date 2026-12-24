@@ -431,6 +431,7 @@ function emitExpr(e: Expr): string {
         if (e.method === "with")     return `${obj}[${args[0]} := ${args[1]}]`;
         if (e.method === "includes") return args.length > 1 ? `(${args[0]} in ${obj}[${args[1]}..])` : `(${args[0]} in ${obj})`;
         if (e.method === "indexOf") { needPreamble("SeqIndexOf"); return args.length > 1 ? `SeqIndexOfFrom(${obj}, ${args[0]}, ${args[1]})` : `SeqIndexOf(${obj}, ${args[0]})`; }
+        if (e.method === "at" && args.length === 1) { needPreamble("OptionType"); needPreamble("SeqAt"); return `SeqAt(${obj}, ${args[0]})`; }
         if (e.method === "push")     return `(${obj} + [${args.join(", ")}])`;
         if (e.method === "unshift")  return `([${args.join(", ")}] + ${obj})`;
         if (e.method === "concat")   return `(${obj} + [${args.join(", ")}])`;
@@ -616,6 +617,7 @@ function emitExpr(e: Expr): string {
           return `(|${obj}| >= |${args[0]}| && ${obj}[..|${args[0]}|] == ${args[0]})`;
         }
         if (e.method === "charCodeAt") return `(${obj}[${args[0]}] as int)`;
+        if (e.method === "at" && args.length === 1) { needPreamble("OptionType"); needPreamble("StringAt"); return `StringAt(${obj}, ${args[0]})`; }
         if (e.method === "charAt" && args.length === 1) {
           needPreamble("StringCharAt");
           return `StringCharAt(${obj}, ${args[0]})`;
