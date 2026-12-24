@@ -2114,7 +2114,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                       value = { kind: "var", name: restName };
                     }
                     value = { kind: "call",
-                      fn: { kind: "field", obj: value, field: "delete" }, args: [key] };
+                      fn: { kind: "field", obj: value, field: "delete" }, args: [key], nonMutating: true };
                   }
                 } else {
                   let key: RawExpr;

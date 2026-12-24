@@ -34,6 +34,7 @@ import { tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 import { declOf, declOfDotted, tyBaseName, remainingVariant } from "./typedecls.js";
 import { parseSpecType } from "./spec-type.js";
+import { isMutatingMethodName, isKeyRemovingMethodName } from "./builtins.js";
 import {
   presentFact,
   pureIndexKey,
@@ -480,16 +481,21 @@ export function rawCalleeRoot(e: RawExpr): string | null {
 }
 
 /** Drop every flow fact in `state` (variable refinements, path narrowings, and
- *  `k in m` atoms) that may be falsified by assignments or map `delete`/`clear`
- *  calls anywhere in `stmts` or `extraExpr`.
+ *  `k in m` atoms) that may be falsified by assignments, ghost assignments, or
+ *  mutating collection calls anywhere in `stmts` or `extraExpr`.
  *  - Whole-variable writes (`x = ...`) clear `vars[x]`, drop all `paths`
- *    rooted at `x`, and drop all `indices` mentioning `x`.
+ *    referencing `x`, and drop all `indices` mentioning `x`.
  *  - Dotted writes (`a.b = ...`) preserve `vars[a]` and parent union variants
  *    on `a`, dropping only `paths` and `indices` at or below `a.b` (unless
  *    `opts.isDiscriminantWrite(a, b)` reports a union discriminant write,
  *    which invalidates all narrowings on `a`).
- *  - Map `delete` / `clear` calls drop `indices` whose map `obj` matches the
- *    mutated receiver (or all `indices` if the receiver has no static root). */
+ *  - Key-removing collection calls (`delete`, `clear`, skipping `nonMutating`
+ *    synthetic copies) drop `indices` whose map `obj` matches the receiver.
+ *  - Mutating collection calls (`BUILTINS` with `mutates`, e.g. `push`, `pop`,
+ *    `splice`, `set`, `add`, `delete`) drop `paths` and `indices.obj` strictly
+ *    below the mutated receiver and `indices.idx` at or below it (`xs.length`
+ *    after `xs.push(0)`), while preserving presence/variant narrowings on the
+ *    receiver itself (`box.xs`). */
 export function invalidate(
   state: FlowState,
   stmts: readonly RawStmt[],
@@ -503,35 +509,49 @@ export function invalidate(
   const dottedTargets = new Set<string>();
   const mapWholeRoots = new Set<string>();
   const mapDottedTargets = new Set<string>();
+  const mutWholeRoots = new Set<string>();
+  const mutDottedTargets = new Set<string>();
   let dropAllIndices = false;
 
-  const recordMapMutation = (recv: RawExpr): void => {
-    const dotted = rawCalleeName(recv);
-    if (dotted) {
-      if (dotted.includes(".")) mapDottedTargets.add(dotted);
-      else mapWholeRoots.add(dotted);
+  const recordTarget = (recv: RawExpr, roots: Set<string>, dotted: Set<string>): void => {
+    const name = rawCalleeName(recv);
+    if (name) {
+      if (name.includes(".")) dotted.add(name);
+      else roots.add(name);
     } else {
       const root = rawCalleeRoot(recv);
-      if (root) mapWholeRoots.add(root);
+      if (root) roots.add(root);
       else dropAllIndices = true;
     }
   };
 
   const visitExpr = (e: RawExpr): void => {
-    if (e.kind === "call" && e.fn.kind === "field" &&
-        (e.fn.field === "delete" || e.fn.field === "clear")) {
-      recordMapMutation(e.fn.obj);
-    } else if (e.kind === "optChain" && e.chain.some((st, i) =>
-        st.kind === "field" && (st.name === "delete" || st.name === "clear") &&
-        e.chain[i + 1]?.kind === "call")) {
-      const root = rawCalleeRoot(e.obj);
-      if (root) mapWholeRoots.add(root);
-      else dropAllIndices = true;
+    if (e.kind === "call" && !e.nonMutating && e.fn.kind === "field") {
+      if (isKeyRemovingMethodName(e.fn.field)) {
+        recordTarget(e.fn.obj, mapWholeRoots, mapDottedTargets);
+      }
+      if (isMutatingMethodName(e.fn.field)) {
+        recordTarget(e.fn.obj, mutWholeRoots, mutDottedTargets);
+      }
+    } else if (e.kind === "optChain") {
+      for (let i = 0; i < e.chain.length; i++) {
+        const st = e.chain[i]!;
+        if (st.kind !== "field" || e.chain[i + 1]?.kind !== "call") continue;
+        const root = rawCalleeRoot(e.obj);
+        if (isKeyRemovingMethodName(st.name)) {
+          if (root) mapWholeRoots.add(root);
+          else dropAllIndices = true;
+        }
+        if (isMutatingMethodName(st.name)) {
+          if (root) mutWholeRoots.add(root);
+          else dropAllIndices = true;
+        }
+      }
     }
   };
 
   walkRawStmts(stmts, s => {
-    if (s.kind === "assign") {
+    if (s.kind === "assign" || s.kind === "ghostAssign") {
       if (s.target.includes(".")) {
         const parts = s.target.split(".");
         if (parts.length === 2 && opts?.isDiscriminantWrite?.(parts[0]!, parts[1]!)) {
@@ -554,9 +574,26 @@ export function invalidate(
   }
 
   if (wholeRoots.size === 0 && dottedTargets.size === 0 &&
-      mapWholeRoots.size === 0 && mapDottedTargets.size === 0 && !dropAllIndices) {
+      mapWholeRoots.size === 0 && mapDottedTargets.size === 0 &&
+      mutWholeRoots.size === 0 && mutDottedTargets.size === 0 && !dropAllIndices) {
     return state;
   }
+
+  const hitsTarget = (p: AccessPath, roots: Set<string>, dotted: Set<string>): boolean => {
+    for (const v of accessPathVars(p)) if (roots.has(v)) return true;
+    for (const dt of dotted) if (pathAtOrBelowTarget(p, dt)) return true;
+    return false;
+  };
+  const strictlyBelowMutated = (p: AccessPath): boolean => {
+    if (mutWholeRoots.has(p.rootVar) && p.steps.length > 0) return true;
+    for (const s of p.steps) {
+      if (s.kind === "index" && s.vars.some(v => mutWholeRoots.has(v))) return true;
+    }
+    for (const dt of mutDottedTargets) {
+      if (pathAtOrBelowTarget(p, dt) && p.steps.length > dt.split(".").length - 1) return true;
+    }
+    return false;
+  };
 
   // 1. vars: drop whole-variable assignments.
   let varsChanged = false;
@@ -568,25 +605,20 @@ export function invalidate(
     for (const root of wholeRoots) (vars as Map<string, Ty>).delete(root);
   }
 
-  // 2. paths: drop paths referencing wholeRoots or at/below dottedTargets.
-  const paths = state.paths.length === 0 ? state.paths : state.paths.filter(np => {
-    for (const v of accessPathVars(np.path)) if (wholeRoots.has(v)) return false;
-    for (const dt of dottedTargets) {
-      if (pathAtOrBelowTarget(np.path, dt)) return false;
-    }
-    return true;
-  });
+  // 2. paths: drop paths touching assigned targets or strictly below mutated collections.
+  const paths = state.paths.length === 0 ? state.paths : state.paths.filter(np =>
+    !hitsTarget(np.path, wholeRoots, dottedTargets) &&
+    !strictlyBelowMutated(np.path));
 
-  // 3. indices: drop `k in m` atoms touching any assigned target or deleted/cleared map.
-  const hitsTarget = (p: AccessPath, roots: Set<string>, dotted: Set<string>): boolean => {
-    for (const v of accessPathVars(p)) if (roots.has(v)) return true;
-    for (const dt of dotted) if (pathAtOrBelowTarget(p, dt)) return true;
-    return false;
-  };
+  // 3. indices: drop `k in m` atoms touching any assigned target, a key-removing
+  //    mutation on `m`, a collection mutation strictly above `m`, or any
+  //    collection mutation on `k` (e.g. `xs.length` or `xs`).
   const indices = dropAllIndices ? [] : state.indices.length === 0 ? state.indices : state.indices.filter(ni =>
     !hitsTarget(ni.obj, wholeRoots, dottedTargets) &&
     !hitsTarget(ni.idx, wholeRoots, dottedTargets) &&
-    !hitsTarget(ni.obj, mapWholeRoots, mapDottedTargets));
+    !hitsTarget(ni.obj, mapWholeRoots, mapDottedTargets) &&
+    !strictlyBelowMutated(ni.obj) &&
+    !hitsTarget(ni.idx, mutWholeRoots, mutDottedTargets));
 
   return { vars, paths, indices };
 }
@@ -618,6 +650,15 @@ function latestNarrowedPath(
   return undefined;
 }
 
+/** The refinement both sides satisfy: equal types, or `T | undefined` / `T | null`
+ *  when one side is `T` (preserving partial `Nullish<T>` narrowing). */
+function weakerTy(a: Ty, b: Ty): Ty | null {
+  if (tyEqual(a, b)) return a;
+  if (a.kind === "optional" && tyEqual(a.inner, b)) return a;
+  if (b.kind === "optional" && tyEqual(b.inner, a)) return b;
+  return null;
+}
+
 function joinNarrowedPaths(aPaths: readonly NarrowedPath[], bPaths: readonly NarrowedPath[]): NarrowedPath[] {
   if (aPaths.length === 0 || bPaths.length === 0) return [];
   const seen: AccessPath[] = [];
@@ -625,22 +666,18 @@ function joinNarrowedPaths(aPaths: readonly NarrowedPath[], bPaths: readonly Nar
   for (const np of aPaths) {
     if (seen.some(p => accessPathsEqual(p, np.path))) continue;
     seen.push(np.path);
-    const la = latestNarrowedPath(aPaths, np.path);
-    const lb = latestNarrowedPath(bPaths, np.path);
-    if (!la || !lb) continue;
+    // Join presence and variant facts independently, presence first, so `join`
+    // stays associative when identical variants later join with a different variant.
+    const na = latestNarrowedPath(aPaths, np.path, false);
+    const nb = latestNarrowedPath(bPaths, np.path, false);
+    const weakNonVar = na && nb ? weakerTy(na.narrowedTy, nb.narrowedTy) : null;
+    if (weakNonVar) joined.push({ path: np.path, narrowedTy: weakNonVar });
+
     const va = latestNarrowedPath(aPaths, np.path, true);
     const vb = latestNarrowedPath(bPaths, np.path, true);
-    if (va && vb && va.variant === vb.variant && tyEqual(la.narrowedTy, lb.narrowedTy)) {
-      joined.push({ path: np.path, narrowedTy: la.narrowedTy, variant: va.variant });
-    } else {
-      // Variants diverged (or only one branch had a variant): still preserve a
-      // shared non-variant narrowing (e.g., `box.sh` narrowed from `Option<Shape>`
-      // to `Shape` before splitting on `box.sh.kind`).
-      const na = latestNarrowedPath(aPaths, np.path, false);
-      const nb = latestNarrowedPath(bPaths, np.path, false);
-      if (na && nb && tyEqual(na.narrowedTy, nb.narrowedTy)) {
-        joined.push({ path: np.path, narrowedTy: na.narrowedTy });
-      }
+    if (va && vb && va.variant === vb.variant) {
+      const weakVar = weakerTy(va.narrowedTy, vb.narrowedTy);
+      if (weakVar) joined.push({ path: np.path, narrowedTy: weakVar, variant: va.variant });
     }
   }
   return joined;
@@ -655,6 +692,7 @@ function joinNarrowedIndices(aIndices: readonly NarrowedIndex[], bIndices: reado
 /** Semilattice join of two branch exits:
  *  - `"terminated"` is the identity (bottom element): if both terminate, the
  *    join is `"terminated"`; if one terminates, the other survives intact.
+ *  - Where one side has `T` and the other `optional<T>`, keep `optional<T>`.
  *  - Otherwise, keep variable refinements, path narrowings, and `k in m` atoms
  *    that agree on both exits. Dropping a variable refinement widens it back
  *    to its declared storage type in `Env`. */
@@ -665,7 +703,8 @@ export function join(a: FlowExit, b: FlowExit): FlowExit {
   const vars = new Map<string, Ty>();
   for (const [name, ta] of a.vars) {
     const tb = b.vars.get(name);
-    if (tb && tyEqual(ta, tb)) vars.set(name, ta);
+    const weak = tb ? weakerTy(ta, tb) : null;
+    if (weak) vars.set(name, weak);
   }
 
   return {

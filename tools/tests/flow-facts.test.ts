@@ -122,16 +122,21 @@ test("flow-facts semilattice laws: join/joinAll, invalidate, and leaveScope", ()
   assert.equal(hasNarrowedIndex(invClear, pMap, pKey), false);
   assert.deepEqual(lookupVarFlow(invClear, "x"), { kind: "int" });
 
-  // Variant preservation when non-variant narrowing agrees but variants diverge.
+  // Variant preservation & associativity when identical variants join before a different variant.
   const pSh = { rootVar: "box", steps: [{ kind: "field" as const, name: "sh" }] };
   const shTy = { kind: "user" as const, name: "Shape" };
-  const va = addPath(addPath(EMPTY_FLOW, { path: pSh, narrowedTy: shTy }), { path: pSh, narrowedTy: shTy, variant: "circle" });
+  const va1 = addPath(addPath(EMPTY_FLOW, { path: pSh, narrowedTy: shTy }), { path: pSh, narrowedTy: shTy, variant: "circle" });
+  const va2 = addPath(addPath(EMPTY_FLOW, { path: pSh, narrowedTy: shTy }), { path: pSh, narrowedTy: shTy, variant: "circle" });
   const vb = addPath(addPath(EMPTY_FLOW, { path: pSh, narrowedTy: shTy }), { path: pSh, narrowedTy: shTy, variant: "square" });
-  const vMerged = join(va, vb);
-  assert.notEqual(vMerged, "terminated");
-  if (vMerged !== "terminated") {
-    assert.deepEqual(lookupPathTy(vMerged, pSh), shTy);
-    assert.equal(lookupPathVariant(vMerged, pSh), undefined);
+  const leftAssoc = join(join(va1, va2), vb);
+  const rightAssoc = join(va1, join(va2, vb));
+  assert.notEqual(leftAssoc, "terminated");
+  assert.notEqual(rightAssoc, "terminated");
+  if (leftAssoc !== "terminated" && rightAssoc !== "terminated") {
+    assert.deepEqual(lookupPathTy(leftAssoc, pSh), shTy);
+    assert.equal(lookupPathVariant(leftAssoc, pSh), undefined);
+    assert.deepEqual(lookupPathTy(rightAssoc, pSh), shTy);
+    assert.equal(lookupPathVariant(rightAssoc, pSh), undefined);
   }
 });
 
@@ -311,4 +316,153 @@ export function f(c: Color, m: Record<string, number>, k: string): number {
   const lean = compileLean(staleMapValid, "switch_stale_map_lean.ts");
   assert.match(lean, /let v\b[^\n]*\.get\?/, `Lean should emit get? for v:\n${lean}`);
   assert.doesNotMatch(lean, /let v\b[^\n]*\.get!/, `Lean must not emit get! for v:\n${lean}`);
+});
+
+test("review regressions: collection mutations, ghostAssign, associative path join, partial nullish, while guard/decreases, object-rest copy", () => {
+  const rejected: Array<[string, string]> = [
+    ["push past a joined xs.length in m", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, xs: number[]): number {
+      if (xs.length in m) { xs.push(0); } else { return 0; }
+      return m[xs.length] === undefined ? 1 : 0;
+    }`],
+    ["push after an early return", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, xs: number[]): number {
+      if (!(xs.length in m)) { return 0; }
+      xs.push(0);
+      return m[xs.length] === undefined ? 1 : 0;
+    }`],
+    ["Set.add changes s.size", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, s: Set<number>): number {
+      if (!(s.size in m)) { return 0; }
+      s.add(3);
+      return m[s.size] === undefined ? 1 : 0;
+    }`],
+    ["ghost reassignment before a join", String.raw`
+    export function f(m: Record<string, number>, k: string, z: string): number {
+      //@ requires !(z in m)
+      //@ ghost let g = k
+      let t = 0;
+      if (k in m) {
+        //@ assert g in m
+        //@ ghost g = z
+        t = 1;
+      } else { return 0; }
+      //@ assert m[g] !== undefined
+      return t;
+    }`],
+    ["ghost reassignment in straight-line code", String.raw`
+    export function f(m: Record<string, number>, k: string, z: string): number {
+      //@ requires k in m && !(z in m)
+      //@ ghost let g = k
+      let t = 0;
+      //@ assert g in m
+      //@ ghost g = z
+      t = 1;
+      //@ assert m[g] !== undefined
+      return t;
+    }`],
+  ];
+
+  for (const [label, src] of rejected) {
+    const dfy = compileDafny(src, "repro.ts");
+    const res = verifyDafny(dfy);
+    assert.notEqual(res.status, 0, `${label} should fail:\n${dfy}\n${res.output}`);
+    assert.match(res.output, /postcondition could not be proved|assertion might not hold|assertion could not be proved/, `${label}:\n${res.output}`);
+  }
+
+  const shapeDecls = `type Shape = { kind: "circle"; r: number } | { kind: "square"; s: number };
+  interface H { sh?: Shape; xs?: number[] }
+  `;
+  const verified: Array<[string, string]> = [
+    ["presence survives nested joins of equal then different variants", shapeDecls + String.raw`
+    export function f(h: H, a: boolean, b: boolean): number {
+      if (h.sh === undefined) { return 0; }
+      let t = 0;
+      if (a) {
+        if (b) { if (h.sh.kind !== "circle") { return 1; } t = 1; }
+        else { if (h.sh.kind !== "circle") { return 1; } t = 2; }
+      } else { if (h.sh.kind !== "square") { return 1; } }
+      return h.sh.kind === "circle" ? 1 : 2;
+    }`],
+    ["presence survives a three-way switch join", shapeDecls + String.raw`
+    export function f(h: H, o: "a" | "b" | "c"): number {
+      if (h.sh === undefined) { return 0; }
+      let t = 0;
+      switch (o) {
+        case "a": if (h.sh.kind !== "circle") { return 1; } break;
+        case "b": if (h.sh.kind !== "circle") { return 1; } t = 1; break;
+        case "c": if (h.sh.kind !== "square") { return 1; } break;
+      }
+      return h.sh.kind === "circle" ? 1 : 2;
+    }`],
+    ["partial nullish narrowing of a variable", String.raw`
+    export function f(x: number | null | undefined): number {
+      let t = 0;
+      if (x !== null) {
+        if (x !== undefined) { t = 1; }
+        if (x !== undefined) { return x + t; }
+      }
+      return 0;
+    }`],
+    ["partial nullish narrowing of a field", String.raw`
+    interface B { v?: number | null }
+    export function f(b: B): number {
+      let t = 0;
+      if (b.v !== null) {
+        if (b.v !== undefined) { t = 1; }
+        if (b.v !== undefined) { return b.v + t; }
+      }
+      return 0;
+    }`],
+    ["invariant k in m reaches the loop guard", String.raw`
+    export function f(m: Record<string, number>, ks: string[], k: string): number {
+      //@ requires k in m && forall(i, 0 <= i && i < ks.length ==> ks[i] in m)
+      let i = 0;
+      while (i < ks.length && m[k] + 1 > 0) {
+        //@ invariant 0 <= i && i <= ks.length
+        //@ invariant k in m
+        //@ decreases ks.length - i
+        k = ks[i]; i = i + 1;
+      }
+      return i;
+    }`],
+    ["invariant k in m reaches decreases", String.raw`
+    export function f(m: Record<string, number>, k: string, z: string): number {
+      //@ requires k in m && z in m && m[k] === 1 && m[z] === 0
+      let i = 0;
+      while (i < 1) {
+        //@ invariant k in m && z in m
+        //@ invariant 0 <= i && i <= 1
+        //@ invariant i === 0 ==> k in m && m[k] === 1 && m[z] === 0
+        //@ decreases m[k] + 1 - i
+        k = z; i = i + 1;
+      }
+      return i;
+    }`],
+    ["object rest copies and leaves the source map alone", String.raw`
+    export function f(m: Record<string, number>, k: string): number {
+      //@ requires k in m
+      const { [k]: skipped, ...rest } = m;
+      return m[k] + 1;
+    }`],
+    ["pushing to an optional array field preserves its presence narrowing", shapeDecls + String.raw`
+    //@ ensures h.xs === undefined ==> \result === 0
+    //@ ensures h.xs !== undefined ==> \result === h.xs.length + 1
+    export function f(h: H): number {
+      if (h.xs !== undefined) {
+        h.xs.push(1);
+        return h.xs.length;
+      }
+      return 0;
+    }`],
+  ];
+
+  for (const [label, src] of verified) {
+    const dfy = compileDafny(src, "repro.ts");
+    const res = verifyDafny(dfy);
+    assert.equal(res.status, 0, `${label} should verify:\n${dfy}\n${res.output}`);
+  }
 });

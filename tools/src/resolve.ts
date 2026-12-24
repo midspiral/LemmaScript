@@ -2562,26 +2562,28 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // Any variable, path, or map index mutated inside the loop cannot keep a
       // pre-loop narrowing across iterations (including inside the condition
       // and invariants on back-edges).
-      const loopFlow = invalidate(ctx.flow, s.body, s.cond, invalidateOptsOf(ctx.env, ctx.typeDecls));
+      const invOpts = invalidateOptsOf(ctx.env, ctx.typeDecls);
+      const loopFlow = invalidate(ctx.flow, s.body, s.cond, invOpts);
       const loopCtx: Ctx = withFlow(ctx, loopFlow);
-      const whileSpecCtx = { ...loopCtx, inSpec: true };
-      const resolvedInvariants = resolveSpecs(s.invariants, whileSpecCtx);
-      const resolvedCond = resolveExpr(s.cond, loopCtx);
+      const resolvedInvariants = resolveSpecs(s.invariants, { ...loopCtx, inSpec: true });
+      // Loop invariants hold before every guard and decreases evaluation.
+      const headFlow = addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms));
+      const headCtx: Ctx = withFlow(loopCtx, headFlow);
+      const headSpecCtx = { ...headCtx, inSpec: true };
+      const resolvedCond = resolveExpr(s.cond, headCtx);
       // Invariants and presence checks in the `while` condition (#339) both hold
-      // at the top of the loop body.
-      const bodyFlow = assume(
-        addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms)),
-        resolvedCond,
-        true,
-        flowCtxOf(loopCtx),
+      // at the top of the loop body, minus anything the guard itself may mutate.
+      const bodyFlow = invalidate(
+        assume(headFlow, resolvedCond, true, flowCtxOf(headCtx)),
+        [], s.cond, invOpts,
       );
       return [{
         kind: "while",
         cond: resolvedCond,
         invariants: resolvedInvariants,
-        decreases: s.decreases ? resolveSpec(s.decreases, whileSpecCtx) : null,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, whileSpecCtx) : null,
-        body: resolveBlock(s.body, withFlow(loopCtx, bodyFlow)),
+        decreases: s.decreases ? resolveSpec(s.decreases, headSpecCtx) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, headSpecCtx) : null,
+        body: resolveBlock(s.body, withFlow(headCtx, bodyFlow)),
       }, ctx.env];
     }
 
@@ -2627,7 +2629,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
         invariants: resolvedInvariants,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...bodyCtx, inSpec: true }) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...loopBodyCtx, inSpec: true }) : null,
         body: resolveBlock(s.body, loopBodyCtx),
       }, ctx.env];
     }
