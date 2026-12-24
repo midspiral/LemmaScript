@@ -458,11 +458,102 @@ test("review regressions: collection mutations, ghostAssign, associative path jo
       }
       return 0;
     }`],
+    ["sorting a fresh copy keeps unrelated k in m facts", String.raw`
+    //@ requires k in m
+    export function f(m: Record<string, number>, k: string, xs: number[]): number {
+      const sorted = [...xs].sort((a, b) => a - b);
+      return m[k] + sorted.length;
+    }`],
+    ["in-place sort preserves xs.length in m", String.raw`
+    //@ requires xs.length in m
+    export function f(m: Record<number, number>, xs: number[]): number {
+      xs.sort((a, b) => a - b);
+      return m[xs.length] + 1;
+    }`],
+    ["separate while invariants propagate k in m to later invariants", String.raw`
+    //@ requires k in m && m[k] >= 0
+    //@ requires forall(i, 0 <= i && i < ks.length ==> ks[i] in m && m[ks[i]] >= 0)
+    export function f(m: Record<string, number>, ks: string[], k: string): number {
+      let i = 0;
+      while (i < ks.length) {
+        //@ invariant 0 <= i && i <= ks.length
+        //@ invariant k in m
+        //@ invariant m[k] + 1 > 0
+        //@ decreases ks.length - i
+        k = ks[i];
+        i = i + 1;
+      }
+      return m[k];
+    }`],
+    ["separate for-of invariants propagate k in m to later invariants", String.raw`
+    //@ requires k in m && m[k] >= 0
+    //@ requires forall(i, 0 <= i && i < ks.length ==> ks[i] in m && m[ks[i]] >= 0)
+    export function f(m: Record<string, number>, ks: string[], k: string): number {
+      let sum = 0;
+      for (const q of ks) {
+        //@ invariant k in m
+        //@ invariant m[k] + 1 > 0
+        sum = sum + m[k];
+        k = q;
+      }
+      return sum + m[k];
+    }`],
   ];
 
   for (const [label, src] of verified) {
     const dfy = compileDafny(src, "repro.ts");
     const res = verifyDafny(dfy);
     assert.equal(res.status, 0, `${label} should verify:\n${dfy}\n${res.output}`);
+  }
+
+  // In-place sort preserves xs.length in m (tested above), but DOES reorder
+  // elements so element-level narrowing `xs[0] !== undefined` must be dropped.
+  const sortReordersElem = String.raw`
+  //@ requires xs.length >= 2
+  //@ ensures \result === 0
+  export function f(xs: (number | undefined)[]): number {
+    if (xs[0] !== undefined) {
+      xs.sort((a, b) => (a === undefined ? -1 : b === undefined ? 1 : a - b));
+      return xs[0] === undefined ? 1 : 0;
+    }
+    return 0;
+  }`;
+  {
+    const dfy = compileDafny(sortReordersElem, "sort_reorders_elem.ts");
+    const res = verifyDafny(dfy);
+    assert.notEqual(res.status, 0, `sort must invalidate xs[0] !== undefined:\n${dfy}\n${res.output}`);
+  }
+
+  // Lean done_with on breaking loops must NOT assume loop-invariant `k in m`
+  // (a `break` can skip the invariant check and exit with a key absent from `m`).
+  const doneWithWhile = String.raw`
+  //@ requires start in m && !(other in m)
+  export function f(m: Record<string, number>, start: string, other: string): number {
+    let k = start;
+    while (true) {
+      //@ invariant k in m
+      //@ done_with m[k] !== undefined
+      k = other;
+      break;
+    }
+    return 0;
+  }`;
+  const doneWithFor = String.raw`
+  //@ requires start in m && !(other in m)
+  export function f(m: Record<string, number>, ks: string[], start: string, other: string): number {
+    let k = start;
+    for (let i = 0; i < ks.length; i = i + 1) {
+      //@ invariant 0 <= i && i <= ks.length
+      //@ invariant k in m
+      //@ done_with m[k] !== undefined
+      k = other;
+      break;
+    }
+    return 0;
+  }`;
+  for (const [label, src] of [["while", doneWithWhile], ["for", doneWithFor]] as const) {
+    const lean = compileLean(src, `done_with_break_${label}.ts`);
+    assert.doesNotMatch(lean, /done_with\s+\(?true\b/, `${label} done_with must not erase to true:\n${lean}`);
+    assert.match(lean, /done_with[^\n]*\.get\?/, `${label} done_with should preserve checked get?:\n${lean}`);
   }
 });

@@ -34,7 +34,7 @@ import { tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 import { declOf, declOfDotted, tyBaseName, remainingVariant } from "./typedecls.js";
 import { parseSpecType } from "./spec-type.js";
-import { isMutatingMethodName, isKeyRemovingMethodName } from "./builtins.js";
+import { isMutatingMethodName, isResizingMethodName, isKeyRemovingMethodName } from "./builtins.js";
 import {
   presentFact,
   pureIndexKey,
@@ -491,11 +491,15 @@ export function rawCalleeRoot(e: RawExpr): string | null {
  *    which invalidates all narrowings on `a`).
  *  - Key-removing collection calls (`delete`, `clear`, skipping `nonMutating`
  *    synthetic copies) drop `indices` whose map `obj` matches the receiver.
- *  - Mutating collection calls (`BUILTINS` with `mutates`, e.g. `push`, `pop`,
- *    `splice`, `set`, `add`, `delete`) drop `paths` and `indices.obj` strictly
- *    below the mutated receiver and `indices.idx` at or below it (`xs.length`
- *    after `xs.push(0)`), while preserving presence/variant narrowings on the
- *    receiver itself (`box.xs`). */
+ *  - In-place mutating collection calls (`BUILTINS` with `mutates`, including
+ *    `sort`) drop `paths` strictly below the receiver (`xs[0]`, `box.xs[0]`)
+ *    while preserving presence/variant narrowings on the receiver itself
+ *    (`box.xs`).
+ *  - Size-changing collection calls (`BUILTINS` with `mutates: "size" | "keys"`,
+ *    e.g. `push`, `pop`, `splice`, `set`, `add`, `delete`) additionally drop
+ *    `indices` whose key touches the receiver (`xs.length in m`, `s.size in m`),
+ *    keeping length facts across length-preserving calls (`sort`) and ignoring
+ *    fresh-copy receivers (`[...xs].sort()`). */
 export function invalidate(
   state: FlowState,
   stmts: readonly RawStmt[],
@@ -511,41 +515,38 @@ export function invalidate(
   const mapDottedTargets = new Set<string>();
   const mutWholeRoots = new Set<string>();
   const mutDottedTargets = new Set<string>();
-  let dropAllIndices = false;
+  const resizeWholeRoots = new Set<string>();
+  const resizeDottedTargets = new Set<string>();
 
+  // Record a dotted target (`a.b`) for pure var/field chains, or fall back to
+  // the root variable through index subscripts (`grid[i].pop()`). Fresh-value
+  // receivers (`[...xs].sort()`, `xs.slice().push(...)`) have no root variable.
   const recordTarget = (recv: RawExpr, roots: Set<string>, dotted: Set<string>): void => {
     const name = rawCalleeName(recv);
     if (name) {
       if (name.includes(".")) dotted.add(name);
       else roots.add(name);
-    } else {
-      const root = rawCalleeRoot(recv);
-      if (root) roots.add(root);
-      else dropAllIndices = true;
+      return;
     }
+    let cur: RawExpr = recv;
+    while (cur.kind === "field" || cur.kind === "index") cur = cur.obj;
+    if (cur.kind === "var") roots.add(cur.name);
+  };
+
+  const recordMethodCall = (recv: RawExpr, method: string): void => {
+    if (isKeyRemovingMethodName(method)) recordTarget(recv, mapWholeRoots, mapDottedTargets);
+    if (isMutatingMethodName(method)) recordTarget(recv, mutWholeRoots, mutDottedTargets);
+    if (isResizingMethodName(method)) recordTarget(recv, resizeWholeRoots, resizeDottedTargets);
   };
 
   const visitExpr = (e: RawExpr): void => {
     if (e.kind === "call" && !e.nonMutating && e.fn.kind === "field") {
-      if (isKeyRemovingMethodName(e.fn.field)) {
-        recordTarget(e.fn.obj, mapWholeRoots, mapDottedTargets);
-      }
-      if (isMutatingMethodName(e.fn.field)) {
-        recordTarget(e.fn.obj, mutWholeRoots, mutDottedTargets);
-      }
+      recordMethodCall(e.fn.obj, e.fn.field);
     } else if (e.kind === "optChain") {
       for (let i = 0; i < e.chain.length; i++) {
         const st = e.chain[i]!;
         if (st.kind !== "field" || e.chain[i + 1]?.kind !== "call") continue;
-        const root = rawCalleeRoot(e.obj);
-        if (isKeyRemovingMethodName(st.name)) {
-          if (root) mapWholeRoots.add(root);
-          else dropAllIndices = true;
-        }
-        if (isMutatingMethodName(st.name)) {
-          if (root) mutWholeRoots.add(root);
-          else dropAllIndices = true;
-        }
+        recordMethodCall(e.obj, st.name);
       }
     }
   };
@@ -575,7 +576,7 @@ export function invalidate(
 
   if (wholeRoots.size === 0 && dottedTargets.size === 0 &&
       mapWholeRoots.size === 0 && mapDottedTargets.size === 0 &&
-      mutWholeRoots.size === 0 && mutDottedTargets.size === 0 && !dropAllIndices) {
+      mutWholeRoots.size === 0 && mutDottedTargets.size === 0) {
     return state;
   }
 
@@ -611,14 +612,14 @@ export function invalidate(
     !strictlyBelowMutated(np.path));
 
   // 3. indices: drop `k in m` atoms touching any assigned target, a key-removing
-  //    mutation on `m`, a collection mutation strictly above `m`, or any
-  //    collection mutation on `k` (e.g. `xs.length` or `xs`).
-  const indices = dropAllIndices ? [] : state.indices.length === 0 ? state.indices : state.indices.filter(ni =>
+  //    mutation on `m`, a collection mutation strictly above `m`, or any resizing
+  //    mutation on `k` (e.g. `xs.length` or `xs`).
+  const indices = state.indices.length === 0 ? state.indices : state.indices.filter(ni =>
     !hitsTarget(ni.obj, wholeRoots, dottedTargets) &&
     !hitsTarget(ni.idx, wholeRoots, dottedTargets) &&
     !hitsTarget(ni.obj, mapWholeRoots, mapDottedTargets) &&
     !strictlyBelowMutated(ni.obj) &&
-    !hitsTarget(ni.idx, mutWholeRoots, mutDottedTargets));
+    !hitsTarget(ni.idx, resizeWholeRoots, resizeDottedTargets));
 
   return { vars, paths, indices };
 }

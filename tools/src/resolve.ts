@@ -2406,7 +2406,7 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
       if (typed.kind === "forof") {
         invFlow = leaveScope(invFlow, [...typed.names, typed.idx]);
       } else if (s.kind === "while") {
-        invFlow = invalidate(invFlow, [], s.cond);
+        invFlow = invalidate(invFlow, [], s.cond, invalidateOptsOf(env, ctx.typeDecls));
       }
       flow = addInAtoms(flow, invFlow.indices);
     }
@@ -2565,11 +2565,18 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const invOpts = invalidateOptsOf(ctx.env, ctx.typeDecls);
       const loopFlow = invalidate(ctx.flow, s.body, s.cond, invOpts);
       const loopCtx: Ctx = withFlow(ctx, loopFlow);
-      const resolvedInvariants = resolveSpecs(s.invariants, { ...loopCtx, inSpec: true });
-      // Loop invariants hold before every guard and decreases evaluation.
+      const loopSpecCtx = { ...loopCtx, inSpec: true };
+      const resolvedInvariants = resolveSpecs(s.invariants, loopSpecCtx, true);
+      // Loop invariants hold before every guard and decreases evaluation, and
+      // at normal loop exit — but NOT on a `break` exit, so `done_with` drops
+      // invariant facts when the body can directly `break`.
       const headFlow = addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms));
       const headCtx: Ctx = withFlow(loopCtx, headFlow);
       const headSpecCtx = { ...headCtx, inSpec: true };
+      const doneWithFlow = hasDirectBreak(s.body)
+        ? loopFlow
+        : invalidate(headFlow, [], s.cond, invOpts);
+      const doneWithSpecCtx = { ...withFlow(loopCtx, doneWithFlow), inSpec: true };
       const resolvedCond = resolveExpr(s.cond, headCtx);
       // Invariants and presence checks in the `while` condition (#339) both hold
       // at the top of the loop body, minus anything the guard itself may mutate.
@@ -2582,7 +2589,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         cond: resolvedCond,
         invariants: resolvedInvariants,
         decreases: s.decreases ? resolveSpec(s.decreases, headSpecCtx) : null,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, headSpecCtx) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, doneWithSpecCtx) : null,
         body: resolveBlock(s.body, withFlow(headCtx, bodyFlow)),
       }, ctx.env];
     }
@@ -2624,12 +2631,13 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
       const bodyCtx: Ctx = { ...ctx, env, flow: loopFlow };
-      const resolvedInvariants = resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true });
+      const resolvedInvariants = resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }, true);
       const loopBodyCtx = withFlow(bodyCtx, addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms)));
+      const doneWithCtx = hasDirectBreak(s.body) ? bodyCtx : loopBodyCtx;
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
         invariants: resolvedInvariants,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...loopBodyCtx, inSpec: true }) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...doneWithCtx, inSpec: true }) : null,
         body: resolveBlock(s.body, loopBodyCtx),
       }, ctx.env];
     }
