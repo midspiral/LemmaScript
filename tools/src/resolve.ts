@@ -2638,7 +2638,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       ctx.forofCounts.set(s.names[0], count + 1);
       const idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
       const loopFlow = leaveScope(
-        invalidate(ctx.flow, s.body, undefined, invalidateOptsOf(ctx.env, ctx.typeDecls)),
+        invalidate(ctx.flow, s.body, s.iterable, invalidateOptsOf(ctx.env, ctx.typeDecls)),
         s.names,
       );
       env = extend(env, idxName, { kind: "nat" });

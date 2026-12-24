@@ -53,9 +53,12 @@ Every fact kind moves through four pure operations in `flow-facts.ts`:
 - **`assume(cond, truth)`** adds facts established by a condition (`&&`
   chains when true; `||` chains when false via De Morgan).
 - **`invalidate(stmts)`** drops variable, path, and `k in m` facts that
-  assignments or map `delete`/`clear` calls may falsify (run after each
-  statement and on loop entry; outer loop-invariant `k in m` facts are
-  restored after loops without a direct `break`).
+  assignments, ghost assignments, or mutating collection calls (`delete`,
+  `clear`, `push`, `pop`, `shift`, `unshift`, `splice`, `set`, `add`, and
+  order-changing `sort` for element paths, driven by `BUILTINS`) may
+  falsify (run after each statement and on loop entry; outer
+  loop-invariant `k in m` facts are restored after loops without a direct
+  `break`).
 - **`join(a, b)` / `joinAll(exits)`** merges branch exits for both
   `if`/`else` (treating a missing `else` as the false branch) and `switch`
   (covering exhaustive cases or an explicit/implicit `default`). If all
@@ -242,10 +245,12 @@ constructor-preserving `match` updates).
 - **Complex-expression narrowing.** `if (m.get(k) !== undefined) use(m.get(k))` is rejected (TS-faithful). Users must bind first.
 - **Re-widening on mutation.** Within a function, `flow-facts.ts` keeps
   active narrowings separate from lexical `Env` storage types: `invalidate`
-  drops mutated variable, path, and `k in m` facts on assignments, map
-  `delete`/`clear`, and loops, while `if`/`else` and `switch` widen only
-  where branches disagree. Outer loop-invariant `k in m` facts are restored
-  after loops that cannot `break`. Cross-function mutation is not modeled.
+  drops mutated variable, path, and `k in m` facts on assignments, ghost
+  assignments, mutating collection calls (`delete`, `clear`, `push`, `pop`,
+  `splice`, `set`, `add`, `sort`), and loops, while `if`/`else` and
+  `switch` widen only where branches disagree. Outer loop-invariant `k in m`
+  facts are restored after loops that cannot `break`. Cross-function
+  mutation is not modeled.
 - **Map.get ceremony elimination.** That's the peephole's job, not narrow's.
   Once narrowing lowers to `match m.get(k) { ... }`, peephole collapses
   the shape into `if k in m { ... m[k] ... }`.
