@@ -3129,10 +3129,10 @@ function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>)
   stmts.forEach(visitStmt);
 }
 
-/** Dotted/bare spelling of a raw call target, when statically named. */
 function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, ctx: Ctx): boolean {
-  if (objTy.kind !== "user") return false;
-  const decl = findDecl(ctx, tyBaseName(objTy.name));
+  const expanded = expandAlias(objTy, ctx.typeDecls);
+  if (expanded.kind !== "user") return false;
+  const decl = findDecl(ctx, tyBaseName(expanded.name));
   if (decl?.kind === "record") {
     return decl.fields?.find(f => f.name === field)?.isMethod === true;
   }
@@ -3145,6 +3145,7 @@ function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, 
   return false;
 }
 
+/** Dotted/bare spelling of a raw call target, when statically named. */
 function rawCalleeName(e: RawExpr): string | null {
   if (e.kind === "var") return e.name;
   if (e.kind === "field") {

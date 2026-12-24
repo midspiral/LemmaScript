@@ -124,7 +124,7 @@ export function shadowedSingle(path: FakePath, a: string, b: string): string {
   assert.match(dfy, /function shadowedSingle[\s\S]*?\(path\.join\)\(a, b\)/);
 });
 
-test("class method calls are not lowered as fnField", () => {
+test("class and aliased interface method calls are not lowered as fnField", () => {
   assert.throws(
     () => emitDafny({
       "main.ts": `
@@ -136,6 +136,21 @@ class Counter {
 }
 
 export function bump(c: Counter): number {
+  return c.inc(1);
+}
+`,
+    }),
+    /Unsupported Dafny method call: \.inc\(\)/,
+  );
+  assert.throws(
+    () => emitDafny({
+      "main.ts": `
+interface HasMethod {
+  inc(k: number): number;
+}
+type HasMethodAlias = HasMethod;
+
+export function bump(c: HasMethodAlias): number {
   return c.inc(1);
 }
 `,
