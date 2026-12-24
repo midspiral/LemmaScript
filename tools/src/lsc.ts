@@ -59,6 +59,22 @@ function lscVersion(): string {
   return pkg.version as string;
 }
 
+function printUsage(write: (line: string) => void): void {
+  write("Usage: lsc <gen|gen-check|check|regen|extract|info> [--backend=dafny|lean] [--config=path] <file.ts>");
+  write("       lsc <extract|gen> --jsonl [--backend=dafny|lean] [--config=path] <file1.ts> [file2.ts…]");
+  write("       lsc gen [--backend=dafny|lean] [--config=path] <file1.ts> <file2.ts…>");
+  write("       lsc config [--config=path] [<file.ts>]");
+  write("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
+  write("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
+  write("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
+  write("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
+  write("       lsc runs [--json] [--config=path]   (what verification caught, from .lemmascript/runs.jsonl)");
+  write("       lsc version");
+  write("       lsc --help | -h");
+  write("");
+  write("Default backend: dafny. Flags take the form --flag=value (e.g. --backend=lean).");
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
@@ -118,6 +134,11 @@ async function main(): Promise<void> {
   // so it is dispatched before the file commands' flag parsing.
   if (args[0] === "runs") {
     runRuns(args.slice(1));
+    return;
+  }
+
+  if (args.includes("--help") || args.includes("-h")) {
+    printUsage(console.log);
     return;
   }
 
@@ -229,16 +250,7 @@ async function main(): Promise<void> {
 
   const [cmd, ...files] = args;
   if (!cmd) {
-    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
-    console.error("       lsc <extract|gen> --jsonl [--backend=lean|dafny] [--config=path] <file1.ts> [file2.ts…]");
-    console.error("       lsc gen [--backend=lean|dafny] [--config=path] <file1.ts> <file2.ts…>");
-    console.error("       lsc config [--config=path] [<file.ts>]");
-    console.error("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
-    console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
-    console.error("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
-    console.error("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
-    console.error("       lsc runs [--json] [--config=path]   (what verification caught, from .lemmascript/runs.jsonl)");
-    console.error("       lsc version");
+    printUsage(console.error);
     process.exit(1);
   }
   // Validate before loading a file or entering batch mode: a backend mismatch
