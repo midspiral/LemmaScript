@@ -822,13 +822,14 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     // Early-exit `if` followed by statements containing `checkedUnwrap`:
     // nest the continuation in the `else` branch of a dependent `if _hN : ...`
     // so Lean keeps the negated guard in local proof context for `grind`.
-    if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
+    const isProof = (st: Stmt) => st.kind === "assert" || st.kind === "ghostLet" || st.kind === "ghostAssign";
+    if (s.kind === "if" && s.else.every(isProof) && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
         anyExprInStmts(rest, needsDepProof)) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
-      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
+      out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts([...s.else, ...rest], indent + 1)}`);
       break;
     }
     out.push(emitStmt(s, indent));

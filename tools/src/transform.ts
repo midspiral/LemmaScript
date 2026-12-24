@@ -3279,10 +3279,8 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     ? buildLiteralMatchArms(cases, (body) => transformStmts(body, typeDecls))!
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  if (s.defaultBody.length > 0) {
+  if (!coversAllVariants(ctorDecl, cases.map(c => c.name))) {
     arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
-  } else if (!coversAllVariants(ctorDecl, cases.map(c => c.name))) {
-    arms.push({ pattern: pWild(), body: [] });
   }
   const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
@@ -3406,13 +3404,14 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
 function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): Expr | null {
   s = withExplicitVariantDefault(s, typeDecls);
   const appendDefaultArm = (arms: { pattern: MatchPattern; body: Expr }[], ctorDecl: TypeDeclInfo | undefined, caseNames: string[]): boolean => {
+    if (coversAllVariants(ctorDecl, caseNames)) return true;
     if (s.defaultBody.length > 0) {
       const body = transformPureBody(s.defaultBody, typeDecls);
       if (!body) return false;
       arms.push({ pattern: pWild(), body });
       return true;
     }
-    return coversAllVariants(ctorDecl, caseNames);
+    return false;
   };
   const ef = enumFieldSwitch(s, typeDecls);
   if (ef) {

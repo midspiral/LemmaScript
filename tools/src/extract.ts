@@ -1930,9 +1930,48 @@ function parseSpecComment(text: string, line: number, location: Node, pos: numbe
     return [{ kind: "ghostLet", name, tsType: letMatch[2]?.trim() ?? null, init, line }];
   }
   const assignMatch = ghostBody.match(/^(\w+)\s*=\s*(.+)$/);
-  return assignMatch ? [{ kind: "ghostAssign",
-    target: _lexicalNames?.specName(assignMatch[1], location, pos) ?? assignMatch[1],
-    value: spec(assignMatch[2].trim()), line }] : [];
+  if (!assignMatch) return [];
+  const rawTarget = assignMatch[1];
+  const target = _lexicalNames ? _lexicalNames.ghostTarget(rawTarget, location, pos) : rawTarget;
+  if (!target) {
+    throw new Error(`//@ ghost assignment target '${rawTarget}' at line ${line} is not a visible ghost variable`);
+  }
+  return [{ kind: "ghostAssign", target, value: spec(assignMatch[2].trim()), line }];
+}
+
+function containerOpenToken(container: StmtContainer): Node | undefined {
+  return Node.isBlock(container)
+    ? container.getFirstChildByKind(SyntaxKind.OpenBraceToken)
+    : container.getFirstChildByKind(SyntaxKind.ColonToken);
+}
+
+function containerEndPos(container: StmtContainer): number {
+  if (Node.isBlock(container)) {
+    return container.getFirstChildByKindOrThrow(SyntaxKind.CloseBraceToken).getStart();
+  }
+  const next = container.getNextSibling();
+  return next ? next.getStart() : container.getParentOrThrow().getFirstChildByKindOrThrow(SyntaxKind.CloseBraceToken).getStart();
+}
+
+/** Parse TypeScript native comment ranges bounded to `endPos` so empty `/**\/`
+ *  comments cannot make ts-morph's synthetic trivia scanner leak past a block
+ *  or switch-clause boundary. */
+function parseBoundedComments(
+  ranges: readonly ts.CommentRange[] | undefined,
+  location: Node,
+  endPos: number,
+  lineOverride?: number,
+): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
+  if (!ranges) return [];
+  const sf = location.getSourceFile();
+  const text = sf.getFullText();
+  const out: (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] = [];
+  for (const r of ranges) {
+    if (r.end > endPos) continue;
+    const line = lineOverride ?? sf.getLineAndColumnAtPos(r.pos).line;
+    out.push(...parseSpecComment(text.slice(r.pos, r.end).trim(), line, location, r.pos));
+  }
+  return out;
 }
 
 /** Splice `update` before each `continue` in the same loop scope. Recurses
@@ -1975,6 +2014,12 @@ function extractStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
 
 function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
   const result: RawStmt[] = [];
+  const openToken = container ? containerOpenToken(container) : undefined;
+  const endPos = container ? containerEndPos(container) : 0;
+  const text = container?.getSourceFile().getFullText();
+  if (openToken && text !== undefined) {
+    result.push(...parseBoundedComments(ts.getTrailingCommentRanges(text, openToken.getEnd()), openToken, endPos));
+  }
   for (const s of stmts) {
     const line = s.getStartLineNumber();
 
@@ -2646,15 +2691,14 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
     throw new Error(`Unsupported statement at line ${line}: ${s.getText().slice(0, 80)}`);
   }
   // Ghost/assert/assume comments after the last statement, or in an empty block/clause.
-  if (stmts.length > 0) {
-    const last = stmts[stmts.length - 1];
-    const line = last.getStartLineNumber();
-    for (const sib of last.getNextSiblings()) {
-      result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
-    }
-  } else if (container) {
-    for (const sib of container.getStatementsWithComments()) {
-      result.push(...parseSpecComment(sib.getText().trim(), sib.getStartLineNumber(), sib, sib.getStart()));
+  if (container && text !== undefined) {
+    if (stmts.length > 0) {
+      const last = stmts[stmts.length - 1];
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, last.getEnd()), openToken ?? last, endPos, last.getStartLineNumber()));
+    } else if (openToken) {
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, openToken.getEnd()), openToken, endPos));
     }
   }
   return result;

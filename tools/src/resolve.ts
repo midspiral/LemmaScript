@@ -2825,9 +2825,10 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
       env = inv.env;
       narrowedPaths = inv.narrowedPaths;
     }
+    const isProofStmt = (st: RawStmt) => st.kind === "assert" || st.kind === "ghostLet" || st.kind === "ghostAssign";
     // Definite-assignment guard (#340): `if (v === undefined) { v = nonOpt; }`
     // guarantees `v` is present after the `if` on both branches.
-    if (s.kind === "if" && typed.kind === "if" && s.else.length === 0) {
+    if (s.kind === "if" && typed.kind === "if" && s.else.every(isProofStmt)) {
       const neg = negatedVarPresence(typed.cond);
       if (neg && definitelyAssignsNonOptional(s.then, neg.varName, currentCtx)) {
         env = refine(env, neg.varName, neg.innerTy);
@@ -2837,10 +2838,21 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
     // Also handles compound: if (x === undefined || y === undefined) { return }
     // Any terminator counts (return/throw/break/continue — same set as narrow's
     // isTerminating): each exits the current block, so the rest of the block
-    // only runs when the guard was false.
-    if (s.kind === "if" && s.then.length > 0 && isTerminatorKind(s.then[s.then.length - 1].kind) && s.else.length === 0) {
-      if (typed.kind === "if") {
+    // only runs when the guard was false (or true when `else` terminates and
+    // `then` is proof-only).
+    if (s.kind === "if" && typed.kind === "if") {
+      const thenTerminates = s.then.length > 0 && isTerminatorKind(s.then[s.then.length - 1].kind);
+      const elseTerminates = s.else.length > 0 && isTerminatorKind(s.else[s.else.length - 1].kind);
+      if (thenTerminates && s.else.every(isProofStmt)) {
         const narrowed = narrowWhenFalse(typed.cond, { ...currentCtx, env, narrowedPaths, narrowedIndices });
+        env = narrowed.env;
+        narrowedPaths = narrowed.narrowedPaths;
+        narrowedIndices = narrowed.narrowedIndices;
+      } else if (elseTerminates && s.then.every(isProofStmt)) {
+        const narrowed = withInAtoms(
+          collectAndChainNarrowings(typed.cond, { ...currentCtx, env, narrowedPaths, narrowedIndices }),
+          extractInAtoms(typed.cond),
+        );
         env = narrowed.env;
         narrowedPaths = narrowed.narrowedPaths;
         narrowedIndices = narrowed.narrowedIndices;

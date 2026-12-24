@@ -74,6 +74,8 @@ export function emptyBareBlock(): number { let t = 0; {\n  //@ assert t === 99\n
 export function emptySwitchCase(k: Tag): number { let t = 0; switch (k) { case "a": t = 1; break; case "b":\n  //@ assert t === 99\n} return t; }
 export function emptySwitchFallthrough(k: Tag): number { let t = 0; switch (k) { case "a":\n  //@ assert t === 99\ncase "b": t = 1; break; } return t; }
 export function emptySwitchDefault(k: Tag): number { let t = 0; switch (k) { case "a": t = 1; break; default:\n  //@ assert t === 99\n} return t; }
+export function sameLineOpenBrace(c: boolean): number { let t = 0; if (c) { //@ assert t === 99\n} return t; }
+export function sameLineCase(k: Tag): number { let t = 0; switch (k) { case "a": t = 1; break; case "b": //@ assert t === 99\n} return t; }
 `;
 
 const FALSE_ASSERT_FOR_IN = `
@@ -86,10 +88,10 @@ export class Holder { n: number = 0; emptyMethod(): void {\n  //@ verify\n  //@ 
 
 test("false //@ assert in every empty block kind fails Dafny verification and emits in Lean", () => {
   const dfy = generate(FALSE_ASSERTS + FALSE_ASSERT_FOR_IN, "dafny");
-  assert.equal((dfy.match(/assert \(.* == 99\);/g) ?? []).length, 13, dfy);
+  assert.equal((dfy.match(/assert \(.* == 99\);/g) ?? []).length, 15, dfy);
   const res = verifyDafny(dfy);
   assert.notEqual(res.status, 0, res.output);
-  assert.equal((res.output.match(ASSERT_FAIL_RE) ?? []).length, 13, res.output);
+  assert.equal((res.output.match(ASSERT_FAIL_RE) ?? []).length, 15, res.output);
   assert.doesNotMatch(res.output, /resolution\/type errors|unresolved identifier|timed out/);
 
   const classRes = verifyDafny(generate(FALSE_ASSERT_CLASS_METHOD, "dafny"));
@@ -97,7 +99,7 @@ test("false //@ assert in every empty block kind fails Dafny verification and em
   assert.equal((classRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, classRes.output);
 
   const lean = generate(FALSE_ASSERTS, "lean");
-  assert.equal((lean.match(/assertGadget \(.* = 99\)/g) ?? []).length, 12, lean);
+  assert.equal((lean.match(/assertGadget \(.* = 99\)/g) ?? []).length, 14, lean);
 });
 
 test("//@ assume in empty blocks takes effect in Dafny and is rejected in Lean", () => {
@@ -295,4 +297,204 @@ export function boundaries(c: boolean): number {
     () => extractModule(source(`export function f(n: number): number { for (let i = 0; i < n; i++) {\n  //@ requires false\n} return 0; }`, "f.ts"), { ...DEFAULT_OPTIONS, "unread-annotations": "error" }),
     /f\.ts:2: lsc does not read this annotation/,
   );
+});
+
+test("PR #568 regressions: same-line ghost decl, runtime ghost assign, bare-block module shadow, and /**/ leakage", () => {
+  // 1. Same-line opening-token ghost declaration shadows runtime x; false postcondition must fail.
+  const sameLineGhost = `
+export function example(c: boolean): number {
+  //@ requires c
+  //@ ensures \\result === 1
+  let x = 0;
+  if (c) { //@ ghost let x = 0
+    //@ ghost x = 1
+  }
+  return x;
+}
+`;
+  const sameLineDfy = generate(sameLineGhost, "dafny");
+  assert.match(sameLineDfy, /ghost var x_2: nat := 0;\s+x_2 := 1;/);
+  const sameLineRes = verifyDafny(sameLineDfy);
+  assert.notEqual(sameLineRes.status, 0, sameLineRes.output);
+  assert.match(sameLineRes.output, /postcondition/);
+
+  // 2. //@ ghost assignment to a runtime variable, parameter, module const, shadowed ghost, or out-of-scope ghost is rejected.
+  for (const bad of [
+    `export function f(c: boolean): number { let x = 0; if (c) {\n  //@ ghost x = 1\n} return x; }`,
+    `export function f(x: number, c: boolean): number { if (c) {\n  //@ ghost x = 1\n} return x; }`,
+    `const x = 0; export function f(c: boolean): number { if (c) {\n  //@ ghost x = 1\n} return 0; }`,
+    `export function f(c: boolean): number {\n  //@ ghost let x = 0\n  if (c) { let x = 0;\n    //@ ghost x = 1\n  } return 0; }`,
+    `export function f(c: boolean): number { if (c) {\n  //@ ghost let x = 0\n}\n  //@ ghost x = 1\n  return 0; }`,
+  ]) {
+    assert.throws(() => extractModule(source(bad)), /not a visible ghost variable/);
+  }
+
+  // 3. Bare-block ghost freshened against visible module constants referenced only in specs.
+  const bareBlockOk = `
+const x = 0;
+const x_2 = 2;
+export function f(): number {
+  {
+    //@ ghost let x = 1
+    //@ assert x === 1
+  }
+  //@ assert x === 0
+  //@ assert x_2 === 2
+  return 0;
+}
+`;
+  const bareOk = verifyDafny(generate(bareBlockOk, "dafny"));
+  assert.equal(bareOk.status, 0, bareOk.output);
+
+  const bareBlockFalse = `
+const x = 0;
+export function f(): number {
+  {
+    //@ ghost let x = 1
+    //@ assert x === 1
+  }
+  //@ assert x === 1
+  return 0;
+}
+`;
+  const bareFail = verifyDafny(generate(bareBlockFalse, "dafny"));
+  assert.notEqual(bareFail.status, 0, bareFail.output);
+  assert.equal((bareFail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, bareFail.output);
+
+  // 4. Empty /**/ comment does not leak the following branch's or switch clause's directives.
+  const noLeak = `
+type Tag = "a" | "b";
+export function noBranchLeak(c: boolean): number {
+  //@ ghost let g = 0
+  if (c) {
+    /**/
+  } else {
+    //@ ghost g = 1
+  }
+  //@ assert c ==> g === 0
+  //@ assert !c ==> g === 1
+  return 0;
+}
+export function noNonEmptyLeak(c: boolean): number {
+  //@ ghost let g = 0
+  let a = 0;
+  if (c) {
+    a = 1;
+    /**/
+  } else {
+    //@ ghost g = 1
+  }
+  //@ assert c ==> g === 0
+  return a;
+}
+export function noSwitchLeak(k: Tag): number {
+  //@ ghost let g = 0
+  switch (k) {
+    case "a":
+      /**/
+      break;
+    case "b":
+      //@ ghost g = 1
+      break;
+  }
+  //@ assert k === "a" ==> g === 0
+  return 0;
+}
+`;
+  const noLeakRes = verifyDafny(generate(noLeak, "dafny"));
+  assert.equal(noLeakRes.status, 0, noLeakRes.output);
+});
+
+test("PR #568 regressions: proof-only branches preserve narrowing and exhaustive switches omit redundant default", () => {
+  const valid = `
+type Tag = "a" | "b";
+type Shape = { kind: "a"; n: number } | { kind: "b"; m: number };
+
+export function narrowElseAssert(xs: number[] | undefined): number {
+  if (xs === undefined) {
+    return 0;
+  } else {
+    //@ assert xs !== undefined
+  }
+  return xs.length;
+}
+
+export function narrowThenAssert(xs: number[] | undefined): number {
+  if (xs !== undefined) {
+    //@ assert xs.length >= 0
+  } else {
+    return 0;
+  }
+  return xs.length;
+}
+
+export function narrowOrChain(xs: number[] | undefined, ys: number[] | undefined): number {
+  if (xs === undefined || ys === undefined) {
+    return 0;
+  } else {
+    //@ assert xs.length >= 0
+  }
+  return xs.length + ys.length;
+}
+
+export function narrowDiscriminant(s: Shape): number {
+  if (s.kind !== "a") {
+    return 0;
+  } else {
+    //@ assert s.n === s.n
+  }
+  return s.n;
+}
+
+export function narrowDefiniteAssign(xs: number[] | undefined): number {
+  if (xs === undefined) {
+    xs = [1];
+  } else {
+    //@ assert xs !== undefined
+  }
+  return xs.length;
+}
+
+export function exhaustiveTagDefault(k: Tag): number {
+  let t = 0;
+  switch (k) {
+    case "a": t = 1; break;
+    case "b": t = 2; break;
+    default:
+      //@ assert false
+  }
+  return t;
+}
+
+export function exhaustiveUnionDefault(s: Shape): number {
+  let t = 0;
+  switch (s.kind) {
+    case "a": t = s.n; break;
+    case "b": t = s.m; break;
+    default:
+      //@ assert false
+  }
+  return t;
+}
+`;
+  const ok = verifyDafny(generate(valid, "dafny"));
+  assert.equal(ok.status, 0, ok.output);
+  const lean = generate(valid, "lean");
+  assert.match(lean, /assertGadget/);
+
+  // A false assertion inside the proof-only else branch is still checked while continuation narrows cleanly.
+  const falseAssertInElse = `
+export function f(xs: number[] | undefined): number {
+  if (xs === undefined) {
+    return 0;
+  } else {
+    //@ assert xs.length === 99
+  }
+  return xs.length;
+}
+`;
+  const fail = verifyDafny(generate(falseAssertInElse, "dafny"));
+  assert.notEqual(fail.status, 0, fail.output);
+  assert.equal((fail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, fail.output);
+  assert.doesNotMatch(fail.output, /resolution\/type errors|unresolved identifier|timed out/);
 });

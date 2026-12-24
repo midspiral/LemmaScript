@@ -66,6 +66,8 @@ export class LexicalNames {
   private readonly renamed = new Map<ts.Symbol, string>();
   private readonly used = new Set<string>();
   private readonly sourceNames: Set<string>;
+  private readonly outer: Set<string>;
+  private readonly moduleNames: Set<string>;
   private readonly taken: Set<string>;
   private ghosts = new Map<string, { name: string; scope: Node; pos: number }>();
   private readonly aliases = new Map<string, string[]>();
@@ -76,7 +78,6 @@ export class LexicalNames {
     // A fresh source name must not capture one when annotations are rewritten.
     const specNames = (root.getFullText().match(/\/\/@[^\r\n]*/g) ?? [])
       .flatMap(comment => comment.match(/[A-Za-z_]\w*/g) ?? []);
-    this.taken = new Set([...this.sourceNames, ...specNames]);
     // Names bound outside the function. A scope that keeps its braces cannot
     // capture a library global, so only this file's own declarations count there.
     const outer = new Set<string>(), moduleNames = new Set<string>();
@@ -87,6 +88,9 @@ export class LexicalNames {
       outer.add(symbol.getName());
       if (declarations.some(d => d.getSourceFile() === file)) moduleNames.add(symbol.getName());
     }
+    this.outer = outer;
+    this.moduleNames = moduleNames;
+    this.taken = new Set([...this.sourceNames, ...specNames, ...outer]);
     const locals: { name: string; scope: Node }[] = [];
     // Prefer enclosing locals even if they occur later in source order. This
     // also preserves the existing names of counters hoisted out of for-loops.
@@ -151,11 +155,34 @@ export class LexicalNames {
   }
 
   ghost(name: string, location: Node, pos: number): string {
-    const emitted = this.used.has(name) || this.sourceNames.has(name) ? this.fresh(name) : name;
+    const outerConflict = (loweredScope(location).mayCapture ? this.outer : this.moduleNames).has(name);
+    const emitted = this.used.has(name) || this.sourceNames.has(name) || outerConflict ? this.fresh(name) : name;
     this.used.add(name);
     reserveName(emitted);
     this.ghosts.set(name, { name: emitted, scope: scopeOf(location), pos });
     return emitted;
+  }
+
+  private visibleGhost(name: string, pos: number, symbol?: Symbol): string | null {
+    const ghost = this.ghosts.get(name);
+    if (!ghost) return null;
+    // A nested source binding shadows an outer ghost in specs. In the same
+    // scope, the most recent declaration wins. Runtime reads always use the
+    // TS symbol, never this separate ghost environment.
+    const shadowed = symbol?.getDeclarations().some(d => {
+      const scope = scopeOf(d);
+      return scope === ghost.scope ? d.getStart() > ghost.pos && d.getStart() < pos
+        : scope.getAncestors().includes(ghost.scope);
+    });
+    return shadowed ? null : ghost.name;
+  }
+
+  /** Emitted name of a visible ghost binding, or null when `name` refers to a
+   *  runtime binding (or is undeclared) so `//@ ghost x = ...` cannot mutate
+   *  runtime state in the verification model. */
+  ghostTarget(name: string, location: Node, pos: number): string | null {
+    const symbol = location.getProject().getTypeChecker().resolveName(name, location.getParent(), ts.SymbolFlags.Value, false);
+    return this.visibleGhost(name, pos, symbol);
   }
 
   specName(name: string, location: Node, pos = location.getStart()): string {
@@ -165,18 +192,8 @@ export class LexicalNames {
     // Leading comments belong to the statement's enclosing scope, including
     // when the statement itself is a block or another loop.
     const symbol = location.getProject().getTypeChecker().resolveName(name, location.getParent(), ts.SymbolFlags.Value, false);
-    const ghost = this.ghosts.get(name);
-    if (ghost) {
-      // A nested source binding shadows an outer ghost in specs. In the same
-      // scope, the most recent declaration wins. Runtime reads always use the
-      // TS symbol, never this separate ghost environment.
-      const shadowed = symbol?.getDeclarations().some(d => {
-        const scope = scopeOf(d);
-        return scope === ghost.scope ? d.getStart() > ghost.pos && d.getStart() < pos
-          : scope.getAncestors().includes(ghost.scope);
-      });
-      if (!shadowed) return ghost.name;
-    }
+    const ghostName = this.visibleGhost(name, pos, symbol);
+    if (ghostName) return ghostName;
     return symbol && this.renamed.get(symbol.compilerSymbol) || name;
   }
 

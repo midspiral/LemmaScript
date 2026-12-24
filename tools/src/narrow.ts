@@ -115,6 +115,13 @@ function isTerminating(stmts: TStmt[]): boolean {
   return isTerminatorKind(stmts[stmts.length - 1].kind);
 }
 
+/** Proof-only statements never mutate runtime state or exit early, so a
+ *  proof-only branch preserves continuation narrowing into the statements that
+ *  follow an early-return guard. */
+function isProofStmt(s: TStmt): boolean {
+  return s.kind === "assert" || s.kind === "ghostLet" || s.kind === "ghostAssign";
+}
+
 // ── Presence drivers ────────────────────────────────────────
 
 /** Dotted path key for a pure variable/field expression, or null. */
@@ -159,7 +166,7 @@ function ruleIfOptionalSimple(s: TStmt, ctx: CondCtx): TStmt | null {
 
 /** Driver: `if (e === undefined) terminate; rest` — presence fact in
  *  early-return position, consuming the rest of the block into the
- *  narrowed scope. Fires when the Some branch is empty. */
+ *  narrowed scope. Fires when the Some branch is empty or proof-only. */
 function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
   if (s.kind !== "if") return null;
   if (rest.length === 0) return null;
@@ -167,10 +174,10 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   if (!check) return null;
   const someBranch = check.negated ? s.else : s.then;
   const noneBranch = check.negated ? s.then : s.else;
-  if (someBranch.length !== 0) return null;
+  if (!someBranch.every(isProofStmt)) return null;
   if (!isTerminating(noneBranch)) return null;
   if (scrutineeMayBeReassigned(check.scrutinee, rest)) return null;
-  return presentMatchStmts(check, rest, noneBranch, ctx);
+  return presentMatchStmts(check, [...someBranch, ...rest], noneBranch, ctx);
 }
 
 /** Driver: `if (D1 || … || Dn) terminate; rest` — De-Morgan position. Each `Di`
@@ -182,7 +189,7 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
 function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
   if (s.kind !== "if") return null;
   if (rest.length === 0) return null;
-  if (s.then.length === 0 || s.else.length !== 0 || !isTerminating(s.then)) return null;
+  if (s.then.length === 0 || !s.else.every(isProofStmt) || !isTerminating(s.then)) return null;
   if (s.cond.kind !== "binop" || s.cond.op !== "||") return null;  // single check is the simpler rule
   const leaves = flattenOr(s.cond);
   if (leaves.length < 2) return null;
@@ -202,9 +209,10 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   if (detectors.length === 0) return null;
   if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
 
+  const tail: TStmt[] = [...s.else, ...rest];
   let inner: TStmt[] = residualLeaves.length === 0
-    ? rest
-    : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
+    ? tail
+    : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...tail];
   for (let i = detectors.length - 1; i >= 0; i--) {
     const d = detectors[i]!;
     inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
@@ -223,7 +231,7 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
 function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
   if (s.kind !== "if") return null;
   if (rest.length === 0) return null;
-  if (s.else.length !== 0 || !isTerminating(s.then)) return null;
+  if (!s.else.every(isProofStmt) || !isTerminating(s.then)) return null;
   const c = s.cond;
   if (c.kind !== "binop" || c.op !== "!==") return null;
   const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
@@ -242,7 +250,7 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   // so `if (g) terminate; rest` ≡ `if (g) terminate else rest`, and the trailing
   // form lets the ordinary early-exit rules (e.g. discriminant narrowing) fire on
   // the now-non-optional inner guard when `chain` is a union discriminant.
-  const someBody: TStmt[] = [{ kind: "if", cond: innerGuard, then: s.then, else: [] }, ...rest];
+  const someBody: TStmt[] = [{ kind: "if", cond: innerGuard, then: s.then, else: [] }, ...s.else, ...rest];
   return { kind: "someMatch", scrutinee: oc.obj, binder, binderTy: innerTy, someBody, noneBody: s.then };
 }
 
@@ -682,6 +690,10 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
     consumed = i + 1;
     if (s.else.length > 0) {
       const ft = (s.else.length === 1 && s.else[0].kind === "if") ? collectElse(s.else[0]) : s.else;
+      if (cases.every(c => isTerminating(c.body)) && ft.every(isProofStmt) && consumed < stmts.length) {
+        return { stmt: { kind: "tagMatch", scrutinee: first.scrutinee, typeName: first.typeName,
+          cases, fallthrough: [...ft, ...stmts.slice(consumed)] }, consumed: stmts.length };
+      }
       return { stmt: { kind: "tagMatch", scrutinee: first.scrutinee, typeName: first.typeName,
         cases, fallthrough: ft }, consumed };
     }
@@ -704,12 +716,12 @@ function ruleDiscriminantChain(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; con
 function ruleDiscriminantNegEarlyReturn(stmts: TStmt[], ctx: CondCtx): { stmt: TStmt; consumed: number } | null {
   if (stmts.length < 2) return null;
   const first = stmts[0];
-  if (first.kind !== "if" || first.else.length > 0) return null;
+  if (first.kind !== "if" || !first.else.every(isProofStmt)) return null;
   if (!isTerminating(first.then)) return null;
   const cond = negVariantFact(first.cond, ctx);
   if (!cond) return null;
   return { stmt: { kind: "tagMatch", scrutinee: cond.scrutinee, typeName: cond.typeName,
-    cases: [{ variant: cond.variant, body: stmts.slice(1) }], fallthrough: first.then },
+    cases: [{ variant: cond.variant, body: [...first.else, ...stmts.slice(1)] }], fallthrough: first.then },
     consumed: stmts.length };
 }
 
