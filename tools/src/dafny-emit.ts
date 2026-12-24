@@ -622,6 +622,16 @@ function emitExpr(e: Expr): string {
           needPreamble("StringCharAt");
           return `StringCharAt(${obj}, ${args[0]})`;
         }
+        if (e.method === "replace" && args.length === 2) {
+          needPreamble("StringIndexOf");
+          if (e.args[1].kind === "str" && !e.args[1].value.includes("$")) {
+            needPreamble("StringReplaceLiteral");
+            return `StringReplaceLiteral(${obj}, ${args[0]}, ${args[1]})`;
+          }
+          needPreamble("StringSubst");
+          needPreamble("StringReplace");
+          return `StringReplace(${obj}, ${args[0]}, ${args[1]})`;
+        }
         if (e.method === "repeat") { needPreamble("StringRepeat"); return `StringRepeat(${obj}, ${args[0]})`; }
       }
       // Nullish<T> discriminators (#304)

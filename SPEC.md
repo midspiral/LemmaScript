@@ -516,6 +516,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | [`s.toLowerCase()`](examples/asciiCase.ts) | — | `StringToLower(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | [`s.toUpperCase()`](examples/asciiCase.ts) | — | `StringToUpper(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | `s.includes(sub)` | — | `StringIndexOf(s, sub) >= 0` |
+| [`s.replace(search, rep)`](examples/stringReplace.ts) (string args only) | — (rejected) | `StringReplace(s, search, rep)` (first match with JS `$$`/`$&`/`$\``/`$'` substitution via `StringSubst`; `$`-free literal replacements use `StringReplaceLiteral`) |
 | `s.startsWith(p)` | — | `\|s\| >= \|p\| && s[..\|p\|] == p` |
 | `s.endsWith(p)` | — | `\|s\| >= \|p\| && s[\|s\|-\|p\|..] == p` |
 | `s.includes(sub, from)` | — | Search from the clamped position, including an empty needle at the end |

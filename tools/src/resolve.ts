@@ -1921,6 +1921,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           args = [{ ...args[0], ty: storage }];
         }
       }
+      if (builtinId === "string.replace") {
+        if (args.length !== 2 || args[0].ty.kind !== "string" || args[1].ty.kind !== "string") {
+          throw new Error("string.replace() requires two string arguments (RegExp searches and replacer functions are not supported)");
+        }
+      }
       let ty = inferMethodReturnTy(fn, args, ctx);
       // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
