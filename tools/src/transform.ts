@@ -21,6 +21,7 @@ import {
   describeReceiver,
   emitWriteBacksForTarget,
   findActiveUnwrapFrame,
+  isArrayMutatorWithResult,
   isMutatingCollectionMethod,
   makeUnwrapFrame,
   resolveWriteTargetThroughFrames,
@@ -624,6 +625,14 @@ function buildPlaceWrite(recv: TExpr, newVal: Expr): { target: string; value: Ex
     return buildPlaceWrite(recv.expr, wrapped);
   }
   return null;
+}
+
+/** Reject an in-place mutating call whose receiver is not a variable or field path. */
+function unsupportedInPlaceMutation(recv: TExpr, method: string): never {
+  throw new Error(
+    `Cannot mutate \`${describeReceiver(recv)}.${method}(...)\` in place: ` +
+    `receiver must be a variable or field path (bind it to a variable first).`,
+  );
 }
 
 /** Root variable of a writable Place receiver (`var`, `field` chain, or `checkedUnwrap`). */
@@ -1399,6 +1408,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       }
       // Method call: receiver.method(args) → methodCall node
       if (e.fn.kind === "field") {
+        if (e.builtinId === "array.splice") {
+          throw new Error("Array.splice() is only supported as a statement or direct let/assignment/return");
+        }
         const recv = lowerExpr(e.fn.obj, binds);
         let method = e.fn.field;
         const spec = e.builtinId !== undefined ? builtinSpec(e.builtinId) : null;
@@ -2144,9 +2156,39 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
     ? { kind: "if", cond: isNonEmpty, then: truncated, else: arrExpr }
     : truncated;
   const write = buildPlaceWrite(obj, nextArr);
-  if (!write) return null;
+  if (!write) unsupportedInPlaceMutation(obj, method);
   return {
     method,
+    result,
+    writeStmts: [
+      { kind: "assign", target: write.target, value: write.value },
+      ...emitWriteBacksForTarget(write.target, _writeBackFrames),
+    ],
+  };
+}
+
+/** Lower `recv.splice(start[, deleteCount[, ...items]])` on a Place receiver
+ *  into `{ binds, result, writeStmts }` (mirroring `lowerArrayPopOrShift`):
+ *  - `result` computes the removed elements slice from the original receiver,
+ *  - `writeStmts` writes the spliced array back through the receiver Place +
+ *    enclosing narrowing frames. */
+function lowerArraySplice(e: TExpr): { binds: Stmt[]; result: Expr; writeStmts: Stmt[] } | null {
+  if (e.kind !== "call" || e.fn.kind !== "field" || e.fn.obj.ty.kind !== "array" || e.fn.field !== "splice") return null;
+  const obj = e.fn.obj;
+  const arrExpr = lowerExpr(obj, null);
+  const binds: Stmt[] = [];
+  const loweredArgs: Expr[] = [];
+  for (const a of e.args) {
+    const lifted = liftMethodCalls(a);
+    binds.push(...lifted.binds);
+    loweredArgs.push(lifted.expr);
+  }
+  const nextArr: Expr = { kind: "methodCall", obj: arrExpr, objTy: obj.ty, method: "splice", args: loweredArgs, monadic: false };
+  const result: Expr = { kind: "methodCall", obj: arrExpr, objTy: obj.ty, method: "spliceRemoved", args: loweredArgs.slice(0, 2), monadic: false };
+  const write = buildPlaceWrite(obj, nextArr);
+  if (!write) unsupportedInPlaceMutation(obj, "splice");
+  return {
+    binds,
     result,
     writeStmts: [
       { kind: "assign", target: write.target, value: write.value },
@@ -2711,6 +2753,14 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ...popOrShiftLet.writeStmts,
         ];
       }
+      const spliceLet = lowerArraySplice(s.init);
+      if (spliceLet) {
+        return [
+          ...spliceLet.binds,
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: spliceLet.result },
+          ...spliceLet.writeStmts,
+        ];
+      }
       // new Map(arr.map(n => [n.field, n])) → let m = map[]; for (n of arr) m[n.field] := n
       if (init && init.fn.kind === "var" && init.fn.name === "__mapFromArray" &&
           init.args.length === 1 && init.args[0].kind === "call" &&
@@ -2774,6 +2824,17 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         return [
           { kind: "let", name: tmp, type: s.value.ty, mutable: false, value: popOrShiftAssign.result },
           ...popOrShiftAssign.writeStmts,
+          ...transformStmt(assignTmp, typeDecls),
+        ];
+      }
+      const spliceAssign = lowerArraySplice(s.value);
+      if (spliceAssign) {
+        const tmp = freshName(`_splice${_liftCounter++}`);
+        const assignTmp: TStmt = { ...s, value: { kind: "var", name: tmp, ty: s.value.ty } };
+        return [
+          ...spliceAssign.binds,
+          { kind: "let", name: tmp, type: s.value.ty, mutable: false, value: spliceAssign.result },
+          ...spliceAssign.writeStmts,
           ...transformStmt(assignTmp, typeDecls),
         ];
       }
@@ -2883,6 +2944,16 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "return": {
+      const spliceRet = lowerArraySplice(s.value);
+      if (spliceRet) {
+        const tmp = freshName(`_splice${_liftCounter++}`);
+        return [
+          ...spliceRet.binds,
+          { kind: "let", name: tmp, type: s.value.ty, mutable: false, value: spliceRet.result },
+          ...spliceRet.writeStmts,
+          { kind: "return", value: { kind: "var", name: tmp } },
+        ];
+      }
       const { binds, expr } = liftMethodCalls(s.value);
       return [...binds, { kind: "return", value: expr }];
     }
@@ -2897,6 +2968,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       // silently discarding the updated collection.
       const popOrShiftExpr = lowerArrayPopOrShift(s.expr, "discard");
       if (popOrShiftExpr) return popOrShiftExpr.writeStmts;
+      const spliceExpr = lowerArraySplice(s.expr);
+      if (spliceExpr) return [...spliceExpr.binds, ...spliceExpr.writeStmts];
       if (s.expr.kind === "call" && s.expr.fn.kind === "field") {
         const recv = s.expr.fn.obj;
         const f = s.expr.fn.field;
@@ -2941,10 +3014,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
               }
             }
           }
-          throw new Error(
-            `Unsupported in-place mutation \`${describeReceiver(recv)}.${f}(...)\`: ` +
-            `receiver is not a writable Place rooted at a variable (bind it to a variable or mutate through a field path).`,
-          );
+          unsupportedInPlaceMutation(recv, f);
         }
       }
       // Optional chaining on map.get at statement level: m.get(k)?.push(v)
@@ -3270,13 +3340,18 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
     switch (s.kind) {
-      case "return": return transformExpr(s.value);
+      case "return": {
+        if (s.value.kind === "call" && s.value.fn.kind === "field" &&
+            isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
+          return null;
+        }
+        return transformExpr(s.value);
+      }
       case "let": {
-        // Mutating array methods (`pop`, `shift`) update the receiver in place
+        // Mutating array methods (`pop`, `shift`, `splice`) update the receiver in place
         // and cannot be lowered as a pure expression.
         if (s.init.kind === "call" && s.init.fn.kind === "field" &&
-            (s.init.fn.field === "pop" || s.init.fn.field === "shift") &&
-            s.init.fn.obj.ty.kind === "array") {
+            isArrayMutatorWithResult(s.init.fn.obj.ty, s.init.fn.field)) {
           return null;
         }
         const restExpr = transformPureBody(rest, typeDecls);
@@ -3456,18 +3531,22 @@ function findReassignedNames(stmts: TStmt[], names: Set<string>): Set<string> {
     if (s.kind === "assign") {
       markRoot(s.target.split(".")[0]!);
       if (s.value.kind === "call" && s.value.fn.kind === "field" &&
-          (s.value.fn.field === "pop" || s.value.fn.field === "shift") && s.value.fn.obj.ty.kind === "array") {
+          isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
         markRoot(placeRootVar(s.value.fn.obj));
       }
     }
     if (s.kind === "ghostAssign" && names.has(s.target)) found.add(s.target);
     if (s.kind === "let" && s.init.kind === "call" && s.init.fn.kind === "field" &&
-        (s.init.fn.field === "pop" || s.init.fn.field === "shift") && s.init.fn.obj.ty.kind === "array") {
+        isArrayMutatorWithResult(s.init.fn.obj.ty, s.init.fn.field)) {
       markRoot(placeRootVar(s.init.fn.obj));
+    }
+    if (s.kind === "return" && s.value.kind === "call" && s.value.fn.kind === "field" &&
+        isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
+      markRoot(placeRootVar(s.value.fn.obj));
     }
     // Mutating collection calls: s.add(x), m.set(k,v), s.delete(x), arr.push(x), b.items.pop()
     if (s.kind === "expr" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
-        ["add", "set", "delete", "push", "unshift", "sort", "pop", "shift"].includes(s.expr.fn.field)) {
+        ["add", "set", "delete", "push", "unshift", "sort", "pop", "shift", "splice"].includes(s.expr.fn.field)) {
       markRoot(placeRootVar(s.expr.fn.obj));
     }
     forEachTStmtChild(s, undefined, scan, false);

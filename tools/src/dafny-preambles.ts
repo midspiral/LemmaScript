@@ -255,6 +255,25 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+const SEQ_SPLICE = `function SeqSplice<T>(s: seq<T>, start: int, deleteCount: int, items: seq<T>): seq<T>
+  ensures |SeqSplice(s, start, deleteCount, items)| <= |s| + |items|
+  ensures deleteCount <= 0 ==> |SeqSplice(s, start, deleteCount, items)| == |s| + |items|
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[..actualStart] + items + s[actualStart + actualDelete..]
+}`;
+
+const SEQ_SPLICE_REMOVED = `function SeqSpliceRemoved<T>(s: seq<T>, start: int, deleteCount: int): seq<T>
+  ensures |SeqSpliceRemoved(s, start, deleteCount)| <= |s|
+{
+  var actualStart := if start < 0 then (if |s| + start < 0 then 0 else |s| + start) else (if start > |s| then |s| else start);
+  var remaining := |s| - actualStart;
+  var actualDelete := if deleteCount <= 0 then 0 else if deleteCount > remaining then remaining else deleteCount;
+  s[actualStart..actualStart + actualDelete]
+}`;
+
 const SEQ_AT = `function SeqAt<T>(s: seq<T>, i: int): Option<T>
 {
   var idx := if i < 0 then |s| + i else i;
@@ -723,6 +742,8 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  SeqSplice: SEQ_SPLICE,
+  SeqSpliceRemoved: SEQ_SPLICE_REMOVED,
   SeqAt: SEQ_AT,
   StringAt: STRING_AT,
   StringCharAt: STRING_CHAR_AT,

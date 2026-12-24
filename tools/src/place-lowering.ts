@@ -51,6 +51,11 @@ export function isMutatingCollectionMethod(recvTy: Ty, method: string): boolean 
   return false;
 }
 
+/** True for in-place mutating array methods that also return a value (`pop`, `shift`, `splice`). */
+export function isArrayMutatorWithResult(recvTy: Ty, method: string): boolean {
+  return recvTy.kind === "array" && (method === "pop" || method === "shift" || method === "splice");
+}
+
 /** Build a nested record-update expression rooted at `base` for `fields`
  *  (length >= 1), setting the innermost field to `newVal`. Optional
  *  `unionsByDepth` pins the union constructor/type at each nesting depth `i`
