@@ -123,7 +123,7 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | `SeqFilterSome` | filterMap pattern (§3.7) | Drop `None`s and unwrap to `seq<T>` |
 | `SeqFlatten` | `arr.flat()` | Flatten one level |
 | `SeqJoin` | `arr.join(sep)` | Join into a string |
-| `SafeSlice` | `arr.slice(lo, hi)` with effective `safe-slice: true` | Bounds-clamping slice |
+| `SafeSlice` | `arr.slice(lo[, hi])` / `s.slice(lo[, hi])` with effective `safe-slice: true` | Bounds-clamping slice |
 | `Perm` | `perm(a, b)` (spec-only) | `predicate Perm<T(==)>(a, b) { multiset(a) == multiset(b) }` |
 
 **String:**
