@@ -70,6 +70,17 @@ export function remainingVariant(decl: TypeDeclInfo | undefined, matched: readon
   return remaining.length === 1 ? remaining[0] : undefined;
 }
 
+/** True iff `decl` is a closed union (`discriminated-union` or `string-union`)
+ *  whose variants/values are all present in `matched`. */
+export function coversAllVariants(decl: TypeDeclInfo | undefined, matched: Iterable<string>): boolean {
+  const declared = decl?.kind === "discriminated-union"
+    ? decl.variants?.map(v => v.name)
+    : decl?.kind === "string-union" ? decl.values : undefined;
+  if (!declared) return false;
+  const covered = matched instanceof Set ? matched : new Set(matched);
+  return declared.every(c => covered.has(c));
+}
+
 /** Whether values of `ty` are guaranteed truthy in JS (collections, tuples,
  *  functions, records, discriminated unions, classes, or non-empty
  *  string-literal unions). Undeclared or opaque user types return `false`

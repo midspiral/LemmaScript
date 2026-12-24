@@ -647,6 +647,18 @@ function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
     }
     return ctx;
   }
+  // Bare optional chain in truthy position (`opt?.startsWith(p)`, `opt?.flag`):
+  // when `opt` is absent the chain evaluates to `undefined` (falsy), so inside
+  // the truthy branch `opt` is definitely present.
+  if (cond.kind === "optChain" && cond.obj.ty.kind === "optional" && !cond.obj.ty.fromNullish) {
+    if (cond.obj.kind === "var") {
+      return withEnv(ctx, refine(ctx.env, cond.obj.name, cond.obj.ty.inner));
+    }
+    const path = asTExprAccessPath(cond.obj, ctx.inSpec);
+    if (path) {
+      return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: cond.obj.ty.inner }] };
+    }
+  }
   // Positive discriminant check (`x.kind === "bool"`, `"bool" === x.kind`, or
   // `x.kind !== "other"` on a 2-variant union): record the variant so field
   // reads on the path resolve against that variant's field types.
@@ -1909,6 +1921,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           args = [{ ...args[0], ty: storage }];
         }
       }
+      if (builtinId === "string.replace") {
+        if (args.length !== 2 || args[0].ty.kind !== "string" || args[1].ty.kind !== "string") {
+          throw new Error("string.replace() requires two string arguments (RegExp searches and replacer functions are not supported)");
+        }
+      }
       let ty = inferMethodReturnTy(fn, args, ctx);
       // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
@@ -3093,8 +3110,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Syntactic purity: no while, no for-of, no mutable let (in the function's
- *  own statements), and no havoc anywhere (including inside lambdas). */
+/** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
+ *  function's own statements, and no `havoc` anywhere (including inside lambdas).
+ *  Exhaustive over `RawStmt` so any new statement kind must be classified
+ *  explicitly; `computePureFns` propagates syntactic impurity to callers. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
@@ -3102,7 +3121,28 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true;
+    switch (s.kind) {
+      case "return":
+      case "if":
+      case "switch":
+        return;
+      case "let":
+        if (s.mutable) impure = true;
+        return;
+      case "while":
+      case "forof":
+      case "assign":
+      case "expr":
+      case "break":
+      case "continue":
+      case "throw":
+      case "assert":
+      case "ghostLet":
+      case "ghostAssign":
+        impure = true;
+        return;
+      default: { const _: never = s; void _; }
+    }
   });
   return !impure;
 }

@@ -222,7 +222,7 @@ A file-level directive that restricts the file to a specific backend:
 
 When `lsc` runs with a different backend (e.g., `--backend=lean`), the file is silently skipped. This is used for features only supported in one backend, such as class methods (Dafny only).
 
-The `safe-slice` option selects JS-clamping semantics for `arr.slice(lo, hi)` and `arr.slice(lo)`: the emitted Dafny goes through a `SafeSlice` helper that clamps both bounds to `[0, |s|]` rather than producing a direct `s[lo..hi]` (which Dafny requires `0 <= lo <= hi <= |s|`). The one-argument form passes `|s|` as `hi`. It is off by default and can be enabled project-wide in `lemmascript.json` or per file with `//@ option safe-slice true`. The older top-of-file `//@ safe-slice` spelling remains an alias. A file can override a project default with `//@ option safe-slice false` when its bounds are proved.
+The `safe-slice` option selects JS-clamping semantics for array and string `.slice(lo, hi)` and `.slice(lo)`: the emitted Dafny goes through a `SafeSlice` helper that clamps both bounds to `[0, |s|]` rather than producing a direct `s[lo..hi]` (which Dafny requires `0 <= lo <= hi <= |s|`). The one-argument form passes `|s|` as `hi`, and the zero-argument form returns `s` unchanged. It is off by default and can be enabled project-wide in `lemmascript.json` or per file with `//@ option safe-slice true`. The older top-of-file `//@ safe-slice` spelling remains an alias. A file can override a project default with `//@ option safe-slice false` when its bounds are proved.
 
 ### 2.8 Classes
 
@@ -477,6 +477,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `arr.length` | `arr.size` | `\|arr\|` |
 | `arr[e]` (Nat index) | `arr[e]!` | `arr[e]` |
 | `arr[e]` (Int index) | `arr[e.toNat]!` | `arr[e]` |
+| [`arr.at(i)`](examples/atMethod.ts) | — (rejected) | `SeqAt(arr, i)` (`Some` in bounds, counting from end for negative `i`; `None` out of range) |
 | `f(a, b)` | `f a b` | `f(a, b)` |
 | `x = f(a, b)` (method call) | `x ← f a b` | `x := f(a, b);` |
 | `Math.floor(a / b)` | `a / b` (Lean int div floors) | `JSFloorDiv(a, b)` |
@@ -506,13 +507,16 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `s.lastIndexOf(sub, from)` | — (rejected) | `StringLastIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
 | `s.substring(start)` / `s.substring(start, end)` | — | `s[start..]` / `s[start..end]` |
+| [`s.charAt(i)`](examples/stringCharAt.ts) | — (rejected) | `StringCharAt(s, i)` (preamble: `[s[i]]` in bounds, `""` out of bounds) |
 | `s.charCodeAt(i)` | — | `(s[i] as int)` |
+| [`s.at(i)`](examples/atMethod.ts) | — (rejected) | `StringAt(s, i)` (`Some` one-element string in bounds, counting from end for negative `i`; `None` out of range) |
 | `s.trim()` | — | `StringTrim(s)` |
 | `s.trimEnd()` / `s.trimStart()` | — | `StringTrimRight(s)` / `StringTrimLeft(s)` |
 | `s.split(d)` (requires `\|d\| > 0`) | — | `StringSplit(s, d)` (axiomatic preamble: `1 <= \|res\| <= \|s\| + 1`) |
 | [`s.toLowerCase()`](examples/asciiCase.ts) | — | `StringToLower(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | [`s.toUpperCase()`](examples/asciiCase.ts) | — | `StringToUpper(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | `s.includes(sub)` | — | `StringIndexOf(s, sub) >= 0` |
+| [`s.replace(search, rep)`](examples/stringReplace.ts) (string args only) | — (rejected) | `StringReplace(s, search, rep)` (first match with JS `$$`/`$&`/`$\``/`$'` substitution via `StringSubst`; `$`-free literal replacements use `StringReplaceLiteral`) |
 | `s.startsWith(p)` | — | `\|s\| >= \|p\| && s[..\|p\|] == p` |
 | `s.endsWith(p)` | — | `\|s\| >= \|p\| && s[\|s\|-\|p\|..] == p` |
 | `s.includes(sub, from)` | — | Search from the clamped position, including an empty needle at the end |

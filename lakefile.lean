@@ -67,5 +67,6 @@ lean_lib Examples where
     `«indexedPathNarrowing.types», `«indexedPathNarrowing.def», `«indexedPathNarrowing.proof»,
     `«whileConditionCalls.types», `«whileConditionCalls.def», `«whileConditionCalls.proof»,
     `«optChainElse.types», `«optChainElse.def», `«optChainElse.proof»,
-    `«optionalPush.types», `«optionalPush.def», `«optionalPush.proof»
+    `«optionalPush.types», `«optionalPush.def», `«optionalPush.proof»,
+    `«switchNoDefault.types», `«switchNoDefault.def», `«switchNoDefault.proof»
   ]
