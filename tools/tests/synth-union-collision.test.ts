@@ -181,3 +181,134 @@ export function caller(): boolean {
     .replace("return !!x;", "return Array.isArray(x) ? true : x !== 0;"));
   assert.equal(good.status, 0, good.output);
 });
+
+test("definite-assignment guards narrow synth array-unions across if-merge", () => {
+  const passCases: Array<{ name: string; source: string }> = [
+    {
+      name: "not-isArray wrap with nested callback and optChain array index",
+      source: String.raw`
+interface Hunk { lines: string[]; }
+interface Patch { hunks: Hunk[]; }
+export function isUnix(patch: Patch | Patch[]): boolean {
+  if (!Array.isArray(patch)) { patch = [patch]; }
+  return !patch.some(
+    p => p.hunks.some(
+      hunk => hunk.lines.some(
+        (line, i) => !line.startsWith('\\') && line.endsWith('\r') && !hunk.lines[i + 1]?.startsWith('\\')
+      )
+    )
+  );
+}
+`,
+    },
+    {
+      name: "not-isArray wrap preserves contract",
+      source: String.raw`
+export function countItems(x: number | number[]): number {
+  //@ ensures \result >= 0
+  //@ ensures !Array.isArray(x) ==> \result === 1
+  if (!Array.isArray(x)) { x = [x]; }
+  return x.length;
+}
+`,
+    },
+    {
+      name: "positive isArray collapse to non-array branch",
+      source: String.raw`
+export function collapse(x: number | number[]): number {
+  //@ ensures Array.isArray(x) ==> \result === 1
+  if (Array.isArray(x)) { x = 0; }
+  return x + 1;
+}
+`,
+    },
+    {
+      name: "both_branches_assign_array_variant",
+      source: String.raw`
+export function pickArr(flag: boolean, x: number | number[]): number {
+  //@ ensures \result === (flag ? 1 : 2)
+  if (flag) { x = [10]; } else { x = [20, 30]; }
+  return x.length;
+}
+`,
+    },
+    {
+      name: "then preserves array variant and else assigns array variant",
+      source: String.raw`
+export function ensureArr(x: number | number[]): number {
+  //@ ensures \result >= 0
+  let seen = 0;
+  if (Array.isArray(x)) { seen = x.length; } else { x = [x]; }
+  return x.length + seen;
+}
+`,
+    },
+  ];
+  for (const c of passCases) {
+    const res = verify(c.source);
+    assert.equal(res.status, 0, `${c.name} should verify:\n${res.output}`);
+  }
+
+  // False postcondition must be rejected by Dafny.
+  const badContract = verify(String.raw`
+export function badCount(x: number | number[]): number {
+  //@ ensures \result >= 2
+  if (!Array.isArray(x)) { x = [x]; }
+  return x.length;
+}
+`);
+  assert.notEqual(badContract.status, 0, badContract.output);
+  assert.match(badContract.output, /postcondition could not be proved/, badContract.output);
+
+  // Soundness: incomplete / shadowed / overwritten / fake-ctor assignments must NOT narrow.
+  const noNarrowCases: Array<{ name: string; source: string }> = [
+    {
+      name: "conditional assignment inside guarded branch",
+      source: String.raw`
+export function f(flag: boolean, x: number | number[]): boolean {
+  if (!Array.isArray(x)) { if (flag) { x = [x]; } }
+  return Array.isArray(x);
+}
+`,
+    },
+    {
+      name: "inner let shadow does not narrow outer variable",
+      source: String.raw`
+export function f(x: number | number[]): boolean {
+  let n = 0;
+  if (!Array.isArray(x)) { const x = [1]; n = x.length; }
+  return n >= 0 && Array.isArray(x);
+}
+`,
+    },
+    {
+      name: "overwrite back to unnarrowed union clears narrowing",
+      source: String.raw`
+export function f(x: number | number[], other: number | number[]): boolean {
+  if (!Array.isArray(x)) { x = [x]; x = other; }
+  return Array.isArray(x);
+}
+`,
+    },
+    {
+      name: "user function named ArrayBranch is not mistaken for synth constructor",
+      source: String.raw`
+export function ArrayBranch(n: number): number[] | number { return n; }
+export function f(x: number | number[]): boolean {
+  if (!Array.isArray(x)) { x = ArrayBranch(0); }
+  return Array.isArray(x);
+}
+`,
+    },
+  ];
+  for (const c of noNarrowCases) {
+    const resolved = resolveModule(extract(c.source));
+    const fn = resolved.functions.find(f => f.name === "f")!;
+    const ret = fn.body[fn.body.length - 1];
+    assert.equal(ret.kind, "return", c.name);
+    const isArrCall = ret.value.kind === "binop" ? ret.value.right : ret.value;
+    assert.equal(isArrCall.kind, "call", c.name);
+    // The argument to Array.isArray(x) should remain the unnarrowed synth union (not narrowed to array).
+    assert.equal(isArrCall.args[0].ty.kind, "user", `${c.name}: x must stay unnarrowed union`);
+  }
+});

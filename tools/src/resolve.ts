@@ -8,7 +8,7 @@
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import { forEachRawExprChild, forEachRawStmtChild, walkRawStmts } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
-import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
+import { anyTStmt, isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
@@ -2730,6 +2730,58 @@ function sHasRootAssignSwitch(s: Extract<RawStmt, { kind: "switch" }>, varName: 
   return collectAssignedRootsRaw(s.defaultBody).has(varName);
 }
 
+type SynthVariant = "ArrayBranch" | "NonArrayBranch";
+type SynthExit = SynthVariant | "terminated" | null;
+
+function mergeSynthExits(a: SynthExit, b: SynthExit): SynthExit {
+  if (a === "terminated") return b;
+  if (b === "terminated") return a;
+  return a !== null && a === b ? a : null;
+}
+
+/** Variant of synth array-union variable `varName` guaranteed on every
+ *  non-terminating exit path from `stmts`, given `initialVariant` on entry.
+ *  Returns `"terminated"` if every path exits via a terminator, or `null` if
+ *  paths disagree or overwrite `varName` with an unnarrowed union value. */
+function synthVariantAssignedOnExit(
+  stmts: TStmt[],
+  varName: string,
+  synthName: string,
+  initialVariant?: SynthVariant,
+): SynthExit {
+  let current: SynthVariant | null = initialVariant ?? null;
+  for (const st of stmts) {
+    if (isTerminatorKind(st.kind)) return "terminated";
+    if (st.kind === "let") {
+      if (st.name === varName) return current;
+      continue;
+    }
+    if (st.kind === "assign" && st.target === varName) {
+      if (
+        st.value.kind === "call" &&
+        st.value.ctorOf === synthName &&
+        st.value.fn.kind === "var" &&
+        (st.value.fn.name === "ArrayBranch" || st.value.fn.name === "NonArrayBranch")
+      ) {
+        current = st.value.fn.name;
+      } else {
+        current = null;
+      }
+    } else if (st.kind === "if") {
+      const thenExit = synthVariantAssignedOnExit(st.then, varName, synthName, current ?? undefined);
+      const elseExit = st.else.length > 0
+        ? synthVariantAssignedOnExit(st.else, varName, synthName, current ?? undefined)
+        : current;
+      const merged = mergeSynthExits(thenExit, elseExit);
+      if (merged === "terminated") return "terminated";
+      current = merged;
+    } else if (anyTStmt([st], inner => inner.kind === "assign" && inner.target === varName)) {
+      current = null;
+    }
+  }
+  return current;
+}
+
 function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
   const result: TStmt[] = [];
   let env = ctx.env;
@@ -2831,6 +2883,42 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
       const neg = negatedVarPresence(typed.cond);
       if (neg && definitelyAssignsNonOptional(s.then, neg.varName, currentCtx)) {
         env = refine(env, neg.varName, neg.innerTy);
+      }
+    }
+    // Definite-assignment guard for synth array-unions: e.g.
+    // `if (!Array.isArray(x)) { x = [x]; }`, `if (Array.isArray(x)) { x = u; }`,
+    // or `if (cond) { x = [a]; } else { x = [b]; }`.
+    if (s.kind === "if" && typed.kind === "if") {
+      const { wholeRoots } = collectAssignedTargetsRaw([s]);
+      if (wholeRoots.size > 0) {
+        const svTrue = synthVariantWhen(typed.cond, true, currentCtx);
+        const svFalse = synthVariantWhen(typed.cond, false, currentCtx);
+        for (const varName of wholeRoots) {
+          const storage = storageLookup(env, varName);
+          if (storage?.kind !== "user") continue;
+          const synth = findSynthArrayUnion(storage.name, ctx.typeDecls);
+          if (!synth) continue;
+          const rootPath: AccessPath = { rootVar: varName, steps: [] };
+          const preRaw = lookupNarrowedVariant(rootPath, currentCtx);
+          const preIf: SynthVariant | undefined =
+            preRaw === "ArrayBranch" || preRaw === "NonArrayBranch" ? preRaw : undefined;
+          const thenInit: SynthVariant | undefined =
+            svTrue && svTrue.path.steps.length === 0 && svTrue.path.rootVar === varName
+              ? svTrue.variant : preIf;
+          const elseInit: SynthVariant | undefined =
+            svFalse && svFalse.path.steps.length === 0 && svFalse.path.rootVar === varName
+              ? svFalse.variant : preIf;
+          const thenExit = synthVariantAssignedOnExit(typed.then, varName, synth.name, thenInit);
+          const elseExit = typed.else.length > 0
+            ? synthVariantAssignedOnExit(typed.else, varName, synth.name, elseInit)
+            : (elseInit ?? null);
+          const merged = mergeSynthExits(thenExit, elseExit);
+          if (merged && merged !== "terminated") {
+            const narrowed = applyVariantNarrowing({ ...currentCtx, env, narrowedPaths }, rootPath, storage, merged);
+            env = narrowed.env;
+            narrowedPaths = narrowed.narrowedPaths;
+          }
+        }
       }
     }
     // Flow narrowing: if (x === undefined) { return } narrows x for rest of block.
