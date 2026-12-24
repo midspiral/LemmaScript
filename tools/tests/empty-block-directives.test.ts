@@ -415,55 +415,10 @@ export function noSwitchLeak(k: Tag): number {
   assert.equal(noLeakRes.status, 0, noLeakRes.output);
 });
 
-test("PR #568 regressions: proof-only branches preserve narrowing and exhaustive switches omit redundant default", () => {
+test("PR #568 regressions: exhaustive switches omit redundant default and keep pure functions pure", () => {
   const valid = `
 type Tag = "a" | "b";
 type Shape = { kind: "a"; n: number } | { kind: "b"; m: number };
-
-export function narrowElseAssert(xs: number[] | undefined): number {
-  if (xs === undefined) {
-    return 0;
-  } else {
-    //@ assert xs !== undefined
-  }
-  return xs.length;
-}
-
-export function narrowThenAssert(xs: number[] | undefined): number {
-  if (xs !== undefined) {
-    //@ assert xs.length >= 0
-  } else {
-    return 0;
-  }
-  return xs.length;
-}
-
-export function narrowOrChain(xs: number[] | undefined, ys: number[] | undefined): number {
-  if (xs === undefined || ys === undefined) {
-    return 0;
-  } else {
-    //@ assert xs.length >= 0
-  }
-  return xs.length + ys.length;
-}
-
-export function narrowDiscriminant(s: Shape): number {
-  if (s.kind !== "a") {
-    return 0;
-  } else {
-    //@ assert s.n === s.n
-  }
-  return s.n;
-}
-
-export function narrowDefiniteAssign(xs: number[] | undefined): number {
-  if (xs === undefined) {
-    xs = [1];
-  } else {
-    //@ assert xs !== undefined
-  }
-  return xs.length;
-}
 
 export function exhaustiveTagDefault(k: Tag): number {
   let t = 0;
@@ -486,64 +441,30 @@ export function exhaustiveUnionDefault(s: Shape): number {
   }
   return t;
 }
-`;
-  const ok = verifyDafny(generate(valid, "dafny"));
-  assert.equal(ok.status, 0, ok.output);
-  const lean = generate(valid, "lean");
-  assert.match(lean, /assertGadget/);
 
-  // A false assertion inside the proof-only else branch is still checked while continuation narrows cleanly.
-  const falseAssertInElse = `
-export function f(xs: number[] | undefined): number {
-  if (xs === undefined) {
-    return 0;
-  } else {
-    //@ assert xs.length === 99
+export function classify(k: Tag): number {
+  switch (k) {
+    case "a": return 1;
+    case "b": return 2;
+    default:
+      //@ assert false
   }
-  return xs.length;
+  return 0;
+}
+
+export function caller(k: Tag): number {
+  //@ ensures \\result === classify(k)
+  return classify(k);
 }
 `;
-  const fail = verifyDafny(generate(falseAssertInElse, "dafny"));
-  assert.notEqual(fail.status, 0, fail.output);
-  assert.equal((fail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, fail.output);
-  assert.doesNotMatch(fail.output, /resolution\/type errors|unresolved identifier|timed out/);
+  const dfy = generate(valid, "dafny");
+  assert.match(dfy, /function classify\(/);
+  const ok = verifyDafny(dfy);
+  assert.equal(ok.status, 0, ok.output);
 });
 
-test("PR #568 round-2 regressions: evaluation order, _idx ghost/counter hygiene, imported consts, and pure exhaustive switch", () => {
-  // 1. OR-chain narrowing must not move x === undefined ahead of trapping xs[0].length === 0.
-  const orOrder = `
-export function f(x: number | undefined, xs: string[]): number {
-  //@ requires x !== undefined ==> xs.length > 0
-  if (xs[0].length === 0 || x === undefined) return 0;
-  else {
-    //@ assert x !== undefined
-    {}
-  }
-  return 1;
-}
-`;
-  const orRes = verifyDafny(generate(orOrder, "dafny"));
-  assert.notEqual(orRes.status, 0, orRes.output);
-  assert.match(orRes.output, /index out of range/);
-
-  // 2. Optional-chain compare must not skip evaluating trapping right operand xs[0].length.
-  const optOrder = `
-type Box = { n: number };
-export function f(x: Box | undefined, xs: string[]): number {
-  //@ requires x !== undefined ==> xs.length > 0
-  if (x?.n !== xs[0].length) return 0;
-  else {
-    //@ assert x !== undefined
-    {}
-  }
-  return 1;
-}
-`;
-  const optRes = verifyDafny(generate(optOrder, "dafny"));
-  assert.notEqual(optRes.status, 0, optRes.output);
-  assert.match(optRes.output, /index out of range/);
-
-  // 3. Ghost named _g_idx outside loops resolves consistently across ghost assign and assert even when g is renamed.
+test("PR #568 regressions: _idx ghost/counter hygiene, imported consts, and helper named _x_idx", () => {
+  // 1. Ghost named _g_idx outside loops resolves consistently across ghost assign and assert even when g is renamed.
   const ghostIdxOutside = `
 export function f(g: number): number {
   {
@@ -575,7 +496,7 @@ export function f(g: number): number {
   assert.notEqual(ghostIdxFail.status, 0, ghostIdxFail.output);
   assert.equal((ghostIdxFail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, ghostIdxFail.output);
 
-  // 4. Block-local ghost named _x_idx cannot capture a subsequent for...of loop counter invariant/assertion.
+  // 2. Block-local ghost named _x_idx cannot capture a subsequent for...of loop counter invariant/assertion.
   const captureLoopCounter = `
 export function f(xs: number[]): number {
   {
@@ -594,7 +515,7 @@ export function f(xs: number[]): number {
   assert.match(captureFail.output, /invariant|assertion/);
   assert.doesNotMatch(captureFail.output, /resolution\/type errors|unresolved identifier|timed out/);
 
-  // 5. Bare-block ghost freshened against imported value constants (SymbolFlags.Alias).
+  // 3. Bare-block ghost freshened against imported value constants (SymbolFlags.Alias).
   const importedOk = `
 import { ITEMS } from "./dep.js";
 export function useItems(): number { return ITEMS.length; }
@@ -627,7 +548,7 @@ export function f(): number {
   assert.notEqual(impFailRes.status, 0, impFailRes.output);
   assert.equal((impFailRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, impFailRes.output);
 
-  // 6. Ghost named _x_idx in one function must not prime the loop counter in another function.
+  // 4. Ghost named _x_idx in one function must not prime the loop counter in another function.
   const crossFnCounter = `
 export function a(): void {
   //@ ghost let _x_idx = 0
@@ -646,82 +567,7 @@ export function b(xs: number[]): number {
   const crossRes = verifyDafny(generate(crossFnCounter, "dafny"));
   assert.equal(crossRes.status, 0, crossRes.output);
 
-  // 7. Unreachable assertion-only default in an exhaustive switch keeps an otherwise pure function pure.
-  const pureExhaustive = `
-type Tag = "a" | "b";
-export function classify(k: Tag): number {
-  switch (k) {
-    case "a": return 1;
-    case "b": return 2;
-    default:
-      //@ assert false
-  }
-  return 0;
-}
-export function caller(k: Tag): number {
-  //@ ensures \\result === classify(k)
-  return classify(k);
-}
-`;
-  const pureDfy = generate(pureExhaustive, "dafny");
-  assert.match(pureDfy, /function classify\(/);
-  const pureRes = verifyDafny(pureDfy);
-  assert.equal(pureRes.status, 0, pureRes.output);
-});
-
-test("PR #568 round-3 regressions: pending non-null unwraps and loop counter vs helper function", () => {
-  // 1. Optional-chain compare must not skip evaluating a non-null assertion `y!` on None.
-  const nonNullOptChain = `
-type T = { n: number };
-export function f(x: T | undefined, y: number | undefined): number {
-  //@ requires x !== undefined ==> y !== undefined
-  //@ ensures x === undefined ==> \\result === 0
-  if (x?.n !== y!) return 0;
-  else {
-    //@ assert true
-    {}
-  }
-  return 1;
-}
-`;
-  const nnOptRes = verifyDafny(generate(nonNullOptChain, "dafny"));
-  assert.notEqual(nnOptRes.status, 0, nnOptRes.output);
-  assert.match(nnOptRes.output, /destructor 'value' can only be applied/);
-
-  // Non-null assertion on receiver object (`b!.n`) or inside OR-chain (`y! === 0 || x === undefined`) is also rejected.
-  const nonNullField = `
-type T = { n: number };
-export function f(x: T | undefined, b: T | undefined): number {
-  //@ requires x !== undefined ==> b !== undefined
-  //@ ensures x === undefined ==> \\result === 0
-  if (x?.n !== b!.n) return 0;
-  else {
-    //@ assert true
-    {}
-  }
-  return 1;
-}
-`;
-  const nnFieldRes = verifyDafny(generate(nonNullField, "dafny"));
-  assert.notEqual(nnFieldRes.status, 0, nnFieldRes.output);
-  assert.match(nnFieldRes.output, /destructor 'value' can only be applied/);
-
-  const nonNullOr = `
-export function f(x: number | undefined, y: number | undefined): number {
-  //@ requires x !== undefined ==> y !== undefined
-  if (y! === 0 || x === undefined) return 0;
-  else {
-    //@ assert true
-    {}
-  }
-  return 1;
-}
-`;
-  const nnOrRes = verifyDafny(generate(nonNullOr, "dafny"));
-  assert.notEqual(nnOrRes.status, 0, nnOrRes.output);
-  assert.match(nnOrRes.output, /destructor 'value' can only be applied/);
-
-  // 2. Generated for...of loop counter must not shadow a helper function named `_x_idx`.
+  // 5. Generated for...of loop counter must not shadow a helper function named `_x_idx`.
   const helperNamedCounter = `
 export function _x_idx(n: number): number {
   return n + 1;

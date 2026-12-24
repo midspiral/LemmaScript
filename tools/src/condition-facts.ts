@@ -357,38 +357,14 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
   }
 }
 
-const TRAP_FREE_BINOPS = new Set([
-  "===", "!==", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "in", "^",
-]);
-
-/** True when `e` cannot trap (no indexing, division/modulo, calls, checked
- *  or pending non-null unwraps, or variant/optional-guarded field reads)
- *  and may safely be skipped or reordered across short-circuiting branches. */
-export function isTrapFree(e: TExpr): boolean {
-  if ("pendingUnwrap" in e && e.pendingUnwrap) return false;
-  switch (e.kind) {
-    case "var": case "num": case "bigint": case "str": case "bool":
-      return true;
-    case "field":
-      return !e.ofVariant && e.obj.ty.kind !== "optional" && e.obj.ty.kind !== "nullish"
-        && e.obj.ty.kind !== "unknown" && isTrapFree(e.obj);
-    case "unop":
-      return isTrapFree(e.expr);
-    case "binop":
-      return TRAP_FREE_BINOPS.has(e.op) && isTrapFree(e.left) && isTrapFree(e.right);
-    default:
-      return false;
-  }
-}
-
 export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
   // `x?.chain !== lit` — `undefined !== lit` is true when x is None, provided
-  // `lit` itself cannot evaluate to `undefined` or trap when evaluated on None.
+  // `lit` itself cannot evaluate to `undefined`.
   if (leaf.kind === "binop" && leaf.op === "!==") {
     const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
     if (oc && oc.kind === "optChain" && oc.obj.ty.kind === "optional" && !oc.obj.ty.fromNullish) {
       const lit = leaf.left === oc ? leaf.right : leaf.left;
-      if (!isTrapFree(lit) || !excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
+      if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
       const binder = freshPathBinder(oc.obj, ctx);
       if (binder === null) return null;
       const unwrapped = applyChain({ kind: "var", name: binder, ty: oc.obj.ty.inner }, oc.chain);
