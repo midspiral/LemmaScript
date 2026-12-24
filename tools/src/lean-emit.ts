@@ -1119,6 +1119,7 @@ function emitDecl(d: Decl): string {
     case "extern": {
       if (d.impure) {
         throw new Error(
+          d.impureReason ??
           "impure extern is not supported in the Lean backend; add //@ pure to this extern or use extern-default: pure",
         );
       }

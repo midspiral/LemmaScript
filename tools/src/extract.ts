@@ -98,6 +98,10 @@ const _externSigTypes: { type: Type; node: Node }[] = [];
 const _externTypeNodes: TypeNode[] = [];
 /** Imported closed constant arrays, keyed by local import binding name and emitted once. */
 const _importedArrays = new Map<string, RawConst>();
+/** Auto-externed inline regex literal `.test()` helpers, keyed by literal text. */
+const _regexExterns = new Map<string, string>();
+/** Auto-externed named RegExp `.test()` helpers, keyed by resolved `ts.Symbol`. */
+const _regexSymbolExterns = new Map<ts.Symbol, { flat: string; qualified: string; isTopLevelConst: boolean }>();
 let _currentSourceFile: SourceFile | null = null;
 /** True only while extracting a function body. Module-level constants that
  *  reference cross-file callees (e.g., `BusEvent.define(...)` inside a
@@ -151,6 +155,162 @@ function registerExternIfCrossFile(
     }
   }
   return renamed;
+}
+
+const IMPURE_REGEX_LEAN_REASON =
+  "impure RegExp.test() is not supported in the Lean backend (stateful /g or /y flags and dynamic RegExp values cannot be marked pure)";
+
+function stringLiteralValue(expr: Expression): string | null {
+  const unwrapped = unwrapParens(expr);
+  if (Node.isStringLiteral(unwrapped) || Node.isNoSubstitutionTemplateLiteral(unwrapped)) {
+    return unwrapped.getLiteralValue();
+  }
+  return null;
+}
+
+/** Return true if a RegExp expression is statically constant and stateless
+ *  (no `g` or `y` flag, and for `new RegExp(...)` a literal pattern + literal
+ *  flags so the predicate does not silently depend on runtime parameters). */
+function isStatelessRegExp(expr: Expression, visited = new Set<ts.Symbol>()): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (Node.isRegularExpressionLiteral(unwrapped)) {
+    const text = unwrapped.getText();
+    const lastSlash = text.lastIndexOf("/");
+    const flags = lastSlash >= 0 ? text.slice(lastSlash + 1) : "";
+    return !flags.includes("g") && !flags.includes("y");
+  }
+  if (Node.isNewExpression(unwrapped) && unwrapped.getExpression().getText() === "RegExp") {
+    const args = unwrapped.getArguments();
+    if (args.length === 0) return true;
+    const patArg = unwrapParens(args[0] as Expression);
+    const hasLiteralPat = stringLiteralValue(patArg) !== null;
+    const isRegexLitPat = Node.isRegularExpressionLiteral(patArg);
+    if (!hasLiteralPat && !isRegexLitPat) return false;
+    if (args.length === 1) {
+      return isRegexLitPat ? isStatelessRegExp(patArg, visited) : true;
+    }
+    const flags = stringLiteralValue(args[1] as Expression);
+    if (flags === null) return false;
+    return !flags.includes("g") && !flags.includes("y");
+  }
+  if (Node.isIdentifier(unwrapped)) {
+    const sym = unwrapAliasSymbol(unwrapped.getSymbol()) ?? unwrapped.getSymbol();
+    if (!sym || visited.has(sym.compilerSymbol)) return false;
+    visited.add(sym.compilerSymbol);
+    const decl = sym.getDeclarations().find(Node.isVariableDeclaration);
+    if (!decl) return false;
+    return isStatelessRegExpVarDecl(decl, visited);
+  }
+  return false;
+}
+
+function isStatelessRegExpVarDecl(decl: VariableDeclaration, visited = new Set<ts.Symbol>()): boolean {
+  const declList = decl.getParent();
+  if (!declList || !Node.isVariableDeclarationList(declList) ||
+      declList.getDeclarationKind() !== VariableDeclarationKind.Const) {
+    return false;
+  }
+  const init = decl.getInitializer();
+  return init ? isStatelessRegExp(init, visited) : false;
+}
+
+function isTopLevelConstRegExpSymbol(sym: MorphSymbol): boolean {
+  const decl = sym.getDeclarations().find(Node.isVariableDeclaration);
+  if (!decl) return false;
+  const declList = decl.getParent();
+  if (!declList || !Node.isVariableDeclarationList(declList) ||
+      declList.getDeclarationKind() !== VariableDeclarationKind.Const) {
+    return false;
+  }
+  return Node.isSourceFile(declList.getParent()?.getParent());
+}
+
+function uniqueRegexFlatName(baseName: string): string {
+  const used = new Set<string>();
+  for (const [k, v] of _externs.entries()) {
+    used.add(k);
+    used.add(v.flat);
+  }
+  const first = `${baseName}_test`;
+  if (!used.has(first)) return first;
+  let n = 2;
+  while (used.has(`${baseName}_${n}_test`)) n++;
+  return `${baseName}_${n}_test`;
+}
+
+/** Register an auto-extern for a named RegExp symbol. Top-level `const`
+ *  regexes register under `qualified = "<name>.test"` so `//@ ensures` specs
+ *  can refer to them as `<name>.test(s)`; local bindings and parameters get
+ *  distinct symbol-keyed flat names so same-named locals/parameters never
+ *  share a predicate. */
+function registerNamedRegExpTestExtern(
+  sym: MorphSymbol,
+  name: string,
+  impure: boolean,
+): { flat: string; qualified: string; isTopLevelConst: boolean } {
+  const existing = _regexSymbolExterns.get(sym.compilerSymbol);
+  if (existing) return existing;
+  const isTopLevelConst = isTopLevelConstRegExpSymbol(sym);
+  const flat = uniqueRegexFlatName(name);
+  const dotted = `${name}.test`;
+  const qualified = isTopLevelConst && !_externs.has(dotted) ? dotted : flat;
+  _externs.set(qualified, {
+    qualified,
+    flat,
+    typeParams: [],
+    params: [{ name: "s", tsType: "string", type: { kind: "string" } }],
+    returnType: "boolean",
+    returnTy: { kind: "bool" },
+    requires: [],
+    ensures: [],
+    impure,
+    ...(impure ? { impureReason: IMPURE_REGEX_LEAN_REASON } : {}),
+  });
+  const entry = { flat, qualified, isTopLevelConst };
+  _regexSymbolExterns.set(sym.compilerSymbol, entry);
+  return entry;
+}
+
+/** Auto-extern `re.test(s)` on a `RegExp` receiver as an uninterpreted
+ *  `string -> bool` predicate (pure when statically constant and stateless,
+ *  impure otherwise). Returns the flat call target name (or `undefined` for
+ *  top-level `const` regexes whose dotted `<name>.test` resolves in specs too). */
+function registerRegExpTestExtern(
+  call: CallExpression,
+  callee: import("ts-morph").PropertyAccessExpression,
+): string | undefined {
+  if (callee.getName() !== "test" || call.getArguments().length !== 1) return undefined;
+  const recv = unwrapParens(callee.getExpression());
+  if (recv.getType().getSymbol()?.getName() !== "RegExp") return undefined;
+  const impure = !isStatelessRegExp(recv);
+  if (Node.isIdentifier(recv)) {
+    const sym = unwrapAliasSymbol(recv.getSymbol()) ?? recv.getSymbol();
+    if (!sym) return undefined;
+    const entry = registerNamedRegExpTestExtern(sym, recv.getText(), impure);
+    return entry.qualified.includes(".") ? undefined : entry.flat;
+  }
+  if (Node.isRegularExpressionLiteral(recv)) {
+    const reText = recv.getText();
+    let flat = _regexExterns.get(reText);
+    if (!flat) {
+      flat = `_regex${_regexExterns.size}_test`;
+      _regexExterns.set(reText, flat);
+      _externs.set(flat, {
+        qualified: flat,
+        flat,
+        typeParams: [],
+        params: [{ name: "s", tsType: "string", type: { kind: "string" } }],
+        returnType: "boolean",
+        returnTy: { kind: "bool" },
+        requires: [],
+        ensures: [],
+        impure,
+        ...(impure ? { impureReason: IMPURE_REGEX_LEAN_REASON } : {}),
+      });
+    }
+    return flat;
+  }
+  return undefined;
 }
 
 function detectCrossFileExtern(
@@ -377,6 +537,7 @@ interface SpecRefs {
   bareCalls: Set<string>;
   freeVars: Set<string>;
   typeNames: Set<string>;
+  regexTestTargets: Set<string>;
 }
 
 const SPEC_BUILTIN_CALL_ARITIES = new Map<string, number>([
@@ -402,13 +563,17 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
   } catch {
     return null;
   }
-  const refs: SpecRefs = { bareCalls: new Set(), freeVars: new Set(), typeNames: new Set() };
+  const refs: SpecRefs = { bareCalls: new Set(), freeVars: new Set(), typeNames: new Set(), regexTestTargets: new Set() };
   const walk = (e: RawExpr, bound: ReadonlySet<string>): void => {
     if (e.kind === "var") {
       if (!bound.has(e.name) && e.name !== "undefined" && e.name !== "null") {
         refs.freeVars.add(e.name);
       }
       return;
+    }
+    if (e.kind === "call" && e.fn.kind === "field" && e.fn.field === "test" &&
+        e.fn.obj.kind === "var" && !bound.has(e.fn.obj.name) && e.args.length === 1) {
+      refs.regexTestTargets.add(e.fn.obj.name);
     }
     if (e.kind === "call" && e.fn.kind === "var") {
       if (!bound.has(e.fn.name) && SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length) {
@@ -908,6 +1073,9 @@ function extractExpr(node: Expression): RawExpr {
     if (_currentSourceFile && _inFunctionExtraction &&
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
+      if (!externName && Node.isPropertyAccessExpression(callee)) {
+        externName = registerRegExpTestExtern(node, callee);
+      }
     }
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
@@ -1226,6 +1394,12 @@ function extractExpr(node: Expression): RawExpr {
     return { kind: "unop", op: "typeof", expr: extractExpr(node.getExpression()) };
   }
 
+  if (Node.isRegularExpressionLiteral(node)) {
+    throw new Error(
+      `Unsupported expression: ${node.getText()} ` +
+      `(add \`//@ skip\` above RegExp declarations to use \`.test(s)\` as an auto-externed predicate)`,
+    );
+  }
   throw new Error(`Unsupported expression: ${node.getText()}`);
 }
 
@@ -2990,6 +3164,8 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _externSigTypes.length = 0;
   _externTypeNodes.length = 0;
   _importedArrays.clear();
+  _regexExterns.clear();
+  _regexSymbolExterns.clear();
   _readLines.clear();
   _skippedSpans.length = 0;
 
@@ -3734,6 +3910,13 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       callerParsedSpecs.push({ loc, refs });
       for (const n of refs.bareCalls) recordBareRef(n, loc);
       for (const n of refs.freeVars) recordBareRef(n, loc);
+      for (const target of refs.regexTestTargets) {
+        const sym = resolveValueSym(target, loc);
+        if (!sym || !isTopLevelConstRegExpSymbol(sym)) continue;
+        const decl = sym.getDeclarations().find(Node.isVariableDeclaration);
+        if (!decl || decl.getType().getSymbol()?.getName() !== "RegExp") continue;
+        registerNamedRegExpTestExtern(sym, target, !isStatelessRegExpVarDecl(decl));
+      }
     }
   }
   const existingExternSpecs: { origin: ExternOrigin; refs: SpecRefs }[] = [];

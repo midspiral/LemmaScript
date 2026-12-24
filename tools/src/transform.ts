@@ -3724,6 +3724,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         ? transformSpecExpr(e)
         : replaceVar(transformSpecExpr(e), "\\result", fnCall)),
       impure: ext.impure,
+      ...(ext.impureReason !== undefined ? { impureReason: ext.impureReason } : {}),
     };
   });
 

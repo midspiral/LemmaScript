@@ -290,6 +290,7 @@ export interface TExtern {
   requires: TExpr[];
   ensures: TExpr[];
   impure: boolean;
+  impureReason?: string;
   pureEnsures?: "inline" | "lemma";
 }
 

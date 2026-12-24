@@ -215,6 +215,7 @@ export interface ExternDecl {
   requires: Expr[];
   ensures: Expr[];
   impure: boolean;
+  impureReason?: string;
 }
 
 export type Decl = Inductive | Structure | FnDef | FnDefByMethod | FnMethod | Namespace | ClassDecl | ConstDecl | TypeAlias | OpaqueType | ExternDecl;

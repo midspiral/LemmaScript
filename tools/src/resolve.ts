@@ -3413,6 +3413,7 @@ export function resolveModule(raw: RawModule): TModule {
       requires: resolveClauses("requires", baseCtx),
       ensures: resolveClauses("ensures", ensuresCtx),
       impure: ext.impure,
+      ...(ext.impureReason !== undefined ? { impureReason: ext.impureReason } : {}),
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
