@@ -668,3 +668,72 @@ export function caller(k: Tag): number {
   const pureRes = verifyDafny(pureDfy);
   assert.equal(pureRes.status, 0, pureRes.output);
 });
+
+test("PR #568 round-3 regressions: pending non-null unwraps and loop counter vs helper function", () => {
+  // 1. Optional-chain compare must not skip evaluating a non-null assertion `y!` on None.
+  const nonNullOptChain = `
+type T = { n: number };
+export function f(x: T | undefined, y: number | undefined): number {
+  //@ requires x !== undefined ==> y !== undefined
+  //@ ensures x === undefined ==> \\result === 0
+  if (x?.n !== y!) return 0;
+  else {
+    //@ assert true
+    {}
+  }
+  return 1;
+}
+`;
+  const nnOptRes = verifyDafny(generate(nonNullOptChain, "dafny"));
+  assert.notEqual(nnOptRes.status, 0, nnOptRes.output);
+  assert.match(nnOptRes.output, /destructor 'value' can only be applied/);
+
+  // Non-null assertion on receiver object (`b!.n`) or inside OR-chain (`y! === 0 || x === undefined`) is also rejected.
+  const nonNullField = `
+type T = { n: number };
+export function f(x: T | undefined, b: T | undefined): number {
+  //@ requires x !== undefined ==> b !== undefined
+  //@ ensures x === undefined ==> \\result === 0
+  if (x?.n !== b!.n) return 0;
+  else {
+    //@ assert true
+    {}
+  }
+  return 1;
+}
+`;
+  const nnFieldRes = verifyDafny(generate(nonNullField, "dafny"));
+  assert.notEqual(nnFieldRes.status, 0, nnFieldRes.output);
+  assert.match(nnFieldRes.output, /destructor 'value' can only be applied/);
+
+  const nonNullOr = `
+export function f(x: number | undefined, y: number | undefined): number {
+  //@ requires x !== undefined ==> y !== undefined
+  if (y! === 0 || x === undefined) return 0;
+  else {
+    //@ assert true
+    {}
+  }
+  return 1;
+}
+`;
+  const nnOrRes = verifyDafny(generate(nonNullOr, "dafny"));
+  assert.notEqual(nnOrRes.status, 0, nnOrRes.output);
+  assert.match(nnOrRes.output, /destructor 'value' can only be applied/);
+
+  // 2. Generated for...of loop counter must not shadow a helper function named `_x_idx`.
+  const helperNamedCounter = `
+export function _x_idx(n: number): number {
+  return n + 1;
+}
+export function sum(xs: number[]): number {
+  let acc = 0;
+  for (const x of xs) {
+    acc += _x_idx(x);
+  }
+  return acc;
+}
+`;
+  const helperRes = verifyDafny(generate(helperNamedCounter, "dafny"));
+  assert.equal(helperRes.status, 0, helperRes.output);
+});

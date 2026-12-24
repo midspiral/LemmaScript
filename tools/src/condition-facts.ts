@@ -358,13 +358,14 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
 }
 
 const TRAP_FREE_BINOPS = new Set([
-  "===", "!==", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "in", "&", "|", "^", "<<", ">>", ">>>",
+  "===", "!==", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "in", "^",
 ]);
 
 /** True when `e` cannot trap (no indexing, division/modulo, calls, checked
- *  unwraps, or variant/optional-guarded field reads) and may safely be skipped
- *  or reordered across short-circuiting branches. */
+ *  or pending non-null unwraps, or variant/optional-guarded field reads)
+ *  and may safely be skipped or reordered across short-circuiting branches. */
 export function isTrapFree(e: TExpr): boolean {
+  if ("pendingUnwrap" in e && e.pendingUnwrap) return false;
   switch (e.kind) {
     case "var": case "num": case "bigint": case "str": case "bool":
       return true;

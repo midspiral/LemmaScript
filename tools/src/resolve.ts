@@ -174,7 +174,7 @@ interface Ctx {
   narrowedPaths: NarrowedPath[];  // pure access path narrowing for conditional then-branches
   narrowedIndices: NarrowedIndex[];  // `k in m` atoms known-true in this scope
   forofCounts: Map<string, number>;  // per-function for-of loops seen, by head name
-  fnBoundNames: Set<string>;         // names bound in this function + module constants, for local loop-counter freshness
+  fnBoundNames: Set<string>;         // names in scope for this function (locals, params, module decls), for local loop-counter freshness
 }
 
 function withEnv(ctx: Ctx, env: Env | null): Ctx {
@@ -1702,8 +1702,17 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           expr.fn.obj.ty.kind === "map" && expr.fn.field === "get") {
         return { ...expr, ty: expr.fn.obj.ty.value };
       }
-      const ty = (expr.ty.kind === "optional" || expr.ty.kind === "nullish") ? expr.ty.inner : expr.ty;
-      return { ...expr, ty };
+      if (expr.ty.kind === "optional" || expr.ty.kind === "nullish") {
+        const ty = expr.ty.inner;
+        // Preserve a marker so narrow's `isTrapFree` knows `checked-reads` will
+        // later turn this expression into a precondition-bearing `checkedUnwrap`.
+        if (expr.kind === "var" || expr.kind === "field" || expr.kind === "index"
+            || expr.kind === "unop" || expr.kind === "binop") {
+          return { ...expr, ty, pendingUnwrap: true };
+        }
+        return { ...expr, ty };
+      }
+      return expr;
     }
 
     case "binop": {
@@ -3065,9 +3074,9 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // The loop counter is minted here, once, and recorded on the loop so
       // transform emits the same name a spec here refers to. The first loop
       // over a head name in a function gets `_x_idx`, later ones `_x_idx2`, ….
-      // Check freshness against this function's own bindings + module constants
-      // rather than module-global userNames, so a ghost in another function
-      // cannot silently prime this function's loop counter.
+      // Check freshness against this function's own bindings + top-level module
+      // declarations rather than module-global userNames, so a ghost in another
+      // function cannot silently prime this function's loop counter.
       const count = ctx.forofCounts.get(s.names[0]) ?? 0;
       ctx.forofCounts.set(s.names[0], count + 1);
       const idxName = freshNameWhere(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`, n => ctx.fnBoundNames.has(n));
@@ -3295,7 +3304,12 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const fnBoundNames = new Set<string>(moduleConstants.keys());
+  const fnBoundNames = new Set<string>([
+    ...moduleConstants.keys(),
+    ...fnReturns.keys(),
+  ]);
+  for (const ext of externs.values()) fnBoundNames.add(ext.flat);
+  for (const d of typeDecls) fnBoundNames.add(d.name);
   if (opts?.thisBinding) fnBoundNames.add(opts.thisBinding.name);
   for (const p of params) fnBoundNames.add(p.name);
   walkRawStmts(fn.body, s => {

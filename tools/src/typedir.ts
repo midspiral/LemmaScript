@@ -154,13 +154,13 @@ export type TChainStep =
 // ── Expressions ──────────────────────────────────────────────
 
 export type TExpr =
-  | { kind: "var"; name: string; ty: Ty; freshClone?: true }
+  | { kind: "var"; name: string; ty: Ty; freshClone?: true; pendingUnwrap?: true }
   | { kind: "num"; value: number; ty: Ty }
   | { kind: "bigint"; value: string; ty: Ty }   // exact integer, canonical decimal
   | { kind: "str"; value: string; ty: Ty }
   | { kind: "bool"; value: boolean; ty: Ty }
-  | { kind: "binop"; op: string; left: TExpr; right: TExpr; ty: Ty }
-  | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
+  | { kind: "binop"; op: string; left: TExpr; right: TExpr; ty: Ty; pendingUnwrap?: true }
+  | { kind: "unop"; op: string; expr: TExpr; ty: Ty; pendingUnwrap?: true }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
       /** True when calling a function-typed record/interface property field
@@ -175,11 +175,12 @@ export type TExpr =
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
       freshClone?: true }
-  | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
+  | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true; pendingUnwrap?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
       ofVariant?: string;                   // which union variant the field is read from, when narrowing determined it
-      freshClone?: true }
+      freshClone?: true;
+      pendingUnwrap?: true }
   | { kind: "record"; spread: TExpr | null; fields: { name: string; value: TExpr }[]; ty: Ty;
       ofVariant?: string;
       spreadOfVariant?: string }
