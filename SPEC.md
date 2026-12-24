@@ -506,6 +506,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `s.lastIndexOf(sub, from)` | — (rejected) | `StringLastIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
 | `s.substring(start)` / `s.substring(start, end)` | — | `s[start..]` / `s[start..end]` |
+| [`s.charAt(i)`](examples/stringCharAt.ts) | — (rejected) | `StringCharAt(s, i)` (preamble: `[s[i]]` in bounds, `""` out of bounds) |
 | `s.charCodeAt(i)` | — | `(s[i] as int)` |
 | `s.trim()` | — | `StringTrim(s)` |
 | `s.trimEnd()` / `s.trimStart()` | — | `StringTrimRight(s)` / `StringTrimLeft(s)` |

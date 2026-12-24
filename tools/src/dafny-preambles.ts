@@ -255,6 +255,13 @@ function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   if hi' < lo' then [] else s[lo'..hi']
 }`;
 
+const STRING_CHAR_AT = `function StringCharAt(s: string, i: int): string
+  ensures 0 <= i < |s| ==> StringCharAt(s, i) == [s[i]]
+  ensures (i < 0 || i >= |s|) ==> StringCharAt(s, i) == ""
+{
+  if 0 <= i < |s| then [s[i]] else ""
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -671,6 +678,7 @@ export const PREAMBLE_CODE = {
   SeqFlatten: SEQ_FLATTEN,
   SeqJoin: SEQ_JOIN,
   SafeSlice: SAFE_SLICE,
+  StringCharAt: STRING_CHAR_AT,
   StringIndexOf: STRING_INDEX_OF,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
