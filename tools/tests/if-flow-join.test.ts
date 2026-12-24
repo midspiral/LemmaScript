@@ -8,9 +8,10 @@ import { Project, ScriptTarget } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
-import { transformModuleDafny } from "../src/transform.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 import type { TModule } from "../src/typedir.ts";
 
 function resolveTs(tsText: string, fileName: string): TModule {
@@ -30,6 +31,15 @@ function compileDafny(tsText: string, fileName: string): string {
   const optTypes = typesFile ? peepholeModule(typesFile, "dafny") : null;
   const optDef = peepholeModule(defFile, "dafny");
   return emitDafnyFile({ ...optDef, decls: [...(optTypes?.decls ?? []), ...optDef.decls] }, fileName);
+}
+
+function compileLean(tsText: string, fileName: string): string {
+  const resolved = resolveTs(tsText, fileName);
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(narrowModule(resolved));
+  const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+  const optDef = peepholeModule(defFile, "lean");
+  return [optTypes ? emitLeanFile(optTypes) : "", emitLeanFile(optDef)].filter(Boolean).join("\n\n");
 }
 
 function verifyDafny(dfyText: string): { status: number | null; output: string } {
@@ -392,6 +402,14 @@ export function userArrayBranchCall(x: number | number[]): number {
   return Array.isArray(x) ? x.length : x;
 }
 
+export function overwriteWithUnnarrowedUnion(x: number | number[], other: number | number[]): number {
+  if (!Array.isArray(x)) {
+    x = [x];
+    x = other;
+  }
+  return Array.isArray(x) ? x.length : x;
+}
+
 export function loopBreakDoesNotTerminateEnclosingIf(input: number | undefined, flag: boolean): number {
   let v = input;
   if (v === undefined) {
@@ -404,7 +422,7 @@ export function loopBreakDoesNotTerminateEnclosingIf(input: number | undefined, 
 `;
   // Check resolved return expressions stay unnarrowed (union/optional storage type)
   const mod = resolveTs(src, "if_flow_join_soundness.ts");
-  for (const name of ["partialSynthAssign", "shadowedSynthLet", "userArrayBranchCall"]) {
+  for (const name of ["partialSynthAssign", "shadowedSynthLet", "userArrayBranchCall", "overwriteWithUnnarrowedUnion"]) {
     const fn = mod.functions.find(f => f.name === name);
     assert.ok(fn, `missing ${name}`);
     const ret = fn.body[fn.body.length - 1];
@@ -427,4 +445,209 @@ export function loopBreakDoesNotTerminateEnclosingIf(input: number | undefined, 
   const dfy = compileDafny(src, "if_flow_join_soundness.ts");
   const res = verifyDafny(dfy);
   assert.equal(res.status, 0, `${dfy}\n${res.output}`);
+});
+
+test("stale k in m facts are invalidated on map/key reassignment, delete, and loop mutations", () => {
+  const cases: Array<[string, string, string]> = [
+    [
+      "reassign-map",
+      String.raw`
+      export function f(m: Record<string, number>, k: string): number {
+        //@ ensures \result === 0 || \result === 7
+        if (k in m && m[k] !== 7) { m = {}; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      export function f(m: Record<string, number>, k: string): number {
+        //@ ensures \result !== 7
+        if (k in m && m[k] !== 7) { m = {}; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+    [
+      "reassign-key",
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result === 0 || \result === 7 || (other in m && \result === m[other])
+        if (k in m && m[k] !== 7) { k = other; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result !== 7
+        if (k in m && m[k] !== 7) { k = other; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+    [
+      "delete-entry",
+      String.raw`
+      export function f(m: Record<string, number>, k: string): number {
+        //@ ensures \result === 0 || \result === 7
+        if (k in m && m[k] !== 7) { delete m[k]; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      export function f(m: Record<string, number>, k: string): number {
+        //@ ensures \result !== 7
+        if (k in m && m[k] !== 7) { delete m[k]; } else { return 0; }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+    [
+      "loop-reassign-key",
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result === 0 || \result === 7 || (other in m && \result === m[other])
+        if (k in m && m[k] !== 7) {
+          let i = 0;
+          while (i < 1) {
+            //@ invariant 0 <= i && i <= 1
+            //@ invariant i === 1 ==> k === other
+            k = other;
+            i = i + 1;
+          }
+        } else {
+          return 0;
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result !== 7
+        if (k in m && m[k] !== 7) {
+          let i = 0;
+          while (i < 1) {
+            //@ invariant 0 <= i && i <= 1
+            k = other;
+            i = i + 1;
+          }
+        } else {
+          return 0;
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+    [
+      "loop-entry-invalidation",
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result >= 0 || \result < 0
+        let last = 0;
+        if (k in m) {
+          let i = 0;
+          while (i < 2) {
+            //@ invariant 0 <= i && i <= 2
+            const v = m[k];
+            last = v === undefined ? 7 : v;
+            k = other;
+            i = i + 1;
+          }
+        }
+        return last;
+      }`,
+      String.raw`
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        //@ ensures \result !== 7
+        let last = 0;
+        if (k in m && m[k] !== 7) {
+          let i = 0;
+          while (i < 2) {
+            //@ invariant 0 <= i && i <= 2
+            const v = m[k];
+            last = v === undefined ? 7 : v;
+            k = other;
+            i = i + 1;
+          }
+        }
+        return last;
+      }`,
+    ],
+  ];
+
+  for (const [label, validSrc, falseSrc] of cases) {
+    // Valid contract must verify cleanly in Dafny (not fail with "element might not be in domain").
+    const validDfy = compileDafny(validSrc, `${label}_valid.ts`);
+    const validRes = verifyDafny(validDfy);
+    assert.equal(validRes.status, 0, `${label} valid should verify:\n${validDfy}\n${validRes.output}`);
+
+    // False contract must be rejected in Dafny.
+    const falseDfy = compileDafny(falseSrc, `${label}_false.ts`);
+    const falseRes = verifyDafny(falseDfy);
+    assert.notEqual(falseRes.status, 0, `${label} false should fail:\n${falseDfy}\n${falseRes.output}`);
+    assert.match(falseRes.output, /postcondition could not be proved|might not hold/, `${label}:\n${falseRes.output}`);
+
+    // Lean must emit checked lookup `get?` (not `get!`) for `const v = m[k]`.
+    const lean = compileLean(validSrc, `${label}_lean.ts`);
+    assert.match(lean, /let v\b[^\n]*\.get\?/, `${label} Lean should emit get? for v:\n${lean}`);
+    assert.doesNotMatch(lean, /let v\b[^\n]*\.get!/, `${label} Lean must not emit get! for v:\n${lean}`);
+  }
+
+  // Positive check: when neither m nor k is invalidated, k in m still flows past the if.
+  const preservedSrc = String.raw`
+  export function readPresent(m: Record<string, number>, k: string): number {
+    //@ ensures !(k in m) ==> \result === 0
+    //@ ensures (k in m) ==> \result === m[k] + 1
+    if (!(k in m)) { return 0; }
+    return m[k] + 1;
+  }`;
+  const preservedDfy = compileDafny(preservedSrc, "k_in_m_preserved.ts");
+  const preservedRes = verifyDafny(preservedDfy);
+  assert.equal(preservedRes.status, 0, `${preservedDfy}\n${preservedRes.output}`);
+});
+
+test("!Array.isArray early return narrows continuation to ArrayBranch, not NonArrayBranch", () => {
+  const validSrc = String.raw`
+  //@ ensures !Array.isArray(x) ==> \result === 7
+  //@ ensures \result >= 0
+  export function earlyLen(x: number | number[]): number {
+    if (!Array.isArray(x)) { return 7; }
+    return x.length;
+  }
+
+  //@ ensures !Array.isArray(x) ==> \result === -1
+  //@ ensures Array.isArray(x) && x.length > 0 ==> \result === x[0]
+  //@ ensures Array.isArray(x) && x.length === 0 ==> \result === 0
+  export function earlyFirst(x: number | number[]): number {
+    if (!Array.isArray(x)) { return -1; }
+    return x.length > 0 ? x[0] : 0;
+  }`;
+  const validDfy = compileDafny(validSrc, "not_is_array_early_valid.ts");
+  const validRes = verifyDafny(validDfy);
+  assert.equal(validRes.status, 0, `${validDfy}\n${validRes.output}`);
+
+  const falseCases: Array<[string, string]> = [
+    [
+      "swapped-array-returns-7",
+      String.raw`
+      //@ ensures Array.isArray(x) ==> \result === 7
+      export function f(x: number | number[]): number {
+        if (!Array.isArray(x)) { return 7; }
+        return x.length;
+      }`,
+    ],
+    [
+      "swapped-nonarray-returns-99",
+      String.raw`
+      //@ ensures !Array.isArray(x) ==> \result === 99
+      export function f(x: number | number[]): number {
+        if (!Array.isArray(x)) { return 7; }
+        return x.length;
+      }`,
+    ],
+  ];
+  for (const [label, src] of falseCases) {
+    const dfy = compileDafny(src, `${label}.ts`);
+    const res = verifyDafny(dfy);
+    assert.notEqual(res.status, 0, `${label} should fail verification!\n${dfy}\n${res.output}`);
+    assert.match(res.output, /postcondition could not be proved|might not hold/, `${label}:\n${res.output}`);
+  }
 });

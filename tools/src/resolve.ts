@@ -2671,16 +2671,88 @@ function invalidateNarrowings(
   return { env: nextEnv, narrowedPaths: nextPaths };
 }
 
+/** Drop `k in m` atoms invalidated by assignments (to any variable/path in `k`
+ *  or `m`) or map-shrinking calls (`delete m[k]`, `m.delete(...)`, `m.clear()`)
+ *  occurring anywhere in `stmts` or `extraExpr`. */
+function invalidateNarrowedIndices(
+  narrowedIndices: NarrowedIndex[],
+  stmts: readonly RawStmt[],
+  extraExpr?: RawExpr,
+): NarrowedIndex[] {
+  if (narrowedIndices.length === 0) return narrowedIndices;
+  const wholeRoots = new Set<string>();
+  const dottedTargets = new Set<string>();
+  const mapWholeRoots = new Set<string>();
+  const mapDottedTargets = new Set<string>();
+  let dropAll = false;
+
+  const recordMapMutation = (recv: RawExpr): void => {
+    const dotted = rawCalleeName(recv);
+    if (dotted) {
+      if (dotted.includes(".")) mapDottedTargets.add(dotted);
+      else mapWholeRoots.add(dotted);
+    } else {
+      const root = rawCalleeRoot(recv);
+      if (root) mapWholeRoots.add(root);
+      else dropAll = true;
+    }
+  };
+
+  const visitExpr = (e: RawExpr): void => {
+    if (e.kind === "call" && e.fn.kind === "field" &&
+        (e.fn.field === "delete" || e.fn.field === "clear")) {
+      recordMapMutation(e.fn.obj);
+    } else if (e.kind === "optChain" && e.chain.some((st, i) =>
+        st.kind === "field" && (st.name === "delete" || st.name === "clear") &&
+        e.chain[i + 1]?.kind === "call")) {
+      const root = rawCalleeRoot(e.obj);
+      if (root) mapWholeRoots.add(root);
+      else dropAll = true;
+    }
+  };
+
+  walkRawStmts(stmts, s => {
+    if (s.kind === "assign") {
+      if (s.target.includes(".")) dottedTargets.add(s.target);
+      else wholeRoots.add(s.target);
+    }
+  }, visitExpr);
+
+  if (extraExpr) {
+    const walkExtra = (e: RawExpr): void => {
+      visitExpr(e);
+      forEachRawExprChild(e, walkExtra);
+    };
+    walkExtra(extraExpr);
+  }
+
+  if (dropAll) return [];
+  if (wholeRoots.size === 0 && dottedTargets.size === 0 &&
+      mapWholeRoots.size === 0 && mapDottedTargets.size === 0) {
+    return narrowedIndices;
+  }
+
+  const hitsTarget = (p: AccessPath, roots: Set<string>, dotted: Set<string>): boolean => {
+    for (const v of accessPathVars(p)) if (roots.has(v)) return true;
+    for (const dt of dotted) if (pathAtOrBelowTarget(p, dt)) return true;
+    return false;
+  };
+
+  return narrowedIndices.filter(ni =>
+    !hitsTarget(ni.obj, wholeRoots, dottedTargets) &&
+    !hitsTarget(ni.idx, wholeRoots, dottedTargets) &&
+    !hitsTarget(ni.obj, mapWholeRoots, mapDottedTargets));
+}
+
 /** Flow-sensitive narrowing state at the end of a non-terminating block.
- *  `declared` and `shadowedOuterTy` keep inner `let`/`ghostLet` declarations
- *  scoped to the block when projecting its exit state back to the enclosing
- *  block in `joinFlow`. */
+ *  `declared` keeps block-local `let`/`ghostLet` names from leaking into
+ *  outer `narrowedPaths`/`narrowedIndices` in `joinFlow` (LexicalNames already
+ *  ensures no inner declaration shadows an enclosing binding). */
 interface FlowState {
   env: Env | null;
   narrowedPaths: NarrowedPath[];
   narrowedIndices: NarrowedIndex[];
   declared: Set<string>;
-  shadowedOuterTy: Map<string, Ty>;
 }
 
 type BlockExit = FlowState | "terminated";
@@ -2697,12 +2769,7 @@ function flowFromCtx(ctx: Ctx): FlowState {
     narrowedPaths: ctx.narrowedPaths,
     narrowedIndices: ctx.narrowedIndices,
     declared: new Set(),
-    shadowedOuterTy: new Map(),
   };
-}
-
-function outerExitTy(br: FlowState, name: string): Ty | undefined {
-  return br.shadowedOuterTy.get(name) ?? lookup(br.env, name);
 }
 
 function filterOuterPaths(paths: NarrowedPath[], declared: ReadonlySet<string>): NarrowedPath[] {
@@ -2770,7 +2837,7 @@ function projectExitToOuter(surv: FlowState, outerEnv: Env | null): MergedFlow {
   for (let e = outerEnv; e; e = e.parent) outerVars.add(e.name);
   for (const name of outerVars) {
     const curTy = lookup(outerEnv, name);
-    const exitTy = outerExitTy(surv, name);
+    const exitTy = lookup(surv.env, name);
     if (exitTy && (!curTy || !tyEqual(exitTy, curTy))) {
       mergedEnv = refine(mergedEnv, name, exitTy);
     }
@@ -2797,8 +2864,8 @@ function joinFlow(a: BlockExit, b: BlockExit, outerEnv: Env | null): MergedFlow 
   for (const name of outerVars) {
     const curTy = lookup(outerEnv, name);
     const storageTy = storageLookup(outerEnv, name);
-    const ta = outerExitTy(a, name);
-    const tb = outerExitTy(b, name);
+    const ta = lookup(a.env, name);
+    const tb = lookup(b.env, name);
     const targetTy = ta && tb && tyEqual(ta, tb) ? ta : storageTy;
     if (targetTy && (!curTy || !tyEqual(targetTy, curTy))) {
       mergedEnv = refine(mergedEnv, name, targetTy);
@@ -2827,8 +2894,10 @@ function resolveIfWithFlow(
   // earlier checks are in scope when resolving later ones.
   // Negated presence / discriminant / synth-array checks narrow the else-branch.
   const resolvedCond = resolveExpr(s.cond, ctx);
-  const thenCtx = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
-  const elseCtx = narrowWhenFalse(resolvedCond, ctx);
+  const thenCtxRaw = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
+  const elseCtxRaw = narrowWhenFalse(resolvedCond, ctx);
+  const thenCtx: Ctx = { ...thenCtxRaw, narrowedIndices: invalidateNarrowedIndices(thenCtxRaw.narrowedIndices, [], s.cond) };
+  const elseCtx: Ctx = { ...elseCtxRaw, narrowedIndices: invalidateNarrowedIndices(elseCtxRaw.narrowedIndices, [], s.cond) };
   const thenRes = resolveBlockWithFlow(s.then, thenCtx);
   const elseRes = s.else.length > 0
     ? resolveBlockWithFlow(s.else, elseCtx)
@@ -2849,7 +2918,6 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
   let narrowedIndices = ctx.narrowedIndices;
   let narrowedPaths = ctx.narrowedPaths;
   const declared = new Set<string>();
-  const shadowedOuterTy = new Map<string, Ty>();
   let terminated = false;
 
   for (const s of stmts) {
@@ -2870,14 +2938,9 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
     const [typed, nextEnv] = resolveStmt(s, currentCtx);
     result.push(typed);
     if (s.kind === "let" || s.kind === "ghostLet") {
-      if (!declared.has(s.name)) {
-        const prevTy = lookup(env, s.name);
-        if (prevTy) shadowedOuterTy.set(s.name, prevTy);
-        declared.add(s.name);
-      }
+      declared.add(s.name);
       narrowedPaths = dropShadowedNarrowedPaths(narrowedPaths, [s.name]);
-      narrowedIndices = narrowedIndices.filter(ni =>
-        !accessPathVars(ni.obj).has(s.name) && !accessPathVars(ni.idx).has(s.name));
+      narrowedIndices = filterOuterIndices(narrowedIndices, new Set([s.name]));
     }
     env = nextEnv;
     if (isTerminatorKind(s.kind)) {
@@ -2968,6 +3031,8 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
       env = inv.env;
       narrowedPaths = inv.narrowedPaths;
     }
+    // Drop `k in m` atoms invalidated by assignments or map delete/clear in `s`.
+    narrowedIndices = invalidateNarrowedIndices(narrowedIndices, [s]);
     // Assert narrowing: `//@ assert k in m` adds atoms for the rest of the block.
     if (typed.kind === "assert") {
       const addedAtoms = extractInAtoms(typed.expr);
@@ -2978,7 +3043,7 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
   }
   return {
     stmts: result,
-    exit: terminated ? "terminated" : { env, narrowedPaths, narrowedIndices, declared, shadowedOuterTy },
+    exit: terminated ? "terminated" : { env, narrowedPaths, narrowedIndices, declared },
   };
 }
 
@@ -3124,7 +3189,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // invariants on back-edges).
       const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw(s.body);
       const loopInv = invalidateNarrowings(ctx.env, ctx.narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
-      const loopCtx: Ctx = { ...ctx, env: loopInv.env, narrowedPaths: loopInv.narrowedPaths };
+      const loopIndices = invalidateNarrowedIndices(ctx.narrowedIndices, s.body, s.cond);
+      const loopCtx: Ctx = { ...ctx, env: loopInv.env, narrowedPaths: loopInv.narrowedPaths, narrowedIndices: loopIndices };
       const whileSpecCtx = { ...loopCtx, inSpec: true };
       const resolvedInvariants = resolveSpecs(s.invariants, whileSpecCtx);
       const resolvedCond = resolveExpr(s.cond, loopCtx);
@@ -3174,12 +3240,16 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
       const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw(s.body);
       const loopInv = invalidateNarrowings(ctx.env, ctx.narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
+      const loopIndices = filterOuterIndices(
+        invalidateNarrowedIndices(ctx.narrowedIndices, s.body),
+        new Set(s.names),
+      );
       env = loopInv.env;
       env = extend(env, idxName, { kind: "nat" });
       for (let j = 0; j < s.names.length; j++) {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
-      const bodyCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths };
+      const bodyCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths, narrowedIndices: loopIndices };
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
         invariants: resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }),
