@@ -13,7 +13,7 @@ import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
-import { freshName } from "./names.js";
+import { freshName, freshNameWhere } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
 import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
@@ -174,6 +174,7 @@ interface Ctx {
   narrowedPaths: NarrowedPath[];  // pure access path narrowing for conditional then-branches
   narrowedIndices: NarrowedIndex[];  // `k in m` atoms known-true in this scope
   forofCounts: Map<string, number>;  // per-function for-of loops seen, by head name
+  fnBoundNames: Set<string>;         // names bound in this function + module constants, for local loop-counter freshness
 }
 
 function withEnv(ctx: Ctx, env: Env | null): Ctx {
@@ -3064,9 +3065,12 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // The loop counter is minted here, once, and recorded on the loop so
       // transform emits the same name a spec here refers to. The first loop
       // over a head name in a function gets `_x_idx`, later ones `_x_idx2`, ….
+      // Check freshness against this function's own bindings + module constants
+      // rather than module-global userNames, so a ghost in another function
+      // cannot silently prime this function's loop counter.
       const count = ctx.forofCounts.get(s.names[0]) ?? 0;
       ctx.forofCounts.set(s.names[0], count + 1);
-      const idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
+      const idxName = freshNameWhere(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`, n => ctx.fnBoundNames.has(n));
       const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw(s.body);
       const loopInv = invalidateNarrowings(ctx.env, ctx.narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
       env = loopInv.env;
@@ -3291,7 +3295,15 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const fnBoundNames = new Set<string>(moduleConstants.keys());
+  if (opts?.thisBinding) fnBoundNames.add(opts.thisBinding.name);
+  for (const p of params) fnBoundNames.add(p.name);
+  walkRawStmts(fn.body, s => {
+    if (s.kind === "let" || s.kind === "ghostLet") fnBoundNames.add(s.name);
+    else if (s.kind === "forof") for (const n of s.names) fnBoundNames.add(n);
+  });
+
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map(), fnBoundNames };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3406,7 +3418,7 @@ export function resolveModule(raw: RawModule): TModule {
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map(), fnBoundNames: new Set() };
     const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
     const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
       try {
@@ -3428,7 +3440,7 @@ export function resolveModule(raw: RawModule): TModule {
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
-  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map(), fnBoundNames: new Set() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);

@@ -39,7 +39,7 @@ import { anyTStmt, forEachTExprChild, isTerminatorKind, mapTExprChildren, mapTSt
 import { builtinSpec } from "./builtins.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
-  optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
+  optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector, isTrapFree,
   excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
@@ -197,14 +197,24 @@ function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   const detectors: NoneDetector[] = [];
   const residualLeaves: TExpr[] = [];
   const seen = new Set<string>();
+  let trapped = false;
   for (const leaf of leaves) {
-    const d = noneDetector(leaf, ctx);
-    if (!d) { residualLeaves.push(leaf); continue; }
+    // Do not lift a later detector ahead of an earlier disjunct (or earlier
+    // detector residual) that may trap: the None branch would skip evaluating it.
+    const d = trapped ? null : noneDetector(leaf, ctx);
+    if (!d) {
+      residualLeaves.push(leaf);
+      if (!isTrapFree(leaf)) trapped = true;
+      continue;
+    }
     const key = d.binder;  // memoized by full path, not by the ambiguous hint
     if (seen.has(key)) return null;  // two detectors on one optional: rare; leave to other rules
     seen.add(key);
     detectors.push(d);
-    if (d.residual) residualLeaves.push(d.residual);
+    if (d.residual) {
+      residualLeaves.push(d.residual);
+      if (!isTrapFree(d.residual)) trapped = true;
+    }
   }
   if (detectors.length === 0) return null;
   if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
@@ -238,7 +248,7 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
   if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
   const lit = c.left === oc ? c.right : c.left;
-  if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
+  if (!isTrapFree(lit) || !excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
   const innerTy = oc.obj.ty.inner;
   const binder = freshPathBinder(oc.obj, ctx);
   if (binder === null) return null;

@@ -68,6 +68,7 @@ export class LexicalNames {
   private readonly sourceNames: Set<string>;
   private readonly outer: Set<string>;
   private readonly moduleNames: Set<string>;
+  private readonly loopCounters: Set<string>;
   private readonly taken: Set<string>;
   private ghosts = new Map<string, { name: string; scope: Node; pos: number }>();
   private readonly aliases = new Map<string, string[]>();
@@ -78,13 +79,19 @@ export class LexicalNames {
     // A fresh source name must not capture one when annotations are rewritten.
     const specNames = (root.getFullText().match(/\/\/@[^\r\n]*/g) ?? [])
       .flatMap(comment => comment.match(/[A-Za-z_]\w*/g) ?? []);
-    // Names bound outside the function. A scope that keeps its braces cannot
-    // capture a library global, so only this file's own declarations count there.
+    // Names bound outside the function. Include value-space import aliases
+    // (`SymbolFlags.Alias` is excluded from `SymbolFlags.Value`), while skipping
+    // type-only imports. A scope that keeps its braces cannot capture a library
+    // global, so only this file's own declarations count there.
     const outer = new Set<string>(), moduleNames = new Set<string>();
     const file = root.getSourceFile();
-    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Value)) {
+    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Value | ts.SymbolFlags.Alias)) {
       const declarations = symbol.getDeclarations();
       if (declarations.some(d => d.getAncestors().includes(root))) continue;
+      if (symbol.getFlags() & ts.SymbolFlags.Alias) {
+        const aliased = symbol.getAliasedSymbol();
+        if (aliased && !(aliased.getFlags() & ts.SymbolFlags.Value)) continue;
+      }
       outer.add(symbol.getName());
       if (declarations.some(d => d.getSourceFile() === file)) moduleNames.add(symbol.getName());
     }
@@ -122,6 +129,48 @@ export class LexicalNames {
         this.used.add(name);
       }
     }
+    // Reserve loop counters minted for this function's for...of / for...in loops
+    // so an earlier block-local ghost (e.g. `//@ ghost let _x_idx = 99`) cannot
+    // escape and capture a subsequent loop's invariant or assertion.
+    const loopCounters = new Set<string>();
+    const loopCounts = new Map<string, number>();
+    const loops = [
+      ...root.getDescendantsOfKind(SyntaxKind.ForOfStatement),
+      ...root.getDescendantsOfKind(SyntaxKind.ForInStatement),
+    ].sort((a, b) => a.getStart() - b.getStart());
+    for (const loop of loops) {
+      const init = loop.getInitializer();
+      let head = "_";
+      let nameCount = 1;
+      if (Node.isVariableDeclarationList(init)) {
+        const decl = init.getDeclarations()[0];
+        const nameNode = decl?.getNameNode();
+        if (nameNode && Node.isArrayBindingPattern(nameNode)) {
+          const elems = nameNode.getElements();
+          nameCount = elems.length;
+          const first = elems[0];
+          if (first && Node.isBindingElement(first)) head = this.name(first.getNameNode());
+        } else if (nameNode) {
+          head = this.name(nameNode);
+        }
+      }
+      if (Node.isForOfStatement(loop)) {
+        const expr = loop.getExpression();
+        if (Node.isCallExpression(expr) && expr.getArguments().length === 1) {
+          const callee = expr.getExpression();
+          if (Node.isPropertyAccessExpression(callee) && callee.getExpression().getText() === "Object"
+              && callee.getName() === "values" && nameCount === 1) {
+            head = "_";
+          }
+        }
+      }
+      const count = loopCounts.get(head) ?? 0;
+      loopCounts.set(head, count + 1);
+      const counter = `_${head}_idx${count === 0 ? "" : count + 1}`;
+      loopCounters.add(counter);
+      this.taken.add(counter);
+    }
+    this.loopCounters = loopCounters;
   }
 
   private fresh(base: string): string {
@@ -156,7 +205,8 @@ export class LexicalNames {
 
   ghost(name: string, location: Node, pos: number): string {
     const outerConflict = (loweredScope(location).mayCapture ? this.outer : this.moduleNames).has(name);
-    const emitted = this.used.has(name) || this.sourceNames.has(name) || outerConflict ? this.fresh(name) : name;
+    const emitted = this.used.has(name) || this.sourceNames.has(name)
+      || this.loopCounters.has(name) || outerConflict ? this.fresh(name) : name;
     this.used.add(name);
     reserveName(emitted);
     this.ghosts.set(name, { name: emitted, scope: scopeOf(location), pos });
@@ -186,14 +236,28 @@ export class LexicalNames {
   }
 
   specName(name: string, location: Node, pos = location.getStart()): string {
-    // `_x_idx` is the position of for-of variable `x`; it follows x's rename.
-    const index = /^_(.+)_idx$/.exec(name);
-    if (index && !this.sourceNames.has(name)) return `_${this.specName(index[1], location, pos)}_idx`;
     // Leading comments belong to the statement's enclosing scope, including
     // when the statement itself is a block or another loop.
-    const symbol = location.getProject().getTypeChecker().resolveName(name, location.getParent(), ts.SymbolFlags.Value, false);
+    const checker = location.getProject().getTypeChecker();
+    const symbol = checker.resolveName(name, location.getParent(), ts.SymbolFlags.Value, false);
     const ghostName = this.visibleGhost(name, pos, symbol);
     if (ghostName) return ghostName;
+    // `_x_idx` is the counter of an enclosing for...of / for...in variable `x`;
+    // only rewrite it when `x` actually resolves to an enclosing loop binding.
+    const index = /^_(.+)_idx(\d*)$/.exec(name);
+    if (index && !this.sourceNames.has(name)) {
+      const loopSym = checker.resolveName(index[1], location.getParent(), ts.SymbolFlags.Value, false);
+      const inEnclosingLoop = loopSym?.getDeclarations().some(d => {
+        const loop = d.getFirstAncestor(n => Node.isForOfStatement(n) || Node.isForInStatement(n));
+        if (!loop || !location.getAncestors().includes(loop)) return false;
+        const init = loop.getInitializer();
+        return d === init || d.getAncestors().includes(init);
+      });
+      if (inEnclosingLoop && loopSym) {
+        const renamed = this.renamed.get(loopSym.compilerSymbol);
+        if (renamed) return `_${renamed}_idx${index[2]}`;
+      }
+    }
     return symbol && this.renamed.get(symbol.compilerSymbol) || name;
   }
 

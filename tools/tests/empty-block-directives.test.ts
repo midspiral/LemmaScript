@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Project, ScriptTarget } from "ts-morph";
+import { Project, ScriptTarget, ModuleKind, ModuleResolutionKind } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -16,19 +16,29 @@ import { DEFAULT_OPTIONS, type LscOptions } from "../src/config.ts";
 
 const ASSERT_FAIL_RE = /Error: assertion (?:might not hold|could not be proved)/g;
 
-function source(text: string, fileName = "/empty_blocks.ts") {
+function source(text: string, fileName = "/empty_blocks.ts", deps: Record<string, string> = {}) {
   const project = new Project({
     useInMemoryFileSystem: true,
-    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    compilerOptions: {
+      strict: true, target: ScriptTarget.ESNext,
+      module: ModuleKind.NodeNext, moduleResolution: ModuleResolutionKind.NodeNext,
+      lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+    },
   });
+  for (const [name, content] of Object.entries(deps)) project.createSourceFile(`/${name}`, content);
   const file = project.createSourceFile(fileName, text);
   const diags = project.getPreEmitDiagnostics();
   assert.equal(diags.length, 0, project.formatDiagnosticsWithColorAndContext(diags));
   return file;
 }
 
-function generate(text: string, backend: "dafny" | "lean" = "dafny", options: Partial<LscOptions> = {}) {
-  const mod = narrowModule(resolveModule(extractModule(source(text), { ...DEFAULT_OPTIONS, "unread-annotations": "error", ...options })));
+function generate(
+  text: string,
+  backend: "dafny" | "lean" = "dafny",
+  options: Partial<LscOptions> = {},
+  deps: Record<string, string> = {},
+) {
+  const mod = narrowModule(resolveModule(extractModule(source(text, "/empty_blocks.ts", deps), { ...DEFAULT_OPTIONS, "unread-annotations": "error", ...options })));
   const { typesFile, defFile } = (backend === "dafny" ? transformModuleDafny : transformModuleLean)(mod);
   const output = peepholeModule({ ...defFile, decls: [...typesFile?.decls ?? [], ...defFile.decls] }, backend);
   resetLeanModule();
@@ -497,4 +507,164 @@ export function f(xs: number[] | undefined): number {
   assert.notEqual(fail.status, 0, fail.output);
   assert.equal((fail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, fail.output);
   assert.doesNotMatch(fail.output, /resolution\/type errors|unresolved identifier|timed out/);
+});
+
+test("PR #568 round-2 regressions: evaluation order, _idx ghost/counter hygiene, imported consts, and pure exhaustive switch", () => {
+  // 1. OR-chain narrowing must not move x === undefined ahead of trapping xs[0].length === 0.
+  const orOrder = `
+export function f(x: number | undefined, xs: string[]): number {
+  //@ requires x !== undefined ==> xs.length > 0
+  if (xs[0].length === 0 || x === undefined) return 0;
+  else {
+    //@ assert x !== undefined
+    {}
+  }
+  return 1;
+}
+`;
+  const orRes = verifyDafny(generate(orOrder, "dafny"));
+  assert.notEqual(orRes.status, 0, orRes.output);
+  assert.match(orRes.output, /index out of range/);
+
+  // 2. Optional-chain compare must not skip evaluating trapping right operand xs[0].length.
+  const optOrder = `
+type Box = { n: number };
+export function f(x: Box | undefined, xs: string[]): number {
+  //@ requires x !== undefined ==> xs.length > 0
+  if (x?.n !== xs[0].length) return 0;
+  else {
+    //@ assert x !== undefined
+    {}
+  }
+  return 1;
+}
+`;
+  const optRes = verifyDafny(generate(optOrder, "dafny"));
+  assert.notEqual(optRes.status, 0, optRes.output);
+  assert.match(optRes.output, /index out of range/);
+
+  // 3. Ghost named _g_idx outside loops resolves consistently across ghost assign and assert even when g is renamed.
+  const ghostIdxOutside = `
+export function f(g: number): number {
+  {
+    const g = 1;
+    //@ ghost let _g_idx = 0
+    //@ ghost _g_idx = 1
+    //@ assert _g_idx === 1
+    //@ assert g === 1
+  }
+  return g;
+}
+`;
+  const ghostIdxOk = verifyDafny(generate(ghostIdxOutside, "dafny"));
+  assert.equal(ghostIdxOk.status, 0, ghostIdxOk.output);
+
+  const ghostIdxFalse = `
+export function f(g: number): number {
+  {
+    const g = 1;
+    //@ ghost let _g_idx = 0
+    //@ ghost _g_idx = 1
+    //@ assert _g_idx === 0
+    //@ assert g === 1
+  }
+  return g;
+}
+`;
+  const ghostIdxFail = verifyDafny(generate(ghostIdxFalse, "dafny"));
+  assert.notEqual(ghostIdxFail.status, 0, ghostIdxFail.output);
+  assert.equal((ghostIdxFail.output.match(ASSERT_FAIL_RE) ?? []).length, 1, ghostIdxFail.output);
+
+  // 4. Block-local ghost named _x_idx cannot capture a subsequent for...of loop counter invariant/assertion.
+  const captureLoopCounter = `
+export function f(xs: number[]): number {
+  {
+    //@ ghost let _x_idx = 99
+    //@ assert _x_idx === 99
+  }
+  for (const x of xs) {
+    //@ invariant _x_idx === 99
+    //@ assert _x_idx === 99
+  }
+  return 0;
+}
+`;
+  const captureFail = verifyDafny(generate(captureLoopCounter, "dafny"));
+  assert.notEqual(captureFail.status, 0, captureFail.output);
+  assert.match(captureFail.output, /invariant|assertion/);
+  assert.doesNotMatch(captureFail.output, /resolution\/type errors|unresolved identifier|timed out/);
+
+  // 5. Bare-block ghost freshened against imported value constants (SymbolFlags.Alias).
+  const importedOk = `
+import { ITEMS } from "./dep.js";
+export function useItems(): number { return ITEMS.length; }
+export function f(): number {
+  {
+    //@ ghost let ITEMS = [1, 2]
+    //@ assert ITEMS.length === 2
+  }
+  //@ assert ITEMS.length === 1
+  return 0;
+}
+`;
+  const dep = { "dep.ts": "export const ITEMS: readonly number[] = [0];\n" };
+  const impOkRes = verifyDafny(generate(importedOk, "dafny", {}, dep));
+  assert.equal(impOkRes.status, 0, impOkRes.output);
+
+  const importedFalse = `
+import { ITEMS } from "./dep.js";
+export function useItems(): number { return ITEMS.length; }
+export function f(): number {
+  {
+    //@ ghost let ITEMS = [1, 2]
+    //@ assert ITEMS.length === 2
+  }
+  //@ assert ITEMS.length === 2
+  return 0;
+}
+`;
+  const impFailRes = verifyDafny(generate(importedFalse, "dafny", {}, dep));
+  assert.notEqual(impFailRes.status, 0, impFailRes.output);
+  assert.equal((impFailRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, impFailRes.output);
+
+  // 6. Ghost named _x_idx in one function must not prime the loop counter in another function.
+  const crossFnCounter = `
+export function a(): void {
+  //@ ghost let _x_idx = 0
+  //@ assert _x_idx === 0
+}
+export function b(xs: number[]): number {
+  //@ ghost let seen = 0
+  for (const x of xs) {
+    //@ invariant seen === _x_idx
+    //@ ghost seen = seen + 1
+  }
+  //@ assert seen === xs.length
+  return xs.length;
+}
+`;
+  const crossRes = verifyDafny(generate(crossFnCounter, "dafny"));
+  assert.equal(crossRes.status, 0, crossRes.output);
+
+  // 7. Unreachable assertion-only default in an exhaustive switch keeps an otherwise pure function pure.
+  const pureExhaustive = `
+type Tag = "a" | "b";
+export function classify(k: Tag): number {
+  switch (k) {
+    case "a": return 1;
+    case "b": return 2;
+    default:
+      //@ assert false
+  }
+  return 0;
+}
+export function caller(k: Tag): number {
+  //@ ensures \\result === classify(k)
+  return classify(k);
+}
+`;
+  const pureDfy = generate(pureExhaustive, "dafny");
+  assert.match(pureDfy, /function classify\(/);
+  const pureRes = verifyDafny(pureDfy);
+  assert.equal(pureRes.status, 0, pureRes.output);
 });

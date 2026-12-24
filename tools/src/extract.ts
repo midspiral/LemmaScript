@@ -2624,6 +2624,34 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         if (c.label === null) defaultBody = fallThroughBody(i);
         else cases.push({ label: c.label, body: fallThroughBody(i) });
       }
+      // Drop an unreachable proof-only `default:` when the declared (non-flow-
+      // narrowed) switch scrutinee type is a finite string-literal union fully
+      // covered by explicit cases, so pure functions with `default: //@ assert false`
+      // stay pure and match transform's `coversAllVariants` omission.
+      const declaredSwitchType = (node: Expression): Type | null => {
+        const u = unwrapParens(node);
+        if (Node.isIdentifier(u)) {
+          const decl = u.getSymbol()?.getValueDeclaration();
+          return decl ? decl.getType() : null;
+        }
+        if (Node.isPropertyAccessExpression(u)) {
+          const base = declaredSwitchType(u.getExpression());
+          const prop = base?.getProperty(u.getName());
+          return prop ? prop.getTypeAtLocation(u) : null;
+        }
+        if (Node.isCallExpression(u)) return u.getType();
+        return null;
+      };
+      const isProofOnly = (stmts: RawStmt[]) =>
+        stmts.every(st => st.kind === "assert" || st.kind === "ghostLet" || st.kind === "ghostAssign");
+      if (defaultBody.length > 0 && isProofOnly(defaultBody)) {
+        const declTy = declaredSwitchType(exprNode);
+        const caseLabels = new Set(cases.map(c => c.label));
+        const members = declTy ? (declTy.isUnion() ? declTy.getUnionTypes() : [declTy]) : [];
+        if (members.length > 0 && members.every(m => m.isStringLiteral() && caseLabels.has(String(m.getLiteralValue())))) {
+          defaultBody = [];
+        }
+      }
       result.push({ kind: "switch", expr: switchExpr, discriminant, cases, defaultBody, line });
       continue;
     }
