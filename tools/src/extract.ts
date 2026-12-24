@@ -1317,72 +1317,16 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
 
 type StmtContainer = Block | CaseClause | DefaultClause;
 
-interface CommentEntry {
-  text: string;
-  pos: number;
-  line: number;
-  location: Node;
-}
-
-function isStmtContainer(node: Node): node is StmtContainer {
-  return Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node);
-}
-
-function containerOpeningToken(container: StmtContainer): Node | undefined {
-  return Node.isBlock(container)
-    ? container.getFirstChildByKind(SyntaxKind.OpenBraceToken)
-    : container.getFirstChildByKind(SyntaxKind.ColonToken);
-}
-
-function commentRangeEntries(node: Node, ranges: ReturnType<Node["getLeadingCommentRanges"]>): CommentEntry[] {
-  const sf = node.getSourceFile();
-  return ranges.map(range => {
-    const pos = range.getPos();
-    return {
-      text: range.getText().trim(),
-      pos,
-      line: sf.getLineAndColumnAtPos(pos).line,
-      location: node,
-    };
-  });
-}
-
-/** Comments attached to the opening `{` (same-line) or before the first
- *  statement of a block/braceless body — or all comments inside an empty
- *  block. Each entry's `location` sits inside the body scope so lexical
- *  renaming resolves block-local and loop-header bindings accurately. */
-function leadingBodyComments(bodyNode: Node): CommentEntry[] {
-  if (!Node.isBlock(bodyNode)) {
-    return commentRangeEntries(bodyNode, bodyNode.getLeadingCommentRanges());
-  }
-  const openToken = containerOpeningToken(bodyNode);
-  const entries = openToken ? commentRangeEntries(openToken, openToken.getTrailingCommentRanges()) : [];
-  const stmts = bodyNode.getStatements();
-  if (stmts.length > 0) {
-    entries.push(...commentRangeEntries(stmts[0], stmts[0].getLeadingCommentRanges()));
-  } else {
-    for (const sib of bodyNode.getStatementsWithComments()) {
-      entries.push({ text: sib.getText().trim(), pos: sib.getStart(), line: sib.getStartLineNumber(), location: sib });
-    }
-  }
-  return entries;
-}
-
-function parseAnnotationEntries(entries: CommentEntry[]): { annot: Annotation; location: Node; pos: number }[] {
-  const result: { annot: Annotation; location: Node; pos: number }[] = [];
-  for (const entry of entries) {
-    const annot = parseAnnotation(entry.text);
-    if (!annot) continue;
-    annot.line = currentFileLine(entry.location, entry.pos);
-    result.push({ annot, location: entry.location, pos: entry.pos });
-  }
-  return result;
+/** First statement of a body, or its closing `}` when empty (carrying comments inside). */
+function bodyAnchor(bodyNode: Node): Node | undefined {
+  if (!Node.isBlock(bodyNode)) return bodyNode;
+  return bodyNode.getStatements()[0] ?? bodyNode.getFirstChildByKind(SyntaxKind.CloseBraceToken);
 }
 
 function collectAnnotations(node: Node, body?: Node): Annotation[] {
   const own = parseAnnotations(node);
-  if (body) return [...own, ...parseAnnotationEntries(leadingBodyComments(body)).map(e => e.annot)];
-  return own;
+  const anchor = body && bodyAnchor(body);
+  return anchor ? [...own, ...parseAnnotations(anchor)] : own;
 }
 
 // A loop's `//@ invariant`/`decreases`/`done_with` annotations live inside its
@@ -1393,9 +1337,10 @@ function collectAnnotations(node: Node, body?: Node): Annotation[] {
 // `collectAnnotations`, which also reads the node (needed for functions, whose
 // specs may precede the declaration).
 function collectLoopAnnotations(bodyNode: Node): Annotation[] {
-  return parseAnnotationEntries(leadingBodyComments(bodyNode)).map(({ annot, location, pos }) =>
-    ["invariant", "decreases", "done_with"].includes(annot.kind)
-      ? { ...annot, expr: _lexicalNames?.spec(annot.expr, location, pos) ?? annot.expr } : annot);
+  const anchor = bodyAnchor(bodyNode);
+  return anchor ? parseAnnotations(anchor).map(a =>
+    ["invariant", "decreases", "done_with"].includes(a.kind)
+      ? { ...a, expr: _lexicalNames?.spec(a.expr, anchor) ?? a.expr } : a) : [];
 }
 
 /** All `//@ ` annotations for a function-like node, regardless of whether its
@@ -1404,10 +1349,7 @@ function collectLoopAnnotations(bodyNode: Node): Annotation[] {
  *  extraction and for pulling specs off cross-file externs. */
 function collectFunctionAnnotations(fn: Node): Annotation[] {
   const body = (fn as any).getBody?.();
-  if (body && Node.isBlock(body)) {
-    return collectAnnotations(fn, body);
-  }
-  return collectAnnotations(fn);
+  return collectAnnotations(fn, body && Node.isBlock(body) ? body : undefined);
 }
 
 /** Check for a bare function annotation such as `//@ pure` or `//@ impure`.
@@ -1417,17 +1359,13 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node): bo
     const fnBody = (node as any).getBody?.();
     if (fnBody && Node.isBlock(fnBody)) body = fnBody;
   }
-  const nodes: Node[] = [node];
+  const anchor = body && bodyAnchor(body);
+  const nodes = anchor ? [node, anchor] : [node];
   // A function's or method's directives apply to its overload group as well as its body.
   if (Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
     for (const range of n.getLeadingCommentRanges()) {
       if (range.getText().trim() === `//@ ${keyword}`) return true;
-    }
-  }
-  if (body && Node.isBlock(body)) {
-    for (const entry of leadingBodyComments(body)) {
-      if (entry.text === `//@ ${keyword}`) return true;
     }
   }
   return false;
@@ -2024,7 +1962,9 @@ function insertUpdateBeforeContinue(stmts: RawStmt[], update: RawStmt): RawStmt[
 }
 
 function extractBody(node: Node): RawStmt[] {
-  return isStmtContainer(node) ? extractStmts(node.getStatements(), node) : extractStmts([node]);
+  return Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node)
+    ? extractStmts(node.getStatements(), node)
+    : extractStmts([node]);
 }
 
 function extractStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
@@ -2035,12 +1975,6 @@ function extractStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
 
 function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
   const result: RawStmt[] = [];
-  const openToken = container ? containerOpeningToken(container) : undefined;
-  if (openToken) {
-    for (const entry of commentRangeEntries(openToken, openToken.getTrailingCommentRanges())) {
-      result.push(...parseSpecComment(entry.text, entry.line, entry.location, entry.pos));
-    }
-  }
   for (const s of stmts) {
     const line = s.getStartLineNumber();
 
@@ -2711,19 +2645,16 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
 
     throw new Error(`Unsupported statement at line ${line}: ${s.getText().slice(0, 80)}`);
   }
-  // Ghost/assert/assume comments after the last statement (before closing brace
-  // or next switch clause), or inside a block/clause with no statements at all.
-  if (container) {
-    if (stmts.length > 0) {
-      const last = stmts[stmts.length - 1];
-      const line = last.getStartLineNumber();
-      for (const sib of last.getNextSiblings()) {
-        result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
-      }
-    } else {
-      for (const sib of container.getStatementsWithComments()) {
-        result.push(...parseSpecComment(sib.getText().trim(), sib.getStartLineNumber(), sib, sib.getStart()));
-      }
+  // Ghost/assert/assume comments after the last statement, or in an empty block/clause.
+  if (stmts.length > 0) {
+    const last = stmts[stmts.length - 1];
+    const line = last.getStartLineNumber();
+    for (const sib of last.getNextSiblings()) {
+      result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
+    }
+  } else if (container) {
+    for (const sib of container.getStatementsWithComments()) {
+      result.push(...parseSpecComment(sib.getText().trim(), sib.getStartLineNumber(), sib, sib.getStart()));
     }
   }
   return result;
