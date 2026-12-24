@@ -14,7 +14,7 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { applyChain, excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
-import { declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
+import { coversAllVariants, declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -2299,11 +2299,8 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
 
     const scrutExpr: Expr = s.scrutinee;
     const defaultArm = arms.find(a => a.pattern.kind === "wild");
-    const declaredCtors = decl.kind === "discriminated-union"
-      ? decl.variants?.map(v => v.name)
-      : decl.kind === "string-union" ? decl.values : undefined;
     const coveredCtors = new Set(ctorArms.map(a => patternCtor(a.pattern)).filter((c): c is string => !!c));
-    const exhaustiveWithoutDefault = !defaultArm && !!declaredCtors && declaredCtors.every(c => coveredCtors.has(c));
+    const exhaustiveWithoutDefault = !defaultArm && coversAllVariants(decl, coveredCtors);
     let elseBranch: Stmt[] = defaultArm ? defaultArm.body : [];
     for (let k = ctorArms.length - 1; k >= 0; k--) {
       const armBody = ctorArms[k].body;
@@ -2672,9 +2669,9 @@ function lookupFieldPathInfo(
  *  `None` match arm (#349), while leaving pure literal/variable comparisons
  *  untouched (zero churn on `pi-lemmascript` and existing `examples/`). */
 const TOTAL_PURE_BUILTINS = new Set([
-  "set.has", "map.has", "array.includes", "string.includes",
+  "set.has", "map.has", "array.includes", "array.at", "string.includes",
   "string.startsWith", "string.endsWith", "string.indexOf", "string.lastIndexOf",
-  "string.trim", "string.toLowerCase", "string.toUpperCase",
+  "string.trim", "string.toLowerCase", "string.toUpperCase", "string.at",
 ]);
 
 function hasPreconditionExpr(e: TExpr): boolean {
@@ -3139,7 +3136,7 @@ function emitMatchStmt(
   const armCases = cases.map(c => ({ name: c.variant, body: c.body }));
   const arms = buildMatchArms(armCases, undefined, typeName, typeDecls,
     (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  const allCovered = !!decl?.variants && new Set(cases.map(c => c.variant)).size >= decl.variants.length;
+  const allCovered = coversAllVariants(decl, cases.map(c => c.variant));
   if (!allCovered) {
     const remaining = remainingVariant(decl, cases.map(c => c.variant));
     if (remaining) {
@@ -3208,7 +3205,11 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     ? buildLiteralMatchArms(cases, (body) => transformStmts(body, typeDecls))!
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  if (s.defaultBody.length > 0) arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
+  if (s.defaultBody.length > 0) {
+    arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
+  } else if (!coversAllVariants(ctorDecl, cases.map(c => c.name))) {
+    arms.push({ pattern: pWild(), body: [] });
+  }
   const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
 }
@@ -3325,6 +3326,15 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
 
 function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): Expr | null {
   s = withExplicitVariantDefault(s, typeDecls);
+  const appendDefaultArm = (arms: { pattern: MatchPattern; body: Expr }[], ctorDecl: TypeDeclInfo | undefined, caseNames: string[]): boolean => {
+    if (s.defaultBody.length > 0) {
+      const body = transformPureBody(s.defaultBody, typeDecls);
+      if (!body) return false;
+      arms.push({ pattern: pWild(), body });
+      return true;
+    }
+    return coversAllVariants(ctorDecl, caseNames);
+  };
   const ef = enumFieldSwitch(s, typeDecls);
   if (ef) {
     const cases = s.cases.map(c => ({ name: c.label, body: c.body }));
@@ -3334,12 +3344,7 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
     const arms = literalCases
       ? buildLiteralMatchArms(cases, (body) => transformPureBody(body, typeDecls))
       : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls, (body) => transformPureBody(body, typeDecls));
-    if (!arms) return null;
-    if (s.defaultBody.length > 0) {
-      const body = transformPureBody(s.defaultBody, typeDecls);
-      if (!body) return null;
-      arms.push({ pattern: pWild(), body });
-    }
+    if (!arms || !appendDefaultArm(arms, ctorDecl, cases.map(c => c.name))) return null;
     return { kind: "match", scrutinee: ef.scrutinee, arms };
   }
   const ctorDecl = switchCtorDecl(typeDecls, s.expr.ty);
@@ -3355,12 +3360,7 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
       if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(typeName));
       return result;
     });
-  if (!arms) return null;
-  if (s.defaultBody.length > 0) {
-    const body = transformPureBody(s.defaultBody, typeDecls);
-    if (!body) return null;
-    arms.push({ pattern: pWild(), body });
-  }
+  if (!arms || !appendDefaultArm(arms, ctorDecl, cases.map(c => c.name))) return null;
   if (s.expr.kind === "checkedUnwrap") return { kind: "match", scrutinee: transformExpr(s.expr), arms };
   if (s.expr.kind !== "var") return null;
   return { kind: "match", scrutinee: varE(s.expr.name), arms };
@@ -3387,7 +3387,7 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
   // Idiomatic TS often has an unreachable fallthrough after exhaustive if-chains on
   // discriminated unions. Skip the catch-all arm when all variants are matched,
   // since Lean errors on redundant match arms.
-  const allCovered = decl?.variants && new Set(chain.cases.map(c => c.variant)).size >= decl.variants.length;
+  const allCovered = coversAllVariants(decl, chain.cases.map(c => c.variant));
   if (chain.fallthrough.length > 0 && !allCovered) {
     const remaining = remainingVariant(decl, chain.cases.map(c => c.variant));
     if (remaining) {
