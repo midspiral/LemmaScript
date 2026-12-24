@@ -133,6 +133,7 @@ export const BUILTINS = {
   "string.endsWith": { ret: BOOL, pure: true },
   "string.indexOf": { ret: INT, pure: true },
   "string.at": { ret: () => ({ kind: "optional", inner: { kind: "string" } }), pure: true },
+  "string.charAt": { ret: STRING, pure: true },
 
   // ── map ───────────────────────────────────────────────────
   "map.get": { pure: true, argIsKey: true, argSlot: mapKeyAt0,

@@ -267,6 +267,13 @@ const STRING_AT = `function StringAt(s: string, i: int): Option<string>
   if 0 <= idx < |s| then Some([s[idx]]) else None
 }`;
 
+const STRING_CHAR_AT = `function StringCharAt(s: string, i: int): string
+  ensures 0 <= i < |s| ==> StringCharAt(s, i) == [s[i]]
+  ensures (i < 0 || i >= |s|) ==> StringCharAt(s, i) == ""
+{
+  if 0 <= i < |s| then [s[i]] else ""
+}`;
+
 const STRING_SEARCH_POSITION = `function StringSearchPosition(s: string, position: int): nat
   ensures StringSearchPosition(s, position) <= |s|
 {
@@ -685,6 +692,7 @@ export const PREAMBLE_CODE = {
   SafeSlice: SAFE_SLICE,
   SeqAt: SEQ_AT,
   StringAt: STRING_AT,
+  StringCharAt: STRING_CHAR_AT,
   StringIndexOf: STRING_INDEX_OF,
   StringLastIndexOf: STRING_LAST_INDEX_OF,
   StringSearchPosition: STRING_SEARCH_POSITION,
