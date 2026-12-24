@@ -604,6 +604,128 @@ test("stale k in m facts are invalidated on map/key reassignment, delete, and lo
   assert.equal(preservedRes.status, 0, `${preservedDfy}\n${preservedRes.output}`);
 });
 
+test("loop invariant k in m flows into for-of/while bodies and after normal exit, but not past break", () => {
+  const validLoopsSrc = String.raw`
+  //@ requires k in next
+  //@ requires forall(i: int, 0 <= i && i < ks.length ==> ks[i] in next)
+  //@ requires forall(key: string, key in next ==> next[key] >= 0)
+  //@ ensures \result >= 0
+  export function sumForOf(next: Record<string, number>, ks: string[], k: string): number {
+    let t = 0;
+    for (const q of ks) {
+      //@ invariant k in next
+      //@ invariant t >= 0
+      t = t + next[k];
+      k = q;
+    }
+    return t + next[k];
+  }
+
+  //@ requires k in next
+  //@ requires forall(i: int, 0 <= i && i < ks.length ==> ks[i] in next)
+  //@ requires forall(key: string, key in next ==> next[key] >= 0)
+  //@ ensures \result >= 0
+  export function sumWhile(next: Record<string, number>, ks: string[], k: string): number {
+    let t = 0;
+    let i = 0;
+    while (i < ks.length) {
+      //@ invariant 0 <= i && i <= ks.length
+      //@ invariant k in next
+      //@ invariant t >= 0
+      t = t + next[k];
+      k = ks[i];
+      i = i + 1;
+    }
+    return t + next[k];
+  }`;
+  const validLoopsDfy = compileDafny(validLoopsSrc, "loop_inv_k_in_m_valid.ts");
+  const validLoopsRes = verifyDafny(validLoopsDfy);
+  assert.equal(validLoopsRes.status, 0, `${validLoopsDfy}\n${validLoopsRes.output}`);
+
+  // When a loop can `break` after mutating `k`, the invariant may be skipped —
+  // `k in m` must NOT be restored after the loop.
+  const breakCases: Array<[string, string, string]> = [
+    [
+      "while-break-skips-invariant",
+      String.raw`
+      //@ requires k in m
+      //@ ensures \result === 7 || (other in m && \result === m[other])
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        let i = 0;
+        while (i < 1) {
+          //@ invariant 0 <= i && i <= 1
+          //@ invariant k in m
+          //@ done_with true
+          k = other;
+          break;
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      //@ requires k in m && m[k] !== 7
+      //@ ensures \result !== 7
+      export function f(m: Record<string, number>, k: string, other: string): number {
+        let i = 0;
+        while (i < 1) {
+          //@ invariant 0 <= i && i <= 1
+          //@ invariant k in m
+          //@ done_with true
+          k = other;
+          break;
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+    [
+      "forof-break-skips-invariant",
+      String.raw`
+      //@ requires k in m && ks.length > 0
+      //@ requires forall(key: string, key in m ==> m[key] >= 0)
+      //@ ensures \result >= 0
+      export function f(m: Record<string, number>, ks: string[], k: string, other: string): number {
+        for (const q of ks) {
+          //@ invariant k in m
+          //@ done_with true
+          k = other;
+          if (q.length >= 0) { break; }
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+      String.raw`
+      //@ requires k in m && m[k] !== 7 && ks.length > 0
+      //@ ensures \result !== 7
+      export function f(m: Record<string, number>, ks: string[], k: string, other: string): number {
+        for (const q of ks) {
+          //@ invariant k in m
+          //@ done_with true
+          k = other;
+          if (q.length >= 0) { break; }
+        }
+        const v = m[k];
+        return v === undefined ? 7 : v;
+      }`,
+    ],
+  ];
+
+  for (const [label, validSrc, falseSrc] of breakCases) {
+    const validDfy = compileDafny(validSrc, `${label}_valid.ts`);
+    const validRes = verifyDafny(validDfy);
+    assert.equal(validRes.status, 0, `${label} valid should verify:\n${validDfy}\n${validRes.output}`);
+
+    const falseDfy = compileDafny(falseSrc, `${label}_false.ts`);
+    const falseRes = verifyDafny(falseDfy);
+    assert.notEqual(falseRes.status, 0, `${label} false should fail:\n${falseDfy}\n${falseRes.output}`);
+    assert.match(falseRes.output, /postcondition could not be proved|might not hold/, `${label}:\n${falseRes.output}`);
+
+    const lean = compileLean(validSrc, `${label}_lean.ts`);
+    assert.match(lean, /let v\b[^\n]*\.get\?/, `${label} Lean should emit get? for v:\n${lean}`);
+    assert.doesNotMatch(lean, /let v\b[^\n]*\.get!/, `${label} Lean must not emit get! for v:\n${lean}`);
+  }
+});
+
 test("!Array.isArray early return narrows continuation to ArrayBranch, not NonArrayBranch", () => {
   const validSrc = String.raw`
   //@ ensures !Array.isArray(x) ==> \result === 7

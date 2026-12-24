@@ -2744,6 +2744,16 @@ function invalidateNarrowedIndices(
     !hitsTarget(ni.obj, mapWholeRoots, mapDottedTargets));
 }
 
+/** True if `stmts` contains a `break` targeting the immediately enclosing loop
+ *  (stopping at nested loops/switches whose `break` targets the inner construct). */
+function hasDirectBreak(stmts: readonly RawStmt[]): boolean {
+  for (const st of stmts) {
+    if (st.kind === "break") return true;
+    if (st.kind === "if" && (hasDirectBreak(st.then) || hasDirectBreak(st.else))) return true;
+  }
+  return false;
+}
+
 /** Flow-sensitive narrowing state at the end of a non-terminating block.
  *  `declared` keeps block-local `let`/`ghostLet` names from leaking into
  *  outer `narrowedPaths`/`narrowedIndices` in `joinFlow` (LexicalNames already
@@ -3033,6 +3043,21 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
     }
     // Drop `k in m` atoms invalidated by assignments or map delete/clear in `s`.
     narrowedIndices = invalidateNarrowedIndices(narrowedIndices, [s]);
+    // Loop invariants hold on normal loop exit (when no direct `break` can
+    // skip the invariant check), so restore outer `k in m` atoms established
+    // by the loop's invariants.
+    if (((s.kind === "while" && typed.kind === "while") || (s.kind === "forof" && typed.kind === "forof")) &&
+        !hasDirectBreak(s.body)) {
+      let invAtoms = typed.invariants.flatMap(extractInAtoms);
+      if (typed.kind === "forof") {
+        invAtoms = filterOuterIndices(invAtoms, new Set([...typed.names, typed.idx]));
+      } else if (s.kind === "while") {
+        invAtoms = invalidateNarrowedIndices(invAtoms, [], s.cond);
+      }
+      if (invAtoms.length > 0) {
+        narrowedIndices = withInAtoms({ ...ctx, narrowedIndices }, invAtoms).narrowedIndices;
+      }
+    }
     // Assert narrowing: `//@ assert k in m` adds atoms for the rest of the block.
     if (typed.kind === "assert") {
       const addedAtoms = extractInAtoms(typed.expr);
@@ -3250,11 +3275,13 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
       const bodyCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths, narrowedIndices: loopIndices };
+      const resolvedInvariants = resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true });
+      const loopBodyCtx = withInAtoms(bodyCtx, resolvedInvariants.flatMap(extractInAtoms));
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
-        invariants: resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }),
+        invariants: resolvedInvariants,
         doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...bodyCtx, inSpec: true }) : null,
-        body: resolveBlock(s.body, bodyCtx),
+        body: resolveBlock(s.body, loopBodyCtx),
       }, ctx.env];
     }
 
