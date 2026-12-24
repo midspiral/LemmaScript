@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
+import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { forEachTyChild } from "./typedir.js";
@@ -1074,7 +1074,7 @@ function extractExpr(node: Expression): RawExpr {
       return { kind: "lambda", params, body: loweredBody, returnTsType, returnTy };
     }
     if (Node.isBlock(body)) {
-      return { kind: "lambda", params, body: [...destructureBindings, ...extractStmts(body.getStatements())], returnTsType, returnTy };
+      return { kind: "lambda", params, body: [...destructureBindings, ...extractBody(body)], returnTsType, returnTy };
     }
     throw new Error(`Unsupported arrow function body: ${node.getText().slice(0, 80)}`);
   }
@@ -1315,45 +1315,109 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
   else if (errors.length > 0) throw new Error(errors.join("\n"));
 }
 
-function collectAnnotations(node: Node, body?: Node[]): Annotation[] {
+type StmtContainer = Block | CaseClause | DefaultClause;
+
+interface CommentEntry {
+  text: string;
+  pos: number;
+  line: number;
+  location: Node;
+}
+
+function isStmtContainer(node: Node): node is StmtContainer {
+  return Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node);
+}
+
+function containerOpeningToken(container: StmtContainer): Node | undefined {
+  return Node.isBlock(container)
+    ? container.getFirstChildByKind(SyntaxKind.OpenBraceToken)
+    : container.getFirstChildByKind(SyntaxKind.ColonToken);
+}
+
+function commentRangeEntries(node: Node, ranges: ReturnType<Node["getLeadingCommentRanges"]>): CommentEntry[] {
+  const sf = node.getSourceFile();
+  return ranges.map(range => {
+    const pos = range.getPos();
+    return {
+      text: range.getText().trim(),
+      pos,
+      line: sf.getLineAndColumnAtPos(pos).line,
+      location: node,
+    };
+  });
+}
+
+/** Comments attached to the opening `{` (same-line) or before the first
+ *  statement of a block/braceless body — or all comments inside an empty
+ *  block. Each entry's `location` sits inside the body scope so lexical
+ *  renaming resolves block-local and loop-header bindings accurately. */
+function leadingBodyComments(bodyNode: Node): CommentEntry[] {
+  if (!Node.isBlock(bodyNode)) {
+    return commentRangeEntries(bodyNode, bodyNode.getLeadingCommentRanges());
+  }
+  const openToken = containerOpeningToken(bodyNode);
+  const entries = openToken ? commentRangeEntries(openToken, openToken.getTrailingCommentRanges()) : [];
+  const stmts = bodyNode.getStatements();
+  if (stmts.length > 0) {
+    entries.push(...commentRangeEntries(stmts[0], stmts[0].getLeadingCommentRanges()));
+  } else {
+    for (const sib of bodyNode.getStatementsWithComments()) {
+      entries.push({ text: sib.getText().trim(), pos: sib.getStart(), line: sib.getStartLineNumber(), location: sib });
+    }
+  }
+  return entries;
+}
+
+function parseAnnotationEntries(entries: CommentEntry[]): { annot: Annotation; location: Node; pos: number }[] {
+  const result: { annot: Annotation; location: Node; pos: number }[] = [];
+  for (const entry of entries) {
+    const annot = parseAnnotation(entry.text);
+    if (!annot) continue;
+    annot.line = currentFileLine(entry.location, entry.pos);
+    result.push({ annot, location: entry.location, pos: entry.pos });
+  }
+  return result;
+}
+
+function collectAnnotations(node: Node, body?: Node): Annotation[] {
   const own = parseAnnotations(node);
-  if (body && body.length > 0) return [...own, ...parseAnnotations(body[0])];
+  if (body) return [...own, ...parseAnnotationEntries(leadingBodyComments(body)).map(e => e.annot)];
   return own;
 }
 
-// A loop's `//@ invariant`/`decreases`/`done_with` annotations live as leading
-// comments of its first body statement — never on the loop node itself. (The
-// loop node's own leading comments belong to whatever precedes it; when the
-// loop is the first statement of an *enclosing* loop, those comments are the
-// enclosing loop's invariants, which must not leak in.) So collect from the
-// body alone, unlike `collectAnnotations`, which also reads the node (needed for
-// functions, whose specs may precede the declaration).
-function collectLoopAnnotations(body: Node[]): Annotation[] {
-  return body.length > 0 ? parseAnnotations(body[0]).map(a =>
-    ["invariant", "decreases", "done_with"].includes(a.kind)
-      ? { ...a, expr: _lexicalNames?.spec(a.expr, body[0]) ?? a.expr } : a) : [];
+// A loop's `//@ invariant`/`decreases`/`done_with` annotations live inside its
+// body — never on the loop node itself. (The loop node's own leading comments
+// belong to whatever precedes it; when the loop is the first statement of an
+// *enclosing* loop, those comments are the enclosing loop's invariants, which
+// must not leak in.) So collect from the body alone, unlike
+// `collectAnnotations`, which also reads the node (needed for functions, whose
+// specs may precede the declaration).
+function collectLoopAnnotations(bodyNode: Node): Annotation[] {
+  return parseAnnotationEntries(leadingBodyComments(bodyNode)).map(({ annot, location, pos }) =>
+    ["invariant", "decreases", "done_with"].includes(annot.kind)
+      ? { ...annot, expr: _lexicalNames?.spec(annot.expr, location, pos) ?? annot.expr } : annot);
 }
 
 /** All `//@ ` annotations for a function-like node, regardless of whether its
- *  body is a block (annotations on the first statement) or an expression-body
+ *  body is a block (annotations inside the body) or an expression-body
  *  arrow (annotations only on the declaration). Used both for in-file function
  *  extraction and for pulling specs off cross-file externs. */
 function collectFunctionAnnotations(fn: Node): Annotation[] {
   const body = (fn as any).getBody?.();
   if (body && Node.isBlock(body)) {
-    return collectAnnotations(fn, body.getStatements() as Node[]);
+    return collectAnnotations(fn, body);
   }
   return collectAnnotations(fn);
 }
 
 /** Check for a bare function annotation such as `//@ pure` or `//@ impure`.
- *  Function annotations may precede the declaration or its first statement. */
-function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): boolean {
+ *  Function annotations may precede the declaration or sit at the top of its body. */
+function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node): boolean {
   if (!body) {
     const fnBody = (node as any).getBody?.();
-    if (fnBody && Node.isBlock(fnBody)) body = fnBody.getStatements() as Node[];
+    if (fnBody && Node.isBlock(fnBody)) body = fnBody;
   }
-  const nodes = body && body.length > 0 ? [node, body[0]] : [node];
+  const nodes: Node[] = [node];
   // A function's or method's directives apply to its overload group as well as its body.
   if (Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
@@ -1361,11 +1425,16 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): 
       if (range.getText().trim() === `//@ ${keyword}`) return true;
     }
   }
+  if (body && Node.isBlock(body)) {
+    for (const entry of leadingBodyComments(body)) {
+      if (entry.text === `//@ ${keyword}`) return true;
+    }
+  }
   return false;
 }
 
 /** Check for bare `//@ pure` annotation (no expression). */
-function hasPureAnnotation(node: Node, body?: Node[]): boolean {
+function hasPureAnnotation(node: Node, body?: Node): boolean {
   return hasBareFunctionAnnotation(node, "pure", body);
 }
 
@@ -1954,12 +2023,24 @@ function insertUpdateBeforeContinue(stmts: RawStmt[], update: RawStmt): RawStmt[
   return out;
 }
 
-function extractStmts(stmts: Node[]): RawStmt[] {
-  return _lexicalNames ? _lexicalNames.withScope(() => extractScopedStmts(stmts)) : extractScopedStmts(stmts);
+function extractBody(node: Node): RawStmt[] {
+  return isStmtContainer(node) ? extractStmts(node.getStatements(), node) : extractStmts([node]);
 }
 
-function extractScopedStmts(stmts: Node[]): RawStmt[] {
+function extractStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
+  return _lexicalNames
+    ? _lexicalNames.withScope(() => extractScopedStmts(stmts, container))
+    : extractScopedStmts(stmts, container);
+}
+
+function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
   const result: RawStmt[] = [];
+  const openToken = container ? containerOpeningToken(container) : undefined;
+  if (openToken) {
+    for (const entry of commentRangeEntries(openToken, openToken.getTrailingCommentRanges())) {
+      result.push(...parseSpecComment(entry.text, entry.line, entry.location, entry.pos));
+    }
+  }
   for (const s of stmts) {
     const line = s.getStartLineNumber();
 
@@ -2259,17 +2340,14 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
 
     if (Node.isWhileStatement(s)) {
       const bodyNode = s.getStatement();
-      // A braceless body (`while (c) stmt`) is a single statement, not a Block;
-      // wrap it so it isn't dropped (mirrors the for / for-of / if handlers).
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "while",
         cond: extractExpr(s.getExpression()),
         invariants: annotExprs(annots, "invariant"),
         decreases: firstAnnotExpr(annots, "decreases"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
       continue;
@@ -2310,15 +2388,14 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       }
 
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names,
         iterable: extractExpr(iterableExpr),
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
       continue;
@@ -2337,8 +2414,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       const cond = s.getCondition();
       const incrementor = s.getIncrementor();
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
 
       if (!init || !Node.isVariableDeclarationList(init))
         throw new Error(`for(...) at line ${line}: only variable-declaration init supported`);
@@ -2360,7 +2436,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         });
       }
 
-      let extractedBody = extractStmts(bodyStmts);
+      let extractedBody = extractBody(bodyNode);
       if (incrementor) {
         const incLine = incrementor.getStartLineNumber();
         const asStmt = desugarStmtExpr(incrementor, incLine);
@@ -2402,15 +2478,14 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         name = decl ? sourceName(decl.getNameNode()) : "_";
       }
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names: [name],
         iterable: extractExpr(s.getExpression()),
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
       continue;
@@ -2422,10 +2497,8 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       result.push({
         kind: "if",
         cond: extractExpr(s.getExpression()),
-        then: Node.isBlock(thenNode) ? extractStmts(thenNode.getStatements()) : extractStmts([thenNode]),
-        else: elseNode
-          ? Node.isBlock(elseNode) ? extractStmts(elseNode.getStatements()) : extractStmts([elseNode])
-          : [],
+        then: extractBody(thenNode),
+        else: elseNode ? extractBody(elseNode) : [],
         line,
       });
       continue;
@@ -2528,7 +2601,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         return [head, ...eliminateSwitchBreaks(tail, cont, exitFlag, ensureFlag)];
       };
       const clauseInfos = s.getClauses().map(clause => {
-        const stmts = extractStmts(clause.getStatements());
+        const stmts = extractBody(clause);
         let label: string | null = null;
         if (Node.isCaseClause(clause)) {
           const labelExpr = extractExpr(clause.getExpression());
@@ -2632,18 +2705,25 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
 
     // Block statement: { ... } — flatten into parent
     if (Node.isBlock(s)) {
-      result.push(...extractStmts(s.getStatements()));
+      result.push(...extractBody(s));
       continue;
     }
 
     throw new Error(`Unsupported statement at line ${line}: ${s.getText().slice(0, 80)}`);
   }
-  // Ghost comments after the last statement (before closing brace) appear as sibling trivia nodes
-  if (stmts.length > 0) {
-    const last = stmts[stmts.length - 1];
-    const line = last.getStartLineNumber();
-    for (const sib of last.getNextSiblings()) {
-      result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
+  // Ghost/assert/assume comments after the last statement (before closing brace
+  // or next switch clause), or inside a block/clause with no statements at all.
+  if (container) {
+    if (stmts.length > 0) {
+      const last = stmts[stmts.length - 1];
+      const line = last.getStartLineNumber();
+      for (const sib of last.getNextSiblings()) {
+        result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
+      }
+    } else {
+      for (const sib of container.getStatementsWithComments()) {
+        result.push(...parseSpecComment(sib.getText().trim(), sib.getStartLineNumber(), sib, sib.getStart()));
+      }
     }
   }
   return result;
@@ -2905,7 +2985,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
   // Expression-body arrow: wrap in implicit return
   const extractedBody: RawStmt[] = !Node.isBlock(body)
     ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
-    : extractStmts(body.getStatements());
+    : extractBody(body);
 
   return {
     name: (fn as any).getName?.() ?? "<anonymous>",
@@ -2935,7 +3015,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     ensures: sig.ensures,
     contract: sig.contract,
     decreases: sig.decreases,
-    pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
+    pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body : undefined),
     autohavoc: false,  // set in extractModule (file-level directive or per-function)
     typeAnnotations: sig.typeAnnotations,
     body: extractedBody,
