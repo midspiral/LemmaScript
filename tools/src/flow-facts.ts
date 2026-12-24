@@ -518,19 +518,62 @@ export function invalidate(
   const resizeWholeRoots = new Set<string>();
   const resizeDottedTargets = new Set<string>();
 
-  // Record a dotted target (`a.b`) for pure var/field chains, or fall back to
-  // the root variable through index subscripts (`grid[i].pop()`). Fresh-value
-  // receivers (`[...xs].sort()`, `xs.slice().push(...)`) have no root variable.
+  const unwrapNonNull = (e: RawExpr): RawExpr => {
+    while (e.kind === "nonNull") e = e.expr;
+    return e;
+  };
+
+  // Static dotted spelling (`a.b`) through transparent `!` assertions.
+  const staticPath = (e: RawExpr): string | null => {
+    const cur = unwrapNonNull(e);
+    if (cur.kind === "var") return cur.name;
+    if (cur.kind === "field") {
+      const obj = staticPath(cur.obj);
+      return obj ? `${obj}.${cur.field}` : null;
+    }
+    return null;
+  };
+
+  // Record mutated target(s) of a receiver expression:
+  // - Pure var/field chains (through `!`) → exact root or dotted target.
+  // - Branching receivers (`c ? m1 : m2`, `m1 ?? m2`, `m1 && m2`) → both sides.
+  // - Optional chains (`box?.m`), chained mutators (`m.set(...).delete(...)`),
+  //   and subscripted receivers (`grid[i].pop()`) → underlying object/root var.
+  // - Fresh-value receivers (`[...xs].sort()`, `xs.slice().push(...)`) → ignored.
   const recordTarget = (recv: RawExpr, roots: Set<string>, dotted: Set<string>): void => {
-    const name = rawCalleeName(recv);
+    const cur = unwrapNonNull(recv);
+    const name = staticPath(cur);
     if (name) {
       if (name.includes(".")) dotted.add(name);
       else roots.add(name);
       return;
     }
-    let cur: RawExpr = recv;
-    while (cur.kind === "field" || cur.kind === "index") cur = cur.obj;
-    if (cur.kind === "var") roots.add(cur.name);
+    if (cur.kind === "conditional") {
+      recordTarget(cur.then, roots, dotted);
+      recordTarget(cur.else, roots, dotted);
+      return;
+    }
+    if (cur.kind === "nullish" || (cur.kind === "binop" && (cur.op === "&&" || cur.op === "||"))) {
+      recordTarget(cur.left, roots, dotted);
+      recordTarget(cur.right, roots, dotted);
+      return;
+    }
+    if (cur.kind === "optChain") {
+      recordTarget(cur.obj, roots, dotted);
+      return;
+    }
+    if (cur.kind === "call" && !cur.nonMutating) {
+      const fn = unwrapNonNull(cur.fn);
+      if (fn.kind === "field" && isMutatingMethodName(fn.field)) {
+        recordTarget(fn.obj, roots, dotted);
+      }
+      return;
+    }
+    let root: RawExpr = cur;
+    while (root.kind === "field" || root.kind === "index" || root.kind === "nonNull") {
+      root = root.kind === "nonNull" ? root.expr : root.obj;
+    }
+    if (root.kind === "var") roots.add(root.name);
   };
 
   const recordMethodCall = (recv: RawExpr, method: string): void => {
@@ -540,8 +583,9 @@ export function invalidate(
   };
 
   const visitExpr = (e: RawExpr): void => {
-    if (e.kind === "call" && !e.nonMutating && e.fn.kind === "field") {
-      recordMethodCall(e.fn.obj, e.fn.field);
+    if (e.kind === "call" && !e.nonMutating) {
+      const fn = unwrapNonNull(e.fn);
+      if (fn.kind === "field") recordMethodCall(fn.obj, fn.field);
     } else if (e.kind === "optChain") {
       for (let i = 0; i < e.chain.length; i++) {
         const st = e.chain[i]!;

@@ -498,6 +498,33 @@ test("review regressions: collection mutations, ghostAssign, associative path jo
       }
       return sum + m[k];
     }`],
+    ["separate while invariants keep optional type across non-membership invariants", String.raw`
+    //@ requires n >= 0
+    export function f(n: number): number {
+      let x: number | undefined = 0;
+      let i = 0;
+      while (i < n) {
+        //@ invariant 0 <= i && i <= n
+        //@ invariant x !== undefined
+        //@ invariant (x || null) === null
+        //@ decreases n - i
+        x = 0;
+        i = i + 1;
+      }
+      return i;
+    }`],
+    ["separate for-of invariants keep optional type across non-membership invariants", String.raw`
+    export function f(ks: number[]): number {
+      let x: number | undefined = 0;
+      let sum = 0;
+      for (const q of ks) {
+        //@ invariant x !== undefined
+        //@ invariant (x || null) === null
+        x = 0;
+        sum = sum + q;
+      }
+      return sum;
+    }`],
   ];
 
   for (const [label, src] of verified) {
@@ -506,53 +533,112 @@ test("review regressions: collection mutations, ghostAssign, associative path jo
     assert.equal(res.status, 0, `${label} should verify:\n${dfy}\n${res.output}`);
   }
 
-  // In-place sort preserves xs.length in m (tested above), but DOES reorder
-  // elements so element-level narrowing `xs[0] !== undefined` must be dropped.
-  const sortReordersElem = String.raw`
-  //@ requires xs.length >= 2
-  //@ ensures \result === 0
-  export function f(xs: (number | undefined)[]): number {
-    if (xs[0] !== undefined) {
-      xs.sort((a, b) => (a === undefined ? -1 : b === undefined ? 1 : a - b));
-      return xs[0] === undefined ? 1 : 0;
-    }
-    return 0;
-  }`;
-  {
-    const dfy = compileDafny(sortReordersElem, "sort_reorders_elem.ts");
+  // Soundness: mutations through `!` assertions, chained mutators, and
+  // element-reordering `sort` must all invalidate affected facts.
+  const rejectedSoundness: [string, string][] = [
+    ["sort must invalidate xs[0] !== undefined", String.raw`
+    //@ requires xs.length >= 2
+    //@ ensures \result === 0
+    export function f(xs: (number | undefined)[]): number {
+      if (xs[0] !== undefined) {
+        xs.sort((a, b) => (a === undefined ? -1 : b === undefined ? 1 : a - b));
+        return xs[0] === undefined ? 1 : 0;
+      }
+      return 0;
+    }`],
+    ["delete m![k] must invalidate k in m", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<string, number>, k: string): number {
+      if (k in m) {
+        delete m![k];
+      } else {
+        return 0;
+      }
+      return m[k] === undefined ? 1 : 0;
+    }`],
+    ["xs!.push(0) must invalidate xs.length in m", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, xs: number[]): number {
+      if (xs.length in m) {
+        xs!.push(0);
+      } else {
+        return 0;
+      }
+      return m[xs.length] === undefined ? 1 : 0;
+    }`],
+    ["xs.push!(0) must invalidate xs.length in m", String.raw`
+    //@ ensures \result === 0
+    export function f(m: Record<number, number>, xs: number[]): number {
+      if (xs.length in m) {
+        xs.push!(0);
+      } else {
+        return 0;
+      }
+      return m[xs.length] === undefined ? 1 : 0;
+    }`],
+  ];
+  for (const [label, src] of rejectedSoundness) {
+    const dfy = compileDafny(src, "soundness.ts");
     const res = verifyDafny(dfy);
-    assert.notEqual(res.status, 0, `sort must invalidate xs[0] !== undefined:\n${dfy}\n${res.output}`);
+    assert.notEqual(res.status, 0, `${label}:\n${dfy}\n${res.output}`);
   }
 
-  // Lean done_with on breaking loops must NOT assume loop-invariant `k in m`
-  // (a `break` can skip the invariant check and exit with a key absent from `m`).
-  const doneWithWhile = String.raw`
-  //@ requires start in m && !(other in m)
-  export function f(m: Record<string, number>, start: string, other: string): number {
-    let k = start;
-    while (true) {
-      //@ invariant k in m
-      //@ done_with m[k] !== undefined
-      k = other;
-      break;
-    }
-    return 0;
-  }`;
-  const doneWithFor = String.raw`
-  //@ requires start in m && !(other in m)
-  export function f(m: Record<string, number>, ks: string[], start: string, other: string): number {
-    let k = start;
-    for (let i = 0; i < ks.length; i = i + 1) {
-      //@ invariant 0 <= i && i <= ks.length
-      //@ invariant k in m
-      //@ done_with m[k] !== undefined
-      k = other;
-      break;
-    }
-    return 0;
-  }`;
-  for (const [label, src] of [["while", doneWithWhile], ["for", doneWithFor]] as const) {
-    const lean = compileLean(src, `done_with_break_${label}.ts`);
+  // Lean done_with must NOT assume loop-invariant `k in m` (both `break` and
+  // early `return` lower to loop exits that skip the invariant check).
+  const doneWithCases: [string, string][] = [
+    ["while-break", String.raw`
+    //@ requires start in m && !(other in m)
+    export function f(m: Record<string, number>, start: string, other: string): number {
+      let k = start;
+      while (true) {
+        //@ invariant k in m
+        //@ done_with m[k] !== undefined
+        k = other;
+        break;
+      }
+      return 0;
+    }`],
+    ["for-break", String.raw`
+    //@ requires start in m && !(other in m)
+    export function f(m: Record<string, number>, ks: string[], start: string, other: string): number {
+      let k = start;
+      for (let i = 0; i < ks.length; i = i + 1) {
+        //@ invariant 0 <= i && i <= ks.length
+        //@ invariant k in m
+        //@ done_with m[k] !== undefined
+        k = other;
+        break;
+      }
+      return 0;
+    }`],
+    ["while-return", String.raw`
+    //@ requires start in m && !(other in m)
+    export function f(m: Record<string, number>, start: string, other: string): number {
+      let k = start;
+      while (true) {
+        //@ invariant k in m
+        //@ done_with m[k] !== undefined
+        k = other;
+        return 1;
+      }
+      return 0;
+    }`],
+    ["for-return", String.raw`
+    //@ requires start in m && !(other in m)
+    export function f(m: Record<string, number>, ks: string[], start: string, other: string): number {
+      let k = start;
+      for (let i = 0; i < ks.length; i = i + 1) {
+        //@ invariant 0 <= i && i <= ks.length
+        //@ invariant k in m
+        //@ done_with m[k] !== undefined
+        k = other;
+        return 1;
+      }
+      return 0;
+    }`],
+  ];
+  for (const [label, src] of doneWithCases) {
+    const lean = compileLean(src, `done_with_${label}.ts`);
     assert.doesNotMatch(lean, /done_with\s+\(?true\b/, `${label} done_with must not erase to true:\n${lean}`);
     assert.match(lean, /done_with[^\n]*\.get\?/, `${label} done_with should preserve checked get?:\n${lean}`);
   }

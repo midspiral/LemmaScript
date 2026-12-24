@@ -2211,17 +2211,26 @@ function resolveSpec(spec: string, ctx: Ctx): TExpr {
   return resolveExpr(parseExpr(spec), ctx);
 }
 
-function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TExpr[] {
+function resolveSpecs(
+  specs: string[],
+  ctx: Ctx,
+  threadAcrossSpecs: "none" | "indices" | "all" = "none",
+): TExpr[] {
   const result: TExpr[] = [];
   let specCtx = ctx;
   for (const spec of specs) {
     let clauseCtx = specCtx;
+    const specResolved: TExpr[] = [];
     for (const clause of splitConj(parseExpr(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
+      specResolved.push(resolved);
       clauseCtx = withFlow(clauseCtx, assume(clauseCtx.flow, resolved, true, flowCtxOf(clauseCtx)));
     }
-    if (threadAcrossSpecs) specCtx = clauseCtx;
+    if (threadAcrossSpecs === "all") specCtx = clauseCtx;
+    else if (threadAcrossSpecs === "indices") {
+      specCtx = withFlow(specCtx, addInAtoms(specCtx.flow, specResolved.flatMap(extractInAtoms)));
+    }
   }
   return result;
 }
@@ -2566,17 +2575,14 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const loopFlow = invalidate(ctx.flow, s.body, s.cond, invOpts);
       const loopCtx: Ctx = withFlow(ctx, loopFlow);
       const loopSpecCtx = { ...loopCtx, inSpec: true };
-      const resolvedInvariants = resolveSpecs(s.invariants, loopSpecCtx, true);
-      // Loop invariants hold before every guard and decreases evaluation, and
-      // at normal loop exit — but NOT on a `break` exit, so `done_with` drops
-      // invariant facts when the body can directly `break`.
+      const resolvedInvariants = resolveSpecs(s.invariants, loopSpecCtx, "indices");
+      // Loop invariants hold before every guard and decreases evaluation, but
+      // `done_with` is resolved in `loopSpecCtx` (without invariant atoms) since
+      // Lean lowers both `break` and early `return` to loop exits that skip the
+      // invariant check.
       const headFlow = addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms));
       const headCtx: Ctx = withFlow(loopCtx, headFlow);
       const headSpecCtx = { ...headCtx, inSpec: true };
-      const doneWithFlow = hasDirectBreak(s.body)
-        ? loopFlow
-        : invalidate(headFlow, [], s.cond, invOpts);
-      const doneWithSpecCtx = { ...withFlow(loopCtx, doneWithFlow), inSpec: true };
       const resolvedCond = resolveExpr(s.cond, headCtx);
       // Invariants and presence checks in the `while` condition (#339) both hold
       // at the top of the loop body, minus anything the guard itself may mutate.
@@ -2589,7 +2595,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         cond: resolvedCond,
         invariants: resolvedInvariants,
         decreases: s.decreases ? resolveSpec(s.decreases, headSpecCtx) : null,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, doneWithSpecCtx) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, loopSpecCtx) : null,
         body: resolveBlock(s.body, withFlow(headCtx, bodyFlow)),
       }, ctx.env];
     }
@@ -2631,13 +2637,13 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
       const bodyCtx: Ctx = { ...ctx, env, flow: loopFlow };
-      const resolvedInvariants = resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }, true);
+      const bodySpecCtx = { ...bodyCtx, inSpec: true };
+      const resolvedInvariants = resolveSpecs(s.invariants, bodySpecCtx, "indices");
       const loopBodyCtx = withFlow(bodyCtx, addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms)));
-      const doneWithCtx = hasDirectBreak(s.body) ? bodyCtx : loopBodyCtx;
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
         invariants: resolvedInvariants,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...doneWithCtx, inSpec: true }) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, bodySpecCtx) : null,
         body: resolveBlock(s.body, loopBodyCtx),
       }, ctx.env];
     }
@@ -2836,7 +2842,7 @@ function resolveFunction(
   // into the body context and the ensures context — they hold for the whole
   // body (pure fns) and for post-state references in the ensures (map params
   // aren't mutated through their binding in the Dafny translation).
-  const resolvedRequires = resolveSpecs(fn.requires, requiresCtx, true);
+  const resolvedRequires = resolveSpecs(fn.requires, requiresCtx, "all");
   const requiresAtoms = resolvedRequires.flatMap(extractInAtoms);
   const bodyCtx = withFlow(baseCtx, addInAtoms(baseCtx.flow, requiresAtoms));
   const ensuresCtxNarrowed = withFlow(ensuresCtx, addInAtoms(ensuresCtx.flow, requiresAtoms));
