@@ -935,6 +935,22 @@ function emitStmt(s: Stmt, indent: number): string {
           }
           return lines.join("\n");
         }
+        // Nullish match (.value x / _) → emit as if/let with Nullish.isValue + get for WPGen.if compatibility
+        const valArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishValue");
+        const absentArm = s.arms.find(a => a.pattern.kind === "wild");
+        if (valArm && absentArm) {
+          _needsNullish = true;
+          const boundVar = escapeName(patternBinders(valArm.pattern)[0]);
+          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
+          const lines = [
+            `${pad}if ${hName} : (${scrut}).isValue = true then`,
+            `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
+            emitStmts(valArm.body, indent + 1),
+            `${pad}else`,
+            emitStmts(absentArm.body, indent + 1),
+          ];
+          return lines.join("\n");
+        }
       }
       // General match
       const lines = [`${pad}match ${scrut} with`];
