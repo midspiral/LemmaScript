@@ -125,6 +125,17 @@ test("predicate HOF callbacks coerce non-boolean and optional/|| return values v
       const xs: (number | undefined)[] = [1, 2];
       return xs.every(x => x && x > 0);
     }`],
+    ["findIndex checks both arms after Array.isArray narrowing and nullish coalescing", String.raw`
+    //@ ensures \result === 1
+    export function taggedIndex(): number {
+      const xs: (number[] | string)[] = ["", [1]];
+      return xs.findIndex(x => Array.isArray(x) ? [1] : false);
+    }
+    //@ ensures \result === 2
+    export function fallbackIndex(): number {
+      const xs: (number[] | null | undefined)[] = [null, undefined, [1]];
+      return xs.findIndex(x => x ?? false);
+    }`],
     ["ternary with mixed array/bool arms coerces arms independently", String.raw`
     //@ ensures \result === true
     export function testMixedArmsTrue(): boolean {
@@ -268,6 +279,18 @@ test("soundness: falsy values inside predicate HOFs and &&/|| conditions reject 
     export function mixedSomeMatch(): boolean {
       const xs: (number | undefined)[] = [undefined];
       return xs.every(x => x !== undefined ? [x] : false);
+    }`],
+    ["Array.isArray ternary tagMatch must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function taggedFalse(): boolean {
+      const xs: (number[] | string)[] = [""];
+      return xs.every(x => Array.isArray(x) ? [1] : false);
+    }`],
+    ["Nullish<array> ?? false must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function nullishFalse(): boolean {
+      const xs: (number[] | null | undefined)[] = [null];
+      return xs.every(x => x ?? false);
     }`],
   ];
 

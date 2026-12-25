@@ -397,6 +397,20 @@ function asCondition(e: TExpr): TExpr {
       ? e
       : { ...e, someBody, noneBody, ty: bool };
   }
+  // Array.isArray and typeof narrowing can turn the same ternary into a tagMatch.
+  if (e.kind === "tagMatch" && e.ty.kind !== "optional" && e.ty.kind !== "nullish") {
+    const cases = e.cases.map(c => ({ ...c, body: asCondition(c.body) }));
+    const fallthrough = e.fallthrough && asCondition(e.fallthrough);
+    return (cases.every((c, i) => c.body === e.cases[i]!.body) &&
+      fallthrough === e.fallthrough && e.ty.kind === "bool")
+      ? e
+      : { ...e, ty: bool, cases, fallthrough };
+  }
+  // For a Nullish<T> with an always-truthy payload, only absence selects
+  // the fallback. Keep that choice even when resolve gives x ?? b type T.
+  if (e.kind === "nullish" && e.left.ty.kind === "nullish" && isKnownAlwaysTruthy(e.left.ty.inner)) {
+    return { kind: "binop", op: "||", left: asCondition(e.left), right: asCondition(e.right), ty: bool };
+  }
   if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
