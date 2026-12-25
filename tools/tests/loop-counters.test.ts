@@ -420,3 +420,24 @@ export function liveHelperInSpec(xs: number[]): number {
   const validRes = verifyDafny(emitDafny(validCases));
   assert.equal(validRes.status, 0, validRes.output);
 });
+
+test("a quantifier cannot capture a renamed outer loop counter", () => {
+  const code = `
+const x = 42;
+export function check(xs: number[]): number {
+  //@ requires xs.length === 2 && xs[0] !== xs[1]
+  for (const x of xs) {
+    for (const x of xs) {
+      //@ assert forall(_x_2_idx: nat, _x_2_idx < xs.length ==> xs[_x_2_idx] === xs[_x_idx])
+    }
+  }
+  return 0;
+}
+`;
+  const result = verifyDafny(emitDafny(code));
+  assert.notEqual(result.status, 0, result.output);
+  assert.equal((result.output.match(ASSERT_FAIL_RE) ?? []).length, 1, result.output);
+
+  const lean = emitLean(code);
+  assert.match(lean, /xs\[_x_2_idx\]! = xs\[_x_2_idx_2\]!/, lean);
+});

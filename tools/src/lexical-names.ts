@@ -212,7 +212,10 @@ export class LexicalNames {
     const suffix = count === 0 ? "" : `${count + 1}`;
     const source = `_${sourceHead}_idx${suffix}`;
     const base = `_${head}_idx${suffix}`;
-    const counter = this.bound.has(base) ? this.fresh(base) : base;
+    // A rewritten counter must avoid spec-only binders. Ordinary mentions
+    // of the unchanged source name are references to the counter itself.
+    const collision = this.bound.has(base) || (base !== source && this.taken.has(base));
+    const counter = collision ? this.fresh(base) : base;
     this.bound.add(counter);
     this.used.add(counter);
     this.taken.add(counter);
