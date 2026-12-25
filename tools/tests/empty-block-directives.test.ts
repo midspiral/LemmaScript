@@ -566,3 +566,46 @@ export function sum(xs: number[]): number {
   const helperRes = verifyDafny(generate(helperNamedCounter, "dafny"));
   assert.equal(helperRes.status, 0, helperRes.output);
 });
+
+test("nested ghosts are renamed only when their scope can leak or their name conflicts", () => {
+  const loopGhost = `
+export function f(xs: number[]): number {
+  let t = 0;
+  for (const x of xs) {
+    //@ ghost let before = t
+    t = t + 1;
+    //@ assert t === before + 1
+  }
+  return t;
+}
+`;
+  const dfy = generate(loopGhost, "dafny");
+  assert.match(dfy, /ghost var before: int := t;/);
+  assert.equal(verifyDafny(dfy).status, 0);
+  assert.match(generate(loopGhost, "lean"), /let mut before : Int := t/);
+
+  // A bare block is flattened, also inside a loop: its ghost must not stay visible after it.
+  for (const escaped of [
+    `export function f(): number {\n  {\n    //@ ghost let y = 1\n  }\n  //@ assert y === 1\n  return 0;\n}`,
+    `export function f(xs: number[]): number {\n  for (const x of xs) {\n    {\n      //@ ghost let y = 1\n    }\n    //@ assert y === 1\n  }\n  return 0;\n}`,
+  ]) {
+    const res = verifyDafny(generate(escaped, "dafny"));
+    assert.notEqual(res.status, 0, res.output);
+    assert.match(res.output, /unresolved identifier: y/);
+  }
+
+  // A loop ghost that shadows an outer ghost is still renamed.
+  const shadowing = generate(`
+export function f(xs: number[]): number {
+  //@ ghost let g = 0
+  for (const x of xs) {
+    //@ ghost let g = 1
+    //@ assert g === 1
+  }
+  //@ assert g === 0
+  return 0;
+}
+`, "dafny");
+  assert.match(shadowing, /ghost var g_2: nat := 1;/);
+  assert.equal(verifyDafny(shadowing).status, 0);
+});
