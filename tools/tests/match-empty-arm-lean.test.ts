@@ -115,3 +115,137 @@ export function switchTrailingEmpty(t: Tag): number {
   assert.match(lean, /if t = Tag\.a then\n\s+x := 1\n\s+return x/, lean);
   assert.doesNotMatch(lean, /pure \(\)/, lean);
 });
+
+test("Lean evaluates a checked switch scrutinee once even when every case just breaks", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a" } | { kind: "b" };
+
+export function validate(v: Shape | undefined): number {
+  switch (v!.kind) {
+    case "a": break;
+    case "b": break;
+  }
+  return 0;
+}
+`, "empty_switch.ts");
+  // validate(undefined) throws before entering either case.
+  assert.equal(lean.match(/\(v\)\.get \(by grind\)/g)?.length, 1, lean);
+});
+
+test("Lean runs the switch scrutinee's method even when every case just breaks", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a" } | { kind: "b" };
+
+export function check(v: Shape): Shape {
+  //@ requires v.kind === "a"
+  return v;
+}
+
+export function validate(v: Shape): number {
+  switch (check(v).kind) {
+    case "a": break;
+    case "b": break;
+  }
+  return 0;
+}
+`, "switch_call.ts");
+  assert.equal(lean.match(/← check v/g)?.length, 1, lean);
+});
+
+test("Lean terminates trailing let/let-bind from empty switches in void methods, if branches, and loops", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a" } | { kind: "b" };
+
+export function check(v: Shape): Shape {
+  //@ requires v.kind === "a"
+  return v;
+}
+
+export function voidUnwrap(v: Shape | undefined): void {
+  switch (v!.kind) {
+    case "a": break;
+    case "b": break;
+  }
+}
+
+export function voidCall(v: Shape): void {
+  switch (check(v).kind) {
+    case "a": break;
+    case "b": break;
+  }
+}
+
+export function branchSwitches(b: boolean, v: Shape | undefined, s: Shape): number {
+  if (b) {
+    switch (v!.kind) {
+      case "a": break;
+      case "b": break;
+    }
+  } else {
+    switch (check(s).kind) {
+      case "a": break;
+      case "b": break;
+    }
+  }
+  return 0;
+}
+
+export function loopSwitch(v: Shape | undefined): number {
+  let i = 0;
+  while (i < 1) {
+    //@ invariant 0 <= i && i <= 1
+    //@ decreases 1 - i
+    i = i + 1;
+    switch (v!.kind) {
+      case "a": break;
+      case "b": break;
+    }
+  }
+  return i;
+}
+
+export function earlyExitVoid(b: boolean, v: Shape | undefined): void {
+  if (b) return;
+  switch (v!.kind) {
+    case "a": break;
+    case "b": break;
+  }
+}
+`, "trailing_empty_switch.ts");
+
+  assert.match(lean, /method voidUnwrap[\s\S]*?do\n    let _ := \(\(v\)\.get \(by grind\)\)\n    pure \(\)/, lean);
+  assert.match(lean, /method voidCall[\s\S]*?do\n    let _t\d+ ← check v\n    pure \(\)/, lean);
+  assert.match(lean, /if _h\d+ : \(b\) = true then\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    else\n      let _t\d+ ← check s\n      pure \(\)\n    return 0/, lean);
+  assert.match(lean, /i := i \+ 1\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    return i/, lean);
+  assert.match(lean, /method earlyExitVoid[\s\S]*?else\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n$/, lean);
+});
+
+test("Lean omits redundant default on exhaustive switch while still evaluating a checked scrutinee once", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a"; n: number } | { kind: "b"; m: number };
+
+export function exhaustiveWithDefault(s: Shape): number {
+  let t = 0;
+  switch (s.kind) {
+    case "a": t = s.n; break;
+    case "b": t = s.m; break;
+    default:
+      //@ assert false
+  }
+  return t;
+}
+
+export function exhaustiveEmptyWithDefault(v: Shape | undefined): number {
+  switch (v!.kind) {
+    case "a": break;
+    case "b": break;
+    default:
+      //@ assert false
+  }
+  return 0;
+}
+`, "exhaustive_default.ts");
+
+  assert.doesNotMatch(lean, /assertGadget/, lean);
+  assert.equal(lean.match(/\(v\)\.get \(by grind\)/g)?.length, 1, lean);
+});
