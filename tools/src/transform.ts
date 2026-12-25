@@ -427,6 +427,65 @@ function uninitBranchValue(ty: Ty): Expr {
   return { kind: _opts.backend === "dafny" ? "havoc" : "default", type: ty };
 }
 
+/** True when Lean cannot guarantee an `Inhabited` instance for `ty` (e.g.
+ *  opaque / imported / uninhabited `never` types or type parameters). For such
+ *  branch results we bind locally with `let _branch ← (do ...)` instead of
+ *  synthesizing `(default : T)` or altering the type's inhabitation model. */
+function mayLackLeanInhabited(ty: Ty, seen = new Set<string>()): boolean {
+  switch (ty.kind) {
+    case "unknown":
+      return true;
+    case "tuple":
+      return ty.elems.some(el => mayLackLeanInhabited(el, seen));
+    case "fn":
+      return mayLackLeanInhabited(ty.result, seen);
+    case "user": {
+      const baseName = tyBaseName(ty.name);
+      if (seen.has(baseName)) return false;
+      seen.add(baseName);
+      if (_typeParams.has(baseName)) return true;
+      const decl = declOf(_typeDecls, baseName);
+      if (!decl || decl.kind === "opaque") return true;
+      if (decl.kind === "alias") return decl.aliasOfTy ? mayLackLeanInhabited(decl.aliasOfTy, seen) : true;
+      if (decl.kind === "record") return decl.fields?.some(f => f.type ? mayLackLeanInhabited(f.type, seen) : false) ?? false;
+      if (decl.kind === "discriminated-union") {
+        const first = decl.variants?.[0];
+        return !first || first.fields.some(f => f.type ? mayLackLeanInhabited(f.type, seen) : false);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/** Collect every variable/binder name occurring anywhere in a `TExpr` (including
+ *  nested lambdas and statement bodies) so a minted Nullish binder can never
+ *  capture an outer narrowed binding (e.g. `nul0` narrowed to `_nul0_val`). */
+function collectTExprVarNames(root: TExpr): Set<string> {
+  const names = new Set<string>();
+  const walkExpr = (x: TExpr): void => {
+    if (x.kind === "var") names.add(x.name);
+    else if (x.kind === "someMatch") names.add(x.binder);
+    else if (x.kind === "forall" || x.kind === "exists") names.add(x.var);
+    else if (x.kind === "lambda") {
+      for (const p of x.params) names.add(p.name);
+    }
+    forEachTExprChild(x, walkExpr, walkStmt);
+  };
+  const walkStmt = (s: TStmt): void => {
+    if (s.kind === "let" || s.kind === "ghostLet") names.add(s.name);
+    else if (s.kind === "someMatch") names.add(s.binder);
+    else if (s.kind === "forof") {
+      for (const n of s.names) names.add(n);
+      names.add(s.idx);
+    }
+    forEachTStmtChild(s, walkExpr, walkStmt, true);
+  };
+  walkExpr(root);
+  return names;
+}
+
 /** Lift a short-circuiting `if` whose branches carry lifted statements. */
 function liftIfBranch(
   cond: Expr,
@@ -438,6 +497,20 @@ function liftIfBranch(
   binds: Stmt[],
 ): Expr {
   const name = freshName(`_branch${_branchCounter++}`);
+  if (_opts.backend === "lean" && mayLackLeanInhabited(resTy)) {
+    binds.push({
+      kind: "let-bind", name,
+      value: {
+        kind: "doBlock",
+        body: [{
+          kind: "if", cond,
+          then: [...thenBinds, { kind: "return", value: thenExpr }],
+          else: [...elseBinds, { kind: "return", value: elseExpr }],
+        }],
+      },
+    });
+    return { kind: "var", name };
+  }
   // Both arms assign before the result is read. This initializer is not
   // observable and supplies no assumption about the selected result.
   binds.push({ kind: "let", name, type: resTy, mutable: true, value: uninitBranchValue(resTy) });
@@ -462,6 +535,23 @@ function liftOptionBranch(
   binds: Stmt[],
 ): Expr {
   const name = freshName(`_branch${_branchCounter++}`);
+  if (_opts.backend === "lean" && mayLackLeanInhabited(resTy)) {
+    const matchScrut = bindMatchScrutinee(scrutinee, scrutTy, binds);
+    binds.push({
+      kind: "let-bind", name,
+      value: {
+        kind: "doBlock",
+        body: [{
+          kind: "match", scrutinee: matchScrut,
+          arms: [
+            { pattern: pCtor("some", binder), body: [...someBinds, { kind: "return", value: someExpr }] },
+            { pattern: pCtor("none"), body: [...noneBinds, { kind: "return", value: noneExpr }] },
+          ],
+        }],
+      },
+    });
+    return { kind: "var", name };
+  }
   binds.push({ kind: "let", name, type: resTy, mutable: true, value: uninitBranchValue(resTy) });
   const matchScrut = bindMatchScrutinee(scrutinee, scrutTy, binds);
   binds.push({
@@ -489,6 +579,23 @@ function liftNullishBranch(
   binds: Stmt[],
 ): Expr {
   const name = freshName(`_branch${_branchCounter++}`);
+  if (_opts.backend === "lean" && mayLackLeanInhabited(resTy)) {
+    const matchScrut = bindMatchScrutinee(scrutinee, scrutTy, binds);
+    binds.push({
+      kind: "let-bind", name,
+      value: {
+        kind: "doBlock",
+        body: [{
+          kind: "match", scrutinee: matchScrut,
+          arms: [
+            { pattern: pCtor("nullishValue", binder), body: [...valBinds, { kind: "return", value: valExpr }] },
+            { pattern: pWild(), body: [...absentBinds, { kind: "return", value: absentExpr }] },
+          ],
+        }],
+      },
+    });
+    return { kind: "var", name };
+  }
   binds.push({ kind: "let", name, type: resTy, mutable: true, value: uninitBranchValue(resTy) });
   const matchScrut = bindMatchScrutinee(scrutinee, scrutTy, binds);
   binds.push({
@@ -1996,7 +2103,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "optChain": {
       if (e.obj.ty.kind === "nullish") {
         const scrutinee = lowerExpr(e.obj, binds);
-        const binder = freshName(`_nul${_liftCounter++}_val`);
+        const usedInExpr = collectTExprVarNames(e);
+        const binder = freshNameWhere(`_nul${_liftCounter++}_val`, n =>
+          isUserName(n) || _varTypes.has(n) || usedInExpr.has(n));
         const bodyT = applyChain({ kind: "var", name: binder, ty: e.obj.ty.inner }, e.chain);
         const valBinds: Stmt[] | null = binds ? [] : null;
         let valBody = lowerExpr(bodyT, valBinds);
@@ -2020,7 +2129,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "nullish": {
       if (e.left.ty.kind === "nullish") {
         const scrutinee = lowerExpr(e.left, binds);
-        const binder = freshName(`_nul${_liftCounter++}_val`);
+        const usedInExpr = collectTExprVarNames(e);
+        const binder = freshNameWhere(`_nul${_liftCounter++}_val`, n =>
+          isUserName(n) || _varTypes.has(n) || usedInExpr.has(n));
         const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
         const rightBinds: Stmt[] | null = binds ? [] : null;
         let valBody: Expr = { kind: "var", name: binder };
@@ -4116,62 +4227,6 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const opaqueImports: Decl[] = [...referenced]
     .filter(n => !knownTypeNames.has(n) && !allTypeParams.has(n))
     .map(n => ({ kind: "opaque-type" as const, name: n }));
-  // On Lean, any `(default : T)` branch-temp initializer requires `Inhabited T`.
-  // Mark opaque types reachable as required `Inhabited` dependencies so the
-  // emitter gives them an abstract inhabited carrier (`Σ α : Type, Inhabited α`).
-  if (_opts.backend === "lean") {
-    const declByName = new Map<string, Decl>();
-    for (const d of typeDecls) declByName.set(d.name, d);
-    const inhabitedOpaques = new Set<string>();
-    const needInhabited = (ty: Ty, seen = new Set<string>()): void => {
-      switch (ty.kind) {
-        case "tuple":
-          for (const el of ty.elems) needInhabited(el, seen);
-          return;
-        case "fn":
-          needInhabited(ty.result, seen);
-          return;
-        case "user": {
-          const baseName = tyBaseName(ty.name);
-          if (seen.has(baseName)) return;
-          seen.add(baseName);
-          const decl = declByName.get(baseName);
-          if (!decl || decl.kind === "opaque-type") {
-            inhabitedOpaques.add(baseName);
-          } else if (decl.kind === "type-alias") {
-            needInhabited(decl.target, seen);
-          } else if (decl.kind === "structure") {
-            for (const f of decl.fields) needInhabited(f.type, seen);
-          } else if (decl.kind === "inductive" && decl.constructors.length > 0) {
-            for (const f of decl.constructors[0].fields) needInhabited(f.type, seen);
-          }
-          return;
-        }
-        default:
-          return;
-      }
-    };
-    const scanDefaultExpr = (e: Expr): boolean => {
-      if (e.kind === "default") needInhabited(e.type);
-      return false;
-    };
-    for (const def of pureDefs) anyExpr(def.body, scanDefaultExpr);
-    for (const d of defByMethods) anyExprInStmts(d.methodBody, scanDefaultExpr);
-    for (const m of methods) anyExprInStmts(m.body, scanDefaultExpr);
-    for (const cls of classDecls) {
-      if (cls.kind === "class") {
-        for (const m of cls.methods) anyExprInStmts(m.body, scanDefaultExpr);
-      }
-    }
-    if (inhabitedOpaques.size > 0) {
-      for (const d of typeDecls) {
-        if (d.kind === "opaque-type" && inhabitedOpaques.has(d.name)) d.inhabited = true;
-      }
-      for (const d of opaqueImports) {
-        if (d.kind === "opaque-type" && inhabitedOpaques.has(d.name)) d.inhabited = true;
-      }
-    }
-  }
   const typesImports: string[] = ["LemmaScript"];
   let typesFile: Module | null = null;
   const pureNamespace: Decl[] = pureDefs.length > 0

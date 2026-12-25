@@ -46,6 +46,7 @@ export type Expr =
   | { kind: "let"; name: string; type?: Ty; value: Expr; body: Expr }
   | { kind: "havoc"; type: Ty }
   | { kind: "default"; type: Ty }                              // default value of T (Lean: `(default : T)` via Inhabited). Only produced by the return-in-loop→break rewrite, which is Lean-gated since Dafny keeps native in-loop returns; hence no Dafny producer today.
+  | { kind: "doBlock"; body: Stmt[] }                          // Lean `(do ...)` expression block returning a value without requiring `Inhabited`
 
 /** A match-arm pattern. Backend-neutral: `.some x`, `.syn seq`, `.none` are held
  *  structurally and rendered to each backend's constructor syntax by its emitter
@@ -200,8 +201,6 @@ export interface TypeAlias {
 export interface OpaqueType {
   kind: "opaque-type";
   name: string;
-  /** Lean-only: true when a `(default : ...)` initializer requires `Inhabited`. */
-  inhabited?: boolean;
 }
 
 /** Externally-declared operation. Pure externs are uninterpreted Dafny
@@ -298,7 +297,7 @@ export function forEachExprChild(
     case "arrayRange": onExpr(e.length); return;
     case "mapLiteral": e.entries.forEach(en => { onExpr(en.key); onExpr(en.value); }); return;
     case "methodCall": onExpr(e.obj); e.args.forEach(onExpr); return;
-    case "lambda": if (onStmt) e.body.forEach(onStmt); return;
+    case "lambda": case "doBlock": if (onStmt) e.body.forEach(onStmt); return;
     case "if": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
     case "match": onExpr(e.scrutinee); e.arms.forEach(a => onExpr(a.body)); return;
     case "forall": case "exists": onExpr(e.body); return;
@@ -371,7 +370,7 @@ export function mapExprChildren(
     case "forall": case "exists": return { ...e, body: onExpr(e.body) };
     case "let": return { ...e, value: onExpr(e.value), body: onExpr(e.body) };
     case "methodCall": return { ...e, obj: onExpr(e.obj), args: e.args.map(onExpr) };
-    case "lambda": return onStmts ? { ...e, body: onStmts(e.body) } : e;
+    case "lambda": case "doBlock": return onStmts ? { ...e, body: onStmts(e.body) } : e;
   }
 }
 

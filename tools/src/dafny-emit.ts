@@ -924,6 +924,7 @@ function emitExpr(e: Expr): string {
     // No Dafny producer: the only `default` source is the Lean return-in-loop
     // rewrite, which never runs on the Dafny path (native in-loop returns).
     case "default": throw new Error("default-value expression not produced on the Dafny path");
+    case "doBlock": throw new Error("doBlock expression not produced on the Dafny path");
   }
 }
 
