@@ -13,6 +13,67 @@ For how structural rewriting (`someMatch`, `tagMatch`, `checked-reads.ts`)
 turns resolved refinements into backend bindings, see
 [ARCHITECTURE_NARROWING.md](ARCHITECTURE_NARROWING.md).
 
+## Why outside `ts-morph`
+
+[extract.ts](tools/src/extract.ts) uses `ts-morph` for *static* information —
+declared parameter/return types, type declarations, const enums, and symbol
+identity ([DESIGN_LEXICAL.md](DESIGN_LEXICAL.md)). Flow-sensitive narrowing
+cannot be delegated to `ts-morph`'s `node.getType()` for five concrete reasons:
+
+1. **TypeScript's control-flow narrowing is unsound for a verifier.**
+   Even under `tsc --strict --noUncheckedIndexedAccess`, TypeScript accepts:
+
+   ```ts
+   function arrMut(xs: (number | undefined)[]): number {
+     if (xs[0] !== undefined) {
+       xs.pop();
+       xs.sort();
+       const y: number = xs[0]; // TS keeps xs[0]: number across pop/sort!
+       return y;
+     }
+     return 0;
+   }
+   ```
+
+   `arrMut([1])` returns `undefined` at runtime after `xs.pop()`, and
+   `arrMut([1, undefined])` can return `undefined` after `xs.sort()`. TypeScript
+   also trusts `as` casts, `any`, and unchecked user-defined type predicates
+   (`x is T`). Any unsound narrowing in a verifier turns directly into a false
+   proof in Dafny or Lean.
+
+2. **TypeScript does not track map membership (`k in m`).**
+   For `m: Record<string, number>`, default TypeScript types `m[k]` as `number`
+   even when `k` is absent; under `--noUncheckedIndexedAccess`, `tsc` rejects
+   `if (k in m) { return m[k]; }` with `Type 'number | undefined' is not
+   assignable to type 'number'`. LemmaScript models `Record<K, V>` as a partial
+   map where `m[k]` is `Option<V>` unless `k in m` is established and not
+   invalidated by assignments, `delete`, `clear`, or resizing calls on `k`'s
+   container (`xs.length in m` vs `xs.push(0)`).
+
+3. **Specifications (`//@`) are comments invisible to `ts-morph`.**
+   `//@ requires`, `//@ invariant`, `//@ ensures`, `//@ assert`, and `//@ ghost`
+   are parsed by [specparser.ts](tools/src/specparser.ts) into `RawExpr` with no
+   TypeScript AST node behind them. Facts learned in annotations (`//@ requires
+   k in m`, `//@ invariant k in m`, `//@ assert x !== undefined`, `ghostAssign`)
+   must flow into both specs and executable code through one engine.
+
+4. **Every narrowing must match a proof-carrying lowering.**
+   Dafny and Lean give every binding a single storage type, so every narrowed
+   read must be backed by a `someMatch`/`tagMatch` binder in
+   [narrow.ts](tools/src/narrow.ts) or a `checkedUnwrap` in
+   [checked-reads.ts](tools/src/checked-reads.ts) whose precondition the prover
+   can discharge. Sharing [condition-facts.ts](tools/src/condition-facts.ts)
+   between `flow-facts.ts` and `narrow.ts` keeps what resolve narrows aligned
+   with what downstream passes can lower and prove.
+
+5. **Decoupled Raw IR and brownfield `any`.**
+   `extract.ts` is the only pass touching `ts-morph` (`Raw IR` is plain JSON,
+   after desugaring `for` loops, destructuring/rest, `switch` fallthrough, and
+   callback arguments). In brownfield TypeScript, `ts-morph`'s inferred types
+   can also collapse complex imported shapes to `any`, erasing LemmaScript
+   types (`nat`, `Nullish<T>` vs `Option<T>`, synthesized array-unions) — see
+   [rawir.ts](tools/src/rawir.ts).
+
 ## State and operations
 
 Lexical `Env` stores only declared storage types and callback metadata.
