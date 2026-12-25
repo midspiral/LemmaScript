@@ -1301,14 +1301,23 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
   if (mode === "off") return;
   const fileName = path.relative(process.cwd(), sourceFile.getFilePath());
   const errors: string[] = [];
-  for (const { comment, index } of fileCommentLines(sourceFile.getFullText())) {
+  for (const { text: lineText, comment, index } of fileCommentLines(sourceFile.getFullText())) {
     const text = comment.trim();
     if (!text.startsWith("//@") || text.startsWith("//@ts-")) continue;
     const line = index + 1;
     const keyword = text.match(/^\/\/@ (\S+)(?: |$)/)?.[1];
+    const skipped = _skippedSpans.some(([from, to]) => from <= line && line <= to);
+    const trackedDirective = keyword === "assert" || keyword === "assume" || keyword === "ghost";
+    const isValidSpecDirective =
+      text.startsWith("//@ assert ") || text.startsWith("//@ assume ")
+      || /^\/\/@ ghost (?:let\s+\w+(?:\s*:\s*[^=]+?)?|\w+)\s*=\s*.+$/.test(text);
+    const isKnownDirective = DIRECTIVES.includes(keyword ?? "") || isOptionDirective(text);
+    const trailingOnCode = !lineText.trimStart().startsWith("//@");
     const read = parseAnnotation(text)
-      ? _readLines.has(line) || _skippedSpans.some(([from, to]) => from <= line && line <= to)
-      : DIRECTIVES.includes(keyword ?? "") || isOptionDirective(text);
+      ? _readLines.has(line) || skipped
+      : trackedDirective
+        ? _readLines.has(line) || (skipped && isValidSpecDirective)
+        : isKnownDirective && (!trailingOnCode || skipped);
     if (!read) errors.push(`${fileName}:${line}: lsc does not read this annotation: ${text}`);
   }
   if (mode === "warn") for (const error of errors) console.error(`warning: ${error}`);
@@ -1915,18 +1924,30 @@ function parseSpecComments(ranges: ReturnType<Node["getLeadingCommentRanges"]>, 
   return ranges.flatMap(range => parseSpecComment(range.getText().trim(), line, location, range.getPos()));
 }
 
+function markSpecLineRead(location: Node, pos: number): void {
+  const line = currentFileLine(location, pos);
+  if (line !== undefined) _readLines.add(line);
+}
+
 function parseSpecComment(text: string, line: number, location: Node, pos: number): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
   if (!text.startsWith(PREFIX)) return [];
   const content = text.slice(PREFIX.length);
   const spec = (expr: string) => _lexicalNames?.spec(expr, location, pos) ?? expr;
-  if (content.startsWith("assert ")) return [{ kind: "assert", expr: spec(content.slice(7).trim()), line }];
-  if (content.startsWith("assume ")) return [{ kind: "assert", expr: spec(content.slice(7).trim()), line, assumed: true }];
+  if (content.startsWith("assert ")) {
+    markSpecLineRead(location, pos);
+    return [{ kind: "assert", expr: spec(content.slice(7).trim()), line }];
+  }
+  if (content.startsWith("assume ")) {
+    markSpecLineRead(location, pos);
+    return [{ kind: "assert", expr: spec(content.slice(7).trim()), line, assumed: true }];
+  }
   if (!content.startsWith("ghost ")) return [];
   const ghostBody = content.slice(6).trim();
   const letMatch = ghostBody.match(/^let\s+(\w+)(?:\s*:\s*([^=]+?))?\s*=\s*(.+)$/);
   if (letMatch) {
     const init = spec(letMatch[3].trim());
     const name = _lexicalNames?.ghost(letMatch[1], location, pos) ?? letMatch[1];
+    markSpecLineRead(location, pos);
     return [{ kind: "ghostLet", name, tsType: letMatch[2]?.trim() ?? null, init, line }];
   }
   const assignMatch = ghostBody.match(/^(\w+)\s*=\s*(.+)$/);
@@ -1936,6 +1957,7 @@ function parseSpecComment(text: string, line: number, location: Node, pos: numbe
   if (!target) {
     throw new Error(`//@ ghost assignment target '${rawTarget}' at line ${line} is not a visible ghost variable`);
   }
+  markSpecLineRead(location, pos);
   return [{ kind: "ghostAssign", target, value: spec(assignMatch[2].trim()), line }];
 }
 
@@ -1960,7 +1982,6 @@ function parseBoundedComments(
   ranges: readonly ts.CommentRange[] | undefined,
   location: Node,
   endPos: number,
-  lineOverride?: number,
 ): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
   if (!ranges) return [];
   const sf = location.getSourceFile();
@@ -1968,10 +1989,26 @@ function parseBoundedComments(
   const out: (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] = [];
   for (const r of ranges) {
     if (r.end > endPos) continue;
-    const line = lineOverride ?? sf.getLineAndColumnAtPos(r.pos).line;
+    const line = sf.getLineAndColumnAtPos(r.pos).line;
     out.push(...parseSpecComment(text.slice(r.pos, r.end).trim(), line, location, r.pos));
   }
   return out;
+}
+
+/** True when `s` closes with a `}` block (including `switch` and `else if`
+ *  chains ending in a block). A trailing comment after that `}` belongs to
+ *  the outermost statement closing there, not inside an inner branch. */
+function endsWithBlock(s: Node): boolean {
+  if (Node.isBlock(s) || Node.isSwitchStatement(s)) return true;
+  if (Node.isWhileStatement(s) || Node.isForStatement(s)
+      || Node.isForOfStatement(s) || Node.isForInStatement(s)) {
+    return endsWithBlock(s.getStatement());
+  }
+  if (Node.isIfStatement(s)) {
+    const tail = s.getElseStatement() ?? s.getThenStatement();
+    return endsWithBlock(tail);
+  }
+  return false;
 }
 
 /** Splice `update` before each `continue` in the same loop scope. Recurses
@@ -2001,26 +2038,31 @@ function insertUpdateBeforeContinue(stmts: RawStmt[], update: RawStmt): RawStmt[
 }
 
 function extractBody(node: Node): RawStmt[] {
-  return Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node)
-    ? extractStmts(node.getStatements(), node)
-    : extractStmts([node]);
+  if (Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node)) {
+    return extractStmts(node.getStatements(), node);
+  }
+  // A braceless body/branch that ends with `}` (e.g. `else if (...) { ... }`)
+  // shares its closing `}` with the enclosing statement, which owns any
+  // trailing directive on that line.
+  return extractStmts([node], undefined, !endsWithBlock(node));
 }
 
-function extractStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
+function extractStmts(stmts: Node[], container?: StmtContainer, allowEndTrailing = true): RawStmt[] {
   return _lexicalNames
-    ? _lexicalNames.withScope(() => extractScopedStmts(stmts, container))
-    : extractScopedStmts(stmts, container);
+    ? _lexicalNames.withScope(() => extractScopedStmts(stmts, container, allowEndTrailing))
+    : extractScopedStmts(stmts, container, allowEndTrailing);
 }
 
-function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[] {
+function extractScopedStmts(stmts: Node[], container?: StmtContainer, allowEndTrailing = true): RawStmt[] {
   const result: RawStmt[] = [];
   const openToken = container ? containerOpenToken(container) : undefined;
-  const endPos = container ? containerEndPos(container) : 0;
+  const endPos = container ? containerEndPos(container) : Infinity;
   const text = container?.getSourceFile().getFullText();
   if (openToken && text !== undefined) {
     result.push(...parseBoundedComments(ts.getTrailingCommentRanges(text, openToken.getEnd()), openToken, endPos));
   }
-  for (const s of stmts) {
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i]!;
     const line = s.getStartLineNumber();
 
     // Ghost annotations from leading comments → inject before this statement
@@ -2033,6 +2075,38 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
       continue;
     }
 
+    extractStmt(s, line, result);
+
+    // Same-line trailing directives after a non-terminating statement (e.g.
+    // `t = 1; //@ assert t === 1`). Terminators (`return`/`break`/`continue`/
+    // `throw`) leave trailing directives unread so `unread-annotations` flags
+    // them instead of emitting unreachable dead code; braceless compound
+    // statements defer to their innermost leaf child so directives run once.
+    const isTerminator = Node.isReturnStatement(s) || Node.isBreakStatement(s)
+      || Node.isContinueStatement(s) || Node.isThrowStatement(s);
+    const isBracelessCompound = (Node.isIfStatement(s) || Node.isWhileStatement(s)
+      || Node.isForStatement(s) || Node.isForOfStatement(s) || Node.isForInStatement(s))
+      && !endsWithBlock(s);
+    if (!isTerminator && !isBracelessCompound && (allowEndTrailing || i < stmts.length - 1)) {
+      const stmtText = text ?? s.getSourceFile().getFullText();
+      result.push(...parseBoundedComments(ts.getTrailingCommentRanges(stmtText, s.getEnd()), s, endPos));
+    }
+  }
+  // Ghost/assert/assume comments after the last statement, or in an empty block/clause.
+  if (container && text !== undefined) {
+    if (stmts.length > 0) {
+      const last = stmts[stmts.length - 1];
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, last.getEnd()), openToken ?? last, endPos));
+    } else if (openToken) {
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, openToken.getEnd()), openToken, endPos));
+    }
+  }
+  return result;
+}
+
+function extractStmt(s: Node, line: number, result: RawStmt[]): void {
     if (Node.isVariableStatement(s)) {
       const havoc = havocDirective(s);
       const havocType = havoc?.type ?? null;   // //@ havoc : Type
@@ -2314,7 +2388,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
           line,
         });
       }
-      continue;
+      return;
     }
 
     if (Node.isWhileStatement(s)) {
@@ -2329,7 +2403,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isForOfStatement(s)) {
@@ -2380,7 +2454,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     // C-style for(init; cond; update) — desugar to:
@@ -2448,7 +2522,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         body: extractedBody,
         line,
       });
-      continue;
+      return;
     }
 
     // for...in: for (const k in obj) → treat as forof with single key name
@@ -2473,7 +2547,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isIfStatement(s)) {
@@ -2486,7 +2560,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         else: elseNode ? extractBody(elseNode) : [],
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isSwitchStatement(s)) {
@@ -2631,7 +2705,7 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         else cases.push({ label: c.label, body: fallThroughBody(i) });
       }
       result.push({ kind: "switch", expr: switchExpr, discriminant, cases, defaultBody, line });
-      continue;
+      return;
     }
 
     if (Node.isReturnStatement(s)) {
@@ -2647,17 +2721,17 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
       const value = withHavocKey(havocDirective(s)?.key ?? null, () =>
         expr ? extractExpr(expr) : { kind: "var" as const, name: "undefined" });
       result.push({ kind: "return", value, line });
-      continue;
+      return;
     }
 
     if (Node.isBreakStatement(s)) {
       result.push({ kind: "break", line });
-      continue;
+      return;
     }
 
     if (Node.isContinueStatement(s)) {
       result.push({ kind: "continue", line });
-      continue;
+      return;
     }
 
     if (Node.isExpressionStatement(s)) {
@@ -2676,38 +2750,25 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         const tsType = havoc.type ?? _eraseGenerics(typeToString(leftT));
         const havocTy = parsedHavoc ?? extractTy(leftT, undefined, currentTypeCtx({ eraseGenerics: true }));
         result.push({ kind: "assign", target, value: { kind: "havoc", tsType, type: havocTy }, line });
-        continue;
+        return;
       }
       const asAssign = desugarStmtExpr(expr, line);
       result.push(asAssign ?? { kind: "expr", expr: extractExpr(expr), line });
-      continue;
+      return;
     }
 
     if (Node.isThrowStatement(s)) {
       result.push({ kind: "throw", line });
-      continue;
+      return;
     }
 
     // Block statement: { ... } — flatten into parent
     if (Node.isBlock(s)) {
       result.push(...extractBody(s));
-      continue;
+      return;
     }
 
     throw new Error(`Unsupported statement at line ${line}: ${s.getText().slice(0, 80)}`);
-  }
-  // Ghost/assert/assume comments after the last statement, or in an empty block/clause.
-  if (container && text !== undefined) {
-    if (stmts.length > 0) {
-      const last = stmts[stmts.length - 1];
-      result.push(...parseBoundedComments(
-        ts.getLeadingCommentRanges(text, last.getEnd()), openToken ?? last, endPos, last.getStartLineNumber()));
-    } else if (openToken) {
-      result.push(...parseBoundedComments(
-        ts.getLeadingCommentRanges(text, openToken.getEnd()), openToken, endPos));
-    }
-  }
-  return result;
 }
 
 // ── Function extraction ──────────────────────────────────────
@@ -3313,7 +3374,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             // extracted via the function path if marked `//@ verify`.
             const declTsType = typeToString(initType);
             const isAnonObject = declTsType.startsWith("__");
-            if (isAnonObject) continue;
+            if (isAnonObject) { skipSpan(decl); continue; }
             // Callbacks in the initializer get the same no-shadowing names
             // as those in a function body.
             _lexicalNames = new LexicalNames(init);

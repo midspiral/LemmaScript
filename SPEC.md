@@ -41,10 +41,10 @@ Annotations are TypeScript comments of the form `//@ <keyword> <expression>`.
 | `decreases` | Before first statement of loop or function body | Termination metric |
 | `done_with` | Before first statement of loop body | Post-loop condition (see §5.2) |
 | `type` | Before first statement of function body | Type override for a variable (see §2.4) |
-| `ghost let x = e` | Before any statement | Ghost variable (proof-only, not runtime). See §2.3. |
-| `ghost x = e` | Before any statement | Ghost variable reassignment. |
-| `assert e` | Before any statement | Assertion (`assertGadget` in Lean, `assert` in Dafny). |
-| `assume e` | Before any statement | Trusted assumption — emits `assume e;` in Dafny. Dafny backend only. See §2.3. |
+| `ghost let x = e` | Inside a block, or trailing on a non-terminating statement | Ghost variable (proof-only, not runtime). See §2.3. |
+| `ghost x = e` | Inside a block, or trailing on a non-terminating statement | Ghost variable reassignment. |
+| `assert e` | Inside a block, or trailing on a non-terminating statement | Assertion (`assertGadget` in Lean, `assert` in Dafny). |
+| `assume e` | Inside a block, or trailing on a non-terminating statement | Trusted assumption — emits `assume e;` in Dafny. Dafny backend only. See §2.3. |
 | `pure` | Before function declaration | Force function to be pure — required to call from another function's `requires`/`ensures`. Dafny: `function by method` if body can't auto-convert (see §5.1). |
 | `inline-ensures` | Before or inside pure function | Emit `//@ ensures` as checked `ensures` clauses on the Dafny `function` declaration (omitting `<fn>_ensures`), overriding `pure-ensures: lemma`. Dafny only; rejected on `//@ extern` or impure methods. |
 | `lemma-ensures` | Before or inside pure function | Emit `//@ ensures` as a companion `<fn>_ensures` lemma, overriding `pure-ensures: inline`. Dafny only; rejected on `//@ extern` or impure methods. |
@@ -56,7 +56,7 @@ Annotations are TypeScript comments of the form `//@ <keyword> <expression>`.
 | `autohavoc` | File-level, or before a `//@ verify` function | Abstract every unmodellable expression to a nondeterministic value, so verification rests only on declared contracts (see §2.12). Dafny only. |
 | `skip` | Before a statement or top-level value declaration | Omit it from the verification model (for side-effect-only code or an intentionally unsupported declaration). |
 
-`lsc` reports a `//@` comment it does not read: a malformed one, an unknown keyword, or a `requires`, `ensures`, `contract`, `invariant`, `decreases`, `done_with` or `type` placed where nothing takes it. Placement is not checked inside declarations left out on purpose (unselected, `extern` or `skip`), and TypeScript's own `//@ts-…` comments are left alone. The `unread-annotations` option (§7.6) sets what a report does: `warn`, the default, prints `warning: <file>:<line>: …` to stderr and continues; `error` stops `lsc`; `off` skips the check. `<file>` is relative to the current directory.
+`lsc` reports a `//@` comment it does not read: a malformed one, an unknown keyword, a `requires`, `ensures`, `contract`, `invariant`, `decreases`, `done_with`, `type`, `assert`, `assume`, or `ghost` placed where nothing takes it, or a leading-only directive placed trailing on a code line. Placement is not checked inside declarations left out on purpose (unselected, `extern` or `skip`), and TypeScript's own `//@ts-…` comments are left alone. The `unread-annotations` option (§7.6) sets what a report does: `warn`, the default, prints `warning: <file>:<line>: …` to stderr and continues; `error` stops `lsc`; `off` skips the check. `<file>` is relative to the current directory.
 
 ### 2.2 Spec Expression Grammar
 

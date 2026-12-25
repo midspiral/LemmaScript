@@ -183,9 +183,9 @@ export class LexicalNames {
   }
 
   ghost(name: string, location: Node, pos: number): string {
-    // Freshen ghosts declared inside nested blocks so they cannot escape
-    // flattened scopes or collide with sibling loop counters / bindings.
-    const nested = scopeOf(location) !== this.rootBody;
+    // Freshen ghosts declared inside nested scopes (including braceless
+    // if/loop bodies) so they cannot escape or collide with sibling counters.
+    const nested = location.getParent() !== this.rootBody;
     const outerConflict = (loweredScope(location).mayCapture ? this.outer : this.moduleNames).has(name);
     const emitted = nested || this.used.has(name) || this.sourceNames.has(name)
       || outerConflict ? this.fresh(name) : name;
