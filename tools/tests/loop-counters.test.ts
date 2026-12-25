@@ -10,8 +10,10 @@ import { resolveModule } from "../src/resolve";
 import { narrowModule } from "../src/narrow";
 import { transformModule, transformModuleDafny } from "../src/transform";
 import { emitDafnyFile } from "../src/dafny-emit";
-import { emitLeanFile } from "../src/lean-emit";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit";
 import type { TExpr, TStmt } from "../src/typedir";
+
+const ASSERT_FAIL_RE = /Error: assertion (?:might not hold|could not be proved)/g;
 
 const source = `
 export function countTwice(xs: number[]): number {
@@ -133,8 +135,9 @@ function emitDafny(code: string) {
 }
 
 function emitLean(code: string) {
+  resetLeanModule();
   const { defFile } = transformModule(resolveSource(code));
-  return emitLeanFile(defFile, "loops.ts");
+  return emitLeanFile(defFile);
 }
 
 function verifyDafny(text: string) {
@@ -212,4 +215,208 @@ export function countTwice(xs: number[]): number {
 `);
   assert.match(lean, /for _x_idx in/);
   assert.match(lean, /for _x_idx2 in/);
+});
+
+test("freshened for-of loop counter specs cannot capture a colliding local variable", () => {
+  const falseRepro = `
+const x = 42;
+
+export function sum(xs: number[]): number {
+  //@ requires xs.length === 2
+  const _x_2_idx = 0;
+  let total = _x_2_idx;
+  for (const x of xs) {
+    //@ assert _x_idx === 0
+    total += x;
+  }
+  return total;
+}
+`;
+  const dafnyFalse = emitDafny(falseRepro);
+  assert.match(dafnyFalse, /var i_x_2_idx_2 := 0;/, dafnyFalse);
+  assert.match(dafnyFalse, /assert \(?i_x_2_idx_2 == 0\)?;/, dafnyFalse);
+  const dafnyFalseRes = verifyDafny(dafnyFalse);
+  assert.notEqual(dafnyFalseRes.status, 0, dafnyFalseRes.output);
+  assert.equal((dafnyFalseRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, dafnyFalseRes.output);
+  assert.doesNotMatch(dafnyFalseRes.output, /resolution\/type errors|unresolved identifier|timed out/);
+
+  const leanFalse = emitLean(falseRepro);
+  assert.match(leanFalse, /for _x_2_idx_2 in/, leanFalse);
+  assert.match(leanFalse, /_x_2_idx_2 = 0/, leanFalse);
+
+  // Valid specs in the same shape: `_x_idx` resolves to the loop counter while `_x_2_idx` keeps the local.
+  const validCounterpart = `
+const x = 42;
+
+export function sum(xs: number[]): number {
+  //@ requires xs.length === 2
+  const _x_2_idx = 0;
+  let total = _x_2_idx;
+  for (const x of xs) {
+    //@ invariant total === _x_idx + _x_2_idx
+    //@ assert _x_idx < xs.length && _x_2_idx === 0
+    total += 1;
+  }
+  return total;
+}
+`;
+  const validRes = verifyDafny(emitDafny(validCounterpart));
+  assert.equal(validRes.status, 0, validRes.output);
+  const leanValid = emitLean(validCounterpart);
+  assert.match(leanValid, /for _x_2_idx_2 in/, leanValid);
+  assert.match(leanValid, /total = _x_2_idx_2 \+ _x_2_idx/, leanValid);
+});
+
+test("renamed sequential, nested, and destructured for-of/for-in loops resolve their minted counters", () => {
+  const repeatedAndNested = `
+const x = 42;
+
+export function sequential(xs: number[]): number {
+  //@ ensures \\result === 2 * xs.length
+  const _x_2_idx = 0;
+  const _x_3_idx2 = 0;
+  let n = _x_2_idx;
+  for (const x of xs) {
+    //@ invariant n === _x_idx
+    n += 1;
+  }
+  let m = _x_3_idx2;
+  for (const x of xs) {
+    //@ invariant n === xs.length && m === _x_idx2
+    m += 1;
+  }
+  return n + m;
+}
+
+export function nestedSameName(xs: number[], ys: number[]): number {
+  //@ ensures \\result === xs.length * ys.length
+  let total = 0;
+  for (const x of xs) {
+    //@ invariant total === _x_idx * ys.length
+    for (const x of ys) {
+      //@ invariant total === _x_idx * ys.length + _x_idx2
+      total += 1;
+    }
+  }
+  return total;
+}
+
+const k = "outer";
+
+export function destructuredMap(m: Map<string, number>): number {
+  const _k_2_idx = 0;
+  let n = _k_2_idx;
+  for (const [k, v] of m) {
+    //@ invariant n === _k_idx
+    n += 1;
+  }
+  return n;
+}
+
+export function forInLoop(obj: Record<string, number>): number {
+  const _k_2_idx = 0;
+  let n = _k_2_idx;
+  for (const k in obj) {
+    //@ invariant n === _k_idx
+    n += 1;
+  }
+  return n;
+}
+`;
+  const okRes = verifyDafny(emitDafny(repeatedAndNested));
+  assert.equal(okRes.status, 0, okRes.output);
+
+  const falseMap = `
+const k = "outer";
+export function destructuredMap(m: Map<string, number>): number {
+  //@ requires m.size === 2
+  const _k_2_idx = 0;
+  let total = _k_2_idx;
+  for (const [k, v] of m) {
+    //@ assert _k_idx === 0
+    total += v;
+  }
+  return total;
+}
+`;
+  const falseMapRes = verifyDafny(emitDafny(falseMap));
+  assert.notEqual(falseMapRes.status, 0, falseMapRes.output);
+  assert.equal((falseMapRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, falseMapRes.output);
+});
+
+test("out-of-scope, sibling-ghost, and post-invariant _x_idx collisions stay sound while live bindings win", () => {
+  // Out-of-scope bare-block local `_x_idx` cannot be captured by a subsequent loop's `_x_idx` assertion.
+  const bareBlockCapture = `
+export function f(xs: number[]): number {
+  //@ requires xs.length === 2
+  {
+    const _x_idx = 0;
+  }
+  for (const x of xs) {
+    //@ assert _x_idx === 0
+  }
+  return 0;
+}
+`;
+  const captureRes = verifyDafny(emitDafny(bareBlockCapture));
+  assert.notEqual(captureRes.status, 0, captureRes.output);
+  assert.equal((captureRes.output.match(ASSERT_FAIL_RE) ?? []).length, 1, captureRes.output);
+  assert.doesNotMatch(captureRes.output, /resolution\/type errors|unresolved identifier|timed out/);
+
+  // Valid counter invariant after bare-block local, after sibling loop ghost, and before an in-body `_x_idx` local.
+  const validCases = `
+export function _h_idx(n: number): number {
+  return n + 1;
+}
+
+export function afterBareBlock(xs: number[]): number {
+  //@ ensures \\result === xs.length
+  {
+    const _x_idx = 99;
+  }
+  let n = 0;
+  for (const x of xs) {
+    //@ invariant n === _x_idx
+    n += 1;
+  }
+  return n;
+}
+
+export function afterSiblingLoopGhost(ys: number[], xs: number[]): number {
+  //@ ensures \\result === xs.length
+  for (const y of ys) {
+    //@ ghost let _x_idx = 99
+    //@ assert _x_idx === 99
+  }
+  let n = 0;
+  for (const x of xs) {
+    //@ invariant n === _x_idx
+    n += 1;
+  }
+  return n;
+}
+
+export function localDeclaredBelowInvariant(xs: number[]): number {
+  //@ ensures \\result === xs.length
+  let n = 0;
+  for (const x of xs) {
+    //@ invariant n === _x_idx
+    const _x_idx = 99;
+    //@ assert _x_idx === 99
+    n += 1;
+  }
+  return n;
+}
+
+export function liveHelperInSpec(xs: number[]): number {
+  let acc = 0;
+  for (const h of xs) {
+    //@ assert _h_idx(h) === h + 1
+    acc += h;
+  }
+  return acc;
+}
+`;
+  const validRes = verifyDafny(emitDafny(validCases));
+  assert.equal(validRes.status, 0, validRes.output);
 });
