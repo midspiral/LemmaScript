@@ -4,10 +4,11 @@ Implemented in [PR #566](https://github.com/midspiral/LemmaScript/pull/566)
 (superseding `#564` and `#565`).
 
 TypeScript refines types along control-flow edges — across `if`/`else`,
-`switch`, early exits, definite assignments, loops, and `//@` specs — while
-Dafny and Lean give every binding one storage type. Resolve tracks those
-temporary refinements in [flow-facts.ts](tools/src/flow-facts.ts), separate
-from the lexical environment.
+`switch`, early exits, definite assignments, and loops — and LemmaScript
+additionally narrows through `//@` specifications, while Dafny and Lean give
+every binding one storage type. Resolve tracks those temporary refinements in
+[flow-facts.ts](tools/src/flow-facts.ts), separate from the lexical
+environment.
 
 For how structural rewriting (`someMatch`, `tagMatch`, `checked-reads.ts`)
 turns resolved refinements into backend bindings, see
@@ -42,7 +43,7 @@ narrowing lives outside `ts-morph` for five reasons:
    (`x is T`). A checked unwrap lets the prover catch an unprovable obligation,
    but wherever lowering trusts a narrowing without re-checking (folding
    `m[k] === undefined` to `false`, or emitting Lean's unchecked `m.get! k`),
-   stale narrowing produces a false proof.
+   stale narrowing can produce a false proof.
 
 2. **TypeScript does not track dynamic-key map membership (`k in m`).**
    TypeScript narrows some literal-key checks (`"a" in obj`), but for dynamic
