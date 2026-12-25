@@ -815,6 +815,7 @@ function isPropValued(e: Expr): boolean {
 
 function emitStmts(stmts: Stmt[], indent: number): string {
   const pad = "  ".repeat(indent);
+  if (stmts.length === 0) return `${pad}pure ()`;
   const out: string[] = [];
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
@@ -829,9 +830,14 @@ function emitStmts(stmts: Stmt[], indent: number): string {
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshName(`_h${_depIfCounter++}`);
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
-      break;
+      return out.join("\n");
     }
     out.push(emitStmt(s, indent));
+  }
+  // Lean `do` blocks cannot end with a `let` / `let ←` declaration.
+  const last = stmts[stmts.length - 1];
+  if (last.kind === "let" || last.kind === "let-bind" || last.kind === "ghostLet") {
+    out.push(`${pad}pure ()`);
   }
   return out.join("\n");
 }
