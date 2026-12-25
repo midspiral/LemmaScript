@@ -551,19 +551,20 @@ export function variantFact(cond: TExpr, ctx: CondCtx): VariantFact | null {
 }
 
 /** Detect `x.kind !== "variant"` (negative discriminant check) or
- *  `!Array.isArray(x)` (synth array-union, narrows to NonArrayBranch). */
+ *  `!Array.isArray(x)` (synth array-union). Returns the variant guaranteed
+ *  when `cond` is false (e.g., after an early-return guard). */
 export function negVariantFact(cond: TExpr, ctx: CondCtx): VariantFact | null {
   if (cond.kind === "binop" && cond.op === "!==" && cond.right.kind === "str" &&
       cond.left.kind === "field" && cond.left.isDiscriminant &&
       cond.left.obj.kind === "var" && cond.left.obj.ty.kind === "user") {
     return { scrutinee: cond.left.obj, typeName: cond.left.obj.ty.name, variant: cond.right.value };
   }
-  // Pattern: !Array.isArray(x) — narrows x to the NonArrayBranch variant.
+  // Pattern: !Array.isArray(x) — false means Array.isArray(x), i.e. ArrayBranch.
   // Same var-scrutinee restriction as variantFact.
   if (cond.kind === "unop" && cond.op === "!") {
     const arrCheck = isArrayFact(cond.expr, ctx);
     if (arrCheck && arrCheck.scrutinee.kind === "var") {
-      return { scrutinee: arrCheck.scrutinee, typeName: arrCheck.typeName, variant: "NonArrayBranch" };
+      return { scrutinee: arrCheck.scrutinee, typeName: arrCheck.typeName, variant: "ArrayBranch" };
     }
   }
   return null;

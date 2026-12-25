@@ -4,7 +4,9 @@ How LemmaScript translates TypeScript's flow-sensitive `T | undefined`
 narrowing into Dafny and Lean (which require single-typed bindings).
 
 For the implementation surface (file roles, rule tables, pipeline diagrams),
-see [TOOLS.md](TOOLS.md). This doc focuses on the design choices.
+see [TOOLS.md](TOOLS.md). For the flow-fact semilattice, mutation tiers, and
+loop-spec invariants inside `resolve`, see [DESIGN_FLOW.md](DESIGN_FLOW.md).
+This doc focuses on the design choices across the pipeline split.
 
 ---
 
@@ -32,19 +34,48 @@ The current design splits the problem along a clean boundary.
 
 ## The Split
 
-**Resolve owns type narrowing.** When the type checker walks `if (e !== undefined) use(e)`, the body's `use(e)` needs to typecheck with `e` of the
-unwrapped type. Following TS semantics, resolve only narrows simple shapes:
+**Resolve owns type narrowing** (via [flow-facts.ts](tools/src/flow-facts.ts)).
+When the type checker walks `if (e !== undefined) use(e)`, the body's
+`use(e)` needs to typecheck with `e` of the unwrapped type. Lexical `Env`
+stores only declared storage types; active flow narrowings live in a
+separate `FlowState` with three components:
 
-- **`env`** for simple variables. `if (x !== undefined)` extends the
-  type environment with `x: T` for the then-branch.
-- **`narrowedPaths`** for any pure access path (`obj.field`, `a.b.c.d`,
-  any depth), plus pure indexed paths (`rs[0].version`, `xs[i]`,
-  `m[k].version`, `t[0]`) in **spec contexts** (`inSpec`). Each entry pairs
-  a path with the unwrapped type. Field and (in specs) index resolvers
-  compute the path of each access and look it up. `&&` chains accumulate
-  narrowings (and `k in m` map-membership atoms) so each premise is in scope
-  for later ones, matching TS narrowing through `&&`. The same applies
-  through `==>` and split top-level conjunctions in spec contexts.
+- **`vars`** for simple variables. `if (x !== undefined)` records `x: T`
+  here; deleting the entry widens `x` back to its declared type in `Env`.
+- **`paths`** for pure access paths (`obj.field`, `a.b.c.d`, any depth),
+  plus pure indexed paths (`rs[0].version`, `xs[i]`, `m[k].version`,
+  `t[0]`) in **spec contexts** (`inSpec`). Each entry records the narrowed
+  type (and variant, for tagged or synthesized array-unions).
+- **`indices`** for map-membership facts (`k in m` on pure paths),
+  learned from `if (k in m)`, `&&` chains, `//@ assert k in m`, and loop
+  invariants (`while` and `for...of`).
+
+Every fact kind moves through four pure operations in `flow-facts.ts`:
+
+- **`assume(cond, truth)`** adds facts established by a condition (`&&`
+  chains when true; `||` chains when false via De Morgan).
+- **`invalidate(stmts)`** drops variable, path, and `k in m` facts that
+  assignments, ghost assignments, or mutating collection calls (`delete`,
+  `clear`, `push`, `pop`, `shift`, `unshift`, `splice`, `set`, `add`, and
+  order-changing `sort` for element paths, driven by `BUILTINS`) may
+  falsify (run after each statement and on loop entry; outer
+  loop-invariant `k in m` facts are restored after loops without a direct
+  `break`).
+- **`join(a, b)` / `joinAll(exits)`** merges branch exits for both
+  `if`/`else` (treating a missing `else` as the false branch) and `switch`
+  (covering exhaustive cases or an explicit/implicit `default`). If all
+  branches exit (`return`, `throw`, `break`, `continue`), the enclosing
+  block exits too; if one survives, its facts carry forward; otherwise,
+  facts that agree across all reachable branches survive and conflicting
+  ones are dropped.
+- **`leaveScope(names)`** drops facts about bindings leaving scope (block
+  locals, loop variables, lambda and quantifier binders).
+
+This single join handles early returns (on either branch, including nested
+`if`s and terminating `switch`es), definite assignment
+(`if (v === undefined) v = 6;`, `if (!Array.isArray(x)) x = [x];`),
+multi-branch assignments across `if`/`else` and `switch`, and optional
+field initialization without separate special cases.
 
 Complex expressions (call results, and index ops in executable code) are
 **not** narrowed — bind first (`const v = m.get(k); if (v !== undefined) use(v)`).
@@ -214,7 +245,14 @@ constructor-preserving `match` updates).
 - **Compound discriminants** (`x.kind === "a" || x.kind === "b" ==> use(x.shared)`).
   TS narrows to the variants that share the field; we don't.
 - **Complex-expression narrowing.** `if (m.get(k) !== undefined) use(m.get(k))` is rejected (TS-faithful). Users must bind first.
-- **Re-widening on mutation.** Within a function, `resolve.ts` tracks each variable's declared `storageTy` separately from its narrowed flow type and restores `storageTy` (dropping affected `narrowedPaths`) after mutating `assign`, `if`, `while`, `forof`, and `switch` statements. Cross-function mutation re-widening is not modeled.
+- **Re-widening on mutation.** Within a function, `flow-facts.ts` keeps
+  active narrowings separate from lexical `Env` storage types: `invalidate`
+  drops mutated variable, path, and `k in m` facts on assignments, ghost
+  assignments, mutating collection calls (`delete`, `clear`, `push`, `pop`,
+  `splice`, `set`, `add`, `sort`), and loops, while `if`/`else` and
+  `switch` widen only where branches disagree. Outer loop-invariant `k in m`
+  facts are restored after loops that cannot `break`. Cross-function
+  mutation is not modeled.
 - **Map.get ceremony elimination.** That's the peephole's job, not narrow's.
   Once narrowing lowers to `match m.get(k) { ... }`, peephole collapses
   the shape into `if k in m { ... m[k] ... }`.
