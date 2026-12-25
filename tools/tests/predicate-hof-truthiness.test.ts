@@ -125,6 +125,11 @@ test("predicate HOF callbacks coerce non-boolean and optional/|| return values v
       const xs: (number | undefined)[] = [1, 2];
       return xs.every(x => x && x > 0);
     }`],
+    ["ternary with mixed array/bool arms coerces arms independently", String.raw`
+    //@ ensures \result === true
+    export function testMixedArmsTrue(): boolean {
+      return [1].every(x => x ? [x] : false);
+    }`],
   ];
 
   for (const [label, src] of verified) {
@@ -238,6 +243,31 @@ test("soundness: falsy values inside predicate HOFs and &&/|| conditions reject 
     export function f(): boolean {
       const xs: (number | undefined)[] = [1, 0, 2];
       return xs.every(x => x && x > 0);
+    }`],
+    ["OOB array index rows[i + 1] in every must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function nextRow(): boolean {
+      const rows: number[][] = [[1]];
+      return rows.every((_, i) => rows[i + 1]);
+    }`],
+    ["OOB array index rows[1] in && guard must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function guardedRow(): boolean {
+      const rows: number[][] = [[1]];
+      const flag = true;
+      if (rows[1] && flag) return true;
+      return false;
+    }`],
+    ["mixed-arm ternary x ? [x] : false must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function mixedArms(): boolean {
+      return [0].every(x => x ? [x] : false);
+    }`],
+    ["mixed-arm someMatch x !== undefined ? [x] : false must not fold to true", String.raw`
+    //@ ensures \result === true
+    export function mixedSomeMatch(): boolean {
+      const xs: (number | undefined)[] = [undefined];
+      return xs.every(x => x !== undefined ? [x] : false);
     }`],
   ];
 

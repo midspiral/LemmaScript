@@ -120,12 +120,13 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
 }
 
 /** Whether a non-optional expression can be constant-folded to `true` (or `!e`
- *  to `false`). A function value is always truthy, but evaluating an arbitrary
- *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
- *  may produce `undefined` at runtime, so only fold function-typed operands
- *  when they are already-bound variables. */
+ *  to `false`). Never fold expressions that carry obligations (`hasPreconditionExpr`:
+ *  array/map indexing, checked unwraps, division, non-total calls), since folding
+ *  would erase the check and turn e.g. an out-of-bounds `rows[i + 1]` (`undefined`)
+ *  into `true`. Only fold function-typed operands when they are already-bound vars. */
 function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
   if (!isKnownAlwaysTruthy(e.ty)) return false;
+  if (hasPreconditionExpr(e)) return false;
   if (isFunctionTy(e.ty)) return e.kind === "var";
   return true;
 }
@@ -379,6 +380,23 @@ function asCondition(e: TExpr): TExpr {
       ? e
       : { ...e, left, right, ty: bool };
   }
+  // Distribute over ternary / someMatch arms so mixed-type branches (e.g.
+  // `x ? [x] : false`, typed as `array` by resolve) coerce each arm instead of
+  // folding the whole expression based on one arm's type.
+  if (e.kind === "conditional" && e.ty.kind !== "optional" && e.ty.kind !== "nullish") {
+    const then_ = asCondition(e.then);
+    const else_ = asCondition(e.else);
+    return (then_ === e.then && else_ === e.else && e.ty.kind === "bool")
+      ? e
+      : { ...e, then: then_, else: else_, ty: bool };
+  }
+  if (e.kind === "someMatch" && e.ty.kind !== "optional" && e.ty.kind !== "nullish") {
+    const someBody = asCondition(e.someBody);
+    const noneBody = asCondition(e.noneBody);
+    return (someBody === e.someBody && noneBody === e.noneBody && e.ty.kind === "bool")
+      ? e
+      : { ...e, someBody, noneBody, ty: bool };
+  }
   if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
@@ -386,7 +404,7 @@ function asCondition(e: TExpr): TExpr {
     return { kind: "binop", op: ">",
       left: { kind: "field", obj: e, field: "length", ty: { kind: "nat" } },
       right: { kind: "num", value: 0, ty: { kind: "nat" } }, ty: bool };
-  if (e.ty.kind === "void" || e.ty.kind === "null")
+  if ((e.ty.kind === "void" || e.ty.kind === "null") && !hasPreconditionExpr(e))
     return { kind: "bool", value: false, ty: bool };
   // Nullish<T> and indexed Option<T> truthiness in `if (x)` / `while (x)` /
   // `x ? a : b` / `x ==> b`: lower as `!(!x)` so `lowerExpr`'s double-negation
