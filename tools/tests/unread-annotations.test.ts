@@ -93,3 +93,35 @@ test("an unread annotation is named by its path relative to the current director
   assert.throws(() => extract(unread, "error", file),
     { message: String.raw`${file}:2: lsc does not read this annotation: //@ ensure \result > x` });
 });
+
+test("an object method marked for verification cannot silently lose its contract", () => {
+  const code = `export const api = {
+  f(x: number): number {
+    //@ verify
+    //@ ensures false
+    return x;
+  }
+};
+`;
+  assert.throws(() => extract(code), /f\.ts:[34]: lsc does not read this annotation/);
+});
+
+test("a trailing verify is diagnosed even when another function selects itself", () => {
+  const code = g + `export function other(): number { //@ verify
+  const x = 0; //@ assert false
+  return x;
+}
+`;
+  assert.throws(() => extract(code), /f\.ts:5: lsc does not read this annotation: \/\/@ verify/);
+});
+
+test("a block comment before a leading havoc directive is still trivia", () => {
+  const code = `export function f(): number {
+  /* external input */ //@ havoc
+  const x = 10;
+  return x;
+}
+`;
+  const first = extract(code).functions[0].body[0];
+  assert.ok(first.kind === "let" && first.init.kind === "havoc");
+});
