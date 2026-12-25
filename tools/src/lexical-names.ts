@@ -82,26 +82,18 @@ export class LexicalNames {
     // A fresh source name must not capture one when annotations are rewritten.
     const specNames = (root.getFullText().match(/\/\/@[^\r\n]*/g) ?? [])
       .flatMap(comment => comment.match(/[A-Za-z_]\w*/g) ?? []);
-    // Names bound outside the function. Include value-space import aliases
-    // (`SymbolFlags.Alias` is excluded from `SymbolFlags.Value`), while skipping
-    // type-only imports. A scope that keeps its braces cannot capture a library
-    // global, so only this file's own declarations count there.
+    this.taken = new Set([...this.sourceNames, ...specNames]);
+    // Names bound outside the function. A scope that keeps its braces cannot
+    // capture a library global, so only this file's own declarations count there.
     const outer = new Set<string>(), moduleNames = new Set<string>();
     const file = root.getSourceFile();
-    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Value | ts.SymbolFlags.Alias)) {
+    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Value)) {
       const declarations = symbol.getDeclarations();
       if (declarations.some(d => d.getAncestors().includes(root))) continue;
-      if (symbol.getFlags() & ts.SymbolFlags.Alias) {
-        const aliased = symbol.getAliasedSymbol();
-        if (aliased && !(aliased.getFlags() & ts.SymbolFlags.Value)) continue;
-      }
       outer.add(symbol.getName());
       if (declarations.some(d => d.getSourceFile() === file)) moduleNames.add(symbol.getName());
     }
-    this.outer = outer;
-    this.moduleNames = moduleNames;
-    this.taken = new Set([...this.sourceNames, ...specNames, ...outer]);
-    const bound = new Set<string>(outer);
+    const bound = new Set<string>();
     for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Type)) {
       const declarations = symbol.getDeclarations();
       if (declarations.some(d => d.getSourceFile() === file && !d.getAncestors().includes(root))) {
@@ -143,6 +135,20 @@ export class LexicalNames {
         this.used.add(name);
       }
     }
+    // Reserve imported values for ghosts and generated counters only after
+    // assigning runtime names. Renaming a loop head also changes its index.
+    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Alias)) {
+      const aliased = symbol.getAliasedSymbol();
+      if (aliased && !(aliased.getFlags() & ts.SymbolFlags.Value)) continue;
+      outer.add(symbol.getName());
+      moduleNames.add(symbol.getName());
+    }
+    for (const name of outer) {
+      this.taken.add(name);
+      bound.add(name);
+    }
+    this.outer = outer;
+    this.moduleNames = moduleNames;
     this.bound = bound;
   }
 

@@ -3292,7 +3292,10 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     ? buildLiteralMatchArms(cases, (body) => transformStmts(body, typeDecls))!
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  if (!coversAllVariants(ctorDecl, cases.map(c => c.name))) {
+  // Lean lowers statement matches to if-chains. Preserve a nonempty default
+  // so empty cases cannot erase evaluation of a checked scrutinee.
+  if ((_opts.backend === "lean" && s.defaultBody.length > 0)
+      || !coversAllVariants(ctorDecl, cases.map(c => c.name))) {
     arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
   }
   const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
