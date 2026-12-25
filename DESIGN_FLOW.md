@@ -20,7 +20,7 @@ The extraction frontend ([extract.ts](tools/src/extract.ts),
 [lexical-names.ts](tools/src/lexical-names.ts)) uses `ts-morph` for *static*
 information — declared parameter/return types, type declarations, const enums,
 and symbol identity ([DESIGN_LEXICAL.md](DESIGN_LEXICAL.md)). Flow-sensitive
-narrowing is kept outside `ts-morph` for five concrete reasons:
+narrowing lives outside `ts-morph` for five reasons:
 
 1. **TypeScript's control-flow narrowing is not sound enough for a verifier.**
    Even under `tsc --strict --noUncheckedIndexedAccess`, TypeScript accepts:
@@ -38,57 +38,49 @@ narrowing is kept outside `ts-morph` for five concrete reasons:
 
    `arrMut([1, undefined])` stays in bounds after `shift()` and returns
    `undefined` at runtime, yet TypeScript keeps `xs[0]` narrowed to `number`.
-   TypeScript also trusts `as` casts, `any`, and unchecked user-defined type
-   predicates (`x is T`). Where downstream lowering emits a checked unwrap, the
-   prover can still reject an unprovable obligation; where lowering trusts a
-   narrowing without re-checking (such as folding `m[k] === undefined` to
-   `false` or emitting an unchecked map read), an unsound narrowing turns into
-   a false proof.
+   TypeScript also trusts `as` casts, `any`, and unchecked type predicates
+   (`x is T`). A checked unwrap lets the prover catch an unprovable obligation,
+   but wherever lowering trusts a narrowing without re-checking (folding
+   `m[k] === undefined` to `false`, or emitting Lean's unchecked `m.get! k`),
+   stale narrowing produces a false proof.
 
 2. **TypeScript does not track dynamic-key map membership (`k in m`).**
-   TypeScript narrows some literal-key property checks (`"a" in obj`), but for
-   dynamic keys on index-signature maps (`m: Record<string, number>`), default
-   TypeScript types `m[k]` as `number` even when `k` is absent, while
-   `--noUncheckedIndexedAccess` rejects `if (k in m) { return m[k]; }` with
-   `Type 'number | undefined' is not assignable to type 'number'`. LemmaScript
-   models `Record<K, V>` as a partial map where `m[k]` is `Option<V>` unless
-   `k in m` is established and not invalidated by assignments, `delete`,
-   `clear`, or resizing calls on `k`'s container (`xs.length in m` vs
-   `xs.push(0)`).
+   TypeScript narrows some literal-key checks (`"a" in obj`), but for dynamic
+   keys on `m: Record<string, number>`, default TypeScript types `m[k]` as
+   `number` even when `k` is absent, while `--noUncheckedIndexedAccess` rejects
+   `if (k in m) { return m[k]; }` (`number | undefined` is not assignable to
+   `number`). LemmaScript models `Record<K, V>` as a partial map: `m[k]` is
+   `Option<V>` unless `k in m` is established and survives assignments,
+   `delete`, `clear`, and resizing calls on `k`'s container (`xs.length in m`
+   vs `xs.push(0)`).
 
-3. **TypeScript's type checker does not understand `//@` specifications.**
-   `ts-morph` can read comment text (and `extract.ts` reads `//@` annotations
-   through it), but TypeScript's checker ignores comments and has no semantics
-   for `//@ requires`, `//@ invariant`, `//@ ensures`, `//@ assert`, or
-   `//@ ghost`. Those annotations are parsed by
-   [specparser.ts](tools/src/specparser.ts) into `RawExpr` with no TypeScript
-   AST node behind them, so `resolve` needs its own flow engine to narrow
-   within specs (`&&`, `==>`, chained `requires`), carry spec-established
-   `k in m` facts from `requires`, `invariant`, and `assert` into executable
-   code and specs, and invalidate facts on `ghostAssign`.
+3. **TypeScript's checker does not understand `//@` specifications.**
+   `extract.ts` reads `//@` comment text via `ts-morph`, but TypeScript's
+   checker ignores comments. Annotations (`requires`, `invariant`, `ensures`,
+   `assert`, `ghost`) are parsed by [specparser.ts](tools/src/specparser.ts)
+   into `RawExpr` with no TypeScript AST node behind them, so `resolve` needs
+   its own flow engine to narrow inside specs (`&&`, `==>`, chained `requires`),
+   propagate `k in m` from `requires`/`invariant`/`assert` into code and specs,
+   and invalidate facts on `ghostAssign`.
 
-4. **Narrowing is designed to stay aligned with proof-backed lowering.**
-   Dafny and Lean give every binding a single storage type, so narrowed reads
-   of optional/nullish values and unions must be lowered to a
-   `someMatch`/`tagMatch` binder in [narrow.ts](tools/src/narrow.ts) or a
-   `checkedUnwrap` in [checked-reads.ts](tools/src/checked-reads.ts) whose
-   precondition the prover discharges. Sharing
+4. **Resolve and narrow share one condition contract.**
+   Dafny and Lean give every binding a single storage type, so narrowed
+   optionals and unions must lower to a `someMatch`/`tagMatch` binder in
+   [narrow.ts](tools/src/narrow.ts) or a `checkedUnwrap` in
+   [checked-reads.ts](tools/src/checked-reads.ts). Sharing
    [condition-facts.ts](tools/src/condition-facts.ts) between `flow-facts.ts`
-   and `narrow.ts` keeps both passes aligned on what a condition proves. That
-   proof-backed alignment is a design goal rather than a universal invariant
-   yet — notably, `indices` (`k in m`) are trusted directly during lowering
-   rather than re-checked at each read, which is why sound invalidation in
-   `flow-facts.ts` is critical.
+   and `narrow.ts` keeps what resolve narrows aligned with what downstream
+   passes can lower and prove (a goal not yet enforced for `indices`, where
+   folded checks and Lean map reads rely directly on sound invalidation).
 
 5. **Clean phase boundary and brownfield `any`.**
    Only the extraction frontend depends on `ts-morph`; Raw IR
    ([rawir.ts](tools/src/rawir.ts)) is plain JSON produced after desugaring
-   `for` loops, destructuring/rest, and `switch` fallthrough, and all
-   downstream compiler passes (`resolve`, `flow-facts`, `alias-check`,
-   `narrow`, `transform`, emitters) have zero `ts-morph` dependencies. In
-   brownfield TypeScript, `ts-morph`'s inferred types can also collapse complex
-   imported shapes to `any`, erasing LemmaScript-visible structure (`nat`,
-   `Nullish<T>` vs `Option<T>`, synthesized array-unions).
+   `for` loops, destructuring/rest, and `switch` fallthrough, leaving all
+   downstream passes (`resolve` through emitters) free of `ts-morph`. In
+   brownfield code, `ts-morph`'s inferred types can also collapse imported
+   shapes to `any`, erasing LemmaScript types (`nat`, `Nullish<T>` vs
+   `Option<T>`, synthesized array-unions).
 
 ## State and operations
 
