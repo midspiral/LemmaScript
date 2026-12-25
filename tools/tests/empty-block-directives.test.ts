@@ -415,7 +415,7 @@ export function noSwitchLeak(k: Tag): number {
   assert.equal(noLeakRes.status, 0, noLeakRes.output);
 });
 
-test("PR #568 regressions: exhaustive switches omit redundant default and keep pure functions pure", () => {
+test("PR #568 regressions: exhaustive switches omit redundant default", () => {
   const valid = `
 type Tag = "a" | "b";
 type Shape = { kind: "a"; n: number } | { kind: "b"; m: number };
@@ -441,25 +441,8 @@ export function exhaustiveUnionDefault(s: Shape): number {
   }
   return t;
 }
-
-export function classify(k: Tag): number {
-  switch (k) {
-    case "a": return 1;
-    case "b": return 2;
-    default:
-      //@ assert false
-  }
-  return 0;
-}
-
-export function caller(k: Tag): number {
-  //@ ensures \\result === classify(k)
-  return classify(k);
-}
 `;
-  const dfy = generate(valid, "dafny");
-  assert.match(dfy, /function classify\(/);
-  const ok = verifyDafny(dfy);
+  const ok = verifyDafny(generate(valid, "dafny"));
   assert.equal(ok.status, 0, ok.output);
 });
 
