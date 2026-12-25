@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,12 +30,20 @@ function parse(source: string) {
   return narrowModule(resolveModule(extractModule(sf)));
 }
 
-function compileLean(source: string): string {
+function compileLeanParts(source: string): { types: string; def: string } {
   resetLeanModule();
   const { typesFile, defFile } = transformModuleLean(parse(source));
   const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
   const optDef = peepholeModule(defFile, "lean");
-  return [optTypes ? emitLeanFile(optTypes) : "", emitLeanFile(optDef)].filter(Boolean).join("\n\n");
+  return {
+    types: optTypes ? emitLeanFile(optTypes) : "",
+    def: emitLeanFile(optDef),
+  };
+}
+
+function compileLean(source: string): string {
+  const { types, def } = compileLeanParts(source);
+  return [types, def].filter(Boolean).join("\n\n");
 }
 
 function compileDafny(source: string): string {
@@ -163,8 +171,10 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
     const { defFile } = transform(parse(SHARED_SOURCE));
     const opt = peepholeModule(defFile, backend === "Lean" ? "lean" : "dafny");
     const expected: [string, string, number[]][] = [
-      ["switchNullishEmpty", "check", [1]],
-      ["switchNullishNonEmpty", "check", [1]],
+      ...(backend === "Lean" ? [
+        ["switchNullishEmpty", "check", [1]] as [string, string, number[]],
+        ["switchNullishNonEmpty", "check", [1]] as [string, string, number[]],
+      ] : []),
       ["assignNullish", "check", [1]],
       ["nestedNullishLeft", "check", [1]],
       ["nestedNullishRight", "check", [2]],
@@ -208,7 +218,7 @@ export function validate(v: Shape | null | undefined, backup: Shape): number {
   assert.match(lean, /import LemmaScript\.Nullish/, lean);
   assert.match(
     lean,
-    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n      let _oc\d+_val := \(v\)\.get h_v\n      _branch\d+ := _oc\d+_val\n    else\n      let _t\d+ ← check backup\n      _branch\d+ := _t\d+\n    return 0/,
+    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n      let _nul\d+_val := \(v\)\.get h_v\n      _branch\d+ := _nul\d+_val\n    else\n      let _t\d+ ← check backup\n      _branch\d+ := _t\d+\n    return 0/,
     lean,
   );
   assert.doesNotMatch(lean, /\n\s+match v with\n/, lean);
@@ -242,7 +252,7 @@ export function optChainMap(b: Box | null | undefined): Shape[] | undefined {
   // Lifted `mapM` inside `b?.items.map(...)` stays under `if h_b : (b).isValue = true` with binder in scope.
   assert.match(
     lean,
-    /if h_b : \(b\)\.isValue = true then\n      let (_oc\d+_val) := \(b\)\.get h_b\n      let _t\d+ ← \1\.items\.mapM/,
+    /if h_b : \(b\)\.isValue = true then\n      let (_nul\d+_val) := \(b\)\.get h_b\n      let _t\d+ ← \1\.items\.mapM/,
     lean,
   );
 });
@@ -272,13 +282,115 @@ export function fallback(v: Shape | null | undefined, backup: Shape): Shape {
   assert.doesNotMatch(dfy, /_branch/, dfy);
 });
 
-test("Dafny verifies guarded nullish ?? and || calls and rejects unguarded ones", () => {
+test("signed int || nat-typed fallback widens branch temp to Int/int on both backends", () => {
+  const src = `
+export function choose(b: boolean): boolean {
+  let r = b;
+  r = b;
+  return r;
+}
+
+export function signedOr(x: number, b: boolean): number {
+  return x || (choose(b) ? 1 : 2);
+}
+`;
+  const lean = compileLean(src);
+  assert.match(lean, /let mut _branch\d+ : Int := \(default : Int\)/, lean);
+  assert.doesNotMatch(lean, /let mut _branch\d+ : Nat/, lean);
+
+  const dfy = compileDafny(src);
+  assert.match(dfy, /var i_branch\d+: int := \*/, dfy);
+  assert.doesNotMatch(dfy, /var i_branch\d+: nat/, dfy);
+});
+
+test("Dafny switch on Array.isArray ternary keeps destructor inside ArrayBranch arm", () => {
+  const dfy = compileDafny(`
+export function label(xs: number[]): string {
+  return xs.length > 0 ? "arr" : "empty";
+}
+
+export function dispatch(x: number[] | string): number {
+  switch (Array.isArray(x) ? label(x) : "text") {
+    case "arr": return 1;
+    default: return 0;
+  }
+}
+`);
+  assert.doesNotMatch(dfy, /label_\(x\.arr\)/, dfy);
+  assert.match(dfy, /case ArrayBranch\(i_x_arr\) => label_\(i_x_arr\)/, dfy);
+});
+
+test("Lean opaque payload in nullish ?? gets an inhabited carrier and typechecks cleanly", () => {
+  const { types, def } = compileLeanParts(`
+export function check(t: Date): Date {
+  let r = t;
+  r = t;
+  return r;
+}
+
+export function fallback(x: Date | null | undefined, t: Date): Date {
+  return x ?? check(t);
+}
+`);
+  assert.match(types, /opaque _Date_inhabited : Σ α : Type, Inhabited α := ⟨PUnit, inferInstance⟩/, types);
+  assert.match(types, /abbrev Date : Type := _Date_inhabited\.1/, types);
+  assert.match(types, /instance : Inhabited Date := _Date_inhabited\.2/, types);
+  assert.match(def, /let mut _branch\d+ : Date := \(default : Date\)/, def);
+
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const workDir = mkdtempSync(path.join(tmpdir(), "lsc-nullish-opaque-lean-"));
+    try {
+      mkdirSync(path.join(workDir, "LemmaScript"), { recursive: true });
+      writeFileSync(
+        path.join(workDir, "LemmaScript", "Nullish.lean"),
+        readFileSync(new URL("../../LemmaScript/Nullish.lean", import.meta.url)),
+      );
+      const env = { ...process.env, LEAN_PATH: workDir };
+      const helper = spawnSync(
+        "lean",
+        ["--root", workDir, "-o", path.join(workDir, "LemmaScript", "Nullish.olean"), path.join(workDir, "LemmaScript", "Nullish.lean")],
+        { env, encoding: "utf8", timeout: 60_000 },
+      );
+      assert.equal(helper.status, 0, `Nullish.lean failed:\n${helper.stdout}\n${helper.stderr}`);
+
+      const typesBody = types.replace(/^import LemmaScript\n/m, "");
+      const leanCheck = path.join(workDir, "OpaqueCheck.lean");
+      writeFileSync(
+        leanCheck,
+        `import LemmaScript.Nullish\n\n${typesBody}\n\n` +
+        `def check (t : Date) : Id Date := do\n  let mut r : Date := t\n  r := t\n  return r\n\n` +
+        `def fallback (x : Nullish Date) (t : Date) : Id Date := do\n` +
+        `  let mut _branch0 : Date := (default : Date)\n` +
+        `  if h_x : (x).isValue = true then\n` +
+        `    let _nul0_val := (x).get h_x\n` +
+        `    _branch0 := _nul0_val\n` +
+        `  else\n` +
+        `    let _t1 ← check t\n` +
+        `    _branch0 := _t1\n` +
+        `  return _branch0\n`,
+      );
+      const res = spawnSync("lean", ["--root", workDir, leanCheck], { env, encoding: "utf8", timeout: 60_000 });
+      assert.equal(res.status, 0, `Lean opaque Date check failed:\n${res.stdout}\n${res.stderr}`);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Dafny verifies guarded nullish ??, ||, signed || nat, and Array.isArray switch; rejects unguarded ?? and nested optChain false postcondition", () => {
   const workDir = mkdtempSync(path.join(tmpdir(), "lsc-nullish-sc-dafny-"));
   try {
     const goodFile = path.join(workDir, "good.ts");
     writeFileSync(goodFile, `
 //@ backend dafny
 type Shape = { kind: "a" } | { kind: "b" };
+
+export function checkPure(v: Shape): Shape {
+  //@ verify
+  //@ requires v.kind === "a"
+  return v;
+}
 
 export function check(v: Shape): Shape {
   //@ verify
@@ -296,10 +408,30 @@ export function checkNum(x: number): number {
   return r;
 }
 
+export function choose(b: boolean): boolean {
+  //@ verify
+  let r = b;
+  r = b;
+  return r;
+}
+
+export function size(n: number): number {
+  //@ verify
+  //@ ensures \\result === n
+  let r = n;
+  r = n;
+  return r;
+}
+
+export function label(xs: number[]): string {
+  //@ verify
+  return xs.length > 0 ? "arr" : "empty";
+}
+
 export function guardedSwitch(v: Shape | null | undefined, backup: Shape): number {
   //@ verify
   //@ requires v !== null && v !== undefined
-  switch ((v ?? check(backup)).kind) {
+  switch ((v ?? checkPure(backup)).kind) {
     case "a": break;
     case "b": break;
   }
@@ -324,6 +456,30 @@ export function guardedNullishOr(n: number | null | undefined, backup: number): 
   //@ requires n !== null && n !== undefined && n !== 0
   return n || checkNum(backup);
 }
+
+export function signedOrNat(x: number, b: boolean): number {
+  //@ verify
+  //@ ensures x < 0 ==> \\result === x
+  return x || (choose(b) ? 1 : 2);
+}
+
+export function dispatchArraySwitch(x: number[] | string): number {
+  //@ verify
+  switch (Array.isArray(x) ? label(x) : "text") {
+    case "arr": return 1;
+    default: return 0;
+  }
+}
+
+export function nestedOptChainTrue(a: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires a !== undefined && a.length === 2 && a[0] === 1 && a[1] === 1
+  //@ requires b !== null && b !== undefined && b.length === 1 && b[0] === 1
+  //@ ensures \\result === false
+  let k = 1;
+  k = 1;
+  return a?.includes(b?.includes(size(a.length)) ? k : 0);
+}
 `);
     const goodRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", goodFile], {
       cwd: repoRoot,
@@ -333,8 +489,8 @@ export function guardedNullishOr(n: number | null | undefined, backup: number): 
     });
     assert.equal(goodRes.status, 0, `guarded Dafny verification failed:\n${goodRes.stdout}\n${goodRes.stderr}`);
 
-    const badFile = path.join(workDir, "bad.ts");
-    writeFileSync(badFile, `
+    const badSwitch = path.join(workDir, "bad_switch.ts");
+    writeFileSync(badSwitch, `
 //@ backend dafny
 type Shape = { kind: "a" } | { kind: "b" };
 
@@ -346,23 +502,51 @@ export function check(v: Shape): Shape {
   return r;
 }
 
-export function unguardedSwitch(v: Shape | null | undefined, backup: Shape): number {
+export function unguardedAssign(v: Shape | null | undefined, backup: Shape): Shape {
   //@ verify
-  switch ((v ?? check(backup)).kind) {
-    case "a": break;
-    case "b": break;
-  }
-  return 0;
+  const s = v ?? check(backup);
+  return s;
 }
 `);
-    const badRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badFile], {
+    const badRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badSwitch], {
       cwd: repoRoot,
       encoding: "utf8",
       env: { ...process.env, LSC_RUN_LOG: "false" },
       timeout: 120_000,
     });
-    assert.notEqual(badRes.status, 0, `unguarded Dafny switch must fail verification:\n${badRes.stdout}\n${badRes.stderr}`);
+    assert.notEqual(badRes.status, 0, `unguarded Dafny ?? must fail verification:\n${badRes.stdout}\n${badRes.stderr}`);
     assert.doesNotMatch(`${badRes.stdout}\n${badRes.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
+
+    // P1 soundness regression: nested optional chain binder must NOT shadow outer receiver.
+    const badNested = path.join(workDir, "bad_nested.ts");
+    writeFileSync(badNested, `
+//@ backend dafny
+export function size(n: number): number {
+  //@ verify
+  //@ ensures \\result === n
+  let r = n;
+  r = n;
+  return r;
+}
+
+export function nestedOptChainFalse(a: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires a !== undefined && a.length === 2 && a[0] === 1 && a[1] === 1
+  //@ requires b !== null && b !== undefined && b.length === 1 && b[0] === 1
+  //@ ensures \\result === true
+  let k = 1;
+  k = 1;
+  return a?.includes(b?.includes(size(a.length)) ? k : 0);
+}
+`);
+    const badNestedRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badNested], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, LSC_RUN_LOG: "false" },
+      timeout: 120_000,
+    });
+    assert.notEqual(badNestedRes.status, 0, `false nested optChain postcondition MUST be rejected:\n${badNestedRes.stdout}\n${badNestedRes.stderr}`);
+    assert.doesNotMatch(`${badNestedRes.stdout}\n${badNestedRes.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

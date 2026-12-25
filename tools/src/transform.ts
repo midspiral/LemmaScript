@@ -1996,7 +1996,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "optChain": {
       if (e.obj.ty.kind === "nullish") {
         const scrutinee = lowerExpr(e.obj, binds);
-        const binder = freshName(`_oc${_liftCounter++}_val`);
+        const binder = freshName(`_nul${_liftCounter++}_val`);
         const bodyT = applyChain({ kind: "var", name: binder, ty: e.obj.ty.inner }, e.chain);
         const valBinds: Stmt[] | null = binds ? [] : null;
         let valBody = lowerExpr(bodyT, valBinds);
@@ -2020,7 +2020,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "nullish": {
       if (e.left.ty.kind === "nullish") {
         const scrutinee = lowerExpr(e.left, binds);
-        const binder = freshName(`_oc${_liftCounter++}_val`);
+        const binder = freshName(`_nul${_liftCounter++}_val`);
         const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
         const rightBinds: Stmt[] | null = binds ? [] : null;
         let valBody: Expr = { kind: "var", name: binder };
@@ -3296,11 +3296,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       throw new Error("forof should be transformed to forin (range loop) in transformStmts");
 
     case "switch": {
-      // Lift scrutinee method calls before the switch so both backends keep
-      // them in valid statement position (and Lean preserves them even if all
-      // switch cases simplify away).
+      // A Lean method in the scrutinee must run even if no test survives.
       const binds: Stmt[] = [];
-      const match = emitSwitchStmt(s, typeDecls, binds);
+      const match = emitSwitchStmt(s, typeDecls, _opts.backend === "lean" ? binds : null);
       return [...binds, match];
     }
 
@@ -4118,6 +4116,62 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const opaqueImports: Decl[] = [...referenced]
     .filter(n => !knownTypeNames.has(n) && !allTypeParams.has(n))
     .map(n => ({ kind: "opaque-type" as const, name: n }));
+  // On Lean, any `(default : T)` branch-temp initializer requires `Inhabited T`.
+  // Mark opaque types reachable as required `Inhabited` dependencies so the
+  // emitter gives them an abstract inhabited carrier (`Σ α : Type, Inhabited α`).
+  if (_opts.backend === "lean") {
+    const declByName = new Map<string, Decl>();
+    for (const d of typeDecls) declByName.set(d.name, d);
+    const inhabitedOpaques = new Set<string>();
+    const needInhabited = (ty: Ty, seen = new Set<string>()): void => {
+      switch (ty.kind) {
+        case "tuple":
+          for (const el of ty.elems) needInhabited(el, seen);
+          return;
+        case "fn":
+          needInhabited(ty.result, seen);
+          return;
+        case "user": {
+          const baseName = tyBaseName(ty.name);
+          if (seen.has(baseName)) return;
+          seen.add(baseName);
+          const decl = declByName.get(baseName);
+          if (!decl || decl.kind === "opaque-type") {
+            inhabitedOpaques.add(baseName);
+          } else if (decl.kind === "type-alias") {
+            needInhabited(decl.target, seen);
+          } else if (decl.kind === "structure") {
+            for (const f of decl.fields) needInhabited(f.type, seen);
+          } else if (decl.kind === "inductive" && decl.constructors.length > 0) {
+            for (const f of decl.constructors[0].fields) needInhabited(f.type, seen);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    };
+    const scanDefaultExpr = (e: Expr): boolean => {
+      if (e.kind === "default") needInhabited(e.type);
+      return false;
+    };
+    for (const def of pureDefs) anyExpr(def.body, scanDefaultExpr);
+    for (const d of defByMethods) anyExprInStmts(d.methodBody, scanDefaultExpr);
+    for (const m of methods) anyExprInStmts(m.body, scanDefaultExpr);
+    for (const cls of classDecls) {
+      if (cls.kind === "class") {
+        for (const m of cls.methods) anyExprInStmts(m.body, scanDefaultExpr);
+      }
+    }
+    if (inhabitedOpaques.size > 0) {
+      for (const d of typeDecls) {
+        if (d.kind === "opaque-type" && inhabitedOpaques.has(d.name)) d.inhabited = true;
+      }
+      for (const d of opaqueImports) {
+        if (d.kind === "opaque-type" && inhabitedOpaques.has(d.name)) d.inhabited = true;
+      }
+    }
+  }
   const typesImports: string[] = ["LemmaScript"];
   let typesFile: Module | null = null;
   const pureNamespace: Decl[] = pureDefs.length > 0

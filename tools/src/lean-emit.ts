@@ -1070,7 +1070,19 @@ function emitDecl(d: Decl): string {
 
     case "opaque-type": {
       // Abstract type — no definition. Never constructed or destructured.
-      return `opaque ${escapeName(d.name)} : Type`;
+      // When a `(default : ...)` branch-temp initializer requires `Inhabited`,
+      // pack an opaque Sigma carrier (`Σ α : Type, Inhabited α`) so `Inhabited`
+      // is available computably and without axioms while keeping the type abstract.
+      const name = escapeName(d.name);
+      if (d.inhabited) {
+        const carrier = escapeName(freshName(`_${d.name}_inhabited`));
+        return [
+          `opaque ${carrier} : Σ α : Type, Inhabited α := ⟨PUnit, inferInstance⟩`,
+          `abbrev ${name} : Type := ${carrier}.1`,
+          `instance : Inhabited ${name} := ${carrier}.2`,
+        ].join("\n");
+      }
+      return `opaque ${name} : Type`;
     }
 
     case "def": {
@@ -1251,7 +1263,13 @@ export function emitLeanFile(file: Module): string {
   }
   // The `unknown` carrier must precede every use (Lean is definition-before-use).
   if (_needsUnknown && !_unknownEmitted) {
-    declLines.unshift("", "/-- Opaque carrier for `unknown`-typed values (mirrors Dafny's `type Unknown(==, 0)`). -/", "opaque Unknown : Type");
+    const unknownCarrier = escapeName(freshName("_Unknown_inhabited"));
+    const unknownDecl = [
+      `opaque ${unknownCarrier} : Σ α : Type, Inhabited α := ⟨PUnit, inferInstance⟩`,
+      `abbrev Unknown : Type := ${unknownCarrier}.1`,
+      `instance : Inhabited Unknown := ${unknownCarrier}.2`,
+    ].join("\n");
+    declLines.unshift("", "/-- Opaque carrier for `unknown`-typed values (mirrors Dafny's `type Unknown(==, 0)`). -/", unknownDecl);
     _unknownEmitted = true;
   }
   const lines: string[] = [];

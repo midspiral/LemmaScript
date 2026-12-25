@@ -200,6 +200,8 @@ export interface TypeAlias {
 export interface OpaqueType {
   kind: "opaque-type";
   name: string;
+  /** Lean-only: true when a `(default : ...)` initializer requires `Inhabited`. */
+  inhabited?: boolean;
 }
 
 /** Externally-declared operation. Pure externs are uninterpreted Dafny
