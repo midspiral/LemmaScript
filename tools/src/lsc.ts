@@ -165,12 +165,13 @@ async function main(): Promise<void> {
     args.splice(configIdx, 1);
   }
 
-  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit="));
+  // `--verification-time-limit` is Dafny's name for the flag, which its timeout message suggests.
+  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit=") || a.startsWith("--verification-time-limit="));
   let timeLimit: number | undefined;
   if (timeLimitIdx >= 0) {
-    const val = args[timeLimitIdx].split("=")[1];
+    const [flag, val] = args[timeLimitIdx].split("=");
     if (!/^[1-9]\d*$/.test(val)) {
-      console.error(`Invalid --time-limit: ${val} (expected seconds as a positive integer)`);
+      console.error(`Invalid ${flag}: ${val} (expected seconds as a positive integer)`);
       process.exit(1);
     }
     timeLimit = parseInt(val);
