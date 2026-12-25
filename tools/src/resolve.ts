@@ -2631,12 +2631,15 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // General tuple destructuring: all unknown
         for (const _ of s.names) nameTypes.push({ kind: "unknown" });
       }
-      // The loop counter is minted here, once, and recorded on the loop so
-      // transform emits the same name a spec here refers to. The first loop
-      // over a head name in a function gets `_x_idx`, later ones `_x_idx2`, ….
-      const count = ctx.forofCounts.get(s.names[0]) ?? 0;
-      ctx.forofCounts.set(s.names[0], count + 1);
-      const idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
+      // The loop counter is minted by LexicalNames during extraction (or here
+      // for synthetic RawForOf nodes) and recorded on the loop so transform
+      // emits the same name a spec here refers to.
+      let idxName = s.idx;
+      if (!idxName) {
+        const count = ctx.forofCounts.get(s.names[0]) ?? 0;
+        ctx.forofCounts.set(s.names[0], count + 1);
+        idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
+      }
       const loopFlow = leaveScope(
         invalidate(ctx.flow, s.body, s.iterable, invalidateOptsOf(ctx.env, ctx.typeDecls)),
         s.names,
