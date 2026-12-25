@@ -2361,6 +2361,7 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
     const coveredCtors = new Set(ctorArms.map(a => patternCtor(a.pattern)).filter((c): c is string => !!c));
     const exhaustiveWithoutDefault = !defaultArm && coversAllVariants(decl, coveredCtors);
     let elseBranch: Stmt[] = defaultArm ? defaultArm.body : [];
+    let scrutineeRead = false;
     for (let k = ctorArms.length - 1; k >= 0; k--) {
       const armBody = ctorArms[k].body;
       // Only skip an empty arm when there is no fallback branch to fall into;
@@ -2391,14 +2392,17 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
       // the unconditional else branch; emitting `else pure ()` would force a
       // Unit result even when every arm returns the method's result type.
       if (exhaustiveWithoutDefault && k === ctorArms.length - 1) {
+        if (lets.length > 0) scrutineeRead = true;
         elseBranch = [...lets, ...armBody];
         continue;
       }
+      scrutineeRead = true;
       elseBranch = [{ kind: "if", cond, then: [...lets, ...armBody], else: elseBranch }];
     }
-    // With no cases or only empty arms, no condition reads the scrutinee.
-    // Keep its proof obligations (e.g. the checked unwrap in switch (v!.kind)).
-    if (scrutExpr.kind !== "var" && (ctorArms.length === 0 || elseBranch.length === 0)) {
+    // If no emitted condition or field binder reads the scrutinee (e.g. all arms
+    // were empty or omitted), keep its proof obligations (such as the checked
+    // unwrap in `switch (v!.kind)`).
+    if (scrutExpr.kind !== "var" && !scrutineeRead) {
       return [{ kind: "let", name: "_", type: { kind: "unknown" }, mutable: false, value: scrutExpr }, ...elseBranch];
     }
     return elseBranch;
@@ -3301,10 +3305,7 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
     ? buildLiteralMatchArms(cases, (body) => transformStmts(body, typeDecls))!
     : buildMatchArms(cases, undefined, ctorDecl!.name, typeDecls,
       (body) => transformStmts(body, typeDecls), /* wildcard */ true)!;
-  // Lean lowers statement matches to if-chains. Preserve a nonempty default
-  // so empty cases cannot erase evaluation of a checked scrutinee.
-  if ((_opts.backend === "lean" && s.defaultBody.length > 0)
-      || !coversAllVariants(ctorDecl, cases.map(c => c.name))) {
+  if (!coversAllVariants(ctorDecl, cases.map(c => c.name))) {
     arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
   }
   const scrutinee: Expr = ef ? ef.scrutinee : lowerExpr(s.expr, binds);
