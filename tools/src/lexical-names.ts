@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, ts, type Identifier, type Symbol } from "ts-morph";
-import { reserveName } from "./names.js";
+import { freshNameWhere, reserveName } from "./names.js";
 import { renameSpecVariables } from "./specparser.js";
 
 function functionLike(node: Node) {
@@ -68,12 +68,15 @@ export class LexicalNames {
   private readonly sourceNames: Set<string>;
   private readonly outer: Set<string>;
   private readonly moduleNames: Set<string>;
-  private readonly loopCounters: Set<string>;
+  private readonly rootBody: Node | undefined;
+  private readonly bound: Set<string>;
   private readonly taken: Set<string>;
+  private readonly forofCounts = new Map<string, number>();
   private ghosts = new Map<string, { name: string; scope: Node; pos: number }>();
   private readonly aliases = new Map<string, string[]>();
 
   constructor(root: Node) {
+    this.rootBody = root.getChildrenOfKind(SyntaxKind.Block)[0];
     this.sourceNames = new Set(root.getDescendantsOfKind(SyntaxKind.Identifier).map(i => i.getText()));
     // Include spec-only identifiers, including quantifier and ghost binders.
     // A fresh source name must not capture one when annotations are rewritten.
@@ -98,6 +101,16 @@ export class LexicalNames {
     this.outer = outer;
     this.moduleNames = moduleNames;
     this.taken = new Set([...this.sourceNames, ...specNames, ...outer]);
+    const bound = new Set<string>(outer);
+    for (const symbol of root.getSymbolsInScope(ts.SymbolFlags.Type)) {
+      const declarations = symbol.getDeclarations();
+      if (declarations.some(d => d.getSourceFile() === file && !d.getAncestors().includes(root))) {
+        bound.add(symbol.getName());
+      }
+    }
+    for (const p of root.getChildrenOfKind(SyntaxKind.Parameter)) {
+      for (const id of bindings(p.getNameNode())) bound.add(id.getText());
+    }
     const locals: { name: string; scope: Node }[] = [];
     // Prefer enclosing locals even if they occur later in source order. This
     // also preserves the existing names of counters hoisted out of for-loops.
@@ -126,51 +139,11 @@ export class LexicalNames {
           this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
         }
         locals.push({ name: emitted, scope });
+        bound.add(emitted);
         this.used.add(name);
       }
     }
-    // Reserve loop counters minted for this function's for...of / for...in loops
-    // so an earlier block-local ghost (e.g. `//@ ghost let _x_idx = 99`) cannot
-    // escape and capture a subsequent loop's invariant or assertion.
-    const loopCounters = new Set<string>();
-    const loopCounts = new Map<string, number>();
-    const loops = [
-      ...root.getDescendantsOfKind(SyntaxKind.ForOfStatement),
-      ...root.getDescendantsOfKind(SyntaxKind.ForInStatement),
-    ].sort((a, b) => a.getStart() - b.getStart());
-    for (const loop of loops) {
-      const init = loop.getInitializer();
-      let head = "_";
-      let nameCount = 1;
-      if (Node.isVariableDeclarationList(init)) {
-        const decl = init.getDeclarations()[0];
-        const nameNode = decl?.getNameNode();
-        if (nameNode && Node.isArrayBindingPattern(nameNode)) {
-          const elems = nameNode.getElements();
-          nameCount = elems.length;
-          const first = elems[0];
-          if (first && Node.isBindingElement(first)) head = this.name(first.getNameNode());
-        } else if (nameNode) {
-          head = this.name(nameNode);
-        }
-      }
-      if (Node.isForOfStatement(loop)) {
-        const expr = loop.getExpression();
-        if (Node.isCallExpression(expr) && expr.getArguments().length === 1) {
-          const callee = expr.getExpression();
-          if (Node.isPropertyAccessExpression(callee) && callee.getExpression().getText() === "Object"
-              && callee.getName() === "values" && nameCount === 1) {
-            head = "_";
-          }
-        }
-      }
-      const count = loopCounts.get(head) ?? 0;
-      loopCounts.set(head, count + 1);
-      const counter = `_${head}_idx${count === 0 ? "" : count + 1}`;
-      loopCounters.add(counter);
-      this.taken.add(counter);
-    }
-    this.loopCounters = loopCounters;
+    this.bound = bound;
   }
 
   private fresh(base: string): string {
@@ -204,13 +177,30 @@ export class LexicalNames {
   }
 
   ghost(name: string, location: Node, pos: number): string {
+    // Freshen ghosts declared inside nested blocks so they cannot escape
+    // flattened scopes or collide with sibling loop counters / bindings.
+    const nested = scopeOf(location) !== this.rootBody;
     const outerConflict = (loweredScope(location).mayCapture ? this.outer : this.moduleNames).has(name);
-    const emitted = this.used.has(name) || this.sourceNames.has(name)
-      || this.loopCounters.has(name) || outerConflict ? this.fresh(name) : name;
+    const emitted = nested || this.used.has(name) || this.sourceNames.has(name)
+      || outerConflict ? this.fresh(name) : name;
     this.used.add(name);
+    this.bound.add(emitted);
     reserveName(emitted);
     this.ghosts.set(name, { name: emitted, scope: scopeOf(location), pos });
     return emitted;
+  }
+
+  /** Mint the function-local counter name for a `for...of` / `for...in` loop
+   *  (`_x_idx`, `_x_idx2`, …), priming only against bindings in scope here. */
+  forOfCounter(head: string): string {
+    const count = this.forofCounts.get(head) ?? 0;
+    this.forofCounts.set(head, count + 1);
+    const base = `_${head}_idx${count === 0 ? "" : count + 1}`;
+    const counter = freshNameWhere(base, n => this.bound.has(n));
+    this.bound.add(counter);
+    this.used.add(counter);
+    this.taken.add(counter);
+    return counter;
   }
 
   private visibleGhost(name: string, pos: number, symbol?: Symbol): string | null {

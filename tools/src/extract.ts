@@ -2366,12 +2366,15 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         }
       }
 
+      const iterable = extractExpr(iterableExpr);
+      const idx = _lexicalNames?.forOfCounter(names[0]);
       const bodyNode = s.getStatement();
       const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names,
-        iterable: extractExpr(iterableExpr),
+        ...(idx ? { idx } : {}),
+        iterable,
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
         body: extractBody(bodyNode),
@@ -2456,12 +2459,15 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
         const decl = init.getDeclarations()[0];
         name = decl ? sourceName(decl.getNameNode()) : "_";
       }
+      const iterable = extractExpr(s.getExpression());
+      const idx = _lexicalNames?.forOfCounter(name);
       const bodyNode = s.getStatement();
       const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names: [name],
-        iterable: extractExpr(s.getExpression()),
+        ...(idx ? { idx } : {}),
+        iterable,
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
         body: extractBody(bodyNode),

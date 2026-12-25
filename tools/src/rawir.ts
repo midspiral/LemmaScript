@@ -195,6 +195,7 @@ export interface RawSwitch {
 export interface RawForOf {
   kind: "forof";
   names: string[];        // single name or destructured: [k, v, ...]
+  idx?: string;           // loop counter name minted by LexicalNames
   iterable: RawExpr;
   invariants: string[];  doneWith: string | null;
   body: RawStmt[];
