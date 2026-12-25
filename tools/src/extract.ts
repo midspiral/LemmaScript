@@ -1301,7 +1301,7 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
   if (mode === "off") return;
   const fileName = path.relative(process.cwd(), sourceFile.getFilePath());
   const errors: string[] = [];
-  for (const { text: lineText, comment, index } of fileCommentLines(sourceFile.getFullText())) {
+  for (const { text: lineText, comment, index, afterCode } of fileCommentLines(sourceFile.getFullText())) {
     const text = comment.trim();
     if (!text.startsWith("//@") || text.startsWith("//@ts-")) continue;
     const line = index + 1;
@@ -1310,14 +1310,13 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
     const trackedDirective = keyword === "assert" || keyword === "assume" || keyword === "ghost";
     const isValidSpecDirective =
       text.startsWith("//@ assert ") || text.startsWith("//@ assume ")
-      || /^\/\/@ ghost (?:let\s+\w+(?:\s*:\s*[^=]+?)?|\w+)\s*=\s*.+$/.test(text);
-    const isKnownDirective = DIRECTIVES.includes(keyword ?? "") || isOptionDirective(text);
-    const trailingOnCode = !lineText.trimStart().startsWith("//@");
+      || /^\/\/@ ghost \s*(?:let\s+\w+(?:\s*:\s*[^=]+?)?|\w+)\s*=\s*.+$/.test(text);
+    const isKnownDirective = DIRECTIVES.includes(keyword ?? "") || isOptionDirective(lineText);
     const read = parseAnnotation(text)
       ? _readLines.has(line) || skipped
       : trackedDirective
         ? _readLines.has(line) || (skipped && isValidSpecDirective)
-        : isKnownDirective && (!trailingOnCode || skipped);
+        : isKnownDirective && !afterCode;
     if (!read) errors.push(`${fileName}:${line}: lsc does not read this annotation: ${text}`);
   }
   if (mode === "warn") for (const error of errors) console.error(`warning: ${error}`);
@@ -3374,7 +3373,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             // extracted via the function path if marked `//@ verify`.
             const declTsType = typeToString(initType);
             const isAnonObject = declTsType.startsWith("__");
-            if (isAnonObject) { skipSpan(decl); continue; }
+            if (isAnonObject) continue;
             // Callbacks in the initializer get the same no-shadowing names
             // as those in a function body.
             _lexicalNames = new LexicalNames(init);

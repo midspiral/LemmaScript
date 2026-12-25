@@ -260,7 +260,7 @@ function parseDirectiveValue(key: keyof OptionSpecs, text: string, source: strin
  * Without those boundaries, the scanner can read /[/*]/ as a block comment
  * or treat a template's closing backtick as the start of another template.
  */
-export function* fileCommentLines(sourceText: string): Generator<{ text: string; comment: string; index: number; inLeadingRegion: boolean }> {
+export function* fileCommentLines(sourceText: string): Generator<{ text: string; comment: string; index: number; inLeadingRegion: boolean; afterCode: boolean }> {
   // Normalize once so a leading BOM also works before a shebang.
   sourceText = sourceText.replace(/^\uFEFF/, "");
   const lines = sourceText.split(/\r\n|[\n\r\u2028\u2029]/);
@@ -283,18 +283,24 @@ export function* fileCommentLines(sourceText: string): Generator<{ text: string;
     ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, sourceText,
   );
   let inLeadingRegion = true;
+  let lastCodeLine = -1;
   for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
     if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
       const firstLine = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenStart()).line;
       const lastLine = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenEnd() - 1).line;
       const comment = scanner.getTokenText();
+      const afterCode = lastCodeLine === firstLine;
       for (let index = firstLine; index <= lastLine; index++) {
-        yield { text: lines[index], comment, index, inLeadingRegion };
+        yield { text: lines[index], comment, index, inLeadingRegion, afterCode: index === firstLine && afterCode };
       }
     } else if (token !== ts.SyntaxKind.WhitespaceTrivia && token !== ts.SyntaxKind.NewLineTrivia &&
                token !== ts.SyntaxKind.ShebangTrivia) {
       inLeadingRegion = false;
       const end = literalEnds.get(scanner.getTokenStart());
+      const tokenEnd = end ?? scanner.getTokenEnd();
+      if (tokenEnd > 0) {
+        lastCodeLine = sourceFile.getLineAndCharacterOfPosition(tokenEnd - 1).line;
+      }
       if (end !== undefined) scanner.resetTokenState(end);
     }
   }
