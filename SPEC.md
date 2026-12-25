@@ -1416,7 +1416,7 @@ only for that CLI invocation; per-file LemmaScript options are still resolved se
 - `--backend=lean|dafny` — select the backend (default Dafny).
 - `--config=<path>` — use a specific `lemmascript.json` instead of nearest-ancestor discovery.
 - `--jsonl` — valid with `extract`, `info --typed`, and `gen` (with one or more file arguments; required for multiple files with `extract` and `info --typed`). Prints one JSON object per input file to stdout in order: `{"file":…,"ok":true,"exitCode":0,"result":…}` on success or `{"file":…,"ok":false,"exitCode":1,"error":…}` on failure. Continues past per-file failures and exits `1` if any file failed.
-- `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`).
+- `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`). `--verification-time-limit=<seconds>` is accepted as an alias.
 - `--extra-flags=<string>` — extra flags forwarded verbatim to the backend prover.
 - `--slow` — in batch mode, verify entries whose manifest timeout exceeds 60s (otherwise those get `gen-check`, unless `--time-limit` is supplied).
 

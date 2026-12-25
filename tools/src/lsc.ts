@@ -144,12 +144,13 @@ async function main(): Promise<void> {
     args.splice(configIdx, 1);
   }
 
-  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit="));
+  // `--verification-time-limit` is Dafny's name for the flag, which its timeout message suggests.
+  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit=") || a.startsWith("--verification-time-limit="));
   let timeLimit: number | undefined;
   if (timeLimitIdx >= 0) {
-    const val = args[timeLimitIdx].split("=")[1];
+    const [flag, val] = args[timeLimitIdx].split("=");
     if (!/^[1-9]\d*$/.test(val)) {
-      console.error(`Invalid --time-limit: ${val} (expected seconds as a positive integer)`);
+      console.error(`Invalid ${flag}: ${val} (expected seconds as a positive integer)`);
       process.exit(1);
     }
     timeLimit = parseInt(val);
@@ -223,11 +224,7 @@ async function main(): Promise<void> {
   // or be silently ignored (which would e.g. verify with the wrong backend).
   const stray = args.find(a => a.startsWith("-"));
   if (stray) {
-    // Dafny's timeout message names its own flag; point at lsc's spelling of it.
-    const hint = /^--verification-time-limit\b/.test(stray)
-      ? "lsc's flag for Dafny's --verification-time-limit is --time-limit=<seconds>"
-      : "flags take the form --flag=value, e.g. --backend=dafny";
-    console.error(`Unknown flag: ${stray} (${hint})`);
+    console.error(`Unknown flag: ${stray} (flags take the form --flag=value, e.g. --backend=dafny)`);
     process.exit(1);
   }
 

@@ -98,11 +98,6 @@ export function parseTextLog(text: string): MemberResults {
   };
 }
 
-/** Whether Dafny's `--log-format text` file reports a member that hit the verification time limit. */
-export function textLogHasTimeout(text: string): boolean {
-  return /^\s+Overall outcome: TimedOut\b/m.test(text);
-}
-
 /**
  * Whether a parsed log line is a verify record of this schema with every field
  * reading it relies on, so a hand-edited line is skipped rather than misread.
@@ -195,12 +190,6 @@ export class RunLog {
     if (this.textLogDir === null) return null;
     const results = safely(() => parseTextLog(readFileSync(this.textLogPath(), "utf8")));
     return results && results.passed.length + results.failed.length > 0 ? results : null;
-  }
-
-  /** Whether Dafny's text log reports a timeout. Read it before `finish`, which removes the log. */
-  timedOut(): boolean {
-    if (this.textLogDir === null) return false;
-    return safely(() => textLogHasTimeout(readFileSync(this.textLogPath(), "utf8"))) ?? false;
   }
 
   /** Append this run's record. Never throws; only the first call writes. */
