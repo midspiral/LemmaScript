@@ -4,7 +4,9 @@ How LemmaScript translates TypeScript's flow-sensitive `T | undefined`
 narrowing into Dafny and Lean (which require single-typed bindings).
 
 For the implementation surface (file roles, rule tables, pipeline diagrams),
-see [TOOLS.md](TOOLS.md). This doc focuses on the design choices.
+see [TOOLS.md](TOOLS.md). For the flow-fact semilattice, mutation tiers, and
+loop-spec invariants inside `resolve`, see [DESIGN_FLOW.md](DESIGN_FLOW.md).
+This doc focuses on the design choices across the pipeline split.
 
 ---
 
