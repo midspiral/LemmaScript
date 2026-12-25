@@ -2396,6 +2396,11 @@ function matchToIfChains(stmts: Stmt[]): Stmt[] {
       }
       elseBranch = [{ kind: "if", cond, then: [...lets, ...armBody], else: elseBranch }];
     }
+    // With no cases or only empty arms, no condition reads the scrutinee.
+    // Keep its proof obligations (e.g. the checked unwrap in switch (v!.kind)).
+    if (scrutExpr.kind !== "var" && (ctorArms.length === 0 || elseBranch.length === 0)) {
+      return [{ kind: "let", name: "_", type: { kind: "unknown" }, mutable: false, value: scrutExpr }, ...elseBranch];
+    }
     return elseBranch;
   });
 }
@@ -3097,8 +3102,12 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     case "forof":
       throw new Error("forof should be transformed to forin (range loop) in transformStmts");
 
-    case "switch":
-      return [emitSwitchStmt(s, typeDecls)];
+    case "switch": {
+      // A Lean method in the scrutinee must run even if no test survives.
+      const binds: Stmt[] = [];
+      const match = emitSwitchStmt(s, typeDecls, _opts.backend === "lean" ? binds : null);
+      return [...binds, match];
+    }
 
     case "ghostLet":
       return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
@@ -3245,7 +3254,7 @@ function emitMatchStmt(
  *  returns the scrutinee `obj.field` (+ its resolved type) to match directly; null
  *  for a genuine discriminant switch or `switch(localVar)`, which callers handle
  *  their usual way. Shared by emitSwitchStmt and transformPureSwitch. */
-function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): { scrutinee: Expr; fieldTy: Ty | undefined } | null {
+function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[], binds: Stmt[] | null = null): { scrutinee: Expr; fieldTy: Ty | undefined } | null {
   if (!s.discriminant) return null;
   const objDecl = declOfTy(typeDecls, unwrapAlias(s.expr.ty, resolveAliasInModule));
   if (objDecl?.kind === "discriminated-union" && objDecl.discriminant === s.discriminant) return null;
@@ -3253,7 +3262,7 @@ function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[
     ? objDecl.fields?.find(f => f.name === s.discriminant)?.type
     : classFieldsOfTy(s.expr.ty)?.find(f => f.name === s.discriminant)?.ty;
   return {
-    scrutinee: { kind: "field", obj: transformExpr(s.expr), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
+    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
     fieldTy,
   };
 }
@@ -3277,10 +3286,10 @@ function withExplicitVariantDefault(s: TStmt & { kind: "switch" }, typeDecls: Ty
   return remaining ? { ...s, cases: [...s.cases, { label: remaining.name, body: s.defaultBody }], defaultBody: [] } : s;
 }
 
-function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]): Stmt {
+function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[], binds: Stmt[] | null): Stmt {
   s = withExplicitVariantDefault(s, typeDecls);
   const cases = s.cases.map(c => ({ name: c.label, body: c.body }));
-  const ef = enumFieldSwitch(s, typeDecls);
+  const ef = enumFieldSwitch(s, typeDecls, binds);
   const matchTy = ef ? ef.fieldTy : s.expr.ty;
   const literalCases = matchTy?.kind === "string";
   const ctorDecl = switchCtorDecl(typeDecls, matchTy);
@@ -3298,7 +3307,7 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
       || !coversAllVariants(ctorDecl, cases.map(c => c.name))) {
     arms.push({ pattern: pWild(), body: transformStmts(s.defaultBody, typeDecls) });
   }
-  const scrutinee: Expr = ef ? ef.scrutinee : transformExpr(s.expr);
+  const scrutinee: Expr = ef ? ef.scrutinee : lowerExpr(s.expr, binds);
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
 }
 

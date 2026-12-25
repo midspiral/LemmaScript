@@ -115,3 +115,39 @@ export function switchTrailingEmpty(t: Tag): number {
   assert.match(lean, /if t = Tag\.a then\n\s+x := 1\n\s+return x/, lean);
   assert.doesNotMatch(lean, /pure \(\)/, lean);
 });
+
+test("Lean evaluates a checked switch scrutinee once even when every case just breaks", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a" } | { kind: "b" };
+
+export function validate(v: Shape | undefined): number {
+  switch (v!.kind) {
+    case "a": break;
+    case "b": break;
+  }
+  return 0;
+}
+`, "empty_switch.ts");
+  // validate(undefined) throws before entering either case.
+  assert.equal(lean.match(/\(v\)\.get \(by grind\)/g)?.length, 1, lean);
+});
+
+test("Lean runs the switch scrutinee's method even when every case just breaks", () => {
+  const lean = compileLean(`
+type Shape = { kind: "a" } | { kind: "b" };
+
+export function check(v: Shape): Shape {
+  //@ requires v.kind === "a"
+  return v;
+}
+
+export function validate(v: Shape): number {
+  switch (check(v).kind) {
+    case "a": break;
+    case "b": break;
+  }
+  return 0;
+}
+`, "switch_call.ts");
+  assert.equal(lean.match(/← check v/g)?.length, 1, lean);
+});
