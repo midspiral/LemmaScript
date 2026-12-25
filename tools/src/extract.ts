@@ -2335,19 +2335,27 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
     if (Node.isForOfStatement(s)) {
       const init = s.getInitializer();
       const names: string[] = [];
+      const rawNames: string[] = [];
       if (Node.isVariableDeclarationList(init)) {
         const decl = init.getDeclarations()[0];
         const nameNode = decl?.getNameNode();
         if (nameNode && Node.isArrayBindingPattern(nameNode)) {
           for (const elem of nameNode.getElements()) {
-            if (Node.isOmittedExpression(elem)) names.push("_");
-            else if (Node.isBindingElement(elem)) names.push(sourceName(elem.getNameNode()));
+            if (Node.isOmittedExpression(elem)) {
+              names.push("_");
+              rawNames.push("_");
+            } else if (Node.isBindingElement(elem)) {
+              names.push(sourceName(elem.getNameNode()));
+              rawNames.push(elem.getNameNode().getText());
+            }
           }
         } else {
           names.push(decl ? sourceName(decl.getNameNode()) : "_");
+          rawNames.push(decl ? decl.getNameNode().getText() : "_");
         }
       } else {
         names.push("_");
+        rawNames.push("_");
       }
       // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration
       let iterableExpr = s.getExpression();
@@ -2361,13 +2369,14 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
               names.unshift("_");
+              rawNames.unshift("_");
             }
           }
         }
       }
 
       const iterable = extractExpr(iterableExpr);
-      const idx = _lexicalNames?.forOfCounter(names[0]);
+      const idx = _lexicalNames?.forOfCounter(s, names[0], rawNames[0]);
       const bodyNode = s.getStatement();
       const annots = collectLoopAnnotations(bodyNode);
       result.push({
@@ -2455,12 +2464,16 @@ function extractScopedStmts(stmts: Node[], container?: StmtContainer): RawStmt[]
     if (Node.isForInStatement(s)) {
       const init = s.getInitializer();
       let name = "_";
+      let rawName = "_";
       if (Node.isVariableDeclarationList(init)) {
         const decl = init.getDeclarations()[0];
-        name = decl ? sourceName(decl.getNameNode()) : "_";
+        if (decl) {
+          name = sourceName(decl.getNameNode());
+          rawName = decl.getNameNode().getText();
+        }
       }
       const iterable = extractExpr(s.getExpression());
-      const idx = _lexicalNames?.forOfCounter(name);
+      const idx = _lexicalNames?.forOfCounter(s, name, rawName);
       const bodyNode = s.getStatement();
       const annots = collectLoopAnnotations(bodyNode);
       result.push({
