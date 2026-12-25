@@ -29,8 +29,9 @@ export interface BuiltinSpec {
    *  safe inside match arms even with `callKind: "method"`. */
   pure: boolean;
   /** JavaScript callback convention, including arguments omitted by unary
-   *  backend collection operations. */
-  hof?: { shape: "element" | "comparator" | "reduce" };
+   *  backend collection operations. `predicate: true` marks array HOFs whose
+   *  callback return value JavaScript coerces via `ToBoolean`. */
+  hof?: { shape: "element" | "comparator" | "reduce"; predicate?: true };
   /** Arg positions that must be nat in Lean (array index args). */
   intArgPositions?: number[];
   /** Arg 0 is a membership key/element of the receiver collection — drives
@@ -82,22 +83,22 @@ export const BUILTINS = {
   "array.sort": { ret: self, pure: false, mutates: "order",
     hof: { shape: "comparator" } },
   "array.filter": { ret: self, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.every": { ret: BOOL, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.some": { ret: BOOL, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.reduce": { pure: false,
     hof: { shape: "reduce" },
     ret: (_objTy, args) => args.length === 2 ? args[1].ty : UNKNOWN },
   "array.find": { ret: optElem, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.findLast": { ret: optElem, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.findIndex": { ret: INT, pure: false,
-    hof: { shape: "element" } },
+    hof: { shape: "element", predicate: true } },
   "array.findLastIndex": { ret: INT,
-    pure: false, hof: { shape: "element" } },
+    pure: false, hof: { shape: "element", predicate: true } },
   "array.flat": { pure: true,
     ret: (objTy) => objTy.kind === "array" && objTy.elem.kind === "array"
       ? { kind: "array", elem: objTy.elem.elem } : UNKNOWN },

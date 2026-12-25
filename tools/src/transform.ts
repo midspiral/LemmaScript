@@ -368,9 +368,18 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
+  // Distribute over `&&`/`||` even when `e.ty` is already `bool`: a conjunction
+  // takes its type from its RHS (`opt && flag` has `ty: bool` with an optional
+  // LHS), and `flag || optBool` / `optBool || flag` need truthiness coercion on
+  // their non-bool operand.
+  if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) {
+    const left = asCondition(e.left);
+    const right = asCondition(e.right);
+    return (left === e.left && right === e.right && e.ty.kind === "bool")
+      ? e
+      : { ...e, left, right, ty: bool };
+  }
   if (e.ty.kind === "bool") return e;
-  if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
-    return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
   if (e.ty.kind === "string")
@@ -390,6 +399,39 @@ function asCondition(e: TExpr): TExpr {
   if (canFoldAlwaysTruthyExpr(e))
     return { kind: "bool", value: true, ty: bool };
   return e;
+}
+
+/** Coerce every `return` value inside a predicate HOF callback (`every`,
+ *  `some`, `filter`, `find*`) via `asCondition`, matching JS `ToBoolean`
+ *  without descending into nested lambdas. */
+function coercePredicateReturns(stmts: TStmt[]): TStmt[] {
+  return stmts.map(s => {
+    if (s.kind === "return") return { ...s, value: asCondition(s.value) };
+    if (s.kind === "if") {
+      return { ...s, then: coercePredicateReturns(s.then), else: coercePredicateReturns(s.else) };
+    }
+    if (s.kind === "switch") {
+      return {
+        ...s,
+        cases: s.cases.map(c => ({ ...c, body: coercePredicateReturns(c.body) })),
+        defaultBody: coercePredicateReturns(s.defaultBody),
+      };
+    }
+    if (s.kind === "someMatch") {
+      return { ...s, someBody: coercePredicateReturns(s.someBody), noneBody: coercePredicateReturns(s.noneBody) };
+    }
+    if (s.kind === "tagMatch") {
+      return {
+        ...s,
+        cases: s.cases.map(c => ({ ...c, body: coercePredicateReturns(c.body) })),
+        fallthrough: coercePredicateReturns(s.fallthrough),
+      };
+    }
+    if (s.kind === "while" || s.kind === "forof") {
+      return { ...s, body: coercePredicateReturns(s.body) };
+    }
+    return s;
+  });
 }
 
 /** 3-arm `match` on `Nullish<T>` when `Null` and `Undefined` share the same result. */
@@ -1431,7 +1473,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // mirrors the historical HOF_METHODS set).
         const isHOF = spec?.hof !== undefined && spec.hof.shape !== "comparator";
         const args = e.args.map((a, i) => {
-          const lowered = lowerExpr(a, binds);
+          const argExpr = (i === 0 && spec?.hof?.predicate && a.kind === "lambda")
+            ? {
+                ...a,
+                body: coercePredicateReturns(a.body),
+                ty: a.ty.kind === "fn" ? { ...a.ty, result: { kind: "bool" as const } } : a.ty,
+              }
+            : a;
+          const lowered = lowerExpr(argExpr, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
           // method; redirect to its pure `Pure.` mirror.
           if (_opts.backend === "lean" && isHOF &&
