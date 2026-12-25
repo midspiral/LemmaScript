@@ -65,7 +65,13 @@ export function leanCheck(dir: string, base: string): boolean {
   try {
     execFileSync("lake", ["build"], { cwd: lakeDir, stdio: "inherit" });
     return true;
-  } catch {
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      console.error("ERROR: `lake` not found on PATH — verification never ran.");
+    } else if (e?.code != null || e?.signal != null) {
+      const reason = e?.code != null ? e.code : `signal ${e.signal}`;
+      console.error(`ERROR: could not run \`lake\` (${reason}) — verification did not complete.`);
+    }
     return false;
   }
 }

@@ -101,12 +101,22 @@ test("launches lake build in the discovered project, preserving paths with space
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 }));
 
-for (const error of [new Error("lake build failed"), Object.assign(new Error("lake not installed"), { code: "ENOENT" })]) {
+for (const { error, expected } of [
+  { error: new Error("lake build failed"), expected: null },
+  { error: Object.assign(new Error("lake not installed"), { code: "ENOENT" }), expected: /`lake` not found on PATH/ },
+  { error: Object.assign(new Error("spawnSync lake EPERM"), { code: "EPERM" }), expected: /could not run `lake` \(EPERM\)/ },
+  { error: Object.assign(new Error("killed"), { signal: "SIGKILL" }), expected: /could not run `lake` \(signal SIGKILL\)/ },
+]) {
   test(`${error.message} returns false`, (t) => fixture((root, source) => {
     writeFileSync(path.join(root, "lakefile.lean"), "-- marker\n");
+    const errors: string[] = [];
     t.mock.method(childProcess, "execFileSync", () => { throw error; });
+    t.mock.method(console, "error", (message: string) => { errors.push(message); });
     syncBuiltinESMExports();
-    try { assert.equal(leanCheck(source, "example"), false); }
-    finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    try {
+      assert.equal(leanCheck(source, "example"), false);
+      if (expected) assert.match(errors.join("\n"), expected);
+      else assert.equal(errors.length, 0);
+    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   }));
 }

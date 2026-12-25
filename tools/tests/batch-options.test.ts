@@ -71,6 +71,11 @@ const cases = [
     expected: ["--verification-time-limit", "17", "--cores=2", "--isolate-assertions"],
   },
   {
+    name: "Dafny's --verification-time-limit spelling sets the same limit as --time-limit",
+    entry: "a.ts 11 --isolate-assertions", flags: ["--verification-time-limit=17"],
+    expected: ["--verification-time-limit", "17", "--isolate-assertions"],
+  },
+  {
     name: "CLI values replace both manifest values",
     entry: "a.ts 11 --isolate-assertions", flags: ["--time-limit=17", "--extra-flags=--cores=2"],
     expected: ["--verification-time-limit", "17", "--cores=2"],
@@ -205,8 +210,17 @@ for (const value of ["0", "-1", "1.5", "abc", ""]) {
   });
 }
 
+test("an invalid --verification-time-limit is reported under that name", posixOnly, () => {
+  const result = runCli(["a.ts"], ["check", "--verification-time-limit=abc"]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Invalid --verification-time-limit: abc/);
+  assert.deepEqual(result.calls, []);
+});
+
 for (const flags of [
   ["--time-limit=10", "--time-limit=20"],
+  ["--time-limit=10", "--verification-time-limit=20"],
+  ["--verification-time-limit=10", "--verification-time-limit=20"],
   ["--extra-flags=--cores=1", "--extra-flags=--cores=2"],
 ]) {
   test(`rejects repeated flags: ${flags.join(" ")}`, posixOnly, () => {

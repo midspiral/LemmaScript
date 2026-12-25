@@ -7,7 +7,7 @@ The `lsc` toolchain translates annotated TypeScript to formal verification artif
 ```
 TS source (.ts)
   → extract       (ts-morph → Raw IR)
-  → resolve       (Raw IR → Typed IR; types, storageTy, callback bindings, flow narrowing)
+  → resolve       (Raw IR → Typed IR; types, callback bindings, `flow-facts.ts` narrowing)
   → alias-check   (Typed IR check; rejects in-place mutations through live aliases)
   → narrow        (Typed IR → Typed IR; `someMatch`/`tagMatch` rewrites + `checked-reads.ts`)
   → autohavoc     (Typed IR → Typed IR; opt-in `//@ autohavoc` over-approximation)
@@ -51,7 +51,7 @@ Shared exhaustive traversal combinators for all three IRs (`forEach*Child`, `map
 
 **Extract** (`extract.ts`): ts-morph → Raw IR. Walks the TS AST, produces structured expression nodes. Only string outputs are `//@ ` annotation text. Two backend-neutral CLI commands stop here. `lsc extract foo.ts` dumps the Raw IR as JSON — external tools can consume it instead of re-parsing TS, e.g. [lemmascript-claimcheck](https://github.com/midspiral/lemmascript-claimcheck) reads each function's `//@ contract`, `requires`, and `ensures` to check the prose against the spec. `lsc info foo.ts` writes `foo.ts.json`, a per-function spec summary (`{ name: { sig, requires, ensures, decreases } }`, class methods keyed `Class.method`) — see `info-command.ts`. `lsc info --typed foo.ts` goes further — through resolve/narrow/autohavoc — and prints the machine-readable Typed IR contract (typed signatures, spec ASTs, flags, body-kind census, emitted-Dafny-name map) to stdout for satellites like [lemmascript-crosscheck](https://github.com/midspiral/lemmascript-crosscheck); see SPEC.md §7.5.
 
-**Resolve** (`resolve.ts`): Raw IR → Typed IR. Resolves types from ts-morph type info and `//@ type` annotations. Classifies calls. Identifies discriminants. Rejects unsupported patterns. Parses `//@ ` annotations with the specparser. Carries narrowing context (env, `narrowedPaths`) so that the then-branch of `if (e !== undefined)` resolves with `e`'s unwrapped type — TS-faithful: simple vars and pure access paths (`a.b.c`, any depth) narrow, plus pure indexed paths (`rs[0].version`, `xs[i]`, `m[k].version`, `t[0]`) in spec contexts (`inSpec`). `&&` chains and split spec conjunctions accumulate narrowings (and `k in m` map-membership atoms); `==>` propagates premise narrowings into the conclusion. Narrowing here changes types; structural narrowing remains in `narrow.ts`. Resolve also binds inline callbacks to their actual arguments and simplifies symbolic rest observations; see [Callback binding and lowering](#callback-binding-and-lowering).
+**Resolve** (`resolve.ts` + `flow-facts.ts`): Raw IR → Typed IR. Resolves types from ts-morph type info and `//@ type` annotations. Classifies calls. Identifies discriminants. Rejects unsupported patterns. Parses `//@ ` annotations with the specparser. Flow-sensitive narrowing lives in `flow-facts.ts` (separate from lexical `Env` storage types), providing `assume`, `invalidate`, `join` / `joinAll`, and `leaveScope` over narrowed variables, pure access paths (`a.b.c`, plus pure indexed paths in specs), and `k in m` map-membership facts; see [DESIGN_FLOW.md](DESIGN_FLOW.md). Narrowing here changes types; structural narrowing remains in `narrow.ts`. Resolve also binds inline callbacks to their actual arguments and simplifies symbolic rest observations; see [Callback binding and lowering](#callback-binding-and-lowering).
 
 **Alias check** (`alias-check-pass.ts` + self-verified `alias-check.ts`): Typed IR validation pass run right after resolve (before narrow). Combines backward liveness with forward alias tracking to reject in-place mutations (`push`, index assignment, `Map.set`, `Set.add`, field writes) on a binding while another alias to the same mutable container is still read afterward. Read-only sharing, dead-source moves, and explicit clones are allowed.
 
@@ -155,7 +155,7 @@ The resolve pass uses linked environments (Scheme-style). Each binding is a fram
 interface Env { name: string; ty: Ty; parent: Env | null }
 ```
 
-`let` extends the chain. Lookup walks it; extending a scope does not mutate or copy existing frames. `resolveStmt` returns `[TStmt, Env]` so bindings thread through a block. Block-creating constructs (`if`, `while`, `forof`, `switch`) call `resolveBlock`; inner bindings don't leak out. `let x = init` resolves init before adding x to the env. [Callback](#callback-binding-and-lowering) frames add an `onRead` hook, a replacement value, or a symbolic rest pack; shadowing is unchanged.
+`let` extends the chain with the variable's declared storage type. Lookup walks it; extending a scope does not mutate or copy existing frames. `resolveStmt` returns `[TStmt, Env]` so bindings thread through a block. `while` and `forof` resolve their bodies with `resolveBlock` so inner bindings don't leak out. `if`/`else` and `switch` use `resolveBlockWithFlow` with `flow-facts.ts` (`assume`, `invalidate`, `join` / `joinAll`, `leaveScope`) to keep inner bindings scoped while merging surviving narrowings on outer variables, paths, and map indices. `let x = init` resolves init before adding x to the env. [Callback](#callback-binding-and-lowering) frames add an `onRead` hook, a replacement value, or a symbolic rest pack; shadowing is unchanged.
 
 ## Known Limitations
 

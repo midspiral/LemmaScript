@@ -36,6 +36,9 @@ export interface BuiltinSpec {
   /** Arg 0 is a membership key/element of the receiver collection — drives
    *  quantifier-variable type inference (`forall k … m.has(k)`). */
   argIsKey?: boolean;
+  /** Mutates the receiver in place (`"order"` reorders elements without changing
+   *  length; `"size"` may change size/contents; `"keys"` may also remove keys). */
+  mutates?: "order" | "size" | "keys";
   /** Expected slot type for argument `index` (used by `resolve` to coerce
    *  narrowed/non-null/literal values to the collection's element/key/value type). */
   argSlot?(objTy: Ty, index: number): Ty | null;
@@ -69,14 +72,14 @@ export const BUILTINS = {
     intArgPositions: [1], argIsKey: true, argSlot: arrElemAt0 },
   "array.indexOf": { ret: INT, pure: true,
     intArgPositions: [1], argSlot: arrElemAt0 },
-  "array.shift": { ret: optElem, pure: false },
-  "array.pop": { ret: optElem, pure: false },
-  "array.push": { ret: self, pure: false, argSlot: arrElemAll },
-  "array.unshift": { ret: self, pure: false, argSlot: arrElemAll },
-  "array.splice": { ret: self, pure: false,
+  "array.shift": { ret: optElem, pure: false, mutates: "size" },
+  "array.pop": { ret: optElem, pure: false, mutates: "size" },
+  "array.push": { ret: self, pure: false, mutates: "size", argSlot: arrElemAll },
+  "array.unshift": { ret: self, pure: false, mutates: "size", argSlot: arrElemAll },
+  "array.splice": { ret: self, pure: false, mutates: "size",
     argSlot: (objTy, i) => i >= 2 && objTy.kind === "array" ? objTy.elem : null },
   "array.concat": { ret: self, pure: true },
-  "array.sort": { ret: self, pure: false,
+  "array.sort": { ret: self, pure: false, mutates: "order",
     hof: { shape: "comparator" } },
   "array.filter": { ret: self, pure: false,
     hof: { shape: "element" } },
@@ -155,15 +158,15 @@ export const BUILTINS = {
       return { kind: "optional", inner: objTy.value };
     } },
   "map.has": { ret: BOOL, pure: true, argIsKey: true, argSlot: mapKeyAt0 },
-  "map.set": { ret: self, pure: false, argSlot: mapKeyVal },
-  "map.delete": { ret: self, pure: false, argSlot: mapKeyAt0 },
+  "map.set": { ret: self, pure: false, mutates: "size", argSlot: mapKeyVal },
+  "map.delete": { ret: self, pure: false, mutates: "keys", argSlot: mapKeyAt0 },
   "map.keys": { ret: () => UNKNOWN, pure: true },
   "map.values": { ret: () => UNKNOWN, pure: true },
 
   // ── set ───────────────────────────────────────────────────
   "set.has": { ret: BOOL, pure: true, argIsKey: true, argSlot: setElemAt0 },
-  "set.add": { ret: self, pure: false, argSlot: setElemAt0 },
-  "set.delete": { ret: self, pure: false, argSlot: setElemAt0 },
+  "set.add": { ret: self, pure: false, mutates: "size", argSlot: setElemAt0 },
+  "set.delete": { ret: self, pure: false, mutates: "keys", argSlot: setElemAt0 },
 } satisfies Record<`${RecvKind}.${string}`, BuiltinSpec>;
 
 /** One id per table entry. */
@@ -182,6 +185,32 @@ export function recognizeBuiltin(objTy: Ty, method: string): BuiltinId | null {
 
 export function builtinSpec(id: BuiltinId): BuiltinSpec {
   return BUILTINS[id];
+}
+
+const MUTATING_METHOD_NAMES = new Set<string>(["clear"]);
+const RESIZING_METHOD_NAMES = new Set<string>(["clear"]);
+const KEY_REMOVING_METHOD_NAMES = new Set<string>(["clear"]);
+for (const [id, spec] of Object.entries(BUILTINS) as [BuiltinId, BuiltinSpec][]) {
+  if (!spec.mutates) continue;
+  const method = id.slice(id.indexOf(".") + 1);
+  MUTATING_METHOD_NAMES.add(method);
+  if (spec.mutates !== "order") RESIZING_METHOD_NAMES.add(method);
+  if (spec.mutates === "keys") KEY_REMOVING_METHOD_NAMES.add(method);
+}
+
+/** True if `method` is a collection method that mutates its receiver in place. */
+export function isMutatingMethodName(method: string): boolean {
+  return MUTATING_METHOD_NAMES.has(method);
+}
+
+/** True if `method` is a collection method that may change its receiver's size. */
+export function isResizingMethodName(method: string): boolean {
+  return RESIZING_METHOD_NAMES.has(method);
+}
+
+/** True if `method` may remove keys from a map/set (`delete`, `clear`). */
+export function isKeyRemovingMethodName(method: string): boolean {
+  return KEY_REMOVING_METHOD_NAMES.has(method);
 }
 
 /** The actual arguments passed by JavaScript, independently of which ones a

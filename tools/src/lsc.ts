@@ -59,6 +59,22 @@ function lscVersion(): string {
   return pkg.version as string;
 }
 
+function printUsage(write: (line: string) => void): void {
+  write("Usage: lsc <gen|gen-check|check|regen|extract|info> [--backend=dafny|lean] [--config=path] <file.ts>");
+  write("       lsc <extract|gen> --jsonl [--backend=dafny|lean] [--config=path] <file1.ts> [file2.ts…]");
+  write("       lsc gen [--backend=dafny|lean] [--config=path] <file1.ts> <file2.ts…>");
+  write("       lsc config [--config=path] [<file.ts>]");
+  write("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
+  write("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
+  write("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
+  write("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
+  write("       lsc runs [--json] [--config=path]   (what verification caught, from .lemmascript/runs.jsonl)");
+  write("       lsc version");
+  write("       lsc --help | -h");
+  write("");
+  write("Default backend: dafny (gen-check and regen are Dafny-only). Flags take the form --flag=value (e.g. --backend=lean).");
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
@@ -121,6 +137,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (args.includes("--help") || args.includes("-h")) {
+    printUsage(console.log);
+    return;
+  }
+
   const backendIdx = args.findIndex(a => a.startsWith("--backend="));
   let backend: "lean" | "dafny" = "dafny";
   if (backendIdx >= 0) {
@@ -144,12 +165,13 @@ async function main(): Promise<void> {
     args.splice(configIdx, 1);
   }
 
-  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit="));
+  // `--verification-time-limit` is Dafny's name for the flag, which its timeout message suggests.
+  const timeLimitIdx = args.findIndex(a => a.startsWith("--time-limit=") || a.startsWith("--verification-time-limit="));
   let timeLimit: number | undefined;
   if (timeLimitIdx >= 0) {
-    const val = args[timeLimitIdx].split("=")[1];
+    const [flag, val] = args[timeLimitIdx].split("=");
     if (!/^[1-9]\d*$/.test(val)) {
-      console.error(`Invalid --time-limit: ${val} (expected seconds as a positive integer)`);
+      console.error(`Invalid ${flag}: ${val} (expected seconds as a positive integer)`);
       process.exit(1);
     }
     timeLimit = parseInt(val);
@@ -229,16 +251,7 @@ async function main(): Promise<void> {
 
   const [cmd, ...files] = args;
   if (!cmd) {
-    console.error("Usage: lsc <gen|check|regen|extract|info> [--backend=lean|dafny] [--config=path] <file.ts>");
-    console.error("       lsc <extract|gen> --jsonl [--backend=lean|dafny] [--config=path] <file1.ts> [file2.ts…]");
-    console.error("       lsc gen [--backend=lean|dafny] [--config=path] <file1.ts> <file2.ts…>");
-    console.error("       lsc config [--config=path] [<file.ts>]");
-    console.error("       lsc info --typed [--bodies] [--axioms] [--jsonl] <file.ts> [file2.ts…]");
-    console.error("       lsc <gen|gen-check|check> [--backend=…] [--slow]   (no file: batch over LemmaScript-files.txt)");
-    console.error("       lsc claimcheck [<file.ts>] [flags…]   (forwards to lemmascript-claimcheck)");
-    console.error("       lsc guard <file.ts>   (forwards to lemmascript-guard; Node.js >=22)");
-    console.error("       lsc runs [--json] [--config=path]   (what verification caught, from .lemmascript/runs.jsonl)");
-    console.error("       lsc version");
+    printUsage(console.error);
     process.exit(1);
   }
   // Validate before loading a file or entering batch mode: a backend mismatch
