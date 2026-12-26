@@ -1144,31 +1144,51 @@ function emitDecl(d: Decl): string {
       return `def ${escapeName(d.name)} : ${tyToLean(d.type)} := ${emitExpr(d.value)}`;
 
     case "extern": {
-      if (d.impure) {
-        throw new Error(
-          "impure extern is not supported in the Lean backend; add //@ pure to this extern or use extern-default: pure",
-        );
-      }
-      // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
-      // In Lean that is an `opaque` declaration (sound — it commits to no body,
-      // only to the type being inhabited). Any `requires`/`ensures` the source
-      // carried become a characterizing `axiom`; `\result` was already replaced
-      // by the call expression in the transform, so ensures reference `name args`.
-      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
-      const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
-      const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
-      if (d.requires.length === 0 && d.ensures.length === 0) return sig;
-      // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
-      // the proof automation can use it, matching the ghost-function convention.
-      // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
-      // the following ` ∧ …` conjuncts into its body.
-      const hyps = d.requires.map(e => `(${emitExpr(e)})`);
-      const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
-      const axBody = [...hyps, concl].join(" → ");
-      const axiom = `@[grind] axiom ${escapeName(`${d.name}_spec`)}${params ? ` ${params}` : ""} : ${axBody}`;
-      return `${sig}\n${axiom}`;
+      const sig = emitExternOpaque(d);
+      const axiom = emitExternAxiom(d);
+      return axiom ? `${sig}\n${axiom}` : sig;
     }
   }
+}
+
+type LeanExternDecl = Extract<Decl, { kind: "extern" }>;
+
+function externTypeParams(d: LeanExternDecl): string {
+  return d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
+}
+
+function emitExternOpaque(d: LeanExternDecl): string {
+  if (d.impure) {
+    throw new Error(
+      "impure extern is not supported in the Lean backend; add //@ pure to this extern or use extern-default: pure",
+    );
+  }
+  // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
+  // In Lean that is an `opaque` declaration (sound — it commits to no body,
+  // only to the type being inhabited).
+  const tp = externTypeParams(d);
+  const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
+  return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
+}
+
+function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
+  if (d.requires.length === 0 && d.ensures.length === 0) return null;
+  const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
+  // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
+  // `\result` was already replaced by the call expression in the transform, so
+  // ensures reference `name args`.
+  // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
+  // the proof automation can use it, matching the ghost-function convention.
+  // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
+  // the following ` ∧ …` conjuncts into its body.
+  const hyps = d.requires.map(e => `(${emitExpr(e)})`);
+  const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
+  const axBody = [...hyps, concl].join(" → ");
+  // A value declared between the opaque and its axiom (e.g. `def T`) can
+  // shadow an auto-implicit type parameter; bind type parameters explicitly
+  // when deferring the axiom.
+  const tp = deferred ? externTypeParams(d) : "";
+  return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
 /** Emit a pure expression with indented if/match blocks. */
@@ -1225,6 +1245,16 @@ export function resetLeanModule(): void {
 const isTypeDecl = (d: Decl): boolean =>
   d.kind === "inductive" || d.kind === "structure" || d.kind === "type-alias" || d.kind === "opaque-type";
 
+const refsPure = (e: Expr): boolean =>
+  anyExpr(e, x =>
+    (x.kind === "app" && !x.ctorOf && x.fn.startsWith("Pure.")) ||
+    (x.kind === "var" && x.name.startsWith("Pure.")),
+  );
+
+function externSpecRefsPure(d: LeanExternDecl): boolean {
+  return d.requires.some(refsPure) || d.ensures.some(refsPure);
+}
+
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
   _needsNullish = false;
@@ -1245,14 +1275,29 @@ export function emitLeanFile(file: Module): string {
   const orderedNonTypeDecls = nonTypeDecls.map(d =>
     d.kind === "extern" ? orderedExterns[externIdx++] : d,
   );
-  const decls = [
-    ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),
-    ...orderedNonTypeDecls,
-  ];
+  const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []);
+  const pureNsIdx = orderedNonTypeDecls.findIndex(d => d.kind === "namespace" && d.name === "Pure");
   const declLines: string[] = [];
-  for (const decl of decls) {
-    declLines.push("");
-    declLines.push(emitDecl(decl));
+  for (const decl of typeDecls) declLines.push("", emitDecl(decl));
+  // Externs whose spec references `Pure.*` emit only their `opaque` signature
+  // before `namespace Pure` and defer their `_spec` axiom until after `end Pure`,
+  // accommodating bidirectional pure↔extern dependencies with zero churn for
+  // modules whose extern axioms do not reference `Pure.*` (#572).
+  const deferredExterns: LeanExternDecl[] = [];
+  for (let i = 0; i < orderedNonTypeDecls.length; i++) {
+    const decl = orderedNonTypeDecls[i];
+    if (i < pureNsIdx && decl.kind === "extern" && externSpecRefsPure(decl)) {
+      declLines.push("", emitExternOpaque(decl));
+      deferredExterns.push(decl);
+    } else {
+      declLines.push("", emitDecl(decl));
+    }
+    if (i === pureNsIdx) {
+      for (const ext of deferredExterns) {
+        const axiom = emitExternAxiom(ext, true);
+        if (axiom) declLines.push("", axiom);
+      }
+    }
   }
   // The `unknown` carrier must precede every use (Lean is definition-before-use).
   if (_needsUnknown && !_unknownEmitted) {
