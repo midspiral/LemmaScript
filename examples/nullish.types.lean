@@ -17,8 +17,8 @@ def classifyNullish (value : Nullish Int) : Int :=
 
 def defaultNullish (value : Nullish Int) (fallback : Int) : Int :=
   match value with
-  | .value _oc0_val =>
-    _oc0_val
+  | .value _nul0_val =>
+    _nul0_val
   | .null =>
     fallback
   | .undefined =>

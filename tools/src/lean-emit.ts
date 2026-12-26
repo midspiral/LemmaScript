@@ -461,6 +461,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
+    case "doBlock": return `(do\n${emitStmts(e.body, 2)})`;
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
@@ -879,7 +880,11 @@ function emitStmt(s: Stmt, indent: number): string {
       return `${pad}assertGadget (${wrapped})`;
     }
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
-    case "let-bind": return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
+    case "let-bind":
+      if (s.value.kind === "doBlock") {
+        return `${pad}let ${escapeName(s.name)} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
+      }
+      return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
     case "break": return `${pad}break`;
     case "continue": return `${pad}continue`;
@@ -933,6 +938,22 @@ function emitStmt(s: Stmt, indent: number): string {
           } else {
             lines.push(emitStmts(noneArm.body, indent + 1));
           }
+          return lines.join("\n");
+        }
+        // Nullish match (.value x / _) → emit as if/let with Nullish.isValue + get for WPGen.if compatibility
+        const valArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishValue");
+        const absentArm = s.arms.find(a => a.pattern.kind === "wild");
+        if (valArm && absentArm) {
+          _needsNullish = true;
+          const boundVar = escapeName(patternBinders(valArm.pattern)[0]);
+          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
+          const lines = [
+            `${pad}if ${hName} : (${scrut}).isValue = true then`,
+            `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
+            emitStmts(valArm.body, indent + 1),
+            `${pad}else`,
+            emitStmts(absentArm.body, indent + 1),
+          ];
           return lines.join("\n");
         }
       }

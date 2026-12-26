@@ -161,14 +161,49 @@ function resolveRawType(ty: Ty | undefined, tsType: string, overrides: Map<strin
   return ty ?? parseSpecType(tsType);
 }
 
+function joinIntNat(a: Ty, b: Ty): Ty | null {
+  if ((a.kind === "int" || a.kind === "nat") &&
+      (b.kind === "int" || b.kind === "nat")) {
+    if (isBigInt(a) !== isBigInt(b)) {
+      throw new Error("cannot mix number and bigint in a single expression (conflates number and bigint)");
+    }
+    return { ...a, kind: a.kind === "int" || b.kind === "int" ? "int" : "nat" };
+  }
+  return null;
+}
+
+/** Widen `nat` to `int` across plain or optional/nullish RHS types. */
+function joinNullableIntNat(a: Ty, b: Ty): Ty | null {
+  const plain = joinIntNat(a, b);
+  if (plain) return plain;
+  if (b.kind === "optional" || b.kind === "nullish") {
+    const inner = joinIntNat(a, b.inner);
+    if (inner) return { ...b, inner };
+  }
+  return null;
+}
+
+/** Propagate an `int` widening through a conditional RHS (e.g. `choose(b) ? 1 : undefined`)
+ *  so nested branch temps do not stay typed as `nat` / `Option<nat>`. */
+function widenNatConditionalToInt(e: TExpr, targetTy: Ty): TExpr {
+  const targetPayload = (targetTy.kind === "optional" || targetTy.kind === "nullish") ? targetTy.inner : targetTy;
+  if (targetPayload.kind !== "int" || e.kind !== "conditional") return e;
+  const ePayload = (e.ty.kind === "optional" || e.ty.kind === "nullish") ? e.ty.inner : e.ty;
+  if (ePayload.kind !== "nat") return e;
+  const then_ = widenNatConditionalToInt(e.then, targetTy);
+  const else_ = widenNatConditionalToInt(e.else, targetTy);
+  const ty = (e.ty.kind === "optional" || e.ty.kind === "nullish")
+    ? { ...e.ty, inner: targetPayload }
+    : targetPayload;
+  return { ...e, then: then_, else: else_, ty };
+}
+
 /** Infer a conditional's result type after its branches have been resolved or
  *  contextually coerced. `void` is `undefined`, `null` is `null`; mixing both
  *  sentinels yields `nullish<T>` so `null !== undefined` is preserved (#304). */
 function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
-  if ((thenTy.kind === "int" || thenTy.kind === "nat") &&
-      (elseTy.kind === "int" || elseTy.kind === "nat")) {
-    return { ...thenTy, kind: thenTy.kind === "int" || elseTy.kind === "int" ? "int" : "nat" };
-  }
+  const joinedNum = joinIntNat(thenTy, elseTy);
+  if (joinedNum) return joinedNum;
   const hasNull = (t: Ty) => t.kind === "null" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "null");
   const hasUndef = (t: Ty) => t.kind === "void" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "undefined");
   const payloadOf = (t: Ty): Ty | null =>
@@ -179,7 +214,7 @@ function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
   if (bothNull || bothUndef) {
     const p1 = payloadOf(thenTy);
     const p2 = payloadOf(elseTy);
-    const inner = p1 ?? p2;
+    const inner = p1 && p2 ? (joinIntNat(p1, p2) ?? p1) : (p1 ?? p2);
     if (inner) {
       if (bothNull && bothUndef) return { kind: "nullish", inner };
       if (bothNull) return { kind: "optional", inner, absent: "null" };
@@ -1426,9 +1461,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         } else if (e.right.kind === "var" && e.right.name === "null") {
           ty = { kind: "optional", inner: left.ty.inner, absent: "null" };
         } else if (right.ty.kind === "optional" || right.ty.kind === "nullish") {
-          ty = right.ty;
+          ty = joinNullableIntNat(left.ty.inner, right.ty) ?? right.ty;
+          right = widenNatConditionalToInt(right, ty);
         } else {
-          ty = left.ty.inner;
+          ty = joinIntNat(left.ty.inner, right.ty) ?? left.ty.inner;
+          right = widenNatConditionalToInt(right, ty);
         }
       }
       else if (e.op === "||" && (
@@ -1440,7 +1477,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ? { kind: "optional", inner: left.ty, absent: "null" }
           : { kind: "optional", inner: left.ty };
       }
-      else if (e.op === "||") ty = right.ty;
+      else if (e.op === "||") {
+        ty = joinNullableIntNat(left.ty, right.ty) ?? right.ty;
+        right = widenNatConditionalToInt(right, ty);
+      }
       else if (e.op === "/") {
         // `number / number` is real (floating-point) division: 3 / 2 === 1.5,
         // never 1 — an integer quotient requires an explicit Math.floor (which
@@ -1744,11 +1784,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // `??` is only total when its default is: with a nullable/null/undefined
       // right operand (`x ?? undefined`, `ruleA(e) ?? ruleB(e) ?? null`), the
       // result keeps the right operand's nullability.
-      let ty: Ty = inner;
-      if (right.ty.kind === "optional" || right.ty.kind === "nullish") ty = right.ty;
-      else if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) ty = { kind: "optional", inner };
+      let ty: Ty = joinIntNat(inner, right.ty) ?? inner;
+      if (right.ty.kind === "optional" || right.ty.kind === "nullish") {
+        ty = joinNullableIntNat(inner, right.ty) ?? right.ty;
+      }
+      const widenedRight = widenNatConditionalToInt(right, ty);
+      if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) ty = { kind: "optional", inner };
       else if (right.ty.kind === "null" || (right.kind === "var" && right.name === "null")) ty = { kind: "optional", inner, absent: "null" };
-      return { kind: "nullish", left, right, ty };
+      return { kind: "nullish", left, right: widenedRight, ty };
     }
 
     case "optChain": {

@@ -25,8 +25,8 @@ lemma classifyNullish_ensures(value: Nullish<int>)
 function defaultNullish(value: Nullish<int>, fallback: int): int
 {
   match value {
-    case Value(i_oc0_val) =>
-      i_oc0_val
+    case Value(i_nul0_val) =>
+      i_nul0_val
     case Null =>
       fallback
     case Undefined =>
