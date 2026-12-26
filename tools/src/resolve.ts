@@ -164,6 +164,9 @@ function resolveRawType(ty: Ty | undefined, tsType: string, overrides: Map<strin
 function joinIntNat(a: Ty, b: Ty): Ty | null {
   if ((a.kind === "int" || a.kind === "nat") &&
       (b.kind === "int" || b.kind === "nat")) {
+    if (isBigInt(a) !== isBigInt(b)) {
+      throw new Error("cannot mix number and bigint in a single expression (conflates number and bigint)");
+    }
     return { ...a, kind: a.kind === "int" || b.kind === "int" ? "int" : "nat" };
   }
   return null;

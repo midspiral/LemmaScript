@@ -338,6 +338,35 @@ export function signedOrOptLen(x: number, b: boolean, xs: number[]): number | un
   assert.doesNotMatch(dfy, /var i_branch\d+: (?:Option<)?nat/, dfy);
 });
 
+test("numeric join rejects mixing number and bigint across ||, ??, and ?:", () => {
+  const mixedCases = [
+    `export function isSafe(x: number, b: boolean): boolean {
+      //@ requires x === 0
+      //@ ensures \\result === true
+      return Number.isSafeInteger((x || (b ? 1n : undefined)) ?? 2n);
+    }`,
+    `export function orMixed(x: number): number | bigint { return x || 1n; }`,
+    `export function nullishMixed(x: number | undefined): number | bigint { return x ?? 2n; }`,
+    `export function condMixed(b: boolean): number | bigint { return b ? 1 : 2n; }`,
+  ];
+  for (const src of mixedCases) {
+    assert.throws(() => parse(src), /conflates number and bigint/, src);
+  }
+  // Pure bigint fallback still resolves and keeps bigint semantics for Number.isSafeInteger.
+  const pureBigIntSrc = `
+export function isSafeBig(x: bigint, b: boolean): boolean {
+  return Number.isSafeInteger((x || (b ? 1n : undefined)) ?? 2n);
+}
+`;
+  const { typesFile, defFile } = transformModuleDafny(parse(pureBigIntSrc));
+  const pureBigIntDafny = emitDafnyFile(peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny"));
+  assert.match(pureBigIntDafny, /function isSafeBig[\s\S]*?false/, pureBigIntDafny);
+  assert.doesNotMatch(pureBigIntDafny, /9007199254740991/, pureBigIntDafny);
+  const pureBigIntLean = compileLean(pureBigIntSrc);
+  assert.match(pureBigIntLean, /def isSafeBig[\s\S]*?false/, pureBigIntLean);
+  assert.doesNotMatch(pureBigIntLean, /9007199254740991/, pureBigIntLean);
+});
+
 test("Dafny switch on Array.isArray ternary keeps destructor inside ArrayBranch arm", () => {
   const dfy = compileDafny(`
 export function label(xs: number[]): string {
