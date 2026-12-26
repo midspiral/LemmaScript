@@ -988,60 +988,124 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ─────────────────────────────────────
 
-/** Collect function/variable names referenced in an IR tree.
- *  - `"order"` (default): keeps the sibling ordering heuristic (stripping
- *    `Pure.` and including constructor names) used by `orderDeclsByDeps`.
- *  - `"extern-spec"`: collects free references with qualifiers preserved,
- *    skipping datatype constructors (`ctorOf`) and respecting local binders
- *    (`forall`/`exists`/`let`/`lambda`/`match`). */
-function collectRefNames(
-  node: unknown, into = new Set<string>(), mode: "order" | "extern-spec" = "order",
+/** Collect free function/variable references in an IR subtree (preserving
+ *  qualifiers like `Pure.cents`), skipping datatype constructors (`ctorOf`)
+ *  and respecting local binders (`forall`/`exists`/`let`/`lambda`/`match`/
+ *  statement blocks/`forin`). */
+function collectFreeRefs(
+  node: unknown, into = new Set<string>(), bound = new Set<string>(),
 ): Set<string> {
   if (node === null || typeof node !== "object") return into;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into, mode); return into; }
+  if (Array.isArray(node)) { for (const x of node) collectFreeRefs(x, into, bound); return into; }
   const n = node as {
     kind?: string; fn?: unknown; name?: unknown; ctorOf?: unknown;
     var?: string; value?: unknown; body?: unknown; params?: unknown;
-    scrutinee?: unknown; arms?: unknown;
+    scrutinee?: unknown; arms?: unknown; cond?: unknown; then?: unknown; else?: unknown;
+    idx?: string; bound?: unknown; invariants?: unknown; decreasing?: unknown; doneWith?: unknown;
   };
-  if (mode === "extern-spec") {
-    if ((n.kind === "forall" || n.kind === "exists") && n.var) {
-      const seen = into.has(n.var);
-      collectRefNames(n.body, into, mode);
-      if (!seen) into.delete(n.var);
-      return into;
+  if ((n.kind === "forall" || n.kind === "exists") && n.var) {
+    const added = !bound.has(n.var);
+    if (added) bound.add(n.var);
+    collectFreeRefs(n.body, into, bound);
+    if (added) bound.delete(n.var);
+    return into;
+  }
+  if (n.kind === "let" && typeof n.name === "string" && n.body !== undefined) {
+    collectFreeRefs(n.value, into, bound);
+    const added = !bound.has(n.name);
+    if (added) bound.add(n.name);
+    collectFreeRefs(n.body, into, bound);
+    if (added) bound.delete(n.name);
+    return into;
+  }
+  if (n.kind === "lambda" && Array.isArray(n.params)) {
+    const added: string[] = [];
+    for (const p of n.params as { name: string }[]) {
+      if (!bound.has(p.name)) { bound.add(p.name); added.push(p.name); }
     }
-    if (n.kind === "let" && typeof n.name === "string") {
-      collectRefNames(n.value, into, mode);
-      const seen = into.has(n.name);
-      collectRefNames(n.body, into, mode);
-      if (!seen) into.delete(n.name);
-      return into;
-    }
-    if (n.kind === "lambda" && Array.isArray(n.params)) {
-      const unseen = (n.params as { name: string }[]).map(p => p.name).filter(b => !into.has(b));
-      collectRefNames(n.body, into, mode);
-      for (const b of unseen) into.delete(b);
-      return into;
-    }
-    if (n.kind === "match" && Array.isArray(n.arms)) {
-      collectRefNames(n.scrutinee, into, mode);
-      for (const arm of n.arms as { pattern: MatchPattern; body: unknown }[]) {
-        const unseen = patternBinders(arm.pattern).filter(b => !into.has(b));
-        collectRefNames(arm.body, into, mode);
-        for (const b of unseen) into.delete(b);
+    collectFreeRefsInBlock(n.body, into, bound);
+    for (const b of added) bound.delete(b);
+    return into;
+  }
+  if (n.kind === "match" && Array.isArray(n.arms)) {
+    collectFreeRefs(n.scrutinee, into, bound);
+    for (const arm of n.arms as { pattern: MatchPattern; body: unknown }[]) {
+      const added: string[] = [];
+      for (const b of patternBinders(arm.pattern)) {
+        if (!bound.has(b)) { bound.add(b); added.push(b); }
       }
-      return into;
+      collectFreeRefsInBlock(arm.body, into, bound);
+      for (const b of added) bound.delete(b);
+    }
+    return into;
+  }
+  if (n.kind === "if" && Array.isArray(n.then)) {
+    collectFreeRefs(n.cond, into, bound);
+    collectFreeRefsInBlock(n.then, into, bound);
+    collectFreeRefsInBlock(n.else, into, bound);
+    return into;
+  }
+  if (n.kind === "while" && Array.isArray(n.body)) {
+    collectFreeRefs(n.cond, into, bound);
+    collectFreeRefs(n.invariants, into, bound);
+    collectFreeRefs(n.decreasing, into, bound);
+    collectFreeRefs(n.doneWith, into, bound);
+    collectFreeRefsInBlock(n.body, into, bound);
+    return into;
+  }
+  if (n.kind === "forin" && typeof n.idx === "string") {
+    collectFreeRefs(n.bound, into, bound);
+    const added = !bound.has(n.idx);
+    if (added) bound.add(n.idx);
+    collectFreeRefs(n.invariants, into, bound);
+    collectFreeRefsInBlock(n.body, into, bound);
+    if (added) bound.delete(n.idx);
+    return into;
+  }
+  if (n.kind === "app" && typeof n.fn === "string" && !n.ctorOf && !bound.has(n.fn)) {
+    into.add(n.fn);
+  }
+  if (n.kind === "var" && typeof n.name === "string" && !bound.has(n.name)) {
+    into.add(n.name);
+  }
+  for (const k of Object.keys(node)) collectFreeRefs((node as Record<string, unknown>)[k], into, bound);
+  return into;
+}
+
+function collectFreeRefsInBlock(node: unknown, into: Set<string>, bound: Set<string>): void {
+  if (!Array.isArray(node)) { collectFreeRefs(node, into, bound); return; }
+  const added: string[] = [];
+  for (const s of node as { kind?: string; name?: string; value?: unknown }[]) {
+    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && typeof s.name === "string") {
+      collectFreeRefs(s.value, into, bound);
+      if (!bound.has(s.name)) { bound.add(s.name); added.push(s.name); }
+    } else {
+      collectFreeRefs(s, into, bound);
     }
   }
-  if (n.kind === "app" && typeof n.fn === "string" && (mode === "order" || !n.ctorOf)) {
-    into.add(mode === "order" ? n.fn.replace(/^Pure\./, "") : n.fn);
+  for (const b of added) bound.delete(b);
+}
+
+/** Collect free references of a declaration, excluding its own parameters
+ *  before optionally stripping any `Pure.` prefix (for ordering sibling
+ *  definitions inside `namespace Pure`). */
+function declFreeRefs(d: Decl, stripPure = false): Set<string> {
+  const bound = new Set<string>();
+  let root: unknown = d;
+  if (d.kind === "def") {
+    for (const p of d.params) bound.add(p.name);
+    root = [d.body, d.decreases];
+  } else if (d.kind === "extern") {
+    for (const p of d.params) bound.add(p.name);
+    root = [d.requires, d.ensures];
+  } else if (d.kind === "const") {
+    root = d.value;
   }
-  if (n.kind === "var" && typeof n.name === "string") {
-    into.add(mode === "order" ? n.name.replace(/^Pure\./, "") : n.name);
-  }
-  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into, mode);
-  return into;
+  const refs = collectFreeRefs(root, new Set(), bound);
+  if (!stripPure) return refs;
+  const stripped = new Set<string>();
+  for (const r of refs) stripped.add(r.replace(/^Pure\./, ""));
+  return stripped;
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
@@ -1155,7 +1219,7 @@ function emitDecl(d: Decl): string {
     case "namespace": {
       const nsName = escapeName(d.name);
       const lines = [`namespace ${nsName}`];
-      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
+      for (const inner of orderDeclsByDeps(d.decls, inner => declFreeRefs(inner, true))) lines.push("", emitDecl(inner));
       lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
@@ -1283,9 +1347,7 @@ function collectDeclaredNames(d: Decl, prefix = "", into: string[] = []): string
 function externSpecReferencesLater(d: LeanExternDecl, laterNames: Set<string>): boolean {
   if (d.requires.length === 0 && d.ensures.length === 0) return false;
   if (laterNames.size === 0) return false;
-  const refs = collectRefNames([d.requires, d.ensures], new Set(), "extern-spec");
-  for (const p of d.params) refs.delete(p.name);
-  for (const ref of refs) {
+  for (const ref of declFreeRefs(d)) {
     if (laterNames.has(ref)) return true;
   }
   return false;
@@ -1301,11 +1363,7 @@ export function emitLeanFile(file: Module): string {
   const nonTypeDecls = file.decls.filter(d => !isTypeDecl(d));
   const orderedExterns = orderDeclsByDeps(
     nonTypeDecls.filter(d => d.kind === "extern"),
-    d => {
-      const refs = collectRefNames(d);
-      if (d.kind === "extern") for (const p of d.params) refs.delete(p.name);
-      return refs;
-    },
+    d => declFreeRefs(d),
   );
   let externIdx = 0;
   const orderedNonTypeDecls = nonTypeDecls.map(d =>

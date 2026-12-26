@@ -1224,11 +1224,11 @@ export function extB(n: number): number {
     );
   }
 
-  // 5. Preserves sibling Pure definition ordering even when a constructor shares
-  //    a name with a pure function (regression: constructor filtering stays scoped
-  //    to the extern-spec deferral check).
+  // 5. Sibling Pure definition ordering ignores datatype constructors, own
+  //    parameters, and local binders so parameter/binder shadowing never
+  //    creates a fake dependency cycle (both with and without `wrap`).
   {
-    const { types } = emitLeanTypesAndCombined(`
+    const { types: withWrap } = emitLeanTypesAndCombined(`
 type Outcome = { kind: "score"; x: number } | { kind: "skip" };
 
 //@ pure
@@ -1246,11 +1246,34 @@ export function score(n: number): number {
   return bonus(n);
 }
 `);
-    const bonusPos = types.indexOf("def bonus ");
-    const scorePos = types.indexOf("def score ");
     assert.ok(
-      bonusPos >= 0 && scorePos > bonusPos,
-      `bonus must still precede score in namespace Pure:\n${types}`,
+      withWrap.indexOf("def bonus ") >= 0 && withWrap.indexOf("def score ") > withWrap.indexOf("def bonus "),
+      `bonus must precede score in namespace Pure (with wrap):\n${withWrap}`,
+    );
+
+    const { types: paramAndLocal } = emitLeanTypesAndCombined(`
+//@ pure
+export function bonus(score: number): number {
+  const rank = score + 1;
+  return rank;
+}
+
+//@ pure
+export function score(n: number): number {
+  return bonus(n);
+}
+
+//@ pure
+export function rank(n: number): number {
+  return bonus(n) + score(n);
+}
+`);
+    const bonusPos = paramAndLocal.indexOf("def bonus ");
+    const scorePos = paramAndLocal.indexOf("def score ");
+    const rankPos = paramAndLocal.indexOf("def rank ");
+    assert.ok(
+      bonusPos >= 0 && scorePos > bonusPos && rankPos > scorePos,
+      `param/let binders must not create fake Pure cycles:\n${paramAndLocal}`,
     );
   }
 
