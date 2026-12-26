@@ -86,7 +86,7 @@ export const OPTION_SPECS = {
   "unread-annotations": {
     type: "enum",
     values: ["off", "warn", "error"],
-    default: "warn",
+    default: "error",
     fileOverride: true,
     description: "What lsc does with a //@ annotation it does not read: ignore it, warn, or fail.",
   },

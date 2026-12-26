@@ -248,6 +248,24 @@ test("run-log defaults on and can be turned off in lemmascript.json", () => {
   assert.equal(options["run-log"], false);
 });
 
+test("unread-annotations defaults to error and accepts off, warn, or error", () => {
+  assert.equal(resolveOptions({}, "lemmascript.json")["unread-annotations"], "error");
+  for (const mode of ["off", "warn", "error"] as const) {
+    assert.deepEqual(
+      validateOptions({ "unread-annotations": mode }, "lemmascript.json"),
+      { "unread-annotations": mode },
+    );
+    assert.deepEqual(
+      parseFileOptions(`//@ option unread-annotations ${mode}\nconst x = 1;\n`, "example.ts"),
+      { "unread-annotations": mode },
+    );
+  }
+  assert.throws(
+    () => validateOptions({ "unread-annotations": "strict" }, "lemmascript.json"),
+    /must be one of: off, warn, error/,
+  );
+});
+
 test("pure-ensures defaults to lemma and accepts lemma or inline in config and file directives", () => {
   assert.equal(resolveOptions({}, "lemmascript.json")["pure-ensures"], "lemma");
   assert.deepEqual(
