@@ -988,124 +988,16 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ─────────────────────────────────────
 
-/** Collect free function/variable references in an IR subtree (preserving
- *  qualifiers like `Pure.cents`), skipping datatype constructors (`ctorOf`)
- *  and respecting local binders (`forall`/`exists`/`let`/`lambda`/`match`/
- *  statement blocks/`forin`). */
-function collectFreeRefs(
-  node: unknown, into = new Set<string>(), bound = new Set<string>(),
-): Set<string> {
+/** Collect every function/variable name an IR tree references (stripping any
+ *  `Pure.` qualifier), via a generic walk over `app`/`var` nodes. */
+function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
   if (node === null || typeof node !== "object") return into;
-  if (Array.isArray(node)) { for (const x of node) collectFreeRefs(x, into, bound); return into; }
-  const n = node as {
-    kind?: string; fn?: unknown; name?: unknown; ctorOf?: unknown;
-    var?: string; value?: unknown; body?: unknown; params?: unknown;
-    scrutinee?: unknown; arms?: unknown; cond?: unknown; then?: unknown; else?: unknown;
-    idx?: string; bound?: unknown; invariants?: unknown; decreasing?: unknown; doneWith?: unknown;
-  };
-  if ((n.kind === "forall" || n.kind === "exists") && n.var) {
-    const added = !bound.has(n.var);
-    if (added) bound.add(n.var);
-    collectFreeRefs(n.body, into, bound);
-    if (added) bound.delete(n.var);
-    return into;
-  }
-  if (n.kind === "let" && typeof n.name === "string" && n.body !== undefined) {
-    collectFreeRefs(n.value, into, bound);
-    const added = !bound.has(n.name);
-    if (added) bound.add(n.name);
-    collectFreeRefs(n.body, into, bound);
-    if (added) bound.delete(n.name);
-    return into;
-  }
-  if (n.kind === "lambda" && Array.isArray(n.params)) {
-    const added: string[] = [];
-    for (const p of n.params as { name: string }[]) {
-      if (!bound.has(p.name)) { bound.add(p.name); added.push(p.name); }
-    }
-    collectFreeRefsInBlock(n.body, into, bound);
-    for (const b of added) bound.delete(b);
-    return into;
-  }
-  if (n.kind === "match" && Array.isArray(n.arms)) {
-    collectFreeRefs(n.scrutinee, into, bound);
-    for (const arm of n.arms as { pattern: MatchPattern; body: unknown }[]) {
-      const added: string[] = [];
-      for (const b of patternBinders(arm.pattern)) {
-        if (!bound.has(b)) { bound.add(b); added.push(b); }
-      }
-      collectFreeRefsInBlock(arm.body, into, bound);
-      for (const b of added) bound.delete(b);
-    }
-    return into;
-  }
-  if (n.kind === "if" && Array.isArray(n.then)) {
-    collectFreeRefs(n.cond, into, bound);
-    collectFreeRefsInBlock(n.then, into, bound);
-    collectFreeRefsInBlock(n.else, into, bound);
-    return into;
-  }
-  if (n.kind === "while" && Array.isArray(n.body)) {
-    collectFreeRefs(n.cond, into, bound);
-    collectFreeRefs(n.invariants, into, bound);
-    collectFreeRefs(n.decreasing, into, bound);
-    collectFreeRefs(n.doneWith, into, bound);
-    collectFreeRefsInBlock(n.body, into, bound);
-    return into;
-  }
-  if (n.kind === "forin" && typeof n.idx === "string") {
-    collectFreeRefs(n.bound, into, bound);
-    const added = !bound.has(n.idx);
-    if (added) bound.add(n.idx);
-    collectFreeRefs(n.invariants, into, bound);
-    collectFreeRefsInBlock(n.body, into, bound);
-    if (added) bound.delete(n.idx);
-    return into;
-  }
-  if (n.kind === "app" && typeof n.fn === "string" && !n.ctorOf && !bound.has(n.fn)) {
-    into.add(n.fn);
-  }
-  if (n.kind === "var" && typeof n.name === "string" && !bound.has(n.name)) {
-    into.add(n.name);
-  }
-  for (const k of Object.keys(node)) collectFreeRefs((node as Record<string, unknown>)[k], into, bound);
+  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return into; }
+  const n = node as { kind?: string; fn?: unknown; name?: unknown };
+  if (n.kind === "app" && typeof n.fn === "string") into.add(n.fn.replace(/^Pure\./, ""));
+  if (n.kind === "var" && typeof n.name === "string") into.add(n.name.replace(/^Pure\./, ""));
+  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into);
   return into;
-}
-
-function collectFreeRefsInBlock(node: unknown, into: Set<string>, bound: Set<string>): void {
-  if (!Array.isArray(node)) { collectFreeRefs(node, into, bound); return; }
-  const added: string[] = [];
-  for (const s of node as { kind?: string; name?: string; value?: unknown }[]) {
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && typeof s.name === "string") {
-      collectFreeRefs(s.value, into, bound);
-      if (!bound.has(s.name)) { bound.add(s.name); added.push(s.name); }
-    } else {
-      collectFreeRefs(s, into, bound);
-    }
-  }
-  for (const b of added) bound.delete(b);
-}
-
-/** Collect free references of a declaration, excluding its own parameters
- *  before optionally stripping any `Pure.` prefix (for ordering sibling
- *  definitions inside `namespace Pure`). */
-function declFreeRefs(d: Decl, stripPure = false): Set<string> {
-  const bound = new Set<string>();
-  let root: unknown = d;
-  if (d.kind === "def") {
-    for (const p of d.params) bound.add(p.name);
-    root = [d.body, d.decreases];
-  } else if (d.kind === "extern") {
-    for (const p of d.params) bound.add(p.name);
-    root = [d.requires, d.ensures];
-  } else if (d.kind === "const") {
-    root = d.value;
-  }
-  const refs = collectFreeRefs(root, new Set(), bound);
-  if (!stripPure) return refs;
-  const stripped = new Set<string>();
-  for (const r of refs) stripped.add(r.replace(/^Pure\./, ""));
-  return stripped;
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
@@ -1219,7 +1111,7 @@ function emitDecl(d: Decl): string {
     case "namespace": {
       const nsName = escapeName(d.name);
       const lines = [`namespace ${nsName}`];
-      for (const inner of orderDeclsByDeps(d.decls, inner => declFreeRefs(inner, true))) lines.push("", emitDecl(inner));
+      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
       lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
@@ -1258,8 +1150,9 @@ function emitExternOpaque(d: LeanExternDecl): string {
   return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
 }
 
-function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
+function emitExternAxiom(d: LeanExternDecl): string | null {
   if (d.requires.length === 0 && d.ensures.length === 0) return null;
+  const tp = externTypeParams(d);
   const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
   // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
   // `\result` was already replaced by the call expression in the transform, so
@@ -1271,9 +1164,6 @@ function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
   const hyps = d.requires.map(e => `(${emitExpr(e)})`);
   const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
   const axBody = [...hyps, concl].join(" → ");
-  // A value declared between the opaque and its axiom can shadow an
-  // auto-implicit type parameter. Bind it explicitly when moving the axiom.
-  const tp = deferred ? externTypeParams(d) : "";
   return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
@@ -1331,27 +1221,8 @@ export function resetLeanModule(): void {
 const isTypeDecl = (d: Decl): boolean =>
   d.kind === "inductive" || d.kind === "structure" || d.kind === "type-alias" || d.kind === "opaque-type";
 
-const isValueOrPureDecl = (d: Decl): boolean =>
-  d.kind !== "method" && d.kind !== "class" && d.kind !== "def-by-method";
-
-function collectDeclaredNames(d: Decl, prefix = "", into: string[] = []): string[] {
-  if (d.kind === "namespace") {
-    const next = prefix ? `${prefix}.${d.name}` : d.name;
-    for (const inner of d.decls) collectDeclaredNames(inner, next, into);
-  } else if (d.kind === "def" || d.kind === "const" || d.kind === "extern") {
-    into.push(prefix ? `${prefix}.${d.name}` : d.name);
-  }
-  return into;
-}
-
-function externSpecReferencesLater(d: LeanExternDecl, laterNames: Set<string>): boolean {
-  if (d.requires.length === 0 && d.ensures.length === 0) return false;
-  if (laterNames.size === 0) return false;
-  for (const ref of declFreeRefs(d)) {
-    if (laterNames.has(ref)) return true;
-  }
-  return false;
-}
+const isMethodDecl = (d: Decl): boolean =>
+  d.kind === "method" || d.kind === "class" || d.kind === "def-by-method";
 
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
@@ -1359,65 +1230,27 @@ export function emitLeanFile(file: Module): string {
   _needsUnknown = false;
   _depIfCounter = 0;
   registerInductives(file.decls);
-  // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
-  const nonTypeDecls = file.decls.filter(d => !isTypeDecl(d));
-  const orderedExterns = orderDeclsByDeps(
-    nonTypeDecls.filter(d => d.kind === "extern"),
-    d => declFreeRefs(d),
-  );
-  let externIdx = 0;
-  const orderedNonTypeDecls = nonTypeDecls.map(d =>
-    d.kind === "extern" ? orderedExterns[externIdx++] : d,
-  );
+  // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set.
+  // Three non-type phases accommodate dependencies in both directions (#572):
+  //   1. Opaque extern declarations (signatures reference only types).
+  //   2. Pure/value definitions (kind-helpers, consts, `namespace Pure`) — may call externs.
+  //   3. Extern specification axioms — may reference any extern, const, or `Pure.*` def.
+  // Velvet methods (when a combined module is emitted) follow phase 3.
   const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []);
-
-  // Track names declared after each non-type declaration (including `Pure.*`
-  // definitions, module `const`s, and cyclic externs). An extern whose spec
-  // axiom references any of them emits its `opaque` declaration in place and
-  // defers its `_spec` axiom until after the pure/value definitions — three
-  // phases (opaque externs → pure/value defs → deferred extern axioms) that
-  // accommodate bidirectional pure↔extern dependencies while keeping files
-  // without forward axiom references byte-identical (#572).
-  const defer = new Set<LeanExternDecl>();
-  let deferredAxiomFlushIdx = -1;
-  if (orderedExterns.length > 0) {
-    const suffixNames = new Set<string>();
-    for (let i = orderedNonTypeDecls.length - 1; i >= 0; i--) {
-      const decl = orderedNonTypeDecls[i];
-      if (decl.kind === "extern" && externSpecReferencesLater(decl, suffixNames)) defer.add(decl);
-      if (isValueOrPureDecl(decl)) {
-        if (deferredAxiomFlushIdx === -1) deferredAxiomFlushIdx = i;
-        for (const name of collectDeclaredNames(decl)) suffixNames.add(name);
-      }
-    }
-  }
+  const nonTypeDecls = file.decls.filter(d => !isTypeDecl(d));
+  const externDecls = nonTypeDecls.filter((d): d is LeanExternDecl => d.kind === "extern");
+  const valueDecls = nonTypeDecls.filter(d => d.kind !== "extern" && !isMethodDecl(d));
+  const methodDecls = nonTypeDecls.filter(isMethodDecl);
 
   const declLines: string[] = [];
-  for (const decl of typeDecls) {
-    declLines.push("");
-    declLines.push(emitDecl(decl));
+  for (const decl of typeDecls) declLines.push("", emitDecl(decl));
+  for (const ext of externDecls) declLines.push("", emitExternOpaque(ext));
+  for (const decl of valueDecls) declLines.push("", emitDecl(decl));
+  for (const ext of externDecls) {
+    const axiom = emitExternAxiom(ext);
+    if (axiom) declLines.push("", axiom);
   }
-  const deferredExterns: LeanExternDecl[] = [];
-  for (let i = 0; i < orderedNonTypeDecls.length; i++) {
-    const decl = orderedNonTypeDecls[i];
-    if (decl.kind === "extern" && defer.has(decl)) {
-      declLines.push("");
-      declLines.push(emitExternOpaque(decl));
-      deferredExterns.push(decl);
-    } else {
-      declLines.push("");
-      declLines.push(emitDecl(decl));
-    }
-    if (i === deferredAxiomFlushIdx) {
-      for (const ext of deferredExterns) {
-        const axiom = emitExternAxiom(ext, true);
-        if (axiom) {
-          declLines.push("");
-          declLines.push(axiom);
-        }
-      }
-    }
-  }
+  for (const decl of methodDecls) declLines.push("", emitDecl(decl));
   // The `unknown` carrier must precede every use (Lean is definition-before-use).
   if (_needsUnknown && !_unknownEmitted) {
     declLines.unshift("", "/-- Opaque carrier for `unknown`-typed values (mirrors Dafny's `type Unknown(==, 0)`). -/", "opaque Unknown : Type");

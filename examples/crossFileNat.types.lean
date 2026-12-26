@@ -6,10 +6,8 @@ import LemmaScript
 abbrev Count := Nat
 
 opaque natId (n : Nat) : Nat
-@[grind] axiom natId_spec (n : Nat) : (natId n = n ∧ natId n ≥ 0)
 
 opaque countId (n : Count) : Count
-@[grind] axiom countId_spec (n : Count) : (countId n = n ∧ countId n ≥ 0)
 
 namespace Pure
 
@@ -17,3 +15,7 @@ def useNatHelpers (k : Nat) : Int :=
   natId k + countId k
 
 end Pure
+
+@[grind] axiom natId_spec (n : Nat) : (natId n = n ∧ natId n ≥ 0)
+
+@[grind] axiom countId_spec (n : Count) : (countId n = n ∧ countId n ≥ 0)

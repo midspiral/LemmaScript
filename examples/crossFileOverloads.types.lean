@@ -8,13 +8,10 @@ structure Item where
 deriving Repr, Inhabited, DecidableEq
 
 opaque echo_overload1 (value : Int) : Int
-@[grind] axiom echo_overload1_spec (value : Int) : (echo_overload1 value = value)
 
 opaque echo_overload2 (value : String) : String
-@[grind] axiom echo_overload2_spec (value : String) : (echo_overload2 value = value)
 
 opaque identity_overload1 (value : Item) : Item
-@[grind] axiom identity_overload1_spec (value : Item) : (identity_overload1 value = value)
 
 namespace Pure
 
@@ -25,3 +22,9 @@ def preserveId (item : Item) : Int :=
   (identity_overload1 item).id
 
 end Pure
+
+@[grind] axiom echo_overload1_spec (value : Int) : (echo_overload1 value = value)
+
+@[grind] axiom echo_overload2_spec (value : String) : (echo_overload2 value = value)
+
+@[grind] axiom identity_overload1_spec (value : Item) : (identity_overload1 value = value)

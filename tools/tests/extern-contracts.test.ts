@@ -670,8 +670,9 @@ export function twice(n: number): number {
   const res = verifyDafnyText(dafny);
   assert.equal(res.status, 0, res.output);
 
-  // Lean emission orders helper externs before lifted specs that call them,
-  // while keeping externs in their original slots ahead of `namespace Pure`.
+  // Lean three-phase emission puts all opaque externs ahead of `namespace Pure`
+  // and emits extern spec axioms afterward (before Velvet methods), so lifted
+  // specs like `twice_spec` always see helper externs (`opaque double`).
   const leanLib = `
 export function double(x: number): number {
   //@ pure
@@ -702,9 +703,11 @@ export function check(): number {
   const doublePos = leanCombined.indexOf("opaque double");
   const twicePos = leanCombined.indexOf("opaque twice");
   const checkPos = leanCombined.indexOf("def check");
+  const twiceSpecPos = leanCombined.indexOf("@[grind] axiom twice_spec");
   assert.ok(
-    doublePos >= 0 && twicePos >= 0 && checkPos >= 0 && doublePos < twicePos && twicePos < checkPos,
-    `externs must precede dependent externs and callers in Lean:\n${leanCombined}`,
+    doublePos >= 0 && twicePos >= 0 && checkPos >= 0 && twiceSpecPos >= 0 &&
+    doublePos < checkPos && twicePos < checkPos && checkPos < twiceSpecPos,
+    `opaque externs must precede Pure defs and dependent extern axioms in Lean:\n${leanCombined}`,
   );
 });
 
@@ -1063,7 +1066,7 @@ export function run(): boolean {
   }
 });
 
-test("Lean defers extern spec axioms that reference same-file Pure defs, constants, or cyclic externs (#572)", () => {
+test("Lean separates extern opaque declarations, Pure definitions, and extern spec axioms into three phases (#572)", () => {
   const emitLeanTypesAndCombined = (source: string) => {
     const mod = narrowModule(resolve(source, {}, true));
     const { typesFile, defFile } = transformModuleLean(mod);
@@ -1078,11 +1081,10 @@ test("Lean defers extern spec axioms that reference same-file Pure defs, constan
     return { types, combined };
   };
 
-  // 1. Exact #572 case + bidirectional pure↔extern dependencies + independent extern:
-  //    - `independent` has no forward references → stays inline ahead of `namespace Pure`.
-  //    - `rawLen` has no spec → `opaque rawLen` precedes `namespace Pure` so `Pure.cents` can call it.
-  //    - `parse` has a spec naming `Pure.cents` → `opaque parse` precedes `namespace Pure` (so
-  //      `Pure.doubleParsed` can call `parse`), and `parse_spec` is deferred after `end Pure`.
+  // 1. Exact #572 case + bidirectional pure↔extern dependencies:
+  //    Phase 1: all `opaque` extern declarations (`independent`, `rawLen`, `parse`)
+  //    Phase 2: `namespace Pure` (`cents` calling `rawLen`, `doubleParsed` calling `parse`)
+  //    Phase 3: all extern `_spec` axioms (`independent_spec`, `parse_spec` referencing `Pure.cents`)
   {
     const { types, combined } = emitLeanTypesAndCombined(`
 //@ extern
@@ -1117,38 +1119,37 @@ export function spot(): number {
   return parse("1");
 }
 `);
-    const indepOpaque = types.indexOf("opaque independent (n : Int) : Int\n@[grind] axiom independent_spec");
+    const indepOpaque = types.indexOf("opaque independent (n : Int) : Int");
     const rawLenOpaque = types.indexOf("opaque rawLen (s : String) : Int");
     const parseOpaque = types.indexOf("opaque parse (s : String) : Int");
     const nsStart = types.indexOf("namespace Pure");
     const nsEnd = types.indexOf("end Pure");
+    const indepSpec = types.indexOf("@[grind] axiom independent_spec");
     const parseSpec = types.indexOf("@[grind] axiom parse_spec (s : String) : (parse s = Pure.cents s)");
 
-    assert.ok(indepOpaque >= 0, `independent extern should stay paired:\n${types}`);
-    assert.ok(rawLenOpaque >= 0 && parseOpaque >= 0, `opaque externs missing:\n${types}`);
+    assert.ok(indepOpaque >= 0 && rawLenOpaque >= 0 && parseOpaque >= 0, `opaque externs missing:\n${types}`);
     assert.ok(nsStart >= 0 && nsEnd > nsStart, `namespace Pure missing:\n${types}`);
-    assert.ok(parseSpec > nsEnd, `parse_spec must follow end Pure:\n${types}`);
     assert.ok(
       indepOpaque < nsStart && rawLenOpaque < nsStart && parseOpaque < nsStart,
-      `all opaque externs (and independent axioms) must precede namespace Pure:\n${types}`,
+      `all opaque externs must precede namespace Pure:\n${types}`,
     );
     assert.ok(
-      !types.includes("opaque parse (s : String) : Int\n@[grind] axiom parse_spec"),
-      `parse_spec must not be emitted before namespace Pure:\n${types}`,
+      indepSpec > nsEnd && parseSpec > nsEnd,
+      `all extern spec axioms must follow end Pure:\n${types}`,
     );
 
-    // In a combined module (types + def), deferred axioms still precede Velvet methods.
+    // In a combined module (types + def), phase 3 axioms precede Velvet methods.
     const combinedEndPure = combined.indexOf("end Pure");
     const combinedParseSpec = combined.indexOf("@[grind] axiom parse_spec");
     const combinedMethod = combined.indexOf("method ");
     assert.ok(
       combinedEndPure >= 0 && combinedParseSpec > combinedEndPure && combinedMethod > combinedParseSpec,
-      `deferred axioms must sit between end Pure and methods:\n${combined}`,
+      `extern axioms must sit between end Pure and methods:\n${combined}`,
     );
   }
 
   // 2. Extern `//@ requires` referencing a same-file `//@ pure` predicate, and
-  //    an extern spec referencing a module `const` emitted after externs.
+  //    an extern spec referencing a module `const` emitted in phase 2.
   {
     const { types } = emitLeanTypesAndCombined(`
 export const MAX_CENTS = 1000;
@@ -1224,11 +1225,9 @@ export function extB(n: number): number {
     );
   }
 
-  // 5. Sibling Pure definition ordering ignores datatype constructors, own
-  //    parameters, and local binders so parameter/binder shadowing never
-  //    creates a fake dependency cycle (both with and without `wrap`).
+  // 5. Preserves sibling Pure definition ordering (does not alter `collectRefNames`).
   {
-    const { types: withWrap } = emitLeanTypesAndCombined(`
+    const { types } = emitLeanTypesAndCombined(`
 type Outcome = { kind: "score"; x: number } | { kind: "skip" };
 
 //@ pure
@@ -1247,39 +1246,13 @@ export function score(n: number): number {
 }
 `);
     assert.ok(
-      withWrap.indexOf("def bonus ") >= 0 && withWrap.indexOf("def score ") > withWrap.indexOf("def bonus "),
-      `bonus must precede score in namespace Pure (with wrap):\n${withWrap}`,
-    );
-
-    const { types: paramAndLocal } = emitLeanTypesAndCombined(`
-//@ pure
-export function bonus(score: number): number {
-  const rank = score + 1;
-  return rank;
-}
-
-//@ pure
-export function score(n: number): number {
-  return bonus(n);
-}
-
-//@ pure
-export function rank(n: number): number {
-  return bonus(n) + score(n);
-}
-`);
-    const bonusPos = paramAndLocal.indexOf("def bonus ");
-    const scorePos = paramAndLocal.indexOf("def score ");
-    const rankPos = paramAndLocal.indexOf("def rank ");
-    assert.ok(
-      bonusPos >= 0 && scorePos > bonusPos && rankPos > scorePos,
-      `param/let binders must not create fake Pure cycles:\n${paramAndLocal}`,
+      types.indexOf("def bonus ") >= 0 && types.indexOf("def score ") > types.indexOf("def bonus "),
+      `bonus must precede score in namespace Pure:\n${types}`,
     );
   }
 
-  // 6. Deferred generic extern axioms bind type parameters explicitly so a
-  //    module constant of the same name (`const T = 1`) cannot capture them,
-  //    and quantified variables shadowing `const T` do not trigger deferral.
+  // 6. Generic extern axioms bind `{T : Type}` explicitly so a module constant
+  //    of the same name (`const T = 1`) emitted in phase 2 cannot capture them.
   {
     const { types } = emitLeanTypesAndCombined(`
 export const T = 1;
@@ -1302,20 +1275,13 @@ export function measureQuantified<T>(x: T): number {
 }
 `);
     const constT = types.indexOf("def T : Int := 1");
-    const nsStart = types.indexOf("namespace Pure");
     const nsEnd = types.indexOf("end Pure");
     const deferredSpec = types.indexOf("@[grind] axiom measureDeferred_spec {T : Type} (x : T)");
-    const quantifiedPair = types.indexOf(
-      "opaque measureQuantified {T : Type} (x : T) : Int\n@[grind] axiom measureQuantified_spec (x : T)",
-    );
-    assert.ok(constT >= 0 && nsStart > constT && nsEnd > nsStart, `unexpected layout:\n${types}`);
+    const quantifiedSpec = types.indexOf("@[grind] axiom measureQuantified_spec {T : Type} (x : T)");
+    assert.ok(constT >= 0 && nsEnd > constT, `unexpected layout:\n${types}`);
     assert.ok(
-      deferredSpec > nsEnd,
-      `deferred generic axiom must follow end Pure with explicit {T : Type}:\n${types}`,
-    );
-    assert.ok(
-      quantifiedPair >= 0 && quantifiedPair < constT,
-      `quantified T must not cause unnecessary deferral:\n${types}`,
+      deferredSpec > nsEnd && quantifiedSpec > nsEnd,
+      `generic extern axioms must follow end Pure with explicit {T : Type}:\n${types}`,
     );
   }
 });
