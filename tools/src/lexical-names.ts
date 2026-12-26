@@ -186,9 +186,10 @@ export class LexicalNames {
     // Freshen ghosts whose scope lowering flattens or extends, so they cannot
     // escape it. Loop and lambda bodies keep their scope, so a ghost there is
     // renamed only on a conflict.
+    const inBracelessIf = Node.isIfStatement(location.getParent());
     const { mayCapture } = loweredScope(location);
-    const mayEscape = mayCapture && scopeOf(location) !== this.rootBody;
-    const outerConflict = (mayCapture ? this.outer : this.moduleNames).has(name);
+    const mayEscape = inBracelessIf || (mayCapture && scopeOf(location) !== this.rootBody);
+    const outerConflict = ((mayCapture || inBracelessIf) ? this.outer : this.moduleNames).has(name);
     const emitted = mayEscape || this.used.has(name) || this.sourceNames.has(name)
       || outerConflict ? this.fresh(name) : name;
     this.used.add(name);
