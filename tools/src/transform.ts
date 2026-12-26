@@ -120,13 +120,14 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
 }
 
 /** Whether a non-optional expression can be constant-folded to `true` (or `!e`
- *  to `false`). Never fold expressions that carry obligations (`hasPreconditionExpr`:
- *  array/map indexing, checked unwraps, division, non-total calls), since folding
- *  would erase the check and turn e.g. an out-of-bounds `rows[i + 1]` (`undefined`)
- *  into `true`. Only fold function-typed operands when they are already-bound vars. */
+ *  to `false`). Never fold expressions containing array/map indexing, checked
+ *  unwraps, or division/modulo (an out-of-bounds `rows[i + 1]` is `undefined`
+ *  in JS, and folding would erase the obligation). Only fold function-typed
+ *  operands when they are already-bound variables. */
 function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
   if (!isKnownAlwaysTruthy(e.ty)) return false;
-  if (hasPreconditionExpr(e)) return false;
+  if (anyTExpr(e, x => x.kind === "index" || x.kind === "checkedUnwrap" ||
+      (x.kind === "binop" && (x.op === "/" || x.op === "%")))) return false;
   if (isFunctionTy(e.ty)) return e.kind === "var";
   return true;
 }
