@@ -1223,4 +1223,76 @@ export function extB(n: number): number {
       `both opaque decls must precede both mutually-referencing axioms:\n${types}`,
     );
   }
+
+  // 5. Preserves sibling Pure definition ordering even when a constructor shares
+  //    a name with a pure function (regression: constructor filtering stays scoped
+  //    to the extern-spec deferral check).
+  {
+    const { types } = emitLeanTypesAndCombined(`
+type Outcome = { kind: "score"; x: number } | { kind: "skip" };
+
+//@ pure
+export function wrap(x: number): Outcome {
+  return { kind: "score", x };
+}
+
+//@ pure
+export function bonus(score: number): number {
+  return score + 1;
+}
+
+//@ pure
+export function score(n: number): number {
+  return bonus(n);
+}
+`);
+    const bonusPos = types.indexOf("def bonus ");
+    const scorePos = types.indexOf("def score ");
+    assert.ok(
+      bonusPos >= 0 && scorePos > bonusPos,
+      `bonus must still precede score in namespace Pure:\n${types}`,
+    );
+  }
+
+  // 6. Deferred generic extern axioms bind type parameters explicitly so a
+  //    module constant of the same name (`const T = 1`) cannot capture them,
+  //    and quantified variables shadowing `const T` do not trigger deferral.
+  {
+    const { types } = emitLeanTypesAndCombined(`
+export const T = 1;
+
+//@ pure
+export function zero(): number {
+  return 0;
+}
+
+//@ extern
+export function measureDeferred<T>(x: T): number {
+  //@ ensures \\result === zero()
+  return 0;
+}
+
+//@ extern
+export function measureQuantified<T>(x: T): number {
+  //@ ensures \\result >= 0 && forall(T: number, T === T)
+  return 0;
+}
+`);
+    const constT = types.indexOf("def T : Int := 1");
+    const nsStart = types.indexOf("namespace Pure");
+    const nsEnd = types.indexOf("end Pure");
+    const deferredSpec = types.indexOf("@[grind] axiom measureDeferred_spec {T : Type} (x : T)");
+    const quantifiedPair = types.indexOf(
+      "opaque measureQuantified {T : Type} (x : T) : Int\n@[grind] axiom measureQuantified_spec (x : T)",
+    );
+    assert.ok(constT >= 0 && nsStart > constT && nsEnd > nsStart, `unexpected layout:\n${types}`);
+    assert.ok(
+      deferredSpec > nsEnd,
+      `deferred generic axiom must follow end Pure with explicit {T : Type}:\n${types}`,
+    );
+    assert.ok(
+      quantifiedPair >= 0 && quantifiedPair < constT,
+      `quantified T must not cause unnecessary deferral:\n${types}`,
+    );
+  }
 });

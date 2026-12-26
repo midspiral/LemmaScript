@@ -988,21 +988,59 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ─────────────────────────────────────
 
-/** Collect every function/variable name an IR tree references, via a generic
- *  walk over `app`/`var` nodes. By default strips any `Pure.` qualifier (for
- *  ordering sibling definitions inside `namespace Pure`); pass `stripPure = false`
- *  to preserve qualified references like `Pure.cents`. */
-function collectRefNames(node: unknown, into = new Set<string>(), stripPure = true): Set<string> {
+/** Collect function/variable names referenced in an IR tree.
+ *  - `"order"` (default): keeps the sibling ordering heuristic (stripping
+ *    `Pure.` and including constructor names) used by `orderDeclsByDeps`.
+ *  - `"extern-spec"`: collects free references with qualifiers preserved,
+ *    skipping datatype constructors (`ctorOf`) and respecting local binders
+ *    (`forall`/`exists`/`let`/`lambda`/`match`). */
+function collectRefNames(
+  node: unknown, into = new Set<string>(), mode: "order" | "extern-spec" = "order",
+): Set<string> {
   if (node === null || typeof node !== "object") return into;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into, stripPure); return into; }
-  const n = node as { kind?: string; fn?: unknown; name?: unknown; ctorOf?: unknown };
-  if (n.kind === "app" && typeof n.fn === "string" && !n.ctorOf) {
-    into.add(stripPure ? n.fn.replace(/^Pure\./, "") : n.fn);
+  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into, mode); return into; }
+  const n = node as {
+    kind?: string; fn?: unknown; name?: unknown; ctorOf?: unknown;
+    var?: string; value?: unknown; body?: unknown; params?: unknown;
+    scrutinee?: unknown; arms?: unknown;
+  };
+  if (mode === "extern-spec") {
+    if ((n.kind === "forall" || n.kind === "exists") && n.var) {
+      const seen = into.has(n.var);
+      collectRefNames(n.body, into, mode);
+      if (!seen) into.delete(n.var);
+      return into;
+    }
+    if (n.kind === "let" && typeof n.name === "string") {
+      collectRefNames(n.value, into, mode);
+      const seen = into.has(n.name);
+      collectRefNames(n.body, into, mode);
+      if (!seen) into.delete(n.name);
+      return into;
+    }
+    if (n.kind === "lambda" && Array.isArray(n.params)) {
+      const unseen = (n.params as { name: string }[]).map(p => p.name).filter(b => !into.has(b));
+      collectRefNames(n.body, into, mode);
+      for (const b of unseen) into.delete(b);
+      return into;
+    }
+    if (n.kind === "match" && Array.isArray(n.arms)) {
+      collectRefNames(n.scrutinee, into, mode);
+      for (const arm of n.arms as { pattern: MatchPattern; body: unknown }[]) {
+        const unseen = patternBinders(arm.pattern).filter(b => !into.has(b));
+        collectRefNames(arm.body, into, mode);
+        for (const b of unseen) into.delete(b);
+      }
+      return into;
+    }
+  }
+  if (n.kind === "app" && typeof n.fn === "string" && (mode === "order" || !n.ctorOf)) {
+    into.add(mode === "order" ? n.fn.replace(/^Pure\./, "") : n.fn);
   }
   if (n.kind === "var" && typeof n.name === "string") {
-    into.add(stripPure ? n.name.replace(/^Pure\./, "") : n.name);
+    into.add(mode === "order" ? n.name.replace(/^Pure\./, "") : n.name);
   }
-  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into, stripPure);
+  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into, mode);
   return into;
 }
 
@@ -1138,6 +1176,10 @@ function emitDecl(d: Decl): string {
 
 type LeanExternDecl = Extract<Decl, { kind: "extern" }>;
 
+function externTypeParams(d: LeanExternDecl): string {
+  return d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
+}
+
 function emitExternOpaque(d: LeanExternDecl): string {
   if (d.impure) {
     throw new Error(
@@ -1147,12 +1189,12 @@ function emitExternOpaque(d: LeanExternDecl): string {
   // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
   // In Lean that is an `opaque` declaration (sound — it commits to no body,
   // only to the type being inhabited).
-  const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
+  const tp = externTypeParams(d);
   const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
   return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
 }
 
-function emitExternAxiom(d: LeanExternDecl): string | null {
+function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
   if (d.requires.length === 0 && d.ensures.length === 0) return null;
   const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
   // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
@@ -1165,7 +1207,10 @@ function emitExternAxiom(d: LeanExternDecl): string | null {
   const hyps = d.requires.map(e => `(${emitExpr(e)})`);
   const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
   const axBody = [...hyps, concl].join(" → ");
-  return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${params ? ` ${params}` : ""} : ${axBody}`;
+  // A value declared between the opaque and its axiom can shadow an
+  // auto-implicit type parameter. Bind it explicitly when moving the axiom.
+  const tp = deferred ? externTypeParams(d) : "";
+  return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
 /** Emit a pure expression with indented if/match blocks. */
@@ -1238,7 +1283,7 @@ function collectDeclaredNames(d: Decl, prefix = "", into: string[] = []): string
 function externSpecReferencesLater(d: LeanExternDecl, laterNames: Set<string>): boolean {
   if (d.requires.length === 0 && d.ensures.length === 0) return false;
   if (laterNames.size === 0) return false;
-  const refs = collectRefNames([d.requires, d.ensures], new Set(), false);
+  const refs = collectRefNames([d.requires, d.ensures], new Set(), "extern-spec");
   for (const p of d.params) refs.delete(p.name);
   for (const ref of refs) {
     if (laterNames.has(ref)) return true;
@@ -1275,18 +1320,17 @@ export function emitLeanFile(file: Module): string {
   // phases (opaque externs → pure/value defs → deferred extern axioms) that
   // accommodate bidirectional pure↔extern dependencies while keeping files
   // without forward axiom references byte-identical (#572).
-  const laterDeclaredNames: Set<string>[] = Array.from(
-    { length: orderedNonTypeDecls.length },
-    () => new Set<string>(),
-  );
-  const suffixNames = new Set<string>();
+  const defer = new Set<LeanExternDecl>();
   let deferredAxiomFlushIdx = -1;
-  for (let i = orderedNonTypeDecls.length - 1; i >= 0; i--) {
-    for (const name of suffixNames) laterDeclaredNames[i].add(name);
-    const decl = orderedNonTypeDecls[i];
-    if (isValueOrPureDecl(decl)) {
-      if (deferredAxiomFlushIdx === -1) deferredAxiomFlushIdx = i;
-      for (const name of collectDeclaredNames(decl)) suffixNames.add(name);
+  if (orderedExterns.length > 0) {
+    const suffixNames = new Set<string>();
+    for (let i = orderedNonTypeDecls.length - 1; i >= 0; i--) {
+      const decl = orderedNonTypeDecls[i];
+      if (decl.kind === "extern" && externSpecReferencesLater(decl, suffixNames)) defer.add(decl);
+      if (isValueOrPureDecl(decl)) {
+        if (deferredAxiomFlushIdx === -1) deferredAxiomFlushIdx = i;
+        for (const name of collectDeclaredNames(decl)) suffixNames.add(name);
+      }
     }
   }
 
@@ -1298,7 +1342,7 @@ export function emitLeanFile(file: Module): string {
   const deferredExterns: LeanExternDecl[] = [];
   for (let i = 0; i < orderedNonTypeDecls.length; i++) {
     const decl = orderedNonTypeDecls[i];
-    if (decl.kind === "extern" && externSpecReferencesLater(decl, laterDeclaredNames[i])) {
+    if (decl.kind === "extern" && defer.has(decl)) {
       declLines.push("");
       declLines.push(emitExternOpaque(decl));
       deferredExterns.push(decl);
@@ -1308,7 +1352,7 @@ export function emitLeanFile(file: Module): string {
     }
     if (i === deferredAxiomFlushIdx) {
       for (const ext of deferredExterns) {
-        const axiom = emitExternAxiom(ext);
+        const axiom = emitExternAxiom(ext, true);
         if (axiom) {
           declLines.push("");
           declLines.push(axiom);
