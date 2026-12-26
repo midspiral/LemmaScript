@@ -51,6 +51,25 @@ function compileDafny(source: string): string {
   return emitDafnyFile(peepholeModule(defFile, "dafny"));
 }
 
+function leanMethodDefsAsId(lean: string): string {
+  return lean
+    .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
+    .replace(/^import .*\n/gm, "")
+    .replace(/^set_option velvet.*\n/gm, "")
+    .replace(/^method (\w+)(.*?) returns \([^:]+ : ([^\n]+)\)\n  do$/gm, "def $1$2 : Id ($3) := do");
+}
+
+function runDafnyCheck(workDir: string, fileName: string, source: string) {
+  const filePath = path.join(workDir, fileName);
+  writeFileSync(filePath, source);
+  return spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", filePath], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: { ...process.env, LSC_RUN_LOG: "false" },
+    timeout: 120_000,
+  });
+}
+
 function callDepths(stmts: Stmt[], fnName: string, depth = 0): number[] {
   return stmts.flatMap(s => {
     if (s.kind === "let-bind" && s.value.kind === "doBlock") {
@@ -221,7 +240,7 @@ export function validate(v: Shape | null | undefined, backup: Shape): number {
   assert.match(lean, /import LemmaScript\.Nullish/, lean);
   assert.match(
     lean,
-    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n      let _nul\d+_val := \(v\)\.get h_v\n      _branch\d+ := _nul\d+_val\n    else\n      let _t\d+ ← check backup\n      _branch\d+ := _t\d+\n    return 0/,
+    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n      let _nullish\d+ := \(v\)\.get h_v\n      _branch\d+ := _nullish\d+\n    else\n      let _t\d+ ← check backup\n      _branch\d+ := _t\d+\n    return 0/,
     lean,
   );
   assert.doesNotMatch(lean, /\n\s+match v with\n/, lean);
@@ -255,7 +274,7 @@ export function optChainMap(b: Box | null | undefined): Shape[] | undefined {
   // Lifted `mapM` inside `b?.items.map(...)` stays under `if h_b : (b).isValue = true` with binder in scope.
   assert.match(
     lean,
-    /if h_b : \(b\)\.isValue = true then\n      let (_nul\d+_val) := \(b\)\.get h_b\n      let _t\d+ ← \1\.items\.mapM/,
+    /if h_b : \(b\)\.isValue = true then\n      let (_nullish\d+) := \(b\)\.get h_b\n      let _t\d+ ← \1\.items\.mapM/,
     lean,
   );
 });
@@ -318,11 +337,7 @@ export function signedOrOptLen(x: number, b: boolean, xs: number[]): number | un
   if (leanProbe.status === 0) {
     const workDir = mkdtempSync(path.join(tmpdir(), "lsc-signed-or-lean-"));
     try {
-      const defBody = lean
-        .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
-        .replace(/^import .*\n/gm, "")
-        .replace(/^set_option velvet.*\n/gm, "")
-        .replace(/^method (\w+)(.*?) returns \([^:]+ : ([^\n]+)\)\n  do$/gm, "def $1$2 : Id ($3) := do");
+      const defBody = leanMethodDefsAsId(lean);
       const leanCheck = path.join(workDir, "SignedOrCheck.lean");
       writeFileSync(leanCheck, defBody);
       const res = spawnSync("lean", [leanCheck], { encoding: "utf8", timeout: 60_000 });
@@ -423,14 +438,8 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
       );
       assert.equal(helper.status, 0, `Nullish.lean failed:\n${helper.stdout}\n${helper.stderr}`);
 
-      const typesBody = types
-        .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
-        .replace(/^import .*\n/gm, "");
-      const defBody = def
-        .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
-        .replace(/^import .*\n/gm, "")
-        .replace(/^set_option velvet.*\n/gm, "")
-        .replace(/^method (\w+)(.*?) returns \([^:]+ : ([^\n]+)\)\n  do$/gm, "def $1$2 : Id ($3) := do");
+      const typesBody = leanMethodDefsAsId(types);
+      const defBody = leanMethodDefsAsId(def);
       const leanCheck = path.join(workDir, "OpaqueCheck.lean");
       writeFileSync(
         leanCheck,
@@ -456,8 +465,7 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
 test("Dafny verifies guarded nullish ??, ||, signed || nat/opt, and Array.isArray switch; rejects unguarded ?? and binder-capture false postconditions", () => {
   const workDir = mkdtempSync(path.join(tmpdir(), "lsc-nullish-sc-dafny-"));
   try {
-    const goodFile = path.join(workDir, "good.ts");
-    writeFileSync(goodFile, `
+    const goodRes = runDafnyCheck(workDir, "good.ts", `
 //@ backend dafny
 type Shape = { kind: "a" } | { kind: "b" };
 
@@ -579,17 +587,23 @@ export function nul0NarrowTrue(nul0: number[] | undefined, b: number[] | null | 
   }
   return result;
 }
+
+export function nullish0NarrowTrue(nullish0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires nullish0 !== undefined && nullish0.length === 1 && nullish0[0] === 1
+  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
+  //@ ensures \\result === false
+  let result: boolean | undefined = undefined;
+  if (nullish0 !== undefined) {
+    result = b?.includes(size(nullish0.length));
+  }
+  return result;
+}
 `);
-    const goodRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", goodFile], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: { ...process.env, LSC_RUN_LOG: "false" },
-      timeout: 120_000,
-    });
     assert.equal(goodRes.status, 0, `guarded Dafny verification failed:\n${goodRes.stdout}\n${goodRes.stderr}`);
 
-    const badSwitch = path.join(workDir, "bad_switch.ts");
-    writeFileSync(badSwitch, `
+    const badCases: [string, string, string][] = [
+      ["bad_switch.ts", "unguarded Dafny ??", `
 //@ backend dafny
 type Shape = { kind: "a" } | { kind: "b" };
 
@@ -606,19 +620,8 @@ export function unguardedAssign(v: Shape | null | undefined, backup: Shape): Sha
   const s = v ?? check(backup);
   return s;
 }
-`);
-    const badRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badSwitch], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: { ...process.env, LSC_RUN_LOG: "false" },
-      timeout: 120_000,
-    });
-    assert.notEqual(badRes.status, 0, `unguarded Dafny ?? must fail verification:\n${badRes.stdout}\n${badRes.stderr}`);
-    assert.doesNotMatch(`${badRes.stdout}\n${badRes.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
-
-    // P1 soundness regression: nested optional chain binder must NOT shadow outer receiver.
-    const badNested = path.join(workDir, "bad_nested.ts");
-    writeFileSync(badNested, `
+`],
+      ["bad_nested.ts", "false nested optChain postcondition", `
 //@ backend dafny
 export function size(n: number): number {
   //@ verify
@@ -637,19 +640,8 @@ export function nestedOptChainFalse(a: number[] | undefined, b: number[] | null 
   k = 1;
   return a?.includes(b?.includes(size(a.length)) ? k : 0);
 }
-`);
-    const badNestedRes = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badNested], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: { ...process.env, LSC_RUN_LOG: "false" },
-      timeout: 120_000,
-    });
-    assert.notEqual(badNestedRes.status, 0, `false nested optChain postcondition MUST be rejected:\n${badNestedRes.stdout}\n${badNestedRes.stderr}`);
-    assert.doesNotMatch(`${badNestedRes.stdout}\n${badNestedRes.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
-
-    // P1 soundness regression: variable named `nul0` narrowed to `_nul0_val` must NOT be shadowed.
-    const badNul0 = path.join(workDir, "bad_nul0.ts");
-    writeFileSync(badNul0, `
+`],
+      ["bad_nul0.ts", "false nul0 narrowed optChain postcondition", `
 //@ backend dafny
 export function size(n: number): number {
   //@ verify
@@ -670,15 +662,35 @@ export function nul0NarrowFalse(nul0: number[] | undefined, b: number[] | null |
   }
   return result;
 }
-`);
-    const badNul0Res = spawnSync(process.execPath, [compiledCli, "check", "--backend=dafny", badNul0], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      env: { ...process.env, LSC_RUN_LOG: "false" },
-      timeout: 120_000,
-    });
-    assert.notEqual(badNul0Res.status, 0, `false nul0 narrowed optChain postcondition MUST be rejected:\n${badNul0Res.stdout}\n${badNul0Res.stderr}`);
-    assert.doesNotMatch(`${badNul0Res.stdout}\n${badNul0Res.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
+`],
+      ["bad_nullish0.ts", "false nullish0 narrowed optChain postcondition", `
+//@ backend dafny
+export function size(n: number): number {
+  //@ verify
+  //@ ensures \\result === n
+  let r = n;
+  r = n;
+  return r;
+}
+
+export function nullish0NarrowFalse(nullish0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires nullish0 !== undefined && nullish0.length === 1 && nullish0[0] === 1
+  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
+  //@ ensures \\result === true
+  let result: boolean | undefined = undefined;
+  if (nullish0 !== undefined) {
+    result = b?.includes(size(nullish0.length));
+  }
+  return result;
+}
+`],
+    ];
+    for (const [fileName, label, source] of badCases) {
+      const res = runDafnyCheck(workDir, fileName, source);
+      assert.notEqual(res.status, 0, `${label} MUST be rejected:\n${res.stdout}\n${res.stderr}`);
+      assert.doesNotMatch(`${res.stdout}\n${res.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
