@@ -63,6 +63,11 @@ Strings follow the configured `string-semantics` setting ([DESIGN_STRINGS.md](DE
 - **Plain data:** Objects are assumed to be plain data—no `Proxy` traps, prototype mutation, custom `valueOf`/`toString`, or side-effecting getters/setters.
 - **Control flow & effects:** `throw` is proved unreachable under preconditions; runtime errors (stack overflow, OOM) are unmodeled; `async` without `await` unwraps `Promise<T>` to `T`; `//@ skip` omits statements; extern calls are assumed deterministic unless marked `//@ impure`.
 
+### Recursion, Tail Calls, and Call-Stack Depth
+
+Dafny and Lean prove termination with unbounded call depth, whereas JavaScript has a finite call stack and common engines do not implement proper tail calls.
+Even strictly tail-recursive functions that verify in Dafny or Lean can throw `RangeError: Maximum call stack size exceeded` on large inputs in Node.js or browsers.
+
 ---
 
 ## Backend Differences
