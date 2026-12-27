@@ -298,6 +298,18 @@ export function signedOrNestedOpt(x: number, b: boolean): number | undefined {
 export function signedOrOptLen(x: number, b: boolean, xs: number[]): number | undefined {
   return x || (choose(b) ? xs.length : undefined);
 }
+
+export function signedOrCoalesceNat(x: number, b: boolean): number | undefined {
+  return x || ((b ? 1 : undefined) ?? (choose(b) ? 2 : undefined));
+}
+
+export function signedCoalesceNestedNat(x: number | undefined, b: boolean): number | undefined {
+  return x ?? ((b ? 1 : undefined) ?? (choose(b) ? 2 : undefined));
+}
+
+export function condNestedOptNat(b: boolean, c: boolean, d: boolean): number | undefined {
+  return c ? (d ? (choose(b) ? 1 : 2) : undefined) : -1;
+}
 `;
   const lean = compileLean(src);
   assert.match(lean, /let _branch\d+ : Int ← \(do/, lean);
@@ -630,6 +642,75 @@ export function dispatchArraySwitch(x: number[] | string): number {
     default: return 0;
   }
 }
+
+export function condArrOrFlag(arr: number[] | undefined, flag: boolean): number {
+  //@ verify
+  //@ requires arr === undefined && flag === false
+  //@ ensures \\result === 0
+  if (arr || flag) return 1;
+  return 0;
+}
+
+export function condNotArrOrFlag(arr: number[] | undefined, flag: boolean): number {
+  //@ verify
+  //@ requires arr === undefined && flag === false
+  //@ ensures \\result === 1
+  if (!(arr || flag)) return 1;
+  return 0;
+}
+
+export function condHeterogeneousOr(
+  s: string | undefined,
+  n: number | null | undefined,
+  flag: boolean,
+): number {
+  //@ verify
+  //@ requires s || flag
+  //@ ensures s === undefined && n == null && !flag ==> \\result === 0
+  if (s || flag) return (s || n) ? 1 : 0;
+  if (n || flag) return 1;
+  return 0;
+}
+
+export function checkBoolPos(x: number): boolean {
+  //@ verify
+  //@ requires x > 0
+  let r = x > 0;
+  r = !r;
+  return !r;
+}
+
+export function guardedArrOrCall(arr: number[] | undefined, x: number): number {
+  //@ verify
+  //@ requires arr !== undefined || x > 0
+  if (arr || checkBoolPos(x)) return 1;
+  return 0;
+}
+
+export function helperOptNum(a: number | undefined): number {
+  //@ verify
+  return a ?? 0;
+}
+
+export function condAndOptionalElseReadsPath(a: number | undefined, b: boolean): number {
+  //@ verify
+  //@ ensures a === undefined ==> \\result === 0
+  const x = (a !== undefined && checkBoolPos(a > 0 ? a : 1)) ? a : (a ?? 0);
+  const y = (a !== undefined && checkBoolPos(a > 0 ? a : 1)) ? a : helperOptNum(a);
+  const z = (a !== undefined && checkBoolPos(a > 0 ? a : 1)) ? a : (a !== undefined ? size(a) : 0);
+  const w = (a && checkBoolPos(a > 0 ? a : 1)) ? a : (a ?? 0);
+  const u = a ? a : (a ?? 0);
+  const opt = (a !== undefined && checkBoolPos(a > 0 ? a : 1)) ? (b ? a : undefined) : a;
+  return (x + y + z + w + u) * 0 + (opt ?? 0);
+}
+
+type OptBox = { x: number | undefined };
+export function chainedCondAndElseReadsPath(box: OptBox | undefined): number {
+  //@ verify
+  const v = (box !== undefined && box.x !== undefined && checkBoolPos(box.x > 0 ? box.x : 1))
+    ? box.x : (box?.x ?? 0);
+  return v;
+}
 `);
     assert.equal(goodRes.status, 0, `guarded Dafny verification failed:\n${goodRes.stdout}\n${goodRes.stderr}`);
 
@@ -643,6 +724,60 @@ export function unguardedAssign(v: Shape | null | undefined, backup: Shape): Sha
 `);
     assert.notEqual(unguarded.status, 0);
     assert.match(unguarded.stdout + unguarded.stderr, /precondition.*could not be proved|precondition.*might not hold/);
+
+    const unguardedCondCall = runDafnyCheck(workDir, "unguarded_cond_call.ts", `
+export function checkBoolPos(x: number): boolean {
+  //@ verify
+  //@ requires x > 0
+  let r = x > 0;
+  r = !r;
+  return !r;
+}
+export function f(arr: number[] | undefined, x: number): number {
+  //@ verify
+  if (arr || checkBoolPos(x)) return 1;
+  return 0;
+}
+`);
+    assert.notEqual(unguardedCondCall.status, 0);
+    assert.match(unguardedCondCall.stdout + unguardedCondCall.stderr, /precondition.*could not be proved|precondition.*might not hold/);
+
+    const falseCondCases = [
+      `export function f(arr: number[] | undefined, flag: boolean): number {
+        //@ verify
+        //@ requires arr === undefined && flag === false
+        //@ ensures \\result === 1
+        if (arr || flag) return 1;
+        return 0;
+      }`,
+      `${shapes(true)}
+      export function f(s: Shape | null | undefined, flag: boolean): number {
+        //@ verify
+        //@ requires s === null && flag === false
+        //@ ensures \\result === 1
+        if (s || flag) return 1;
+        return 0;
+      }`,
+      `export function f(arr: number[] | undefined, flag: boolean): number {
+        //@ verify
+        //@ requires arr === undefined && flag === false
+        //@ ensures \\result === 0
+        if (!(arr || flag)) return 1;
+        return 0;
+      }`,
+      `${shapes(true)}
+      export function f(s: Shape | null | undefined, flag: boolean): number {
+        //@ verify
+        //@ requires s === null && flag === false
+        //@ ensures \\result === 1
+        if (s ?? flag) return 1;
+        return 0;
+      }`,
+    ];
+    for (const [i, body] of falseCondCases.entries()) {
+      const res = runDafnyCheck(workDir, `false_cond_${i}.ts`, body);
+      assert.notEqual(res.status, 0, body);
+    }
 
     for (const [i, body] of [nested(true), ...names.map(name => narrowed(name, true))].entries()) {
       const res = runDafnyCheck(workDir, `false_${i}.ts`, size + body);

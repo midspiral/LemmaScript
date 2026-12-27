@@ -587,8 +587,8 @@ export function presentMatchStmts(f: PresentFact, some: TStmt[], none: TStmt[], 
 }
 
 /** Reify a presence fact in expression position; same falsy gate. */
-export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx): TExpr {
-  f = bindPresentFact(f, ctx);
+export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx, preBound?: true): TExpr {
+  if (!preBound) f = bindPresentFact(f, ctx);
   return {
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
@@ -596,5 +596,6 @@ export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: T
     someBody: canBeFalsy(f, ctx) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
     noneBody: none,
     ty,
+    ...(preBound ? { preBound } : {}),
   };
 }

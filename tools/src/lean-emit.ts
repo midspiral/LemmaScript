@@ -884,7 +884,8 @@ function emitStmt(s: Stmt, indent: number): string {
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
     case "let-bind":
       if (s.value.kind === "doBlock") {
-        return `${pad}let ${escapeName(s.name)} : ${tyToLean(s.value.type)} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
+        const ty = s.value.type.kind !== "unknown" ? ` : ${tyToLean(s.value.type)}` : "";
+        return `${pad}let ${escapeName(s.name)}${ty} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
       }
       return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;

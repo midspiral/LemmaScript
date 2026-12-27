@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { isNullishStorageTy, anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -391,6 +391,9 @@ function asCondition(e: TExpr): TExpr {
     return { kind: "bool", value: true, ty: bool };
   return e;
 }
+
+const asBoolLogical = (e: TExpr): TExpr =>
+  e.kind === "binop" && (e.op === "||" || e.op === "&&") && e.ty.kind !== "bool" ? asCondition(e) : e;
 
 function optionMatch(scrutinee: Expr, binder: string, someBody: Expr, noneBody: Expr): Expr {
   return {
@@ -862,6 +865,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Keep the resolved type so a contextually real literal retains its cast.
       if (e.op === "-" && e.expr.kind === "num")
         return lowerExpr({ ...e.expr, value: -e.expr.value, ty: e.ty }, binds);
+      // Negated logical connective with non-bool operand(s): `!(arr || flag)`.
+      if (e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "||" || e.expr.op === "&&") && e.expr.ty.kind !== "bool")
+        return { kind: "unop", op: "¬", expr: lowerExpr(asCondition(e.expr), binds) };
       // String truthiness: !str → str == ""
       if (e.op === "!" && e.expr.ty.kind === "string")
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "str", value: "" } };
@@ -896,7 +902,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const { premises, conclusion } = flattenImpl(e);
         return {
           kind: "implies",
-          premises: premises.map(p => transformExpr(p.ty.kind === "optional" || p.ty.kind === "nullish" ? asCondition(p) : p)),
+          premises: premises.map(p => transformExpr(p.ty.kind === "optional" || p.ty.kind === "nullish" ? asCondition(p) : asBoolLogical(p))),
           conclusion: transformExpr(conclusion),
         };
       }
@@ -1762,7 +1768,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "someMatch": {
       const scrutinee = lowerExpr(e.scrutinee, binds);
-      const path = asTAccessPath(e.scrutinee);
+      const path = e.preBound ? null : asTAccessPath(e.scrutinee);
       // Path scrutinees need substitution; complex scrutinees already use
       // the binder. Keep lifted calls in the arm that introduces that binder.
       const replaced = path
@@ -2470,15 +2476,12 @@ let _cmpCounter = 0;
 // from firing inside specifications.
 let _inSpec = false;
 
-function transformSpecExpr(e: TExpr): Expr {
+function inSpec<T>(f: () => T): T {
   const prev = _inSpec;
   _inSpec = true;
-  try {
-    return transformExpr(e);
-  } finally {
-    _inSpec = prev;
-  }
+  try { return f(); } finally { _inSpec = prev; }
 }
+const transformSpecExpr = (e: TExpr): Expr => inSpec(() => transformExpr(asBoolLogical(e)));
 
 /** Resolve a named type alias in `typeDecls` to its underlying type. */
 function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
@@ -2551,13 +2554,13 @@ function transformDecreasesExpr(e: TExpr): Expr {
   if (_opts.backend === "lean") {
     const natExpr = tryLowerAsNat(e);
     if (natExpr) return natExpr;
-    const lowered = transformSpecExpr(e);
+    const lowered = inSpec(() => transformExpr(e));
     if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
       return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
     }
     return lowered;
   }
-  return transformSpecExpr(e);
+  return inSpec(() => transformExpr(e));
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
@@ -3186,47 +3189,6 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
 }
 
-/** A pure access path — chain of field accesses rooted at a var. */
-interface AccessPath { rootVar: string; fields: string[] }
-
-function asTAccessPath(e: TExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
-  if (e.kind === "checkedUnwrap") return asTAccessPath(e.expr);
-  if (e.kind === "field") {
-    const inner = asTAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
-  }
-  return null;
-}
-
-/** Does TExpr `e` match the given access path exactly? */
-function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
-  const collected: string[] = [];
-  let cur = e;
-  while (cur.kind === "field" || cur.kind === "checkedUnwrap") {
-    if (cur.kind === "field") { collected.unshift(cur.field); cur = cur.obj; }
-    else { cur = cur.expr; }
-  }
-  if (cur.kind !== "var" || cur.name !== path.rootVar) return false;
-  if (collected.length !== path.fields.length) return false;
-  return collected.every((f, i) => f === path.fields[i]);
-}
-
-/** Replace every read of `path` with `var(binder, binderTy)`. Extraction
- *  leaves no binding that shadows another (see LexicalNames), so the name
- *  identifies the variable, also inside a lambda that captures it. */
-function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
-  return mapTExpr(expr, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
-}
-
-function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
-  return stmts.map(s => mapTStmt(s, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
-}
-
-
 // ── Pure function generation ─────────────────────────────────
 
 function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | null {
@@ -3665,7 +3627,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       for (const e of fn.ensures) {
         const m = ensuresToMatch(e, mod.typeDecls);
         if (m) ensures.push(m);
-        else ensures.push(transformExpr(e));
+        else ensures.push(transformExpr(asBoolLogical(e)));
       }
     } finally {
       _inSpec = prevInSpec;

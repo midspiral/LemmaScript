@@ -136,10 +136,10 @@ function extendScope(scope: Scope, names: { name: string; ty: Ty }[]): Scope {
   return { types: extendStorageTypes(scope.types, names) };
 }
 
-function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty): Scope {
+function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty, preBound?: true): Scope {
   const types = new Map(scope.types);
   types.set(binder, binderTy);
-  const key = pathKey(scrutinee);
+  const key = preBound ? null : pathKey(scrutinee);
   if (key !== null) types.set(key, binderTy);
   return { types };
 }
@@ -328,7 +328,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
     }
     case "someMatch": {
       const scrutinee = rewritePresenceOperand(e.scrutinee, scope, mod);
-      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
+      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy, e.preBound);
       return {
         ...e,
         scrutinee,

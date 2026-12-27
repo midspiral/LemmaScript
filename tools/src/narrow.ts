@@ -35,11 +35,11 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTStmt, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
+import { anyTExpr, anyTStmt, asTAccessPath, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
-  optionalPresentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
+  optionalPresentFact, canBeFalsy, leadingPresent, leadingIsArray, flattenOr, noneDetector,
   excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
@@ -49,19 +49,24 @@ import { insertCheckedUnwraps, isNullable } from "./checked-reads.js";
 
 // ── Walkers ──────────────────────────────────────────────────
 
-function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
-  const r = recurseExpr(e, ctx);
-  return ruleValueOr(r, ctx) ?? ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ??
+function walkExpr(e: TExpr, ctx: CondCtx, inCond = false): TExpr {
+  const r = recurseExpr(e, ctx, inCond);
+  return (inCond ? null : ruleValueOr(r, ctx)) ?? ruleNullishIndex(r, ctx) ?? ruleNullish(r, ctx) ??
     ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ??
     ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ??
     ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ??
-    ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ??
+    ruleConditionalAndOptional(r, ctx, inCond) ?? ruleConditionalOptionalSimple(r, ctx) ??
     ruleConditionalInMap(r, ctx) ?? r;
 }
 
-function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
-  const re = (x: TExpr) => walkExpr(x, ctx);
-  if (e.kind === "someMatch") return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
+function recurseExpr(e: TExpr, ctx: CondCtx, inCond: boolean): TExpr {
+  const re = (x: TExpr) => walkExpr(x, ctx), rc = (x: TExpr) => walkExpr(x, ctx, true), r = (x: TExpr) => walkExpr(x, ctx, inCond);
+  if (e.kind === "conditional") return { ...e, cond: rc(e.cond), then: r(e.then), else: r(e.else) };
+  if (e.kind === "unop" && e.op === "!") return { ...e, expr: rc(e.expr) };
+  if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return { ...e, left: r(e.left), right: r(e.right) };
+  if (e.kind === "binop" && (e.op === "==>" || e.op === "<==>")) return { ...e, left: rc(e.left), right: rc(e.right) };
+  if (e.kind === "forall" || e.kind === "exists") return { ...e, body: rc(e.body) };
+  if (e.kind === "someMatch") return { ...e, someBody: r(e.someBody), noneBody: r(e.noneBody) };
   if (e.kind === "lambda") return { ...e, body: walkStmts(e.body, ctx) };
   return mapTExprChildren(e, re);
 }
@@ -102,9 +107,13 @@ function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
 }
 
 function recurseStmt(s: TStmt, ctx: CondCtx): TStmt {
-  const rs = (x: TStmt[]) => walkStmts(x, ctx);
+  const re = (x: TExpr) => walkExpr(x, ctx), rc = (x: TExpr) => walkExpr(x, ctx, true), rs = (x: TStmt[]) => walkStmts(x, ctx);
   if (s.kind === "someMatch") return { ...s, someBody: rs(s.someBody), noneBody: rs(s.noneBody) };
-  return mapTStmtChildren(s, x => walkExpr(x, ctx), rs);
+  if (s.kind === "if") return { ...s, cond: rc(s.cond), then: rs(s.then), else: rs(s.else) };
+  if (s.kind === "assert") return { ...s, expr: rc(s.expr) };
+  if (s.kind === "while") return { ...s, cond: rc(s.cond), invariants: s.invariants.map(rc), decreases: s.decreases && re(s.decreases), doneWith: s.doneWith && rc(s.doneWith), body: rs(s.body) };
+  if (s.kind === "forof") return { ...s, iterable: re(s.iterable), invariants: s.invariants.map(rc), doneWith: s.doneWith && rc(s.doneWith), body: rs(s.body) };
+  return mapTStmtChildren(s, re, rs);
 }
 
 function isTerminating(stmts: TStmt[]): boolean {
@@ -243,6 +252,16 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   return { kind: "someMatch", scrutinee: oc.obj, binder, binderTy: innerTy, someBody, noneBody: s.then };
 }
 
+/** When `noneBody` is copied into `someBody` and still mentions `check.scrutinee`
+ *  at its outer optional type, pre-bind `parts` only so `noneBody` stays untouched. */
+function preBindParts(check: PresentFact, noneBody: TExpr, parts: TExpr[], ctx: CondCtx): { check: PresentFact; parts: TExpr[]; preBound?: true } | null {
+  if (!anyTExpr(noneBody, x => exprEqual(x, check.scrutinee), true, true)) return { check, parts };
+  const path = asTAccessPath(check.scrutinee);
+  if (!path) return null;
+  const binder = freshOcBinder(ctx);
+  return { check: { ...check, binder }, parts: parts.map(p => replacePathInTExpr(p, path, binder, check.innerTy)), preBound: true };
+}
+
 /** Driver (expression): `e !== undefined ? a : b` — presence fact in
  *  ternary position. */
 function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
@@ -251,7 +270,8 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
   if (!check) return null;
   const someBody = check.negated ? e.else : e.then;
   const noneBody = check.negated ? e.then : e.else;
-  return presentMatchExpr(check, someBody, noneBody, e.ty, ctx);
+  const pb = canBeFalsy(check, ctx) ? preBindParts(check, noneBody, [someBody], ctx) : { check, parts: [someBody] };
+  return pb ? presentMatchExpr(pb.check, pb.parts[0], noneBody, e.ty, ctx, pb.preBound) : null;
 }
 
 /** Driver (expression): `(path !== undefined [&& rest]) ==> B` or
@@ -280,7 +300,7 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
     ? { kind: "binop", op: "==>", left: restCond, right: e.right, ty: { kind: "bool" } }
     : e.right;
   const boolTy = { kind: "bool" as const };
-  return presentMatchExpr(check, walkExpr(innerBody, ctx), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
+  return presentMatchExpr(check, walkExpr(innerBody, ctx, true), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
 /** Driver (expression): `left ?? right` — nullish coalescing.
@@ -310,7 +330,7 @@ function coalesce(scrutinee: TExpr, binderTy: Ty, noneBody: TExpr, ty: Ty, ctx: 
 /** `x || y` on a nullable value is `keepTruthy(x) ?? y`. Only the
  *  selection of x is conditional here. The fallback occurs exactly once. */
 function ruleValueOr(e: TExpr, ctx: CondCtx): TExpr | null {
-  if (e.kind !== "binop" || e.op !== "||" || !isNullable(e.left.ty)) return null;
+  if (e.kind !== "binop" || e.op !== "||" || !isNullable(e.left.ty) || e.ty.kind === "unknown") return null;
   const inner = e.left.ty.inner;
   let candidate = e.left;
   if (!isAlwaysTruthyTy(inner, ctx.decls, ctx.classNames)) {
@@ -497,16 +517,14 @@ function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
  *  Walks the inner conditional back through narrow so chained checks become
  *  nested someMatches. Each arm keeps its own lifted calls, including
  *  in a let initializer where eagerly evaluating `b` would be incorrect. */
-function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx): TExpr | null {
+function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx, inCond: boolean): TExpr | null {
   if (e.kind !== "conditional") return null;
   const extracted = leadingPresent(e.cond);
   if (!extracted) return null;
-  const { check, restCond } = extracted;
-  const innerCond: TExpr = {
-    kind: "conditional",
-    cond: restCond, then: e.then, else: e.else, ty: e.ty,
-  };
-  return presentMatchExpr(check, walkExpr(innerCond, ctx), e.else, e.ty, ctx);
+  const pb = preBindParts(extracted.check, e.else, [extracted.restCond, e.then], ctx);
+  if (!pb) return null;
+  const innerCond: TExpr = { kind: "conditional", cond: pb.parts[0], then: pb.parts[1], else: e.else, ty: e.ty };
+  return presentMatchExpr(pb.check, walkExpr(innerCond, ctx, inCond), e.else, e.ty, ctx, pb.preBound);
 }
 
 // ── Variant drivers (discriminants and synth array-unions) ──
@@ -693,8 +711,8 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
   return {
     ...fn,
-    requires: fn.requires.map(e => walkExpr(e, specCtx)),
-    ensures: fn.ensures.map(e => walkExpr(e, specCtx)),
+    requires: fn.requires.map(e => walkExpr(e, specCtx, true)),
+    ensures: fn.ensures.map(e => walkExpr(e, specCtx, true)),
     decreases: fn.decreases ? walkExpr(fn.decreases, specCtx) : null,
     body: walkStmts(fn.body, bodyCtx),
   };

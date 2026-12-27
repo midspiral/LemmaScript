@@ -495,13 +495,16 @@ export function capturesResult(e: Expr, name: string): boolean {
  *  local still duplicate-declares against a method's out-parameter in Dafny. */
 export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
   let hit = false;
+  const checkExpr = (e: Expr): void => {
+    if (!hit) e.kind === "doBlock" ? e.body.forEach(check) : forEachExprChild(e, checkExpr);
+  };
   const check = (s: Stmt): void => {
     if (hit) return;
     if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
     if ((s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") && s.target === name) { hit = true; return; }
     if (s.kind === "forin" && s.idx === name) { hit = true; return; }
     if (s.kind === "match" && s.arms.some(a => patternBinds(a.pattern, name))) { hit = true; return; }
-    forEachStmtChild(s, undefined, check, false);
+    forEachStmtChild(s, checkExpr, check, false);
   };
   for (const s of stmts) { check(s); if (hit) return true; }
   return false;
