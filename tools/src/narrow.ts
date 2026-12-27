@@ -55,18 +55,17 @@ function walkExpr(e: TExpr, ctx: CondCtx, inCond = false): TExpr {
     ruleOptChainIndex(r, ctx) ?? ruleOptChain(r, ctx) ??
     ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ??
     ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ??
-    ruleConditionalAndOptional(r, ctx, inCond) ?? ruleConditionalOptionalSimple(r, ctx) ??
+    ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ??
     ruleConditionalInMap(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx, inCond: boolean): TExpr {
   const re = (x: TExpr) => walkExpr(x, ctx), rc = (x: TExpr) => walkExpr(x, ctx, true), r = (x: TExpr) => walkExpr(x, ctx, inCond);
-  if (e.kind === "conditional") return { ...e, cond: rc(e.cond), then: r(e.then), else: r(e.else) };
+  if (e.kind === "conditional") return { ...e, cond: rc(e.cond), then: re(e.then), else: re(e.else) };
   if (e.kind === "unop" && e.op === "!") return { ...e, expr: rc(e.expr) };
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return { ...e, left: r(e.left), right: r(e.right) };
-  if (e.kind === "binop" && (e.op === "==>" || e.op === "<==>")) return { ...e, left: rc(e.left), right: rc(e.right) };
-  if (e.kind === "forall" || e.kind === "exists") return { ...e, body: rc(e.body) };
-  if (e.kind === "someMatch") return { ...e, someBody: r(e.someBody), noneBody: r(e.noneBody) };
+  if (e.kind === "binop" && e.op === "==>") return { ...e, left: rc(e.left), right: re(e.right) };
+  if (e.kind === "someMatch") return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
   if (e.kind === "lambda") return { ...e, body: walkStmts(e.body, ctx) };
   return mapTExprChildren(e, re);
 }
@@ -300,7 +299,7 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
     ? { kind: "binop", op: "==>", left: restCond, right: e.right, ty: { kind: "bool" } }
     : e.right;
   const boolTy = { kind: "bool" as const };
-  return presentMatchExpr(check, walkExpr(innerBody, ctx, true), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
+  return presentMatchExpr(check, walkExpr(innerBody, ctx), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
 /** Driver (expression): `left ?? right` — nullish coalescing.
@@ -517,14 +516,14 @@ function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
  *  Walks the inner conditional back through narrow so chained checks become
  *  nested someMatches. Each arm keeps its own lifted calls, including
  *  in a let initializer where eagerly evaluating `b` would be incorrect. */
-function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx, inCond: boolean): TExpr | null {
+function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "conditional") return null;
-  const extracted = leadingPresent(e.cond);
+  const extracted = leadingPresent(e.cond, true);
   if (!extracted) return null;
   const pb = preBindParts(extracted.check, e.else, [extracted.restCond, e.then], ctx);
   if (!pb) return null;
   const innerCond: TExpr = { kind: "conditional", cond: pb.parts[0], then: pb.parts[1], else: e.else, ty: e.ty };
-  return presentMatchExpr(pb.check, walkExpr(innerCond, ctx, inCond), e.else, e.ty, ctx, pb.preBound);
+  return presentMatchExpr(pb.check, walkExpr(innerCond, ctx), e.else, e.ty, ctx, pb.preBound);
 }
 
 // ── Variant drivers (discriminants and synth array-unions) ──

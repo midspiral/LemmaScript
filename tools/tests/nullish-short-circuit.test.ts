@@ -314,6 +314,8 @@ export function condNestedOptNat(b: boolean, c: boolean, d: boolean): number | u
   const lean = compileLean(src);
   assert.match(lean, /let _branch\d+ : Int ← \(do/, lean);
   assert.match(lean, /let _branch\d+ : Option Int ← \(do/, lean);
+  assert.match(lean, /Option\.some \(-1\)/, lean);
+  assert.doesNotMatch(lean, /Option\.some -1\b/, lean);
   assert.doesNotMatch(lean, /let (?:mut )?_branch\d+ : (?:Option )?Nat\b/, lean);
 
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -364,6 +366,96 @@ export function isSafeBig(x: bigint, b: boolean): boolean {
   const pureBigIntLean = compileLean(pureBigIntSrc);
   assert.match(pureBigIntLean, /def isSafeBig[\s\S]*?false/, pureBigIntLean);
   assert.doesNotMatch(pureBigIntLean, /9007199254740991/, pureBigIntLean);
+});
+
+test("Lean handles optional-bool || bool in condition, negated always-truthy call, and earlier call before presence", () => {
+  const src = `
+export function firstPure(rows: number[][]): number[] {
+  //@ requires rows.length > 0
+  return rows[0];
+}
+
+export function firstImpure(rows: number[][]): number[] {
+  //@ requires rows.length > 0
+  let r = rows[0];
+  r = rows[0];
+  return r;
+}
+
+export function positivePure(x: number): boolean {
+  //@ requires x > 0
+  return x > 0;
+}
+
+export function positiveImpure(x: number): boolean {
+  //@ requires x > 0
+  let r = x > 0;
+  r = !r;
+  return !r;
+}
+
+export function condOptBoolOrBoolPure(a: boolean | undefined, b: boolean): number {
+  return (a || b) ? 1 : 0;
+}
+
+export function condOptBoolOrBoolImpure(a: boolean | undefined, b: boolean): number {
+  let k = 0;
+  k = 1;
+  return (a || b) ? 1 : 0;
+}
+
+export function condNestedOptBool(flag: boolean, a: boolean | undefined, b: boolean, c: boolean): number {
+  return (flag ? (a || b) : c) ? 1 : 0;
+}
+
+export function negOrPure(a: number[] | undefined, rows: number[][]): boolean {
+  //@ requires a !== undefined || rows.length > 0
+  return !(a || firstPure(rows));
+}
+
+export function negOrImpure(a: number[] | undefined, rows: number[][]): boolean {
+  //@ requires a !== undefined || rows.length > 0
+  return !(a || firstImpure(rows));
+}
+
+export function earlierPure(x: number, a: number | undefined): number {
+  //@ requires x > 0
+  return positivePure(x) && a !== undefined ? a : 0;
+}
+
+export function earlierImpure(x: number, a: number | undefined): number {
+  //@ requires x > 0
+  return positiveImpure(x) && a !== undefined ? a : 0;
+}
+`;
+  const { types, def } = compileLeanParts(src);
+  // `(a || b) ? 1 : 0` unwraps `a : Option Bool` and uses computational `||` (not `a || b` or `∨`).
+  assert.match(types, /def condOptBoolOrBoolPure[\s\S]*?if \(match a with \| \.some _value => _value \| \.none => false\) \|\| b then/, types);
+  assert.match(def, /method condOptBoolOrBoolImpure[\s\S]*?if \(match a with \| \.some _value => _value \| \.none => false\) \|\| b then/, def);
+  assert.doesNotMatch(types + def, /\ba\s*(?:\|\||∨)\s*b\b/, types + def);
+  // `!(a || firstPure(rows))` preserves `firstPure rows` in a parenthesized inline `let`.
+  assert.match(types, /def negOrPure[\s\S]*?\(let _truthy\d+ := firstPure rows; true\)/, types);
+  // `!(a || firstImpure(rows))` lifts `firstImpure rows` inside the false branch only.
+  assert.match(def, /method negOrImpure[\s\S]*?if !?\(_branch\d+\) then\n\s+let _t\d+ ← firstImpure rows/, def);
+  // `positive(x) && a !== undefined ? a : 0` evaluates `positive` before checking `a`.
+  assert.match(types, /def earlierPure[\s\S]*?if _h\d+ : positivePure x && \(match a with \| \.some _ => true \| \.none => false\) then/, types);
+  assert.match(def, /method earlierImpure[\s\S]*?let (_t\d+) ← positiveImpure x\n\s+return \(if _h\d+ : \1 && \(match a with \| \.some _ => true \| \.none => false\) then/, def);
+
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const workDir = mkdtempSync(path.join(tmpdir(), "lsc-cond-optbool-lean-"));
+    try {
+      const pureBody = types
+        .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
+        .replace(/^import .*\n/gm, "");
+      const leanCheck = path.join(workDir, "CondOptBoolCheck.lean");
+      writeFileSync(leanCheck, pureBody);
+      const res = spawnSync("lean", [leanCheck], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(res.status, 0, `Lean pure check failed:\n${pureBody}\n${res.stdout}\n${res.stderr}`);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("Dafny switch on Array.isArray ternary keeps destructor inside ArrayBranch arm", () => {
@@ -672,6 +764,51 @@ export function condHeterogeneousOr(
   return 0;
 }
 
+export function condOptBoolOrBool(flag: boolean, a: boolean | undefined, b: boolean, c: boolean): number {
+  //@ verify
+  //@ ensures a === undefined && !b ==> \\result === 0
+  //@ ensures b ==> \\result === 1
+  if (!((a || b) || c)) return 0;
+  const nested = (flag ? (a || b) : c) ? 1 : 0;
+  return nested * 0 + ((a || b) ? 1 : 0);
+}
+
+export function firstPure(rows: number[][]): number[] {
+  //@ verify
+  //@ requires rows.length > 0
+  return rows[0];
+}
+
+export function firstImpure(rows: number[][]): number[] {
+  //@ verify
+  //@ requires rows.length > 0
+  let r = rows[0];
+  r = rows[0];
+  return r;
+}
+
+export function guardedNegOrAlwaysTruthyCall(a: number[] | undefined, rows: number[][]): boolean {
+  //@ verify
+  //@ requires a !== undefined || rows.length > 0
+  //@ ensures \\result === false
+  return !(a || firstPure(rows)) || !(a || firstImpure(rows));
+}
+
+export function positivePure(x: number): boolean {
+  //@ verify
+  //@ requires x > 0
+  return x > 0;
+}
+
+export function guardedEarlierCallBeforePresence(x: number, a: number | undefined): number {
+  //@ verify
+  //@ requires x > 0
+  //@ ensures a === undefined ==> \\result === 0
+  const p = positivePure(x) && a !== undefined ? a : 0;
+  const q = checkBoolPos(x) && a !== undefined ? a : 0;
+  return p * 0 + q;
+}
+
 export function checkBoolPos(x: number): boolean {
   //@ verify
   //@ requires x > 0
@@ -741,6 +878,58 @@ export function f(arr: number[] | undefined, x: number): number {
 `);
     assert.notEqual(unguardedCondCall.status, 0);
     assert.match(unguardedCondCall.stdout + unguardedCondCall.stderr, /precondition.*could not be proved|precondition.*might not hold/);
+
+    const unguardedNegTruthyCases = [
+      `export function first(rows: number[][]): number[] {
+        //@ verify
+        //@ requires rows.length > 0
+        return rows[0];
+      }
+      export function f(a: number[] | undefined, rows: number[][]): boolean {
+        //@ verify
+        //@ ensures \\result === false
+        return !(a || first(rows));
+      }`,
+      `export function first(rows: number[][]): number[] {
+        //@ verify
+        //@ requires rows.length > 0
+        let r = rows[0];
+        r = rows[0];
+        return r;
+      }
+      export function f(a: number[] | undefined, rows: number[][]): boolean {
+        //@ verify
+        //@ ensures \\result === false
+        return !(a || first(rows));
+      }`,
+      `export function positive(x: number): boolean {
+        //@ verify
+        //@ requires x > 0
+        let r = x > 0;
+        r = !r;
+        return !r;
+      }
+      export function f(x: number, a: number | undefined): number {
+        //@ verify
+        //@ requires a === undefined
+        return positive(x) && a !== undefined ? a : 0;
+      }`,
+      `export function positive(x: number): boolean {
+        //@ verify
+        //@ requires x > 0
+        return x > 0;
+      }
+      export function f(x: number, a: number | undefined): number {
+        //@ verify
+        //@ requires a === undefined
+        return positive(x) && a !== undefined ? a : 0;
+      }`,
+    ];
+    for (const [i, body] of unguardedNegTruthyCases.entries()) {
+      const res = runDafnyCheck(workDir, `unguarded_p1_${i}.ts`, body);
+      assert.notEqual(res.status, 0, body);
+      assert.match(res.stdout + res.stderr, /precondition.*could not be proved|precondition.*might not hold/, body + res.stdout + res.stderr);
+    }
 
     const falseCondCases = [
       `export function f(arr: number[] | undefined, flag: boolean): number {

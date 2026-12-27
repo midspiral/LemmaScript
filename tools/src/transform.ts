@@ -368,9 +368,9 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
-  if (e.ty.kind === "bool") return e;
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
     return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
+  if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
   if (e.ty.kind === "string")
@@ -387,13 +387,27 @@ function asCondition(e: TExpr): TExpr {
   // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
   // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
   // Undeclared/opaque user types are left un-folded so verification fails closed.
+  // Preserve expressions with preconditions (calls, indexing, etc.) via `!(!e)`
+  // so lowering still verifies them on the selected branch.
   if (canFoldAlwaysTruthyExpr(e))
-    return { kind: "bool", value: true, ty: bool };
+    return hasPreconditionExpr(e)
+      ? { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool }
+      : { kind: "bool", value: true, ty: bool };
   return e;
 }
 
 const asBoolLogical = (e: TExpr): TExpr =>
-  e.kind === "binop" && (e.op === "||" || e.op === "&&") && e.ty.kind !== "bool" ? asCondition(e) : e;
+  e.kind === "binop" && (e.op === "||" || e.op === "&&") ? asCondition(e) : e;
+
+/** Evaluate an always-truthy operand for its preconditions/side effects before
+ *  yielding the constant truthiness result (`true` for `!!e`, `false` for `!e`). */
+function lowerAlwaysTruthy(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
+  const val: Expr = { kind: "bool", value: result };
+  const bindsBefore = binds?.length ?? 0;
+  const lowered = lowerExpr(e, binds);
+  if (!hasPreconditionExpr(e) || (binds && binds.length > bindsBefore && lowered.kind === "var")) return val;
+  return { kind: "let", name: freshName(`_truthy${_liftCounter++}`), value: lowered, body: val };
+}
 
 function optionMatch(scrutinee: Expr, binder: string, someBody: Expr, noneBody: Expr): Expr {
   return {
@@ -865,8 +879,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Keep the resolved type so a contextually real literal retains its cast.
       if (e.op === "-" && e.expr.kind === "num")
         return lowerExpr({ ...e.expr, value: -e.expr.value, ty: e.ty }, binds);
-      // Negated logical connective with non-bool operand(s): `!(arr || flag)`.
-      if (e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "||" || e.expr.op === "&&") && e.expr.ty.kind !== "bool")
+      // Negated logical connective: distribute condition coercion over operands.
+      if (e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "||" || e.expr.op === "&&"))
         return { kind: "unop", op: "¬", expr: lowerExpr(asCondition(e.expr), binds) };
       // String truthiness: !str → str == ""
       if (e.op === "!" && e.expr.ty.kind === "string")
@@ -883,11 +897,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
       // Object truthiness: known always-truthy types (arrays, records, classes,
-      // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
-      // or opaque user types stay un-folded so Dafny rejects them (fail closed).
+      // discriminated unions, maps, sets, tuples) have `!!x === true` / `!x === false`,
+      // while preserving any preconditions or lifted side effects on `x`.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" && canFoldAlwaysTruthyExpr(e.expr.expr)) {
+        return lowerAlwaysTruthy(e.expr.expr, true, binds);
+      }
       if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
-        lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
-        return { kind: "bool", value: false };
+        return lowerAlwaysTruthy(e.expr, false, binds);
       }
       const inner = lowerExpr(e.expr, binds);
       if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {
@@ -2991,10 +3007,10 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "ghostLet":
-      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
+      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: inSpec(() => transformExpr(s.init)) }];
 
     case "ghostAssign":
-      return [{ kind: "ghostAssign", target: s.target, value: transformSpecExpr(s.value) }];
+      return [{ kind: "ghostAssign", target: s.target, value: inSpec(() => transformExpr(s.value)) }];
 
     case "assert":
       return [{ kind: "assert", expr: transformSpecExpr(s.expr), assumed: s.assumed }];
@@ -3676,7 +3692,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       returnType: fn.returnTy,
       requires: fn.requires.map(transformSpecExpr),
       ensures,
-      decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+      decreases: fn.decreases ? inSpec(() => transformExpr(fn.decreases!)) : null,
       body,
     };
   });

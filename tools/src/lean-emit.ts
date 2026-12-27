@@ -406,6 +406,14 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
     ? `(${inner})` : inner;
 }
 
+/** Switch to Bool connectives for an `if` condition that puts a `match` or
+ *  discriminator under ∧/∨/¬ (Lean cannot synthesize `Decidable` through a Prop match). */
+function emitIfCond(cond: Expr): string {
+  const prev = _boolCtx;
+  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) _boolCtx = true;
+  try { return emitExpr(cond); } finally { _boolCtx = prev; }
+}
+
 function emitExpr(e: Expr, parentPrec?: number): string {
   switch (e.kind) {
     // `undefined` is the IR's spelling of the absent optional (mirrors dafny-emit's None)
@@ -424,9 +432,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // and where the expected type is clear from context).
       const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
-      const args = e.args.map(a =>
-        (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
-      );
+      const args = e.args.map(a => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || s.startsWith("-")) ? `(${s})` : s;
+      });
       return `${head} ${args.join(" ")}`;
     }
     case "arrayLiteral":
@@ -756,7 +765,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
         const h = freshName(`_h${_depIfCounter++}`);
         const t = emitExpr(e.then);
@@ -765,7 +774,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const fExpr = _boolCtx && isPropValued(e.else) ? `decide (${f})` : f;
         return `(if ${h} : ${condProp} then (${tExpr}) else (${fExpr}))`;
       }
-      return `if ${emitExpr(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
+      return `if ${emitIfCond(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
     }
 
     case "match": {
@@ -782,7 +791,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "let": {
       const letName = escapeName(e.name);
-      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish")) {
+      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish") || e.name.startsWith("_truthy")) {
         return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
       return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
@@ -1174,12 +1183,12 @@ function emitPureExpr(e: Expr, indent: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
         const h = freshName(`_h${_depIfCounter++}`);
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
-      return `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
+      return `${pad}if ${emitIfCond(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
     }
     case "match": {
       const lines = [`${pad}match ${emitExpr(e.scrutinee)} with`];

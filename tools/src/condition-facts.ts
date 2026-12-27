@@ -286,14 +286,17 @@ export const bound = (f: PresentFact): TExpr =>
  *  whose root an earlier check unwraps, so the left subtree must be searched
  *  before the right operand. Keep the remaining conjuncts in their original
  *  relative order. */
-export function extractConjunct<C>(cond: TExpr, parse: (e: TExpr) => C | null): { check: C; restCond: TExpr } | null {
+export function extractConjunct<C>(
+  cond: TExpr, parse: (e: TExpr) => C | null, leftmostOnly = false,
+): { check: C; restCond: TExpr } | null {
   if (cond.kind !== "binop" || cond.op !== "&&") return null;
   const left = parse(cond.left);
   if (left) return { check: left, restCond: cond.right };
   if (cond.left.kind === "binop" && cond.left.op === "&&") {
-    const inner = extractConjunct(cond.left, parse);
+    const inner = extractConjunct(cond.left, parse, leftmostOnly);
     if (inner) return { check: inner.check, restCond: { ...cond, left: inner.restCond } as TExpr };
   }
+  if (leftmostOnly) return null;
   const right = parse(cond.right);
   if (right) return { check: right, restCond: cond.left };
   if (cond.right.kind === "binop" && cond.right.op === "&&") {
@@ -305,11 +308,11 @@ export function extractConjunct<C>(cond: TExpr, parse: (e: TExpr) => C | null): 
 
 /** The first positive presence fact in source order, plus the residual.
  *  It becomes the outermost match, keeping later path checks in its arm. */
-export function leadingPresent(cond: TExpr): { check: PresentFact; restCond: TExpr } | null {
+export function leadingPresent(cond: TExpr, leftmostOnly = false): { check: PresentFact; restCond: TExpr } | null {
   return extractConjunct(cond, e => {
     const f = optionalPresentFact(e);
     return f && !f.negated ? f : null;
-  });
+  }, leftmostOnly);
 }
 
 // ── `||`-chain analysis (De Morgan): None-detectors ─────────
