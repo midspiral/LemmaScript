@@ -71,7 +71,15 @@ function mustHavoc(e: TExpr): boolean {
 
 // ── structural recursion helpers ────────────────────────────
 
+// A resolved static builtin such as Math.abs has an opaque namespace.
+// Its arguments are evaluated, but the callee is not a data read.
+function isStaticBuiltin(e: Extract<TExpr, { kind: "call" }>): boolean {
+  return e.callKind === "pure" && !e.fnField &&
+    e.fn.kind === "field" && e.fn.obj.kind === "var";
+}
+
 function forEachChildExpr(e: TExpr, f: (c: TExpr) => void): void {
+  if (e.kind === "call" && isStaticBuiltin(e)) { e.args.forEach(f); return; }
   if (e.kind === "optChain") { f(e.obj); return; }
   if (e.kind === "lambda") { e.body.forEach(s => forEachChildExprInStmt(s, f)); return; }
   forEachTExprChild(e, f);
@@ -205,6 +213,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     }
     return { kind: "havoc", ty: e.ty };
   }
+  if (e.kind === "call" && isStaticBuiltin(e)) return { ...e, args: e.args.map(a => rewriteExpr(a, hoisted)) };
   if (e.kind === "optChain") return { ...e, obj: rewriteExpr(e.obj, hoisted) };
   // A lambda body is its own statement scope; rewrite it independently
   // (its hoists belong inside the lambda, not the enclosing statement).

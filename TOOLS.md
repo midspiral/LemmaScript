@@ -59,7 +59,7 @@ Shared exhaustive traversal combinators for all three IRs (`forEach*Child`, `map
 
 **Auto-havoc** (`autohavoc.ts`): Opt-in (`//@ autohavoc`) Typed IR pass run after narrow. Replaces unmodellable expressions with arbitrary `havoc` values while preserving contracted sinks (`//@ requires`); no-op unless a function opts in.
 
-**Transform** (`transform.ts` + `place-lowering.ts` + self-verified `places.ts`): Typed IR → IR. Consumes resolved types and classifications. Pattern-matches on `ty` to decide: constructor vs string, `.toNat` vs direct, `if` vs `match`, pure def vs method. Configured with `TransformOptions` for backend-specific behavior (`backend`, `monadic`). Lowers `someMatch` to IR `match` Some/None — substituting the binder for any pure access path scrutinee, or lowering naively when the scrutinee is complex (narrow pre-bound the someBody) — and routes in-place mutations through `Place` write-back frames so `someMatch` binders and underlying `Option` storage stay in sync. Imperative union `switch` / `tagMatch` arms match with wildcards and operate directly on live scrutinee storage (while pure functions destructure into match binders). For executable optional comparisons with precondition-bearing operands, hoists the operand into `let _cmpN` before matching.
+**Transform** (`transform.ts` + `place-lowering.ts` + self-verified `places.ts`): Typed IR → IR. Consumes resolved types and classifications. Pattern-matches on `ty` to decide: constructor vs string, `.toNat` vs direct, `if` vs `match`, pure def vs method. Configured with `TransformOptions` for backend-specific behavior (`backend`, `monadic`). Lowers `someMatch` to a presence test on `Option` or `Nullish` — substituting the binder for any pure access path scrutinee, or lowering naively when the scrutinee is complex (narrow pre-bound the someBody) — and routes in-place mutations through `Place` write-back frames so `someMatch` binders and underlying `Option` storage stay in sync. Imperative union `switch` / `tagMatch` arms match with wildcards and operate directly on live scrutinee storage (while pure functions destructure into match binders). For executable optional comparisons with precondition-bearing operands, hoists the operand into `let _cmpN` before matching.
 
 For array callbacks, transform invokes `lowerIndexedCallback` from `callback-lowering.ts` after lowering the receiver and arguments. This shared adapter constructs ordinary IR inside transform; it does not run as a separate module-wide phase.
 
@@ -247,7 +247,6 @@ Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare
 | `if (e !== undefined && rest) S` (no else) | `someMatch e { Some(_e_val) => if rest S, None => {} }` |
 | `e !== undefined && rest` (bare expression statement — the `if`-less guard idiom) | `someMatch e { Some(_e_val) => rest;, None => {} }` |
 | `if (a === undefined \|\| b === undefined \|\| ...) terminate; rest` | nested `someMatch` for each var, deepest body is rest |
-| `let x = (e_opt && rest) ? a : b` (statement, impure-OK guard) | `var x := b; someMatch e_opt { Some(_v) => { if rest { x := a } } }` |
 
 **Statement-level rules — discriminated-union narrowing** (emit `tagMatch` IR)
 
@@ -264,16 +263,17 @@ For the chain and neg-early-return rules, the `Array.isArray(x)` / `!Array.isArr
 | Pattern | Rewrites to |
 |---------|-------------|
 | `e !== undefined ? a : b` | `someMatch e { Some(_e_val) => a, None => b }` |
-| `e !== undefined && rest ? a : b` (pure rest) | `someMatch e { Some(_e_val) => if rest then a else b, None => b }` |
+| `e !== undefined && rest ? a : b` | `someMatch e { Some(_e_val) => if rest then a else b, None => b }` |
 | `opt ? a : b` (truthiness; cond is optional-typed) | `someMatch opt { Some(_opt_val) => a, None => b }` |
 | `left ?? right` (nullish coalescing) | `someMatch left { Some(_v) => _v, None => right }` |
+| `left \|\| right` (nullable left) | Drop falsy payloads from `left`, then use the same match as `??`. |
 | `path !== undefined [&& rest] ==> B` (spec implication) | `someMatch path { Some(_p_val) => (rest ==> B), None => true }` |
 | `optChain(obj, chain)` (from extract's `obj?.<chain>` — chain may be field/call/index steps) | `someMatch obj { Some(_oc{N}_val) => apply(chain, _oc{N}_val), None => undefined }` |
 | `k in m ? m[k] : default` (`m` map-typed; then-branch is exactly `m[k]`, `default` non-optional) | `someMatch m[k] { Some(_m_k_val) => _m_k_val, None => default }` |
 
-The `Some`/`None` rules describe `Option<T>`. `Nullish<T>` (for `T | null | undefined`) and partially narrowed values still stored as `Nullish` bypass `someMatch`: strict checks can exclude one sentinel at a time, and `checked-reads.ts` inserts `checkedUnwrap` for payload reads once both are excluded. Their `??` and `?.` lower directly to three-case matches in `transform.ts`. See [SPEC.md §6.1](SPEC.md#61-rules) for the type mapping.
+For `?.`, `??` and nullable `||`, `someMatch` selects the payload or the absent arm. Both `Null` and `Undefined` take the absent arm on `Nullish<T>` storage. Strict comparisons still distinguish the two sentinels. After both are excluded, `checked-reads.ts` can project the payload. See [SPEC.md §6.1](SPEC.md#61-rules).
 
-The `&&`-ternary rule skips when `rest` contains impure method calls (those would be lifted out of the match arm by transform, breaking binder scope) — the let-cond statement-level rule handles those. Both `&&`-ternary and `==>` rules walk their inner expression recursively so chained checks (`a !== undefined && a.b !== undefined ? ... : ...`, `... ==> ...`) become nested someMatches. The bare-statement `&&` rule (above) has no such restriction: its arm is a statement-level someMatch, which keeps a guarded call in statement position, so transform never ANF-lifts it out. It likewise walks `rest` as a statement, so chained checks nest.
+The `&&`-ternary and `==>` rules recurse on the inner expression so chained checks become nested matches. Each arm retains its own lifted calls. This also applies to a ternary in a variable initializer, so the fallback runs only when selected.
 
 The `k in m` map rule mirrors the discriminant-`in` path but is gated on `map`; the existing Dafny `Map.get` peephole then collapses the result back to `if k in m then m[k] else default`.
 
@@ -289,9 +289,9 @@ The `==>` form mirrors `ruleImplOptional`: the unmatched variant becomes a vacuo
 
 **Scrutinee handling**
 
-All optional-narrowing rules above (except `optChain` and `nullish`) accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes via `replacePathInTExpr` / `replacePathInTStmts` at lowering time. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
+The path-narrowing rules accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes via `replacePathInTExpr` / `replacePathInTStmts` at lowering time. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
 
-The `optChain` and `nullish` rules are exceptions: their scrutinee can be any expression (call result, deep chain, etc.), and narrow constructs the someBody to reference the binder directly — so transform's lowering skips substitution for complex scrutinees.
+The value operations `?.`, `??`, and nullable `||` also accept complex scrutinees. Narrow uses a fresh binder for the payload. Resolve checks optional chain arguments and computed keys with the receiver known to be present.
 
 The statement-level discriminant rules require the scrutinee to be a simple var (`x.kind === "v"` requires `x` to be a var; likewise the `Array.isArray(x)` statement forms). Pure functions destructure arms into per-field match binders (`transformPureMatch` / `transformPureSwitch`), while imperative methods (`emitMatchStmt` / `emitSwitchStmt`) match with wildcards and read/update live storage directly (with `checked-reads.ts` projecting narrowed synth array-union paths to `.arr` / `.val`). Discriminator must be the named discriminant field of a user `discriminated-union` type. The expression-form `Array.isArray` rules relax this to any narrowable path (var or field chain).
 

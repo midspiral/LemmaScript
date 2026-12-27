@@ -20,37 +20,37 @@ method chooseThen (enabled : Bool) returns (res : Int)
   ensures ensures_1: (enabled → res = 1 : Prop)
   ensures ensures_2: (¬(enabled) → res = -1 : Prop)
   do
-    let mut _branch0 : Int := (default : Int)
-    if enabled then
-      let _t0 ← checkedIncrement enabled 0
-      _branch0 := _t0
-    else
-      _branch0 := -1
+    let _branch0 : Int ← (do
+      if enabled then
+        let _t0 ← checkedIncrement enabled 0
+        return _t0
+      else
+        return -1)
     return _branch0
 
 method chooseElse (enabled : Bool) returns (res : Int)
   ensures ensures_1: (enabled → res = -1 : Prop)
   ensures ensures_2: (¬(enabled) → res = 1 : Prop)
   do
-    let mut _branch1 : Int := (default : Int)
-    if enabled then
-      _branch1 := -1
-    else
-      let _t1 ← checkedIncrement (!(enabled)) 0
-      _branch1 := _t1
+    let _branch1 : Int ← (do
+      if enabled then
+        return -1
+      else
+        let _t1 ← checkedIncrement (!(enabled)) 0
+        return _t1)
     return _branch1
 
 method chooseBoth (enabled : Bool) returns (res : Int)
   ensures ensures_1: (enabled → res = 1 : Prop)
   ensures ensures_2: (¬(enabled) → res = 2 : Prop)
   do
-    let mut _branch2 : Int := (default : Int)
-    if enabled then
-      let _t2 ← checkedIncrement enabled 0
-      _branch2 := _t2
-    else
-      let _t3 ← checkedIncrement (!(enabled)) 1
-      _branch2 := _t3
+    let _branch2 : Int ← (do
+      if enabled then
+        let _t2 ← checkedIncrement enabled 0
+        return _t2
+      else
+        let _t3 ← checkedIncrement (!(enabled)) 1
+        return _t3)
     return _branch2
 
 method guardedAnd (enabled : Bool) returns (res : Bool)
@@ -76,31 +76,31 @@ method nestedChoice (first : Bool) (second : Bool) returns (res : Int)
   ensures ensures_2: (first → ¬(second) → res = 2 : Prop)
   ensures ensures_3: (¬(first) → res = 3 : Prop)
   do
-    let mut _branch6 : Int := (default : Int)
-    if first then
-      let mut _branch5 : Int := (default : Int)
-      if second then
-        let _t6 ← checkedIncrement (first && second) 0
-        _branch5 := _t6
+    let _branch6 : Int ← (do
+      if first then
+        let _branch5 : Int ← (do
+          if second then
+            let _t6 ← checkedIncrement (first && second) 0
+            return _t6
+          else
+            let _t7 ← checkedIncrement (first && !(second)) 1
+            return _t7)
+        return _branch5
       else
-        let _t7 ← checkedIncrement (first && !(second)) 1
-        _branch5 := _t7
-      _branch6 := _branch5
-    else
-      let _t8 ← checkedIncrement (!(first)) 2
-      _branch6 := _t8
+        let _t8 ← checkedIncrement (!(first)) 2
+        return _t8)
     return _branch6
 
 method choiceArgument (enabled : Bool) returns (res : Int)
   ensures ensures_1: (enabled → res = 2 : Prop)
   ensures ensures_2: (¬(enabled) → res = 0 : Prop)
   do
-    let mut _branch7 : Int := (default : Int)
-    if enabled then
-      let _t10 ← checkedIncrement enabled 0
-      _branch7 := _t10
-    else
-      _branch7 := -1
+    let _branch7 : Int ← (do
+      if enabled then
+        let _t10 ← checkedIncrement enabled 0
+        return _t10
+      else
+        return -1)
     let _t9 ← checkedIncrement true _branch7
     return _t9
 
@@ -108,10 +108,10 @@ method optionalChoice (enabled : Bool) returns (res : Option Int)
   ensures ensures_1: (enabled → (match res with | .some _value => _value == 1 | .none => false) : Prop)
   ensures ensures_2: (¬(enabled) → (match res with | .some _ => false | .none => true) : Prop)
   do
-    let mut _branch8 : Option Int := (default : Option Int)
-    if enabled then
-      let _t11 ← checkedIncrement enabled 0
-      _branch8 := Option.some _t11
-    else
-      _branch8 := Option.none
+    let _branch8 : Option Int ← (do
+      if enabled then
+        let _t11 ← checkedIncrement enabled 0
+        return Option.some _t11
+      else
+        return Option.none)
     return _branch8

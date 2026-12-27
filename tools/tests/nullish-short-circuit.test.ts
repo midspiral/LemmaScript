@@ -13,7 +13,7 @@ import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
-import type { Stmt } from "../src/ir.ts";
+import { callDepths } from "./branch-calls.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const compiledCli = path.join(repoRoot, "tools/dist/lsc.js");
@@ -70,34 +70,20 @@ function runDafnyCheck(workDir: string, fileName: string, source: string) {
   });
 }
 
-function callDepths(stmts: Stmt[], fnName: string, depth = 0): number[] {
-  return stmts.flatMap(s => {
-    if (s.kind === "let-bind" && s.value.kind === "doBlock") {
-      return callDepths(s.value.body, fnName, depth);
-    }
-    if ((s.kind === "let-bind" || s.kind === "bind") && s.value.kind === "app" && s.value.fn === fnName) {
-      return [depth];
-    }
-    if (s.kind === "if") {
-      return [...callDepths(s.then, fnName, depth + 1), ...callDepths(s.else, fnName, depth + 1)];
-    }
-    if (s.kind === "match") {
-      return s.arms.flatMap(a => callDepths(a.body, fnName, depth + 1));
-    }
-    return [];
-  });
-}
-
-const SHARED_SOURCE = `
+const shapes = (verify = false) => `
 type Shape = { kind: "a" } | { kind: "b" };
-type Box = { shape: Shape };
-
 export function check(v: Shape): Shape {
+  ${verify ? "//@ verify" : ""}
   //@ requires v.kind === "a"
   let r = v;
   r = v;
   return r;
 }
+`;
+
+const SHARED_SOURCE = `
+${shapes()}
+type Box = { shape: Shape };
 
 export function checkNullish(v: Shape | null | undefined): Shape | null | undefined {
   let r = v;
@@ -240,7 +226,7 @@ export function validate(v: Shape | null | undefined, backup: Shape): number {
   assert.match(lean, /import LemmaScript\.Nullish/, lean);
   assert.match(
     lean,
-    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n      let _nullish\d+ := \(v\)\.get h_v\n      _branch\d+ := _nullish\d+\n    else\n      let _t\d+ ← check backup\n      _branch\d+ := _t\d+\n    return 0/,
+    /method validate[\s\S]*?if h_v : \(v\)\.isValue = true then\n\s+let (_oc\d+_val) := \(v\)\.get h_v\n\s+return \1\n\s+else\n\s+let (_t\d+) ← check backup\n\s+return \2\)\n\s+return 0/,
     lean,
   );
   assert.doesNotMatch(lean, /\n\s+match v with\n/, lean);
@@ -248,15 +234,8 @@ export function validate(v: Shape | null | undefined, backup: Shape): number {
 
 test("Lean binds complex ?? and ?.?? scrutinees once and guards lifted calls inside nullish optChain", () => {
   const lean = compileLean(`
-type Shape = { kind: "a" } | { kind: "b" };
+${shapes()}
 type Box = { shape: Shape; items: Shape[] };
-
-export function check(v: Shape): Shape {
-  //@ requires v.kind === "a"
-  let r = v;
-  r = v;
-  return r;
-}
 
 export function optChainCoalesce(b: Box | null | undefined, backup: Shape): Shape {
   return b?.shape ?? check(backup);
@@ -274,13 +253,13 @@ export function optChainMap(b: Box | null | undefined): Shape[] | undefined {
   // Lifted `mapM` inside `b?.items.map(...)` stays under `if h_b : (b).isValue = true` with binder in scope.
   assert.match(
     lean,
-    /if h_b : \(b\)\.isValue = true then\n      let (_nullish\d+) := \(b\)\.get h_b\n      let _t\d+ ← \1\.items\.mapM/,
+    /if h_b : \(b\)\.isValue = true then\n\s+let (_oc\d+_val) := \(b\)\.get h_b\n\s+let _t\d+ ← \1\.items\.mapM/,
     lean,
   );
 });
 
 test("pure nullish ?? without lifted calls keeps expression-level match (no branch temp)", () => {
-  const lean = compileLean(`
+  const src = `
 type Shape = { kind: "a" } | { kind: "b" };
 
 export function fallback(v: Shape | null | undefined, backup: Shape): Shape {
@@ -288,19 +267,11 @@ export function fallback(v: Shape | null | undefined, backup: Shape): Shape {
   k = 1;
   return v ?? backup;
 }
-`);
+`;
+  const lean = compileLean(src);
   assert.doesNotMatch(lean, /_branch/, lean);
   assert.match(lean, /return \(match v with \| \.value/, lean);
-
-  const dfy = compileDafny(`
-type Shape = { kind: "a" } | { kind: "b" };
-
-export function fallback(v: Shape | null | undefined, backup: Shape): Shape {
-  let k = 0;
-  k = 1;
-  return v ?? backup;
-}
-`);
+  const dfy = compileDafny(src);
   assert.doesNotMatch(dfy, /_branch/, dfy);
 });
 
@@ -329,9 +300,9 @@ export function signedOrOptLen(x: number, b: boolean, xs: number[]): number | un
 }
 `;
   const lean = compileLean(src);
-  assert.match(lean, /let mut _branch\d+ : Int := \(default : Int\)/, lean);
-  assert.match(lean, /let mut _branch\d+ : Option Int := \(default : Option Int\)/, lean);
-  assert.doesNotMatch(lean, /let mut _branch\d+ : (?:Option )?Nat\b/, lean);
+  assert.match(lean, /let _branch\d+ : Int ← \(do/, lean);
+  assert.match(lean, /let _branch\d+ : Option Int ← \(do/, lean);
+  assert.doesNotMatch(lean, /let (?:mut )?_branch\d+ : (?:Option )?Nat\b/, lean);
 
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (leanProbe.status === 0) {
@@ -418,8 +389,8 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
   assert.match(types, /^opaque Date : Type$/m, types);
   assert.doesNotMatch(types, /Inhabited Date/, types);
   assert.doesNotMatch(def, /\(default : Date\)/, def);
-  assert.match(def, /let _branch\d+ ← \(do\n\s+if h_x : \(x\)\.isValue = true then/, def);
-  assert.match(def, /method nested[\s\S]*?let _branch\d+ ← \(do[\s\S]*?let _branch\d+ ← \(do/, def);
+  assert.match(def, /let _branch\d+ : Date ← \(do\n\s+if h_x : \(x\)\.isValue = true then/, def);
+  assert.match(def, /method nested[\s\S]*?let _branch\d+ : Date ← \(do[\s\S]*?let _branch\d+ : Date ← \(do/, def);
 
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (leanProbe.status === 0) {
@@ -465,22 +436,51 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
 test("Dafny verifies guarded nullish ??, ||, signed || nat/opt, and Array.isArray switch; rejects unguarded ?? and binder-capture false postconditions", () => {
   const workDir = mkdtempSync(path.join(tmpdir(), "lsc-nullish-sc-dafny-"));
   try {
+    const size = `
+export function size(n: number): number {
+  //@ verify
+  //@ ensures \\result === n
+  let r = n;
+  r = n;
+  return r;
+}
+`;
+    // Change only the claimed result between each proof and its negative control.
+    const nested = (expected: boolean) => `
+export function nestedOptChain(a: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires a !== undefined && a.length === 2 && a[0] === 1 && a[1] === 1
+  //@ requires b !== null && b !== undefined && b.length === 1 && b[0] === 1
+  //@ ensures \\result === ${expected}
+  let k = 1;
+  k = 1;
+  return a?.includes(b?.includes(size(a.length)) ? k : 0);
+}
+`;
+    const narrowed = (name: string, expected: boolean) => `
+export function narrowed_${name}(${name}: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
+  //@ verify
+  //@ requires ${name} !== undefined && ${name}.length === 1 && ${name}[0] === 1
+  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
+  //@ ensures \\result === ${expected}
+  let result: boolean | undefined = undefined;
+  if (${name} !== undefined) {
+    result = b?.includes(size(${name}.length));
+  }
+  return result;
+}
+`;
+    const names = ["nul0", "nullish0", "oc0"];
     const goodRes = runDafnyCheck(workDir, "good.ts", `
 //@ backend dafny
-type Shape = { kind: "a" } | { kind: "b" };
-
+${shapes(true)}
+${size}
+${nested(false)}
+${names.map(name => narrowed(name, false)).join("\n")}
 export function checkPure(v: Shape): Shape {
   //@ verify
   //@ requires v.kind === "a"
   return v;
-}
-
-export function check(v: Shape): Shape {
-  //@ verify
-  //@ requires v.kind === "a"
-  let r = v;
-  r = v;
-  return r;
 }
 
 export function checkNum(x: number): number {
@@ -495,14 +495,6 @@ export function choose(b: boolean): boolean {
   //@ verify
   let r = b;
   r = b;
-  return r;
-}
-
-export function size(n: number): number {
-  //@ verify
-  //@ ensures \\result === n
-  let r = n;
-  r = n;
   return r;
 }
 
@@ -540,6 +532,20 @@ export function guardedNullishOr(n: number | null | undefined, backup: number): 
   return n || checkNum(backup);
 }
 
+export function nullableOr(n: number | null | undefined): number {
+  //@ verify
+  //@ ensures n == null ==> \\result === 7
+  //@ ensures n === 0 ==> \\result === 7
+  //@ ensures n != null && n !== 0 ==> \\result === n
+  return n || size(7);
+}
+
+export function chainArgument(x: string | null | undefined): boolean | undefined {
+  //@ verify
+  //@ ensures x == null ==> \\result === undefined
+  return x?.includes(x ?? "");
+}
+
 export function signedOrNat(x: number, b: boolean): number {
   //@ verify
   //@ ensures x < 0 ==> \\result === x
@@ -565,131 +571,24 @@ export function dispatchArraySwitch(x: number[] | string): number {
     default: return 0;
   }
 }
-
-export function nestedOptChainTrue(a: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires a !== undefined && a.length === 2 && a[0] === 1 && a[1] === 1
-  //@ requires b !== null && b !== undefined && b.length === 1 && b[0] === 1
-  //@ ensures \\result === false
-  let k = 1;
-  k = 1;
-  return a?.includes(b?.includes(size(a.length)) ? k : 0);
-}
-
-export function nul0NarrowTrue(nul0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires nul0 !== undefined && nul0.length === 1 && nul0[0] === 1
-  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
-  //@ ensures \\result === false
-  let result: boolean | undefined = undefined;
-  if (nul0 !== undefined) {
-    result = b?.includes(size(nul0.length));
-  }
-  return result;
-}
-
-export function nullish0NarrowTrue(nullish0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires nullish0 !== undefined && nullish0.length === 1 && nullish0[0] === 1
-  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
-  //@ ensures \\result === false
-  let result: boolean | undefined = undefined;
-  if (nullish0 !== undefined) {
-    result = b?.includes(size(nullish0.length));
-  }
-  return result;
-}
 `);
     assert.equal(goodRes.status, 0, `guarded Dafny verification failed:\n${goodRes.stdout}\n${goodRes.stderr}`);
 
-    const badCases: [string, string, string][] = [
-      ["bad_switch.ts", "unguarded Dafny ??", `
-//@ backend dafny
-type Shape = { kind: "a" } | { kind: "b" };
-
-export function check(v: Shape): Shape {
-  //@ verify
-  //@ requires v.kind === "a"
-  let r = v;
-  r = v;
-  return r;
-}
-
+    const unguarded = runDafnyCheck(workDir, "unguarded.ts", `
+${shapes(true)}
 export function unguardedAssign(v: Shape | null | undefined, backup: Shape): Shape {
   //@ verify
   const s = v ?? check(backup);
   return s;
 }
-`],
-      ["bad_nested.ts", "false nested optChain postcondition", `
-//@ backend dafny
-export function size(n: number): number {
-  //@ verify
-  //@ ensures \\result === n
-  let r = n;
-  r = n;
-  return r;
-}
+`);
+    assert.notEqual(unguarded.status, 0);
+    assert.match(unguarded.stdout + unguarded.stderr, /precondition.*could not be proved|precondition.*might not hold/);
 
-export function nestedOptChainFalse(a: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires a !== undefined && a.length === 2 && a[0] === 1 && a[1] === 1
-  //@ requires b !== null && b !== undefined && b.length === 1 && b[0] === 1
-  //@ ensures \\result === true
-  let k = 1;
-  k = 1;
-  return a?.includes(b?.includes(size(a.length)) ? k : 0);
-}
-`],
-      ["bad_nul0.ts", "false nul0 narrowed optChain postcondition", `
-//@ backend dafny
-export function size(n: number): number {
-  //@ verify
-  //@ ensures \\result === n
-  let r = n;
-  r = n;
-  return r;
-}
-
-export function nul0NarrowFalse(nul0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires nul0 !== undefined && nul0.length === 1 && nul0[0] === 1
-  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
-  //@ ensures \\result === true
-  let result: boolean | undefined = undefined;
-  if (nul0 !== undefined) {
-    result = b?.includes(size(nul0.length));
-  }
-  return result;
-}
-`],
-      ["bad_nullish0.ts", "false nullish0 narrowed optChain postcondition", `
-//@ backend dafny
-export function size(n: number): number {
-  //@ verify
-  //@ ensures \\result === n
-  let r = n;
-  r = n;
-  return r;
-}
-
-export function nullish0NarrowFalse(nullish0: number[] | undefined, b: number[] | null | undefined): boolean | undefined {
-  //@ verify
-  //@ requires nullish0 !== undefined && nullish0.length === 1 && nullish0[0] === 1
-  //@ requires b !== null && b !== undefined && b.length === 2 && b[0] === 2 && b[1] === 3
-  //@ ensures \\result === true
-  let result: boolean | undefined = undefined;
-  if (nullish0 !== undefined) {
-    result = b?.includes(size(nullish0.length));
-  }
-  return result;
-}
-`],
-    ];
-    for (const [fileName, label, source] of badCases) {
-      const res = runDafnyCheck(workDir, fileName, source);
-      assert.notEqual(res.status, 0, `${label} MUST be rejected:\n${res.stdout}\n${res.stderr}`);
-      assert.doesNotMatch(`${res.stdout}\n${res.stderr}`, /resolution\/type errors|unresolved identifier|timed out/);
+    for (const [i, body] of [nested(true), ...names.map(name => narrowed(name, true))].entries()) {
+      const res = runDafnyCheck(workDir, `false_${i}.ts`, size + body);
+      assert.notEqual(res.status, 0, body);
+      assert.match(res.stdout + res.stderr, /postcondition could not be proved|postcondition.*might not hold/, body + res.stdout + res.stderr);
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });

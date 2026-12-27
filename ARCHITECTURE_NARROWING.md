@@ -90,17 +90,17 @@ lexical environment to bind callback parameters.
 **Narrow owns structural narrowing.** A separate pass between resolve and
 transform takes typed IR and rewrites optional-narrowing patterns into a
 single IR primitive: `someMatch`. Each TS pattern (`if !== undefined`,
-ternary, `&&`, `||`, early return, truthiness, let-with-impure-guard,
-optional chain `?.`) is detected by a focused rule and rewritten
+ternary, `&&`, `||`, early return, truthiness, `??`, optional chain `?.`) is detected by a focused rule and rewritten
 compositionally. The rules are positional drivers: *what* each condition
 establishes lives in `condition-facts.ts`, shared with resolve so a check is
 taught once. See [TOOLS.md#narrow-rules](TOOLS.md#narrow-rules) for the full
 list.
 
-**Transform owns lowering.** It receives typed IR with `someMatch` nodes
-and lowers them to backend-IR `match Some/None`, performing a light
-substitution for var/simple-field scrutinees (see the table below). It
-has no optional-detection logic of its own.
+**Transform owns lowering.** It chooses the backend patterns from the
+scrutinee's storage type and substitutes the binder for simple paths.
+Each arm keeps its own lifted statements. When either arm needs statements,
+Dafny assigns the result in each arm and Lean returns it from a typed
+local `do` block.
 
 ---
 
@@ -118,8 +118,9 @@ The single IR node that all narrowing rewrites produce:
     ty: Ty }
 ```
 
-Both expression and statement variants exist. They lower uniformly:
-`match scrutinee { Some(binder) => someBody, None => noneBody }`.
+A `someMatch` on `Option<T>` selects `Some` or `None`. The expression form
+also accepts `Nullish<T>`. Its `Value` arm binds the payload and the two
+sentinels share the absent arm.
 
 For pure access path scrutinees (var or any depth of `obj.f.g.h`), the
 body keeps its original references — transform substitutes the entire
@@ -127,9 +128,8 @@ path with the binder at lowering time via `replacePathInTExpr` /
 `replacePathInTStmts`. The substitution walks the typed IR looking for
 TExprs whose access-path shape matches the scrutinee exactly.
 
-For complex scrutinees (only produced by the `optChain` rewrite — see
-below), narrow constructs the someBody to reference the binder directly,
-so transform skips substitution and lowers naively.
+For complex scrutinees, narrow constructs the present arm with the fresh
+binder directly, so transform skips path substitution.
 
 ---
 
@@ -145,7 +145,7 @@ isolation than they did when scattered across resolve and transform:
   rewrites optional-narrowing shapes.
 - **The `someMatch` primitive** is the contract between layers. Resolve
   produces conditionals (no someMatch); transform consumes someMatch
-  (lowers to match Some/None). Narrow sits in between, doing the conversion.
+  (chooses the storage patterns). Narrow sits in between, doing the conversion.
 
 Note: each new TS pattern still touches all three layers (resolve to type
 narrowed accesses, narrow to rewrite the shape, transform to substitute the
@@ -190,13 +190,14 @@ someMatch obj { Some(_oc{N}_val) => apply(chain, _oc{N}_val), None => undefined 
 `x ?? y` (nullish coalescing) gets its own `nullish` IR node that narrow
 rewrites to `someMatch x { Some(_v) => _v, None => y }`.
 
-For both, the someBody references the binder directly (not the original
-`obj`/`left`), so transform skips substitution. These are the only cases
-where `someMatch` carries a complex scrutinee (call result, etc.).
+Nullable `x || y` uses the same fallback after filtering falsy payloads
+out of `x`. For example, `Some(0)` selects `y` under `||` and returns zero
+under `??`. For always-truthy payloads such as arrays, the filter disappears.
 
-The pattern `if (e !== undefined) use(e)` with a complex `e` is *not*
-narrowed — per TS semantics, the user must bind: `const v = e; if (v !== undefined) use(v)`. Only `?.` and `??` get special treatment, and only
-because extract emits single-evaluation IR nodes for them.
+All three operations can bind the result of a call. In `x?.includes(x ?? "")`,
+resolve knows `x` is present while it checks the argument. A separate
+`if (f() !== undefined) use(f())` still calls `f` twice. Bind that result
+to a local to narrow it.
 
 ---
 

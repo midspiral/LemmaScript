@@ -327,16 +327,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       return { ...e, body: rewriteStmts(e.body, inner, mod) };
     }
     case "someMatch": {
-      // Do NOT unwrap the scrutinee itself (it is supposed to remain Option<T>),
-      // but DO rewrite subexpressions inside non-var scrutinees (e.g. `box.inner`
-      // or `(flag ? x : undefined)`).
-      const scrutinee = e.scrutinee.kind === "field"
-        ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod) }
-        : e.scrutinee.kind === "index"
-          ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod), idx: rewriteExpr(e.scrutinee.idx, scope, mod) }
-          : e.scrutinee.kind === "var"
-            ? e.scrutinee
-            : rewriteExpr(e.scrutinee, scope, mod);
+      const scrutinee = rewritePresenceOperand(e.scrutinee, scope, mod);
       const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
       return {
         ...e,

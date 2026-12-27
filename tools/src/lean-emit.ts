@@ -6,7 +6,7 @@
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
+import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders, patternCtor } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { containsNat, forEachTyChild, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
@@ -882,7 +882,7 @@ function emitStmt(s: Stmt, indent: number): string {
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
     case "let-bind":
       if (s.value.kind === "doBlock") {
-        return `${pad}let ${escapeName(s.name)} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
+        return `${pad}let ${escapeName(s.name)} : ${tyToLean(s.value.type)} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
       }
       return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
@@ -916,56 +916,29 @@ function emitStmt(s: Stmt, indent: number): string {
 
     case "match": {
       const scrut = emitExpr(s.scrutinee);
-      // Option match (.some/.none) → emit as if/let for WPGen.if compatibility
+      // WPGen.if uses the presence proof to justify .get in the selected arm.
       if (s.arms.length === 2) {
-        const someArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some");
-        const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
-        if (someArm && noneArm) {
-          const boundVar = escapeName(patternBinders(someArm.pattern)[0]); // ".some x" ⇒ "x"
+        const present = s.arms.find(a => patternCtor(a.pattern) === "some" || patternCtor(a.pattern) === "nullishValue");
+        const nullish = present && patternCtor(present.pattern) === "nullishValue";
+        const absent = s.arms.find(a => nullish ? a.pattern.kind === "wild" : patternCtor(a.pattern) === "none");
+        if (present && absent) {
+          if (nullish) _needsNullish = true;
+          const boundVar = escapeName(patternBinders(present.pattern)[0]);
           const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
-          const lines = [
-            `${pad}if ${hName} : (${scrut}).isSome = true then`,
+          return [
+            `${pad}if ${hName} : (${scrut}).${nullish ? "isValue" : "isSome"} = true then`,
             `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
-          ];
-          if (someArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(someArm.body, indent + 1));
-          }
-          lines.push(`${pad}else`);
-          if (noneArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(noneArm.body, indent + 1));
-          }
-          return lines.join("\n");
-        }
-        // Nullish match (.value x / _) → emit as if/let with Nullish.isValue + get for WPGen.if compatibility
-        const valArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "nullishValue");
-        const absentArm = s.arms.find(a => a.pattern.kind === "wild");
-        if (valArm && absentArm) {
-          _needsNullish = true;
-          const boundVar = escapeName(patternBinders(valArm.pattern)[0]);
-          const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
-          const lines = [
-            `${pad}if ${hName} : (${scrut}).isValue = true then`,
-            `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
-            emitStmts(valArm.body, indent + 1),
+            emitStmts(present.body, indent + 1),
             `${pad}else`,
-            emitStmts(absentArm.body, indent + 1),
-          ];
-          return lines.join("\n");
+            emitStmts(absent.body, indent + 1),
+          ].join("\n");
         }
       }
       // General match
       const lines = [`${pad}match ${scrut} with`];
       for (const arm of s.arms) {
         lines.push(`${pad}| ${renderLeanPattern(arm.pattern)} =>`);
-        if (arm.body.length === 0) {
-          lines.push(`${pad}  pure ()`);
-        } else {
-          lines.push(emitStmts(arm.body, indent + 1));
-        }
+        lines.push(emitStmts(arm.body, indent + 1));
       }
       return lines.join("\n");
     }

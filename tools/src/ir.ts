@@ -46,7 +46,7 @@ export type Expr =
   | { kind: "let"; name: string; type?: Ty; value: Expr; body: Expr }
   | { kind: "havoc"; type: Ty }
   | { kind: "default"; type: Ty }                              // default value of T (Lean: `(default : T)` via Inhabited). Only produced by the return-in-loop→break rewrite, which is Lean-gated since Dafny keeps native in-loop returns; hence no Dafny producer today.
-  | { kind: "doBlock"; body: Stmt[] }                          // Lean `(do ...)` expression block returning a value without requiring `Inhabited`
+  | { kind: "doBlock"; type: Ty; body: Stmt[] }                          // Lean `(do ...)` expression block returning a value without requiring `Inhabited`
 
 /** A match-arm pattern. Backend-neutral: `.some x`, `.syn seq`, `.none` are held
  *  structurally and rendered to each backend's constructor syntax by its emitter

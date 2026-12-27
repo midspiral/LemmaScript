@@ -12,7 +12,7 @@ import { narrowModule } from "../src/narrow.ts";
 import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
-import type { Stmt } from "../src/ir.ts";
+import { callDepths } from "./branch-calls.ts";
 
 function fixture(source?: string) {
   const project = new Project({ compilerOptions: {
@@ -42,14 +42,6 @@ test("source calls only the selected branch, including nested and optional resul
 
 // Inspect both backends' statement trees: every call must stay under a guard,
 // and each source call must appear exactly once (even if its arm is nested).
-function callDepths(stmts: Stmt[], depth = 0): number[] {
-  return stmts.flatMap(s => {
-    if (s.kind === "let-bind" && s.value.kind === "app" && s.value.fn === "checkedIncrement") return [depth];
-    if (s.kind === "if") return [...callDepths(s.then, depth + 1), ...callDepths(s.else, depth + 1)];
-    return [];
-  });
-}
-
 for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", transformModuleLean]] as const) {
   test(`${backend} keeps lifted calls under their source guards`, () => {
     const { defFile } = transform(fixture());
@@ -60,7 +52,7 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
     ] as const) {
       const method = defFile.decls.find(d => d.kind === "method" && d.name === name);
       assert.ok(method?.kind === "method", name);
-      assert.deepEqual(callDepths(method.body), depths, name);
+      assert.deepEqual(callDepths(method.body, "checkedIncrement"), depths, name);
     }
   });
 
@@ -75,7 +67,7 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
     `);
     const method = transform(mod).defFile.decls.find(d => d.kind === "method" && d.name === "condition");
     assert.ok(method?.kind === "method");
-    assert.deepEqual(callDepths(method.body), [0, 1]);
+    assert.deepEqual(callDepths(method.body, "checkedIncrement"), [0, 1]);
   });
 }
 
@@ -86,8 +78,8 @@ test("a negative conditional arm is stored as an integer", () => {
   assert.doesNotMatch(text, /var i_branch\d+: nat/);
   resetLeanModule();
   const lean = emitLeanFile(transformModuleLean(fixture()).defFile);
-  assert.match(lean, /let mut _branch\d+ : Int/);
-  assert.doesNotMatch(lean, /let mut _branch\d+ : Nat/);
+  assert.match(lean, /let _branch\d+ : Int ← \(do/);
+  assert.doesNotMatch(lean, /let (?:mut )?_branch\d+ : Nat/);
 });
 
 test("new temporary names cannot capture source bindings", () => {

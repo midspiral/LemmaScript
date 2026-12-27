@@ -23,6 +23,7 @@ import {
   type FlowCtx,
   type InvalidateOpts,
   assume,
+  assumePresent,
   invalidate,
   join,
   joinAll,
@@ -1804,6 +1805,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const isObjArrayIndex = obj.kind === "index" && obj.obj.ty.kind === "array";
       const isObjNullable = obj.ty.kind === "optional" || obj.ty.kind === "nullish";
       let stepInTy = (obj.ty.kind === "optional" || obj.ty.kind === "nullish") ? obj.ty.inner : obj.ty;
+      // Computed keys and call arguments only run with the receiver present.
+      if (isObjNullable) ctx = withFlow(ctx, assumePresent(ctx.flow, obj, stepInTy, flowCtxOf(ctx)));
       const chain: import("./typedir.js").TChainStep[] = [];
       for (const step of e.chain) {
         if (step.kind === "field") {
