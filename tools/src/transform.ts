@@ -46,7 +46,7 @@ function mapLambdaBody(x: Expr & { kind: "lambda" }, name: string, f: (e: Expr) 
     body.push(s.kind === "forin" && s.idx === name
       ? { ...s, bound: mapExpr(s.bound, f) }
       : mapStmt(s, f));
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) shadowed = true;
+    if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) shadowed = true;
   }
   return { ...x, body };
 }
@@ -470,21 +470,22 @@ function bindScrutinee(scrutinee: Expr, scrutTy: Ty, binds: Stmt[]): Expr {
   return varE(scrutName);
 }
 
-/** Lean returns a typed result locally. Dafny assigns the result on both paths. */
+/** Lean returns a typed result locally. Dafny declares an uninitialized local
+ *  and assigns it on every path (checked statically by definite assignment). */
 function liftBranch(
   resTy: Ty,
   binds: Stmt[],
   buildStmt: (finish: (arm: LoweredExpr) => Stmt[]) => Stmt,
 ): Expr {
+  const name = freshName(`_branch${_branchCounter++}`);
   if (_opts.backend === "lean") {
-    const name = freshName(`_branch${_branchCounter++}`);
     binds.push({
       kind: "let-bind", name,
       value: { kind: "doBlock", type: resTy, body: [buildStmt(arm => [...arm.binds, { kind: "return", value: arm.expr }])] },
     });
     return varE(name);
   }
-  const name = branchTemp(binds, resTy, { kind: "havoc", type: resTy });
+  binds.push({ kind: "declare", name, type: resTy });
   binds.push(buildStmt(arm => assignArm(name, arm)));
   return varE(name);
 }
@@ -792,8 +793,7 @@ function lowerArm(e: TExpr, outer: Stmt[] | null): LoweredExpr {
   return outer ? liftMethodCalls(e) : { binds: [], expr: transformExpr(e) };
 }
 
-/** Boolean connectives start with their left operand. In a two-arm branch,
- *  both arms assign the result before it is read. */
+/** Boolean connectives initialize their branch temporary with the left operand. */
 function branchTemp(binds: Stmt[], type: Ty, value: Expr): string {
   const name = freshName(`_branch${_branchCounter++}`);
   binds.push({ kind: "let", name, type, mutable: true, value });

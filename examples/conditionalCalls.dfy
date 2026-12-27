@@ -18,7 +18,7 @@ method chooseThen(enabled: bool) returns (res: int)
   ensures (enabled ==> (res == 1))
   ensures (!(enabled) ==> (res == -1))
 {
-  var i_branch0: int := *;
+  var i_branch0: int;
   if enabled {
     var i_t0 := checkedIncrement(enabled, 0);
     i_branch0 := i_t0;
@@ -32,7 +32,7 @@ method chooseElse(enabled: bool) returns (res: int)
   ensures (enabled ==> (res == -1))
   ensures (!(enabled) ==> (res == 1))
 {
-  var i_branch1: int := *;
+  var i_branch1: int;
   if enabled {
     i_branch1 := -1;
   } else {
@@ -46,7 +46,7 @@ method chooseBoth(enabled: bool) returns (res: int)
   ensures (enabled ==> (res == 1))
   ensures (!(enabled) ==> (res == 2))
 {
-  var i_branch2: int := *;
+  var i_branch2: int;
   if enabled {
     var i_t2 := checkedIncrement(enabled, 0);
     i_branch2 := i_t2;
@@ -84,9 +84,9 @@ method nestedChoice(first: bool, second: bool) returns (res: int)
   ensures (first ==> !(second) ==> (res == 2))
   ensures (!(first) ==> (res == 3))
 {
-  var i_branch6: int := *;
+  var i_branch6: int;
   if first {
-    var i_branch5: int := *;
+    var i_branch5: int;
     if second {
       var i_t6 := checkedIncrement((first && second), 0);
       i_branch5 := i_t6;
@@ -106,7 +106,7 @@ method choiceArgument(enabled: bool) returns (res: int)
   ensures (enabled ==> (res == 2))
   ensures (!(enabled) ==> (res == 0))
 {
-  var i_branch7: int := *;
+  var i_branch7: int;
   if enabled {
     var i_t10 := checkedIncrement(enabled, 0);
     i_branch7 := i_t10;
@@ -121,7 +121,7 @@ method optionalChoice(enabled: bool) returns (res: Option<int>)
   ensures (enabled ==> (match res { case Some(i_value) => (i_value == 1) case None => false }))
   ensures (!(enabled) ==> (match res { case Some(_) => false case None => true }))
 {
-  var i_branch8: Option<int> := *;
+  var i_branch8: Option<int>;
   if enabled {
     var i_t11 := checkedIncrement(enabled, 0);
     i_branch8 := Option.Some(i_t11);

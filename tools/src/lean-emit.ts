@@ -861,6 +861,8 @@ function emitStmt(s: Stmt, indent: number): string {
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
+    case "declare":
+      throw new Error("declare statement not produced on the Lean path");
     case "assign": return `${pad}${escapeName(s.target)} := ${emitExpr(s.value)}`;
     case "ghostLet":
       return `${pad}let mut ${escapeName(s.name)} : ${tyToLean(s.type)} := ${emitExpr(s.value)}`;

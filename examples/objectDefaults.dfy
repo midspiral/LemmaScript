@@ -110,7 +110,7 @@ method lazyDefault(options: NullableOptions) returns (res: Option<int>)
   ensures (options.limit.Value? ==> (match res { case Some(i_value) => (i_value == options.limit.value) case None => false }))
 {
   var i_destr4 := options.limit;
-  var i_branch0: Option<int> := *;
+  var i_branch0: Option<int>;
   if i_destr4.Undefined? {
     var i_t0 := checkedDefault(options.limit.Undefined?);
     i_branch0 := Option.Some(i_t0);
@@ -126,7 +126,7 @@ method lazyOptionalDefault(options: Options) returns (res: int)
   ensures (match options.limit { case Some(i_options_limit_val) => (res == i_options_limit_val) case None => true })
 {
   var i_destr5 := options.limit;
-  var i_branch1: int := *;
+  var i_branch1: int;
   match i_destr5 {
     case Some(i__destr5_val) =>
       i_branch1 := i__destr5_val;
@@ -143,7 +143,7 @@ method checkedPresent(value: Option<int>) returns (res: Option<int>)
   ensures ((match value { case Some(_) => false case None => true }) ==> (match res { case Some(_) => false case None => true }))
   ensures (match value { case Some(i_value_val) => (match res { case Some(i_value) => (i_value == 10) case None => false }) case None => true })
 {
-  var i_branch2: Option<int> := *;
+  var i_branch2: Option<int>;
   match value {
     case Some(i_value_val) =>
       var i_t2 := checkedDefault((i_value_val >= 0));
@@ -158,7 +158,7 @@ method coalesceDefault(options: Options) returns (res: int)
   ensures ((match options.limit { case Some(_) => false case None => true }) ==> (res == 10))
   ensures (match options.limit { case Some(i_options_limit_val) => (res == i_options_limit_val) case None => true })
 {
-  var i_branch3: int := *;
+  var i_branch3: int;
   match options.limit {
     case Some(i_oc0_val) =>
       i_branch3 := i_oc0_val;
@@ -176,7 +176,7 @@ method mapDefault(map_: map<string, int>, key: string) returns (res: int)
   var i_destr6 := map_;
   var i_destr7 := key;
   var i_destr8 := (if i_destr7 in i_destr6 then Some(i_destr6[i_destr7]) else None);
-  var i_branch4: int := *;
+  var i_branch4: int;
   match i_destr8 {
     case Some(i__destr8_val) =>
       i_branch4 := i__destr8_val;

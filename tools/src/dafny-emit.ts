@@ -970,6 +970,8 @@ function emitStmt(s: Stmt, indent: number): string {
           (s.value.kind === "arrayLiteral" && s.value.elems.length === 0))
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)} := ${emitExpr(s.value)};`;
       return `${pad}var ${escapeName(s.name)} := ${emitExpr(s.value)};`;
+    case "declare":
+      return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)};`;
     case "assign":
       // Transform.ts lowers a bare expression statement to an assign with target _
       // so special case this to Dafny's anonymous binding.

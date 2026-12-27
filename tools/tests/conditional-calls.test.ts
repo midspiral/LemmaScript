@@ -74,7 +74,8 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
 test("a negative conditional arm is stored as an integer", () => {
   const { defFile } = transformModuleDafny(fixture());
   const text = emitDafnyFile(defFile);
-  assert.match(text, /var i_branch\d+: int := \*/);
+  assert.match(text, /var i_branch\d+: int;/);
+  assert.doesNotMatch(text, /var i_branch\d+:.*:= \*/);
   assert.doesNotMatch(text, /var i_branch\d+: nat/);
   resetLeanModule();
   const lean = emitLeanFile(transformModuleLean(fixture()).defFile);

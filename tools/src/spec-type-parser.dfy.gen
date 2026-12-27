@@ -903,7 +903,7 @@ method parseFnType(tokens: seq<SpecTypeToken>, pos: int) returns (res: SpecParse
           case err(_) =>
             return tRes;
           case ok(_, _, _) =>
-            var i_branch17: SpecTy := *;
+            var i_branch17: SpecTy;
             if (optMark == "?") {
               var i_t42 := wrapNullability(tRes.ty, false, true);
               i_branch17 := i_t42;

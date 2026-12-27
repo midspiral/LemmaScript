@@ -91,6 +91,7 @@ export interface MatchArm {
 
 export type Stmt =
   | { kind: "let"; name: string; type: Ty; mutable: boolean; value: Expr }
+  | { kind: "declare"; name: string; type: Ty }           // Dafny-only uninitialized local (definite assignment checked by Dafny)
   | { kind: "assign"; target: string; value: Expr }
   | { kind: "bind"; target: string; value: Expr }         // x ← f a b (mutation)
   | { kind: "let-bind"; name: string; value: Expr }       // let x ← f a b (new binding)
@@ -319,7 +320,7 @@ export function forEachStmtChild(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": ex(s.value); return;
     case "assert": ex(s.expr); return;
-    case "break": case "continue": return;
+    case "break": case "continue": case "declare": return;
     case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
     case "match": ex(s.scrutinee); s.arms.forEach(a => a.body.forEach(st)); return;
     case "while":
@@ -386,7 +387,7 @@ export function mapStmtChildren(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": return { ...s, value: onExpr(s.value) };
     case "assert": return { ...s, expr: onExpr(s.expr) };
-    case "break": case "continue": return s;
+    case "break": case "continue": case "declare": return s;
     case "if": return { ...s, cond: onExpr(s.cond), then: onStmts(s.then), else: onStmts(s.else) };
     case "match": return { ...s, scrutinee: onExpr(s.scrutinee), arms: s.arms.map(a => ({ ...a, body: onStmts(a.body) })) };
     case "while":
@@ -496,7 +497,7 @@ export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
   let hit = false;
   const check = (s: Stmt): void => {
     if (hit) return;
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
+    if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
     if ((s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") && s.target === name) { hit = true; return; }
     if (s.kind === "forin" && s.idx === name) { hit = true; return; }
     if (s.kind === "match" && s.arms.some(a => patternBinds(a.pattern, name))) { hit = true; return; }

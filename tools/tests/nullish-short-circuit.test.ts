@@ -319,8 +319,9 @@ export function signedOrOptLen(x: number, b: boolean, xs: number[]): number | un
   }
 
   const dfy = compileDafny(src);
-  assert.match(dfy, /var i_branch\d+: int := \*/, dfy);
-  assert.match(dfy, /var i_branch\d+: Option<int> := \*/, dfy);
+  assert.match(dfy, /var i_branch\d+: int;/, dfy);
+  assert.match(dfy, /var i_branch\d+: Option<int>;/, dfy);
+  assert.doesNotMatch(dfy, /var i_branch\d+:.*:= \*/, dfy);
   assert.doesNotMatch(dfy, /var i_branch\d+: (?:Option<)?nat/, dfy);
 });
 
@@ -427,6 +428,64 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
       );
       const inhabRes = spawnSync("lean", ["--root", workDir, inhabCheck], { env, encoding: "utf8", timeout: 60_000 });
       assert.notEqual(inhabRes.status, 0, `opaque Date must NOT have an Inhabited instance:\n${inhabRes.stdout}\n${inhabRes.stderr}`);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Dafny lifted branches declare uninitialized locals without := * or (0) auto-init on opaque/generic types", () => {
+  const { typesFile, defFile } = transformModuleDafny(parse(`
+export function check(t: Date): Date {
+  let r = t;
+  r = t;
+  return r;
+}
+
+export function fallback(x: Date | null | undefined, t: Date): Date {
+  return x ?? check(t);
+}
+
+export function nested(a: Date | null | undefined, b: Date | null | undefined, t: Date): Date {
+  return a ?? (b ?? check(t));
+}
+
+export function checkGen<T>(t: T): T {
+  let r = t;
+  r = t;
+  return r;
+}
+
+export function fallbackGen<T>(x: T | null | undefined, t: T): T {
+  return x ?? checkGen(t);
+}
+`));
+  const optTypes = typesFile ? peepholeModule(typesFile, "dafny") : null;
+  const optDef = peepholeModule(defFile, "dafny");
+  const dfy = emitDafnyFile({ ...optDef, decls: [...(optTypes?.decls ?? []), ...optDef.decls] });
+  assert.match(dfy, /^type Date\(==\)$/m, dfy);
+  assert.doesNotMatch(dfy, /^type Date\(==,\s*0\)$/m, dfy);
+  assert.match(dfy, /var i_branch\d+: Date;/, dfy);
+  assert.match(dfy, /var i_branch\d+: T;/, dfy);
+  assert.doesNotMatch(dfy, /var i_branch\d+:.*:= \*/, dfy);
+
+  const dafnyProbe = spawnSync("dafny", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (dafnyProbe.status === 0) {
+    const workDir = mkdtempSync(path.join(tmpdir(), "lsc-nullish-opaque-dafny-"));
+    try {
+      const okFile = path.join(workDir, "opaque.dfy");
+      writeFileSync(okFile, dfy);
+      const okRes = spawnSync("dafny", ["verify", okFile], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(okRes.status, 0, `Dafny opaque/generic lifted branch failed:\n${dfy}\n${okRes.stdout}\n${okRes.stderr}`);
+
+      // Confirm Date did NOT gain `(0)` (auto-init / nonempty) in the Dafny model.
+      const inhabFile = path.join(workDir, "no_inhab.dfy");
+      writeFileSync(
+        inhabFile,
+        `${dfy}\npredicate P(z: Date) { true }\nlemma bad() ensures exists z: Date :: P(z) { var u: Date :| true; assert P(u); }\n`,
+      );
+      const inhabRes = spawnSync("dafny", ["verify", inhabFile], { encoding: "utf8", timeout: 60_000 });
+      assert.notEqual(inhabRes.status, 0, `opaque Date must NOT be provably inhabited in Dafny:\n${inhabRes.stdout}\n${inhabRes.stderr}`);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

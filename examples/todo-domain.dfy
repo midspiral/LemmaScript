@@ -744,7 +744,7 @@ method apply(m: Model, a: Action) returns (res: Result<Model, Err>)
           var i_t43 := err(Err.MissingList);
           return i_t43;
         }
-        var i_branch1: int := *;
+        var i_branch1: int;
         match i_task_val.deletedFromList {
           case Some(i_task_deletedFromList_val) =>
             var i_t44 := seqContains(m.lists, i_task_deletedFromList_val);
