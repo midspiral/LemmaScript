@@ -119,15 +119,16 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
   return false;
 }
 
-/** Whether a non-optional expression can be constant-folded to `true` (or `!e`
- *  to `false`). A function value is always truthy, but evaluating an arbitrary
- *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
- *  may produce `undefined` at runtime, so only fold function-typed operands
- *  when they are already-bound variables. */
-function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
-  if (!isKnownAlwaysTruthy(e.ty)) return false;
-  if (isFunctionTy(e.ty)) return e.kind === "var";
-  return true;
+/** Constant JS truthiness for always-falsy (`void`/`null`) and known
+ *  always-truthy expressions, or `null` when truthiness depends on the runtime
+ *  value. Logical `&&`/`||` never fold as a whole because `resolve` types them
+ *  by their RHS even when the LHS can short-circuit to falsy. Function values
+ *  fold only for bound variables (`fs[0]` may be `undefined`). */
+function constantTruthiness(e: TExpr): boolean | null {
+  if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return null;
+  if (e.ty.kind === "void" || e.ty.kind === "null") return false;
+  if (!isKnownAlwaysTruthy(e.ty)) return null;
+  return !isFunctionTy(e.ty) || e.kind === "var" ? true : null;
 }
 
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
@@ -377,31 +378,30 @@ function asCondition(e: TExpr): TExpr {
     return { kind: "binop", op: ">",
       left: { kind: "field", obj: e, field: "length", ty: { kind: "nat" } },
       right: { kind: "num", value: 0, ty: { kind: "nat" } }, ty: bool };
-  if (e.ty.kind === "void" || e.ty.kind === "null")
-    return { kind: "bool", value: false, ty: bool };
   // Nullish<T> and indexed Option<T> truthiness in `if (x)` / `while (x)` /
   // `x ? a : b` / `x ==> b`: lower as `!(!x)` so `lowerExpr`'s double-negation
   // truthiness rule handles both falsy-capable and always-truthy inners uniformly.
   if (e.ty.kind === "nullish" || e.ty.kind === "optional")
     return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
-  // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
-  // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
-  // Undeclared/opaque user types are left un-folded so verification fails closed.
+  // Constant-truthiness types (`void`/`null` → false; arrays, records, classes,
+  // discriminated unions, maps, sets, tuples, non-empty string-literal unions → true).
+  // Undeclared/opaque user types stay un-folded so verification fails closed.
   // Preserve expressions with preconditions (calls, indexing, etc.) via `!(!e)`
   // so lowering still verifies them on the selected branch.
-  if (canFoldAlwaysTruthyExpr(e))
+  const truthy = constantTruthiness(e);
+  if (truthy !== null)
     return hasPreconditionExpr(e)
       ? { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool }
-      : { kind: "bool", value: true, ty: bool };
+      : { kind: "bool", value: truthy, ty: bool };
   return e;
 }
 
 const asBoolLogical = (e: TExpr): TExpr =>
   e.kind === "binop" && (e.op === "||" || e.op === "&&") ? asCondition(e) : e;
 
-/** Evaluate an always-truthy operand for its preconditions/side effects before
- *  yielding the constant truthiness result (`true` for `!!e`, `false` for `!e`). */
-function lowerAlwaysTruthy(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
+/** Evaluate a constant-truthiness operand for its preconditions/side effects
+ *  before yielding its boolean truthiness (`truthy` for `!!e`, `!truthy` for `!e`). */
+function lowerConstantTruthy(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
   const val: Expr = { kind: "bool", value: result };
   const bindsBefore = binds?.length ?? 0;
   const lowered = lowerExpr(e, binds);
@@ -879,7 +879,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Keep the resolved type so a contextually real literal retains its cast.
       if (e.op === "-" && e.expr.kind === "num")
         return lowerExpr({ ...e.expr, value: -e.expr.value, ty: e.ty }, binds);
-      // Negated logical connective: distribute condition coercion over operands.
+      // Double-negated / negated logical connective: distribute condition coercion over operands.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" &&
+          e.expr.expr.kind === "binop" && (e.expr.expr.op === "||" || e.expr.expr.op === "&&"))
+        return lowerExpr(asCondition(e.expr.expr), binds);
       if (e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "||" || e.expr.op === "&&"))
         return { kind: "unop", op: "¬", expr: lowerExpr(asCondition(e.expr), binds) };
       // String truthiness: !str → str == ""
@@ -896,14 +899,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Number truthiness: !n → n == 0
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
-      // Object truthiness: known always-truthy types (arrays, records, classes,
-      // discriminated unions, maps, sets, tuples) have `!!x === true` / `!x === false`,
-      // while preserving any preconditions or lifted side effects on `x`.
-      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" && canFoldAlwaysTruthyExpr(e.expr.expr)) {
-        return lowerAlwaysTruthy(e.expr.expr, true, binds);
+      // Constant-truthiness types (`void`/`null` → false; arrays, records, classes,
+      // discriminated unions, maps, sets, tuples → true), preserving any preconditions
+      // or lifted side effects on the operand.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!") {
+        const truthy = constantTruthiness(e.expr.expr);
+        if (truthy !== null) return lowerConstantTruthy(e.expr.expr, truthy, binds);
       }
-      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
-        return lowerAlwaysTruthy(e.expr, false, binds);
+      if (e.op === "!") {
+        const truthy = constantTruthiness(e.expr);
+        if (truthy !== null) return lowerConstantTruthy(e.expr, !truthy, binds);
       }
       const inner = lowerExpr(e.expr, binds);
       if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {

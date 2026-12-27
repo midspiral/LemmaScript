@@ -427,12 +427,44 @@ export function earlierImpure(x: number, a: number | undefined): number {
   //@ requires x > 0
   return positiveImpure(x) && a !== undefined ? a : 0;
 }
+
+export function needLocal(x: number): void {
+  //@ requires x > 0
+  let y = x;
+  y = x;
+}
+
+export function negFlagOrVoid(flag: boolean, x: number): boolean {
+  //@ requires flag || x > 0
+  return !(flag || needLocal(x));
+}
+
+export function doubleNegOptBools(a: boolean | undefined, b: boolean | undefined): boolean {
+  return !!(a || b);
+}
+
+export function doubleNegOptBoolsImpure(a: boolean | undefined, b: boolean | undefined): boolean {
+  let k = 0;
+  k = 1;
+  return !!(a || b);
+}
+
+export function doubleNegFlagAndArr(flag: boolean, xs: number[]): boolean {
+  return !!(flag && xs);
+}
 `;
   const { types, def } = compileLeanParts(src);
   // `(a || b) ? 1 : 0` unwraps `a : Option Bool` and uses computational `||` (not `a || b` or `∨`).
   assert.match(types, /def condOptBoolOrBoolPure[\s\S]*?if \(match a with \| \.some _value => _value \| \.none => false\) \|\| b then/, types);
   assert.match(def, /method condOptBoolOrBoolImpure[\s\S]*?if \(match a with \| \.some _value => _value \| \.none => false\) \|\| b then/, def);
   assert.doesNotMatch(types + def, /\ba\s*(?:\|\||∨)\s*b\b/, types + def);
+  // `!!(a || b)` with two optional booleans unwraps both operands with `||`.
+  assert.match(types, /def doubleNegOptBools[\s\S]*?\(match a with \| \.some _value => _value \| \.none => false\) \|\| \(match b with \| \.some _value => _value \| \.none => false\)/, types);
+  assert.match(def, /method doubleNegOptBoolsImpure[\s\S]*?\(match a with \| \.some _value => _value \| \.none => false\) \|\| \(match b with \| \.some _value => _value \| \.none => false\)/, def);
+  // `!!(flag && xs)` preserves `flag` instead of constant-folding to `true`.
+  assert.match(types, /def doubleNegFlagAndArr[\s\S]*?flag ∧ true/, types);
+  // `!(flag || needLocal(x))` keeps `needLocal x` inside the false branch only.
+  assert.match(def, /method negFlagOrVoid[\s\S]*?if !?\(_branch\d+\) then\n\s+let _t\d+ ← needLocal x\n\s+_branch\d+ := false/, def);
   // `!(a || firstPure(rows))` preserves `firstPure rows` in a parenthesized inline `let`.
   assert.match(types, /def negOrPure[\s\S]*?\(let _truthy\d+ := firstPure rows; true\)/, types);
   // `!(a || firstImpure(rows))` lifts `firstImpure rows` inside the false branch only.
@@ -848,6 +880,37 @@ export function chainedCondAndElseReadsPath(box: OptBox | undefined): number {
     ? box.x : (box?.x ?? 0);
   return v;
 }
+
+//@ extern
+//@ requires x > 0
+declare function needVoidPure(x: number): void;
+
+//@ extern
+//@ impure
+//@ requires x > 0
+declare function needVoidImpure(x: number): void;
+
+export function guardedNegFlagOrVoid(flag: boolean, x: number): boolean {
+  //@ verify
+  //@ requires flag || x > 0
+  //@ ensures \\result === !flag
+  const a = !(flag || needVoidPure(x));
+  const b = !(flag || needVoidImpure(x));
+  return a && b;
+}
+
+export function doubleNegOptBools(a: boolean | undefined, b: boolean | undefined): boolean {
+  //@ verify
+  //@ ensures a === undefined && b === undefined ==> \\result === false
+  //@ ensures a === true || b === true ==> \\result === true
+  return !!(a || b);
+}
+
+export function doubleNegFlagAndArr(flag: boolean, xs: number[]): boolean {
+  //@ verify
+  //@ ensures \\result === flag
+  return !!(flag && xs);
+}
 `);
     assert.equal(goodRes.status, 0, `guarded Dafny verification failed:\n${goodRes.stdout}\n${goodRes.stderr}`);
 
@@ -924,12 +987,41 @@ export function f(arr: number[] | undefined, x: number): number {
         //@ requires a === undefined
         return positive(x) && a !== undefined ? a : 0;
       }`,
+      `//@ extern
+      //@ requires x > 0
+      declare function need(x: number): void;
+      export function f(flag: boolean, x: number): boolean {
+        //@ verify
+        return !(flag || need(x));
+      }`,
+      `//@ extern
+      //@ impure
+      //@ requires x > 0
+      declare function need(x: number): void;
+      export function f(flag: boolean, x: number): boolean {
+        //@ verify
+        return !(flag || need(x));
+      }`,
     ];
     for (const [i, body] of unguardedNegTruthyCases.entries()) {
       const res = runDafnyCheck(workDir, `unguarded_p1_${i}.ts`, body);
       assert.notEqual(res.status, 0, body);
       assert.match(res.stdout + res.stderr, /precondition.*could not be proved|precondition.*might not hold/, body + res.stdout + res.stderr);
     }
+
+    const unguardedLocalVoid = runDafnyCheck(workDir, "unguarded_local_void.ts", `
+export function need(x: number): void {
+  //@ verify
+  //@ requires x > 0
+  let y = x;
+  y = x;
+}
+export function f(flag: boolean, x: number): boolean {
+  //@ verify
+  return !(flag || need(x));
+}
+`);
+    assert.notEqual(unguardedLocalVoid.status, 0);
 
     const falseCondCases = [
       `export function f(arr: number[] | undefined, flag: boolean): number {
@@ -961,6 +1053,18 @@ export function f(arr: number[] | undefined, x: number): number {
         //@ ensures \\result === 1
         if (s ?? flag) return 1;
         return 0;
+      }`,
+      `export function f(flag: boolean, xs: number[]): boolean {
+        //@ verify
+        //@ requires !flag
+        //@ ensures \\result === true
+        return !!(flag && xs);
+      }`,
+      `export function f(a: boolean | undefined, b: boolean | undefined): boolean {
+        //@ verify
+        //@ requires a === undefined && b === undefined
+        //@ ensures \\result === true
+        return !!(a || b);
       }`,
     ];
     for (const [i, body] of falseCondCases.entries()) {
