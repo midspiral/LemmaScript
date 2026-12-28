@@ -1,0 +1,300 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Project, ScriptTarget } from "ts-morph";
+import { extractModule } from "../src/extract.ts";
+import { resolveModule } from "../src/resolve.ts";
+import { narrowModule } from "../src/narrow.ts";
+import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
+import { peepholeModule } from "../src/peephole.ts";
+import { emitDafnyFile } from "../src/dafny-emit.ts";
+import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
+
+function parse(source: string, fileName: string) {
+  const project = new Project({
+    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    useInMemoryFileSystem: true,
+  });
+  const sf = project.createSourceFile(fileName, source, { overwrite: true });
+  const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
+  assert.deepEqual(diags, [], `invalid TS in ${fileName}: ${JSON.stringify(diags)}`);
+  return narrowModule(resolveModule(extractModule(sf)));
+}
+
+function compileDafny(source: string, fileName = "repro.ts"): string {
+  const { typesFile, defFile } = transformModuleDafny(parse(source, fileName));
+  const combined = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
+  return emitDafnyFile(combined, fileName);
+}
+
+function compileLean(source: string, fileName = "repro.ts"): { types: string; def: string } {
+  resetLeanModule();
+  const { typesFile, defFile } = transformModuleLean(parse(source, fileName));
+  const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
+  const optDef = peepholeModule(defFile, "lean");
+  return {
+    types: optTypes ? emitLeanFile(optTypes) : "",
+    def: emitLeanFile(optDef),
+  };
+}
+
+function verifyDafny(dafny: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-intrinsic-hygiene-"));
+  try {
+    const file = join(dir, "main.dfy");
+    writeFileSync(file, dafny);
+    const res = spawnSync("dafny", ["verify", "--verification-time-limit=20", file], {
+      encoding: "utf8", timeout: 120_000,
+    });
+    assert.ifError(res.error);
+    return { status: res.status, output: res.stdout + res.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("#525: user functions named Number or BigInt are not erased to identity in Dafny lemma mode", () => {
+  for (const name of ["Number", "BigInt"]) {
+    const bad = compileDafny(`
+//@ ensures \\result === x
+export function ${name}(x: number): number {
+  return x + 1;
+}
+`, `user-${name}.ts`);
+    assert.match(bad, new RegExp(`ensures \\(${name}\\(x\\) == x\\)`), bad);
+    const badRes = verifyDafny(bad);
+    assert.notEqual(badRes.status, 0, badRes.output);
+    assert.match(badRes.output, /a postcondition could not be proved/, badRes.output);
+
+    const good = compileDafny(`
+//@ ensures \\result === x + 1
+export function ${name}(x: number): number {
+  return x + 1;
+}
+//@ ensures \\result === x + 1
+export function callIt(x: number): number {
+  return ${name}(x);
+}
+`, `user-${name}-ok.ts`);
+    assert.match(good, new RegExp(`\\b${name}\\(x\\)`), good);
+    const goodRes = verifyDafny(good);
+    assert.equal(goodRes.status, 0, goodRes.output);
+  }
+});
+
+test("#525: local callback named Number is not erased to identity in Dafny", () => {
+  const bad = compileDafny(`
+//@ ensures \\result === x
+export function apply(Number: (n: number) => number, x: number): number {
+  return Number(x);
+}
+`, "callback-number.ts");
+  assert.match(bad, /Number\(x\)/, bad);
+  const res = verifyDafny(bad);
+  assert.notEqual(res.status, 0, res.output);
+});
+
+test("#525: user functions named SetLiteral, MaxOfSeq, StringFromCharCode, or perm are not hijacked as intrinsics", () => {
+  const dfy = compileDafny(`
+//@ ensures \\result === x + 1
+export function SetLiteral(x: number): number {
+  return x + 1;
+}
+
+//@ ensures \\result === 0
+export function MaxOfSeq(xs: number[]): number {
+  return 0;
+}
+
+//@ ensures \\result === n
+export function StringFromCharCode(n: number): number {
+  return n;
+}
+
+//@ ensures \\result === (a.length === b.length)
+export function perm(a: number[], b: number[]): boolean {
+  return a.length === b.length;
+}
+
+//@ ensures \\result === x + 1
+export function useUserFns(x: number, xs: number[]): number {
+  const same = perm(xs, xs);
+  return same ? SetLiteral(x) + MaxOfSeq(xs) + StringFromCharCode(0) : 0;
+}
+`, "user-intrinsic-names-dafny.ts");
+
+  assert.doesNotMatch(dfy, /function MaxOfSeq\(s: seq<int>\)/, dfy);
+  assert.doesNotMatch(dfy, /function StringFromCharCode\(code: int\)/, dfy);
+  assert.doesNotMatch(dfy, /predicate Perm/, dfy);
+  assert.match(dfy, /SetLiteral\(x\)/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("field.intrinsic: user record/class fields named toNat, size, length, keys, and collectionSize project safely", () => {
+  const src = `
+interface Metrics {
+  toNat: number;
+  size: number;
+  length: number;
+  keys: number[];
+  collectionSize: number;
+}
+
+//@ ensures \\result === m.toNat + m.size + m.length + m.keys.length + m.collectionSize
+export function sumMetrics(m: Metrics): number {
+  return m.toNat + m.size + m.length + m.keys.length + m.collectionSize;
+}
+`;
+  const dfy = compileDafny(src, "user-fields.ts");
+  assert.match(dfy, /m\.toNat/, dfy);
+  assert.match(dfy, /m\.size/, dfy);
+  assert.match(dfy, /m\.length/, dfy);
+  assert.match(dfy, /\|m\.keys\|/, dfy);
+  assert.match(dfy, /m\.collectionSize/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+
+  const { types } = compileLean(src, "user-fields.ts");
+  assert.match(types, /m\.collectionSize/, types);
+  assert.match(types, /m\.toNat/, types);
+  assert.match(types, /\(m\.keys\)\.size/, types);
+});
+
+test("field.intrinsic: collection/string type aliases still lower .length and .size as intrinsics", () => {
+  const src = `
+type Nums = number[];
+type Label = string;
+type Bag = Set<number>;
+
+//@ ensures \\result === xs.length + s.length + b.size
+export function sizes(xs: Nums, s: Label, b: Bag): number {
+  return xs.length + s.length + b.size;
+}
+`;
+  const dfy = compileDafny(src, "alias-fields.ts");
+  assert.match(dfy, /\|xs\| \+ \|s\|\) \+ \|b\|/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+
+  const { types } = compileLean(src, "alias-fields.ts");
+  assert.match(types, /xs\.size/, types);
+  assert.match(types, /s\.length/, types);
+  assert.match(types, /b\.size/, types);
+});
+
+test("omitted optional field on discriminated union emits undefined (None on Dafny, none/_root_.Option.none on Lean)", () => {
+  const src = `
+type Shape = { kind: "box"; w: number; label?: string } | { kind: "empty" };
+
+//@ pure
+export function None(): number {
+  return 0;
+}
+
+//@ pure
+export function none(): string | undefined {
+  return "bad";
+}
+
+//@ pure
+//@ ensures \\result.kind === "box"
+export function makeBox(w: number): Shape {
+  return { kind: "box", w };
+}
+`;
+  const { types } = compileLean(src, "omitted-union-field.ts");
+  assert.match(types, /Shape\.box w _root_\.Option\.none/, types);
+  assert.doesNotMatch(types, /Shape\.box w None\b/, types);
+
+  const dfy = compileDafny(`
+type Shape = { kind: "box"; w: number; label?: string } | { kind: "empty" };
+//@ ensures \\result.kind === "box"
+export function makeBox(w: number): Shape {
+  return { kind: "box", w };
+}
+`, "omitted-union-field-dafny.ts");
+  assert.match(dfy, /datatype Option<T> = None \| Some\(value: T\)/, dfy);
+  assert.match(dfy, /box\(w, None\)/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("field.intrinsic: class fields, integral spec .toNat, and unknown spec ghost .length/.size/.keys work properly", () => {
+  const classDfy = compileDafny(`
+export class Counter {
+  toNat: number;
+  size: number;
+  length: number;
+  keys: number[];
+
+  constructor(n: number) {
+    this.toNat = n;
+    this.size = n;
+    this.length = n;
+    this.keys = [n];
+  }
+
+  //@ verify
+  //@ ensures \\result === this.toNat + this.size + this.length + this.keys.length
+  total(): number {
+    return this.toNat + this.size + this.length + this.keys.length;
+  }
+}
+`, "class-fields-tonat.ts");
+  assert.match(classDfy, /this\.toNat/, classDfy);
+  assert.match(classDfy, /this\.size/, classDfy);
+  assert.match(classDfy, /this\.length/, classDfy);
+  assert.match(classDfy, /\|this\.keys\|/, classDfy);
+  assert.equal(verifyDafny(classDfy).status, 0);
+
+  const specSrc = `
+//@ ensures \\result === 0
+export function countdown(n: number): number {
+  //@ requires n >= 0
+  let i = 0;
+  while (i < n) {
+    //@ invariant 0 <= i && i <= n
+    //@ decreases (n - i).toNat
+    i = i + 1;
+  }
+  return n - i;
+}
+`;
+  const specDfy = compileDafny(specSrc, "spec-tonat.ts");
+  assert.doesNotMatch(specDfy, /\.toNat/, specDfy);
+  assert.equal(verifyDafny(specDfy).status, 0);
+  const specLean = compileLean(specSrc, "spec-tonat.ts");
+  assert.match(specLean.def, /decreasing \(\(n : Int\) - \(i : Int\)\)\.toNat/, specLean.def);
+
+  const ghostDfy = compileDafny(`
+//@ ensures ghostSeq(x).length === ghostSet(x).size && x in ghostMap(x).keys
+export function ghostSpec(x: number): number {
+  return x;
+}
+`, "spec-ghost-fields.ts");
+  assert.match(ghostDfy, /\|ghostSeq\(x\)\| == \|ghostSet\(x\)\|/, ghostDfy);
+  assert.match(ghostDfy, /ghostMap\(x\)\.Keys/, ghostDfy);
+});
+
+test("#525: unshadowed Number(real) stays identity while non-numeric Number(str) is not erased", () => {
+  const realDfy = compileDafny(`
+//@ type \\result real
+//@ ensures \\result === a / 2
+export function half(a: number): number {
+  return Number(a / 2);
+}
+`, "number-real.ts");
+  assert.doesNotMatch(realDfy, /\bNumber\(/, realDfy);
+  assert.equal(verifyDafny(realDfy).status, 0);
+
+  const strDfy = compileDafny(`
+export function parse(s: string): number {
+  return Number(s);
+}
+`, "number-str.ts");
+  assert.match(strDfy, /\bNumber\(s\)/, strDfy);
+});

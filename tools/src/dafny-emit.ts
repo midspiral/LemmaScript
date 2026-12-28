@@ -788,37 +788,12 @@ function emitExpr(e: Expr): string {
 
     case "app": {
       const args = e.args.map(emitExpr);
-      // Optional coercions also arrive as applications, including locals
-      // whose inferred types never pass through tyToDafny.
-      if (!e.ctorOf && (e.fn === "Some" || e.fn === "None")) needPreamble("OptionType");
-      if (e.fn === "SetToSeq") { needPreamble("SetToSeq"); return `SetToSeq(${args.join(", ")})`; }
-      if (e.fn === "BigInt" || e.fn === "Number") return args[0]; // identity: both map to int
-      // Set literal: {a, b, c}
-      if (e.fn === "SetLiteral") return `{${args.join(", ")}}`;
-      if (e.fn === "JSFloorDiv") needPreamble("JSFloorDiv");
-      if (e.fn === "JSRem") needPreamble("JSRem");
-      if (e.fn === "JSTruncDiv") needPreamble("JSTruncDiv");
-      if (e.fn === "JSStringLt") needPreamble("JSStringLt");
-      if (e.fn === "CeilReal") needPreamble("CeilReal");
-      if (e.fn === "FloorReal") needPreamble("FloorReal");
-      if (e.fn === "TruncReal") needPreamble("TruncReal");
-      if (e.fn === "StringFromCharCode") needPreamble("StringFromCharCode");
-      if (e.fn === "NatToString") needPreamble("NatToString");
-      if (e.fn === "IntToString") { needPreamble("NatToString"); needPreamble("IntToString"); }
-      if (e.fn === "MathAbs") needPreamble("MathAbs");
-      if (e.fn === "MathMin") needPreamble("MathMin");
-      if (e.fn === "MathMax") needPreamble("MathMax");
-      if (e.fn === "IsSafeIntegerReal") needPreamble("IsSafeIntegerReal");
-      if (e.fn === "MathAbsReal") needPreamble("MathAbsReal");
-      if (e.fn === "MathMinReal") needPreamble("MathMinReal");
-      if (e.fn === "MathMaxReal") needPreamble("MathMaxReal");
-      if (e.fn === "MaxOfSeq") { needPreamble("MathMax"); needPreamble("MaxOfSeq"); }
-      if (e.fn === "MinOfSeq") { needPreamble("MathMin"); needPreamble("MinOfSeq"); }
-      if (e.fn === "MaxOfSeqReal") { needPreamble("MathMaxReal"); needPreamble("MaxOfSeqReal"); }
-      if (e.fn === "MinOfSeqReal") { needPreamble("MathMinReal"); needPreamble("MinOfSeqReal"); }
-      if (e.fn === "SeqIntToReal") needPreamble("SeqIntToReal");
-      if (e.fn === "Perm") needPreamble("Perm");
-      if (e.fn === "SetFromSeq") needPreamble("SetFromSeq");
+      if (e.intrinsic) {
+        if ((e.fn === "BigInt" || e.fn === "Number") && args.length === 1) return args[0];
+        if (e.fn === "SetLiteral") return `{${args.join(", ")}}`;
+        const preambles = Object.hasOwn(DAFNY_APP_PREAMBLES, e.fn) ? DAFNY_APP_PREAMBLES[e.fn] : undefined;
+        if (preambles) for (const p of preambles) needPreamble(p);
+      }
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
       // tags come from source strings ("spec-pure") that escapeName leaves alone.
@@ -828,11 +803,8 @@ function emitExpr(e: Expr): string {
 
     case "field": {
       const obj = emitExpr(e.obj);
-      // `size`/`length`/`keys` are collection intrinsics unless the transform
-      // proved this is a declared record, union, or class field (then project it).
-      if (!e.datatypeField && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
-      if (!e.datatypeField && e.field === "keys") return `${obj}.Keys`;
-      if (e.field === "toNat") return obj;
+      if (e.intrinsic && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
+      if (e.intrinsic && e.field === "keys") return `${obj}.Keys`;
       if (e.ctor && e.fromUnion) {
         const renamed = _ctorFieldRenames.get(`${e.fromUnion}.${e.ctor}.${e.field}`);
         if (renamed) return `${obj}.${escapeName(renamed)}`;
@@ -1260,6 +1232,19 @@ function emitDecl(d: Decl): string {
 // ── Preamble helpers ────────────────────────────────────────
 
 /** Preamble tracking — emitters add keys via `needPreamble(key)`, emitDafnyFile emits them. */
+const DAFNY_APP_PREAMBLES: Record<string, readonly DafnyPreambleKey[]> = {
+  Some: ["OptionType"], None: ["OptionType"],
+  SetToSeq: ["SetToSeq"], JSFloorDiv: ["JSFloorDiv"], JSRem: ["JSRem"],
+  JSTruncDiv: ["JSTruncDiv"], JSStringLt: ["JSStringLt"], CeilReal: ["CeilReal"],
+  FloorReal: ["FloorReal"], TruncReal: ["TruncReal"], StringFromCharCode: ["StringFromCharCode"],
+  NatToString: ["NatToString"], IntToString: ["NatToString", "IntToString"],
+  MathAbs: ["MathAbs"], MathMin: ["MathMin"], MathMax: ["MathMax"],
+  IsSafeIntegerReal: ["IsSafeIntegerReal"], MathAbsReal: ["MathAbsReal"],
+  MathMinReal: ["MathMinReal"], MathMaxReal: ["MathMaxReal"],
+  MaxOfSeq: ["MathMax", "MaxOfSeq"], MinOfSeq: ["MathMin", "MinOfSeq"],
+  MaxOfSeqReal: ["MathMaxReal", "MaxOfSeqReal"], MinOfSeqReal: ["MathMinReal", "MinOfSeqReal"],
+  SeqIntToReal: ["SeqIntToReal"], Perm: ["Perm"], SetFromSeq: ["SetFromSeq"],
+};
 const _neededPreambles = new Set<DafnyPreambleKey>();
 function needPreamble(key: DafnyPreambleKey) { _neededPreambles.add(key); }
 

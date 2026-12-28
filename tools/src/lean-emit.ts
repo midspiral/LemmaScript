@@ -713,7 +713,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       }
       const obj = emitExpr(e.obj);
       const wrap = e.obj.kind !== "var" && e.obj.kind !== "num" && e.obj.kind !== "bigint" && e.obj.kind !== "bool";
-      const field = e.field === "collectionSize" ? "size" : escapeName(e.field);
+      const field = e.intrinsic && e.field === "collectionSize" ? "size" : escapeName(e.field);
       return wrap ? `(${obj}).${field}` : `${obj}.${field}`;
     }
 

@@ -1559,8 +1559,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "call": {
+      const isUnshadowed = (name: string): boolean =>
+        !binding(ctx.env, name) && !ctx.fnReturns.has(name) && !ctx.externs.has(name);
       // Extract rewrites spread min/max calls to a single sequence argument.
-      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
+      if (e.fn.kind === "var" && (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1 &&
+          (e.intrinsic || (ctx.inSpec && isUnshadowed(e.fn.name)))) {
         const name = e.fn.name === "MaxOfSeq" ? "Math.max" : "Math.min";
         const { expr, types } = resolveMinMaxSequence(e.args[0], ctx, name);
         // Integral spreads retain the existing int helper/result, including
@@ -1570,13 +1573,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         // temporaries in existing proof files remain byte-identical. Real calls
         // use the specialized lowering that promotes their sequence segments.
         return { kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
-          args: [expr], ty, callKind: ty.kind === "real" ? "pure" : classifyCall(e.fn, ctx) };
+          args: [expr], ty, callKind: ty.kind === "real" ? "pure" : classifyCall(e.fn, ctx), intrinsic: true };
       }
       // perm(a, b): spec-only permutation predicate — true iff `a` and `b` are
       // reorderings of each other (equal as multisets). Lowers to the `Perm`
       // preamble (Dafny `multiset(a) == multiset(b)`; Lean `a.toList ~ b.toList`).
       // It has no runtime counterpart, so it is rejected outside `//@` specs.
-      if (e.fn.kind === "var" && e.fn.name === "perm" && e.args.length === 2) {
+      if (e.fn.kind === "var" && e.fn.name === "perm" && e.args.length === 2 && isUnshadowed("perm")) {
         if (!ctx.inSpec) throw new Error("perm(a, b) may only be used in //@ specifications");
         const a = resolveExpr(e.args[0], ctx);
         const b = resolveExpr(e.args[1], ctx);
@@ -1656,10 +1659,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
         ty = ctx.fnReturns.get(fn.name)!;
       }
-      // BigInt(n) / Number(n) between integer types: identity on the model's int.
-      if (ty.kind === "unknown" && fn.kind === "var" && (fn.name === "BigInt" || fn.name === "Number") &&
-          args.length === 1 && (args[0].ty.kind === "int" || args[0].ty.kind === "nat")) {
-        ty = fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" };
+      // BigInt(n) / Number(n) between numeric types: identity when unshadowed.
+      let numericCast = false;
+      if (ty.kind === "unknown" && fn.kind === "var" && isUnshadowed(fn.name) &&
+          (fn.name === "BigInt" || fn.name === "Number") && args.length === 1) {
+        const argTy = expandAlias(args[0].ty, ctx.typeDecls);
+        if (argTy.kind === "int" || argTy.kind === "nat") {
+          ty = fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" };
+          numericCast = true;
+        } else if (fn.name === "Number" && argTy.kind === "real") {
+          ty = { kind: "real" };
+          numericCast = true;
+        }
       }
       // Call through a function-typed value: its fn type carries the result
       if (ty.kind === "unknown" && fn.ty.kind === "fn") ty = fn.ty.result;
@@ -1684,7 +1695,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ...(builtinId ? { builtinId } : {}),
         ...(isFnField ? { fnField: true as const } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
-        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}),
+        ...(numericCast ? { intrinsic: true as const } : {}) };
     }
 
     case "index": {

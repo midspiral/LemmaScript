@@ -131,7 +131,7 @@ for (const [text, names] of [
 // whichever is active, which is only safe while both declare the same names.
 for (const [helper, value] of [
   ["StringTrim", { kind: "methodCall", obj: { kind: "str", value: " a " }, objTy: { kind: "string" }, method: "trim", args: [], monadic: false }],
-  ["StringFromCharCode", { kind: "app", fn: "StringFromCharCode", args: [{ kind: "num", value: 65 }] }],
+  ["StringFromCharCode", { kind: "app", fn: "StringFromCharCode", args: [{ kind: "num", value: 65 }], intrinsic: true }],
 ] as const) {
   test(`${helper} declares the same helper names under both string semantics`, () => {
     const file = moduleWith({ kind: "const", name: "value", type: { kind: "string" }, value: value as Expr });
@@ -142,6 +142,16 @@ for (const [helper, value] of [
     for (const name of scalar) assert.ok(DAFNY_HELPER_NAMES.has(name), name);
   });
 }
+
+test("non-intrinsic app matching a preamble name does not emit that preamble", () => {
+  const file = moduleWith({
+    kind: "const",
+    name: "value",
+    type: { kind: "int" },
+    value: { kind: "app", fn: "StringFromCharCode", args: [{ kind: "num", value: 65 }] },
+  });
+  assert.doesNotMatch(emitDafnyFile(file, "non-intrinsic.ts"), /function StringFromCharCode\(/);
+});
 
 test("Dafny rejects string.split with limit or missing separator (#430)", () => {
   const splitCall = (args: Expr[]): Expr => ({

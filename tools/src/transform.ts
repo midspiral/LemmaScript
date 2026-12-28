@@ -231,19 +231,9 @@ function asLeanInt(e: Expr): Expr {
 }
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
-function isRecordType(ty: Ty): boolean {
-  return declOfTy(_typeDecls, unwrapAlias(ty, resolveAliasInModule))?.kind === "record";
-}
-function isClassType(ty: Ty): boolean {
-  const resolved = unwrapAlias(ty, resolveAliasInModule);
-  return resolved.kind === "user" && _classNames.has(tyBaseName(resolved.name));
-}
 function classFieldsOfTy(ty: Ty): readonly { name: string; ty: Ty }[] | undefined {
   const resolved = unwrapAlias(ty, resolveAliasInModule);
   return resolved.kind === "user" ? _classFields.get(tyBaseName(resolved.name)) : undefined;
-}
-function isDeclaredFieldOwner(ty: Ty): boolean {
-  return isRecordType(ty) || isClassType(ty);
 }
 
 /** Truthiness test for a *lowered* value of source type `ty`, used by `||`
@@ -259,7 +249,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
     case "int": case "nat":
       return { kind: "binop", op: "≠", left: value, right: { kind: "num", value: 0 } };
     case "string":
-      return { kind: "binop", op: ">", left: { kind: "field", obj: value, field: "length" }, right: { kind: "num", value: 0 } };
+      return { kind: "binop", op: ">", left: { kind: "field", obj: value, field: "length", intrinsic: true }, right: { kind: "num", value: 0 } };
     case "bool":
       return value;
     default:
@@ -540,7 +530,7 @@ function lowerValueOr(e: TExpr & { kind: "binop" }, binds: Stmt[] | null): Expr 
     const fallback = lowerArm(right, binds);
     const ref = binds && fallback.binds.length ? bindScrutinee(value, left.ty, binds) : value;
     const cond: Expr = left.ty.kind === "user"
-      ? { kind: "binop", op: ">", left: { kind: "field", obj: ref, field: "size" }, right: { kind: "num", value: 0 } }
+      ? { kind: "binop", op: ">", left: { kind: "field", obj: ref, field: "size", intrinsic: true }, right: { kind: "num", value: 0 } }
       : valueTruthyCond(ref, left.ty)!;
     return lowerIf(cond, pureArm(present(ref)), fallback, ty, binds);
   }
@@ -772,7 +762,7 @@ function lowerMinMaxSequence(e: TExpr, real: boolean, binds: Stmt[] | null): Exp
     return { kind: "app", fn: "Array.map", args: [{ kind: "var", name: "Int.ofNat" }, value], intrinsic: true };
   }
   return real && e.ty.kind === "array" && isIntegral(e.ty.elem)
-    ? { kind: "app", fn: "SeqIntToReal", args: [value] } : value;
+    ? { kind: "app", fn: "SeqIntToReal", args: [value], intrinsic: true } : value;
 }
 
 /** Lower a call argument, narrowing signed `int` → `nat` with a nonnegativity
@@ -826,7 +816,7 @@ function assignArm(target: string, arm: LoweredExpr): Stmt[] {
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
-  if (_opts.backend === "lean" && e.kind === "call" && e.fn.kind === "var" &&
+  if (_opts.backend === "lean" && e.kind === "call" && e.intrinsic && e.fn.kind === "var" &&
       (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
     const name = binds ? freshName(`_t${_liftCounter++}`) : null;
     const value: Expr = { kind: "app",
@@ -1124,7 +1114,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // through JSStringLt. Dafny-only: Lean's native `<` is already lexicographic.
       if (_opts.backend === "dafny" && ["<", "<=", ">", ">="].includes(e.op) && e.left.ty.kind === "string") {
         const l = lowerExpr(e.left, binds), r = lowerExpr(e.right, binds);
-        const lt = (x: Expr, y: Expr): Expr => ({ kind: "app", fn: "JSStringLt", args: [x, y] });
+        const lt = (x: Expr, y: Expr): Expr => ({ kind: "app", fn: "JSStringLt", args: [x, y], intrinsic: true });
         const not = (x: Expr): Expr => ({ kind: "unop", op: "¬", expr: x });
         if (e.op === "<") return lt(l, r);
         if (e.op === ">") return lt(r, l);
@@ -1164,13 +1154,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       };
     }
 
-    case "field":
-      if (e.field === "length" && isArray(e.obj.ty))
-        return { kind: "field", obj: transformExpr(e.obj), field: "size" };
-      if (e.field === "length" && e.obj.ty.kind === "string")
-        return { kind: "field", obj: transformExpr(e.obj), field: "length" };
-      if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"))
-        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize" };
+    case "field": {
+      const objTy = unwrapAlias(e.obj.ty, resolveAliasInModule);
+      if (e.field === "length" && isArray(objTy))
+        return { kind: "field", obj: transformExpr(e.obj), field: "size", intrinsic: true };
+      if (e.field === "length" && objTy.kind === "string")
+        return { kind: "field", obj: transformExpr(e.obj), field: "length", intrinsic: true };
+      if (e.field === "size" && (objTy.kind === "map" || objTy.kind === "set"))
+        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize", intrinsic: true };
+      if (e.field === "toNat" && (isIntegral(objTy) || (_inSpec && objTy.kind === "unknown")))
+        return { kind: "toNat", expr: transformExpr(e.obj) };
+      if (_inSpec && objTy.kind === "unknown" &&
+          (e.field === "length" || e.field === "size" || e.field === "keys"))
+        return { kind: "field", obj: transformExpr(e.obj), field: e.field, intrinsic: true };
       // Boolean discriminant bare access: `result.ok` where Result has variants
       // {ok: true, ...} | {ok: false, ...}. String discriminants are always used via
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
@@ -1179,7 +1175,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.isDiscriminant && e.obj.ty.kind === "user") {
         const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
         if (decl?.variants?.some(v => v.name === "true")) {
-          return { kind: "field", obj: transformExpr(e.obj), field: "true_?" };
+          return { kind: "field", obj: transformExpr(e.obj), field: "true_?", intrinsic: true };
         }
         // Surviving string-discriminant read (`x.kind` used as a value —
         // compared against another union's tag, passed as an argument, …):
@@ -1216,10 +1212,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             );
           }
           const ctor = e.ofVariant;
-          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
+          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isDeclaredFieldOwner(e.obj.ty) };
+      return { kind: "field", obj: transformExpr(e.obj), field: e.field };
+    }
 
     case "index": {
       if (e.obj.ty.kind === "string") {
@@ -1242,11 +1239,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "call": {
-      if (_opts.backend === "dafny" && e.fn.kind === "var" &&
+      if (_opts.backend === "dafny" && e.intrinsic && e.fn.kind === "var" &&
           (e.fn.name === "MaxOfSeq" || e.fn.name === "MinOfSeq") && e.args.length === 1) {
         const real = e.ty.kind === "real";
         return { kind: "app", fn: real ? `${e.fn.name}Real` : e.fn.name,
-          args: [lowerMinMaxSequence(e.args[0], real, binds)] };
+          args: [lowerMinMaxSequence(e.args[0], real, binds)], intrinsic: true };
       }
       // Array.isArray(x) on a synth array-union (discriminant "__isArray__")
       // → constructor predicate `x.ArrayBranch?`. Used in spec ensures and
@@ -1270,7 +1267,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // which lowers to `(s[i] as int)`).
       if (e.fn.kind === "field" && e.fn.obj.kind === "var" && e.fn.obj.name === "String" &&
           e.fn.field === "fromCharCode" && e.args.length === 1) {
-        return { kind: "app", fn: "StringFromCharCode", args: [lowerExpr(e.args[0], binds)] };
+        return { kind: "app", fn: "StringFromCharCode", args: [lowerExpr(e.args[0], binds)], intrinsic: true };
       }
       // Number.isSafeInteger(n) on an integer: a bigint is never a safe integer
       // in JS, so the result is false. A `number` is an unbounded integer in the
@@ -1302,7 +1299,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // a preamble predicate.
       if (e.fn.kind === "field" && e.fn.obj.kind === "var" && e.fn.obj.name === "Number" &&
           e.fn.field === "isSafeInteger" && e.args.length === 1 && e.args[0].ty.kind === "real") {
-        return { kind: "app", fn: "IsSafeIntegerReal", args: [lowerExpr(e.args[0], binds)] };
+        return { kind: "app", fn: "IsSafeIntegerReal", args: [lowerExpr(e.args[0], binds)], intrinsic: true };
       }
       // Math.abs/min/max preserve the resolved numeric type. Mixed operands
       // need explicit int/nat→real coercions, just like real binary operations.
@@ -1331,7 +1328,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.fn.kind === "field" && e.fn.field === "ceil" && e.fn.obj.kind === "var" && e.fn.obj.name === "Math" && e.args.length === 1) {
         const arg = e.args[0];
         if (arg.ty.kind === "real")
-          return { kind: "app", fn: "CeilReal", args: [lowerExpr(arg, binds)] };
+          return { kind: "app", fn: "CeilReal", args: [lowerExpr(arg, binds)], intrinsic: true };
         return lowerExpr(arg, binds);
       }
       // Math.floor(x):
@@ -1350,7 +1347,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         if (arg.kind === "binop" && arg.op === "/" && isIntegral(arg.left.ty) && isIntegral(arg.right.ty)) {
           const l = lowerExpr(arg.left, binds), r = lowerExpr(arg.right, binds);
           if (_opts.backend === "dafny") {
-            return { kind: "app", fn: "JSFloorDiv", args: [l, r] };
+            return { kind: "app", fn: "JSFloorDiv", args: [l, r], intrinsic: true };
           }
           const nonnegDivisor = isNat(arg.right.ty) ||
             (arg.right.kind === "num" && arg.right.value > 0) ||
@@ -1360,7 +1357,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             : { kind: "app", fn: "Int.fdiv", args: [l, r], intrinsic: true };
         }
         if (arg.ty.kind === "real")
-          return { kind: "app", fn: "FloorReal", args: [lowerExpr(arg, binds)] };
+          return { kind: "app", fn: "FloorReal", args: [lowerExpr(arg, binds)], intrinsic: true };
         return lowerExpr(arg, binds);
       }
       // Math.trunc(x) / Math.round(x):
@@ -1387,10 +1384,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         if (_opts.backend !== "dafny")
           throw new Error("real arithmetic is not supported by the Lean backend (needs noncomputable ℝ / Mathlib).");
         const x = lowerExpr(arg, binds);
-        if (e.fn.field === "trunc") return { kind: "app", fn: "TruncReal", args: [x] };
+        if (e.fn.field === "trunc") return { kind: "app", fn: "TruncReal", args: [x], intrinsic: true };
         return {
           kind: "app", fn: "FloorReal",
           args: [{ kind: "binop", op: "+", left: x, right: { kind: "num", value: 0.5 } }],
+          intrinsic: true,
         };
       }
       // Method call: receiver.method(args) → methodCall node
@@ -1545,7 +1543,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                 if (vf.type?.kind === "nullish") {
                   return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
                 }
-                return { kind: "var" as const, name: "None" };
+                return { kind: "var" as const, name: "undefined" };
               });
             }
           }
@@ -1607,7 +1605,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                 field: vf.name,
                 fromUnion: baseName,
                 ctor: sourceVariant?.name,
-                datatypeField: true,
               };
             });
           }
@@ -1710,7 +1707,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.ty.kind === "map" && e.elems.length === 0) return { kind: "emptyMap" };
       if (e.ty.kind === "set" && e.elems.length === 0) return { kind: "emptySet" };
       // Set with initial elements: new Set([a, b]) → {a, b}
-      if (e.ty.kind === "set") return { kind: "app", fn: "SetLiteral", args: e.elems.map(el => lowerExpr(el, binds)) };
+      if (e.ty.kind === "set") return { kind: "app", fn: "SetLiteral", args: e.elems.map(el => lowerExpr(el, binds)), intrinsic: true };
       if (e.ty.kind === "tuple") return { kind: "tupleLiteral", elems: e.elems.map(el => lowerExpr(el, binds)) };
       return { kind: "arrayLiteral", elems: e.elems.map(el => lowerExpr(el, binds)) };
 
@@ -2060,7 +2057,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   if (method !== "pop" && method !== "shift") return null;
   const obj = e.fn.obj;
   const arrExpr = lowerExpr(obj, null);
-  const arrLen: Expr = { kind: "field", obj: arrExpr, field: "size" };
+  const arrLen: Expr = { kind: "field", obj: arrExpr, field: "size", intrinsic: true };
   const isNonEmpty: Expr = { kind: "binop", op: ">", left: arrLen, right: { kind: "num", value: 0 } };
   const index: Expr = method === "pop"
     ? { kind: "binop", op: "-", left: arrLen, right: { kind: "num", value: 1 } }
@@ -2183,7 +2180,7 @@ function eliminateReturnInLoops(
       const retVar = freshName(`_loopRet${suffix}`);
       const retVal = freshName(`_loopRet${suffix}_val`);
       const retRef: Expr = { kind: "var", name: retVar };
-      const retIsSome: Expr = { kind: "field", obj: retRef, field: "isSome" };
+      const retIsSome: Expr = { kind: "field", obj: retRef, field: "isSome", intrinsic: true };
       const retUnwrap: Expr = { kind: "checkedUnwrap", expr: retRef };
       const resultInvariants: Expr[] = ensuresExprs.map(e => ({
         kind: "implies",
@@ -2435,7 +2432,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         const keyTy = s.nameTypes[0] ?? s.iterable.ty.key ?? { kind: "unknown" as const };
         const keysSeqName = freshName(`_${headName}_keys${suffix}`);
         result.push({ kind: "let", name: keysSeqName, type: { kind: "array", elem: keyTy }, mutable: false,
-          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys" }], intrinsic: true } });
+          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys", intrinsic: true }], intrinsic: true } });
         seq = { kind: "var", name: keysSeqName };
         const letKey: Stmt = { kind: "let", name: headName, type: keyTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } };
         if (s.names.length >= 2) {
@@ -2471,7 +2468,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
       }
 
-      const arrSize: Expr = { kind: "field", obj: seq, field: "size" };
+      const arrSize: Expr = { kind: "field", obj: seq, field: "size", intrinsic: true };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
       const bodyStmts = insertIncrementBeforeContinue(
@@ -2706,7 +2703,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           const elemTy = arrTy.kind === "array" ? arrTy.elem : { kind: "unknown" as const };
           const idxName = freshName(`_${param}_idx`);
           const idx: Expr = { kind: "var", name: idxName };
-          const arrSize: Expr = { kind: "field", obj: arrIR, field: "size" };
+          const arrSize: Expr = { kind: "field", obj: arrIR, field: "size", intrinsic: true };
           const keyIR = transformExpr(keyExpr);
           const valIR = transformExpr(valExpr);
           const mapSet: Expr = { kind: "methodCall", obj: { kind: "var", name: s.name }, objTy: s.ty, method: "set", args: [keyIR, valIR], monadic: false };
@@ -3167,7 +3164,7 @@ function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[
     ? objDecl.fields?.find(f => f.name === s.discriminant)?.type
     : classFieldsOfTy(s.expr.ty)?.find(f => f.name === s.discriminant)?.ty;
   return {
-    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
+    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant },
     fieldTy,
   };
 }
