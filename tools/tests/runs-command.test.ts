@@ -608,7 +608,9 @@ test("#523 end-to-end: lsc runs reports failed and fixed inline-ensures on user 
       "",
     ].join("\n"));
 
-    const failCheck = lsc(dir, ["check", "--backend=dafny", "max.ts"]);
+    // Override any LSC_RUN_LOG=false exported by test runners (e.g. tools/test-fixtures.sh).
+    const logEnv = { LSC_RUN_LOG: "true" };
+    const failCheck = lsc(dir, ["check", "--backend=dafny", "max.ts"], logEnv);
     assert.equal(failCheck.status, 1, `${failCheck.stdout}\n${failCheck.stderr}`);
 
     const openRuns = lsc(dir, ["runs", "--json"]);
@@ -627,7 +629,7 @@ test("#523 end-to-end: lsc runs reports failed and fixed inline-ensures on user 
       "",
     ].join("\n"));
 
-    const passRegen = lsc(dir, ["regen", "--backend=dafny", "max.ts"]);
+    const passRegen = lsc(dir, ["regen", "--backend=dafny", "max.ts"], logEnv);
     assert.equal(passRegen.status, 0, `${passRegen.stdout}\n${passRegen.stderr}`);
 
     const caughtRuns = lsc(dir, ["runs", "--json"]);
@@ -650,7 +652,7 @@ test("#523 end-to-end: lsc runs reports failed and fixed inline-ensures on user 
       "}",
       "",
     ].join("\n"));
-    const builtinCheck = lsc(dir, ["check", "--backend=dafny", "spread.ts"]);
+    const builtinCheck = lsc(dir, ["check", "--backend=dafny", "spread.ts"], logEnv);
     assert.equal(builtinCheck.status, 0, `${builtinCheck.stdout}\n${builtinCheck.stderr}`);
     const logLines = readFileSync(join(dir, ".lemmascript", "runs.jsonl"), "utf8")
       .trim().split("\n").map(line => JSON.parse(line));
