@@ -119,14 +119,16 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
   return false;
 }
 
-/** Constant JS truthiness for always-falsy (`void`/`null`) and known
- *  always-truthy expressions, or `null` when truthiness depends on the runtime
- *  value. Logical `&&`/`||` never fold as a whole because `resolve` types them
- *  by their RHS even when the LHS can short-circuit to falsy. Function values
- *  fold only for bound variables (`fs[0]` may be `undefined`). */
+/** Constant JS truthiness for always-falsy (`null` / literal `undefined`) and
+ *  known always-truthy expressions, or `null` when truthiness depends on the
+ *  runtime value. Arbitrary `void` expressions do not fold because TypeScript
+ *  allows `() => T` to inhabit `() => void`, so a `void`-typed result may be
+ *  truthy at runtime. Logical `&&`/`||` never fold as a whole because `resolve`
+ *  types them by their RHS even when the LHS can short-circuit to falsy.
+ *  Function values fold only for bound variables (`fs[0]` may be `undefined`). */
 function constantTruthiness(e: TExpr): boolean | null {
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return null;
-  if (e.ty.kind === "void" || e.ty.kind === "null") return false;
+  if (e.ty.kind === "null" || (e.kind === "var" && e.name === "undefined")) return false;
   if (!isKnownAlwaysTruthy(e.ty)) return null;
   return !isFunctionTy(e.ty) || e.kind === "var" ? true : null;
 }
