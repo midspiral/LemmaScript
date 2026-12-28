@@ -174,6 +174,8 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
+      /** True for compiler-synthesized intrinsic calls (`Some`, `Perm`, `SetFromSeq`, etc.). */
+      intrinsic?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;

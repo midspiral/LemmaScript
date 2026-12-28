@@ -282,7 +282,7 @@ test("#583: IR-level declFreeRefs handles Pure.x with shadowed param, ctorOf, ma
             decreases: null,
             body: {
               kind: "match",
-              scrutinee: { kind: "app", fn: "Some", args: [{ kind: "var", name: "n" }] },
+              scrutinee: { kind: "app", fn: "Some", args: [{ kind: "var", name: "n" }], intrinsic: true },
               arms: [
                 { pattern: { kind: "ctor", ctor: "some", binders: ["letVal"] }, body: { kind: "var", name: "letVal" } },
                 { pattern: { kind: "ctor", ctor: "none", binders: [] }, body: { kind: "num", value: 0 } },
@@ -299,7 +299,7 @@ test("#583: IR-level declFreeRefs handles Pure.x with shadowed param, ctorOf, ma
             requires: [],
             ensures: [],
             decreases: null,
-            body: { kind: "app", fn: "Some", args: [{ kind: "var", name: "x" }] },
+            body: { kind: "app", fn: "Some", args: [{ kind: "var", name: "x" }], intrinsic: true },
           },
         ],
       },
@@ -333,4 +333,114 @@ test("#583: IR-level declFreeRefs handles Pure.x with shadowed param, ctorOf, ma
   assert.ok(out.indexOf("def target ") < out.indexOf("def letVal "), `target must precede letVal:\n${out}`);
   assert.ok(out.indexOf("opaque extA ") < out.indexOf("opaque extB "), `extA must precede extB:\n${out}`);
   assert.match(out, /def some \(x : Int\) : Option Int :=\n  _root_\.Option\.some x/, out);
+});
+
+test("non-binding member names (arr.some, record fields, union tags) do not force _root_.Option.some qualification", () => {
+  const { types, def } = compileLean(`
+type Mode = "none" | "some";
+type Info = { none: number; toString: string };
+
+//@ pure
+export function hasPos(xs: number[]): boolean {
+  return xs.some(x => x > 0);
+}
+
+//@ pure
+export function wrapInfo(m: Mode, info: Info, n: number): { value?: number; label: string } {
+  return { value: m === "none" ? undefined : info.none, label: \`\${n}\` };
+}
+
+export function firstPos(xs: number[]): number {
+  let i = 0;
+  while (i < xs.length) {
+    //@ done_with true
+    if (xs[i] > 0) return xs[i];
+    i = i + 1;
+  }
+  return -1;
+}
+`, "no-false-positive-some.ts");
+
+  assert.doesNotMatch(types, /_root_\./, types);
+  assert.doesNotMatch(def, /_root_\./, def);
+  assert.match(def, /_loopRet := some xs\[i\.toNat\]!/, def);
+});
+
+test("user callbacks and functions named ToString or Some are not hijacked as Lean intrinsics", () => {
+  const { types } = compileLean(`
+type Wrapped = { value?: number };
+
+//@ pure
+export function go(toString: (n: number) => string): string {
+  const ToString = toString;
+  return ToString(4) + \`\${4}\`;
+}
+
+//@ pure
+export function Some(n: number): number {
+  const w = wrap(n);
+  return w.value === undefined ? 0 : w.value;
+}
+
+//@ pure
+export function wrap(n: number): Wrapped {
+  return { value: n };
+}
+
+//@ pure
+export function callSome(n: number): number {
+  return Some(n);
+}
+`, "user-intrinsic-names.ts");
+
+  // User callback `ToString(4)` stays `ToString 4`, while template `${4}` qualifies `_root_.ToString.toString 4`
+  assert.match(types, /ToString 4 \+\+ "" \+\+ _root_\.ToString\.toString 4/, types);
+  // Synthetic `Some` inside `wrap` (`{ value := some n }`) does not create a fake dependency cycle with user `def Some`
+  assert.match(types, /def wrap \(n : Int\) : Wrapped :=\n  \{ value := some n \}/, types);
+  assert.ok(types.indexOf("def wrap ") < types.indexOf("def Some "), `wrap must precede Some:\n${types}`);
+  assert.ok(types.indexOf("def Some ") < types.indexOf("def callSome "), `Some must precede callSome:\n${types}`);
+  assert.match(types, /def callSome \(n : Int\) : Int :=\n  Some n/, types);
+});
+
+test("deferred extern axioms referencing Pure.* do not constrain pre-Pure opaque ordering", () => {
+  for (const reversed of [false, true]) {
+    const extA = `
+//@ extern
+//@ pure
+//@ ensures \\result === p(x) + b(x)
+declare function a(x: number): number;`;
+    const extB = `
+//@ extern
+//@ pure
+//@ ensures \\result === a(x)
+declare function b(x: number): number;`;
+    const { types } = compileLean(`
+${reversed ? extB + "\n" + extA : extA + "\n" + extB}
+
+//@ pure
+export function p(x: number): number {
+  return x + 1;
+}
+
+export function useBoth(x: number): number {
+  return a(x) + b(x);
+}
+`, `deferred-extern-order-${reversed}.ts`);
+
+    assert.ok(types.indexOf("opaque a ") < types.indexOf("axiom b_spec "), `opaque a must precede b_spec:\n${types}`);
+    assert.ok(types.indexOf("end Pure") < types.indexOf("axiom a_spec "), `a_spec must be deferred after end Pure:\n${types}`);
+  }
+});
+
+test("annotation-only quantifier binders named False or True trigger _root_.False / _root_.True qualification", () => {
+  const { def } = compileLean(`
+//@ ensures forall(False: boolean, (opt !== undefined && opt > 0) || !False)
+//@ ensures forall(True: boolean, (opt === undefined || (opt > 0 && opt < 10)) && True)
+export function check(opt: number | undefined): number {
+  return 0;
+}
+`, "quantifier-false-true.ts");
+
+  assert.match(def, /else _root_\.False/, def);
+  assert.match(def, /then _root_\.True else/, def);
 });
