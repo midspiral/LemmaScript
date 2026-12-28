@@ -6,6 +6,8 @@ import «indexedPathNarrowing.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.indexedPathNarrowing
+
 method firstVersion (rs : Array R) returns (res : Array String)
   ensures ensures_1: (∀ (_h1 : rs.size > 0), ∀ (_h0 : ((match (rs[0]!).version with | .some _ => true | .none => false)) = true), res = #[(((rs[0]!).version).get (by grind))] : Prop)
   ensures ensures_2: (rs.size = 0 ∨ (match (rs[0]!).version with | .some _ => false | .none => true) → res.size = 0 : Prop)
@@ -52,3 +54,5 @@ method requireMapVersion (m : Std.HashMap String R) (k : String) returns (res : 
   ensures ensures_1: (∀ (_h14 : ((match (m.get! k).version with | .some _ => true | .none => false)) = true), res = #[(((m.get! k).version).get (by grind))] : Prop)
   do
     return Pure.requireMapVersion m k
+
+end LS.indexedPathNarrowing

@@ -2,6 +2,8 @@ import «unionReassign.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.unionReassign
+
 prove_correct sharedFieldAfterReassignToNext by
   intro input next
   cases input <;> cases next <;> velvet_vcgen [sharedFieldAfterReassignToNext] with finish
@@ -24,3 +26,5 @@ prove_correct makeA by
 prove_correct bumpMixed by
   intro sh nextVal
   cases sh <;> velvet_vcgen [bumpMixed] with finish [Pure.bumpMixed]
+
+end LS.unionReassign

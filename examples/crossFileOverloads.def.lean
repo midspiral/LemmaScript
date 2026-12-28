@@ -6,6 +6,8 @@ import «crossFileOverloads.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.crossFileOverloads
+
 method useOverloads (n : Int) returns (res : Int)
   ensures ensures_1: (res = n + 3 : Prop)
   do
@@ -15,3 +17,5 @@ method preserveId (item : Item) returns (res : Int)
   ensures ensures_1: (res = item.id : Prop)
   do
     return Pure.preserveId item
+
+end LS.crossFileOverloads

@@ -7,6 +7,8 @@ import LemmaScript.Nullish
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.objectDefaults
+
 method readLimit (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
@@ -168,3 +170,5 @@ method specSelectedValue (map : Std.HashMap String Int) (key : String) returns (
     let mut rest : Std.HashMap String Int := _destr26.erase _destr27
     assertGadget (value = map.get? key)
     return rest
+
+end LS.objectDefaults

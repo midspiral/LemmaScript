@@ -2,6 +2,8 @@ import «spec.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.spec
+
 -- Pure functions: unfold their compiled definitions.
 prove_correct evalPartial by
   velvet_vcgen [evalPartial] with finish [Pure.evalPartial]
@@ -170,3 +172,5 @@ prove_correct ocMethodCall by
 
 prove_correct ocIndex by
   velvet_vcgen [ocIndex] with finish [Pure.ocIndex]
+
+end LS.spec

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.indexedPathNarrowing
+
 structure R where
   version : Option String
 deriving Repr, Inhabited, DecidableEq
@@ -53,3 +55,5 @@ def requireMapVersion (m : Std.HashMap String R) (k : String) : Array String :=
     #[]
 
 end Pure
+
+end LS.indexedPathNarrowing

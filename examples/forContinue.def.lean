@@ -6,6 +6,8 @@ import «forContinue.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.forContinue
+
 method countOdds (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res ≤ xs.size : Prop)
   do
@@ -131,3 +133,5 @@ method countKeep (items : Array Item) returns (res : Int)
       return _loopRet_val
     else
       return count
+
+end LS.forContinue

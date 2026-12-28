@@ -4,6 +4,8 @@
 import LemmaScript
 import LemmaScript.JSString
 
+namespace LS.stringIndex
+
 namespace Pure
 
 def firstIsA (s : String) : Bool :=
@@ -16,3 +18,5 @@ def indexedChar (s : String) (i : Int) : String :=
   (JSString.index (s) (i))
 
 end Pure
+
+end LS.stringIndex

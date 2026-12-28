@@ -6,6 +6,8 @@ import «discriminantTrailing.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.discriminantTrailing
+
 method classify (s : Shape) returns (res : String)
   do
     return Pure.classify s
@@ -19,3 +21,5 @@ method tally (s : Shape) returns (res : Int)
     else if (match s with | .square => true | _ => false) then
       n := 2
     return n + 10
+
+end LS.discriminantTrailing

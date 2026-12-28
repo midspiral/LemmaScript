@@ -6,6 +6,8 @@ import «tuples.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.tuples
+
 method swap (p : Int × String) returns (res : String × Int)
   ensures ensures_1: (res.1 = p.2 : Prop)
   ensures ensures_2: (res.2 = p.1 : Prop)
@@ -42,3 +44,5 @@ method homogeneousStaysSeq (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = xs[0]! + xs[1]! : Prop)
   do
     return Pure.homogeneousStaysSeq xs
+
+end LS.tuples

@@ -1,5 +1,7 @@
 import «binarySearch.types»
 
+namespace LS.binarySearch
+
 /-! `Pure.sortedFrom` (compiled from `binarySearch.ts`) only relates adjacent
     elements. These lemmas lift it to the pairwise form binary search reasons
     with: `i ≤ j → arr[i]! ≤ arr[j]!`. -/
@@ -29,3 +31,5 @@ theorem sorted_mono (arr : Array Int) (hs : Pure.sorted arr = true) (i j : Nat)
     have h2 : arr[n]! ≤ arr[n + 1]! :=
       (sortedFrom_step arr n hlt (sortedFrom_suffix arr 0 n (Nat.zero_le n) hs)).1
     exact le_trans h1 h2
+
+end LS.binarySearch

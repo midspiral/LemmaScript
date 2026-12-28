@@ -7,6 +7,8 @@ import LemmaScript.JSString
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.switchNoDefault
+
 method findCloseParen (code : String) (openPos : Int) returns (res : Int)
   requires require_1: (0 ≤ openPos : Prop)
   requires require_2: (openPos ≤ code.length : Prop)
@@ -62,3 +64,5 @@ method modeDelta (m : Mode) returns (res : Int)
     else if m = Mode.dec then
       return -1
     return 0
+
+end LS.switchNoDefault

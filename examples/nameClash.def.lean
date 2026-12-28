@@ -6,6 +6,8 @@ import «nameClash.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.nameClash
+
 method delKey (d : Std.HashMap String Int) (k : String) returns (res : Std.HashMap String Int)
   ensures ensures_1: (¬(res.contains k) : Prop)
   ensures ensures_2: (∀ j : String, j ≠ k → d.contains j → res.contains j ∧ res.get! j = d.get! j : Prop)
@@ -106,3 +108,5 @@ method useBox (b : _Box) returns (res : Int)
   ensures ensures_1: (res = b.x : Prop)
   do
     return Pure.useBox b
+
+end LS.nameClash

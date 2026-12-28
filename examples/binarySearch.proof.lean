@@ -2,6 +2,8 @@ import «binarySearch.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.binarySearch
+
 prove_correct sortedFrom by
   velvet_vcgen [sortedFrom] with finish
 
@@ -24,3 +26,5 @@ prove_correct binarySearch by
   · intro k hk hks
     have h := sorted_mono arr require_1 ((lo + hi) / 2).toNat k.toNat (by clear require_1; grind) (by clear require_1; grind)
     omega
+
+end LS.binarySearch

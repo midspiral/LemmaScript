@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.binarySearch
+
 namespace Pure
 
 def sortedFrom (arr : Array Int) (i : Nat) : Bool :=
@@ -16,3 +18,5 @@ def sorted (arr : Array Int) : Bool :=
   sortedFrom arr 0
 
 end Pure
+
+end LS.binarySearch

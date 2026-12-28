@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.postTags
+
 structure Post where
   title : String
   tags : Option (Array String)
@@ -31,3 +33,5 @@ def hasTag (post : Post) (tag : String) : Bool :=
     false
 
 end Pure
+
+end LS.postTags

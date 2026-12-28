@@ -6,6 +6,8 @@ import «unionInArray.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.unionInArray
+
 method area (s : Shape) returns (res : Int)
   do
     return Pure.area s
@@ -21,3 +23,5 @@ method oneRect  returns (res : Array Shape)
 method total  returns (res : Int)
   do
     return Pure.total
+
+end LS.unionInArray

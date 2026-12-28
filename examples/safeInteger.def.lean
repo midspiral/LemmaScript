@@ -6,6 +6,8 @@ import «safeInteger.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.safeInteger
+
 method isSafeInteger (n : Int) returns (res : Bool)
   ensures ensures_1: (res ↔ -9007199254740991 ≤ n ∧ n ≤ 9007199254740991 : Prop)
   do
@@ -43,3 +45,5 @@ method isSafeBigIntCall (enabled : Bool) (n : Int) returns (res : Bool)
   do
     let _t0 ← checkedBigInt enabled n
     return false
+
+end LS.safeInteger

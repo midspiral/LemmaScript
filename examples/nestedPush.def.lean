@@ -6,6 +6,8 @@ import «nestedPush.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.nestedPush
+
 method pushItem (items : Array Int) (v : Int) returns (res : Array Int)
   ensures ensures_1: (res.size = items.size + 1 : Prop)
   ensures ensures_2: (res[items.size]! = v : Prop)
@@ -13,3 +15,5 @@ method pushItem (items : Array Int) (v : Int) returns (res : Array Int)
     let mut b : Bag := { items := items }
     b := { b with items := Array.push b.items v }
     return b.items
+
+end LS.nestedPush

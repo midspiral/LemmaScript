@@ -3,6 +3,10 @@
 -/
 import LemmaScript
 
+namespace LS.optionReassign
+
 structure Box where
   val : Option Int
 deriving Repr, Inhabited, DecidableEq
+
+end LS.optionReassign

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.setFromArray
+
 namespace Pure
 
 def dedupSize (arr : Array Int) : Int :=
@@ -14,3 +16,5 @@ def member (arr : Array Int) (x : Int) : Bool :=
   s.contains x
 
 end Pure
+
+end LS.setFromArray

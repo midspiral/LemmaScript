@@ -3,8 +3,12 @@
 -/
 import LemmaScript
 
+namespace LS.switchNoDefault
+
 inductive Mode where
   | inc : Mode
   | dec : Mode
   | noop : Mode
 deriving Repr, Inhabited, DecidableEq
+
+end LS.switchNoDefault

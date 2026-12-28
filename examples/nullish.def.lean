@@ -7,6 +7,8 @@ import LemmaScript.Nullish
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.nullish
+
 method classifyNullish (value : Nullish Int) returns (res : Int)
   ensures ensures_1: ((value).isNull → res = 1 : Prop)
   ensures ensures_2: ((value).isUndefined → res = 2 : Prop)
@@ -37,3 +39,5 @@ method incrementNullish (value : Nullish Int) returns (res : Nullish Int)
     if _h3 : !((value).isNull) && !((value).isUndefined) then
       result := Nullish.value (((value).get (by grind)) + 1)
     return result
+
+end LS.nullish

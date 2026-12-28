@@ -239,8 +239,8 @@ for (const backend of ["dafny", "lean"] as const) {
     const expectedFlag: Expr = {
       kind: "if", cond: variable("enabled"),
       then: { kind: "constructor", name: "some", type: "Option",
-        args: [backend === "dafny" ? variable("flag") : identity("flag")] },
-      else: { kind: "constructor", name: "none", type: "Option", args: [] },
+        args: [backend === "dafny" ? variable("flag") : identity("flag")], intrinsic: true },
+      else: { kind: "constructor", name: "none", type: "Option", args: [], intrinsic: true },
     };
     assert.deepEqual(definition(optimized, "optionalFlag"), expectedFlag);
     const optimizedLookup = definition(optimized, "optionalLookup");

@@ -6,6 +6,8 @@ import «postTags.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.postTags
+
 method hasTagFrom (tags : Array String) (tag : String) («from» : Int) returns (res : Bool)
   requires require_1: (0 ≤ «from» : Prop)
   requires require_2: («from» ≤ tags.size : Prop)
@@ -22,3 +24,5 @@ method hasTag (post : Post) (tag : String) returns (res : Bool)
   ensures ensures_1: ((match post.tags with | .some _ => false | .none => true) → res = false : Prop)
   do
     return Pure.hasTag post tag
+
+end LS.postTags

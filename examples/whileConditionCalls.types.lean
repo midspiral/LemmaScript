@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.whileConditionCalls
+
 abbrev Predicate := Int → Bool
 
 namespace Pure
@@ -11,3 +13,5 @@ def small (k : Int) : Bool :=
   k < 3
 
 end Pure
+
+end LS.whileConditionCalls

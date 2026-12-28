@@ -6,6 +6,8 @@ import «unionKeyCollision.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.unionKeyCollision
+
 method readFirst (keys : ArrayOf_a_b_Or_number) (fields : KeyFields) returns (res : Int)
   ensures ensures_1: (res = fields.a ∨ res = fields.b ∨ res = 0 : Prop)
   do
@@ -34,3 +36,5 @@ method useKeys  returns (res : Int)
   ensures ensures_1: (res = 2 : Prop)
   do
     return Pure.useKeys
+
+end LS.unionKeyCollision

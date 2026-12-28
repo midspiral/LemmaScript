@@ -6,6 +6,8 @@ import «mathTruncRound.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.mathTruncRound
+
 method truncDivision  returns (res : Bool)
   ensures ensures_1: (res = true : Prop)
   do
@@ -45,3 +47,5 @@ method roundInt (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
   do
     return Pure.roundInt x
+
+end LS.mathTruncRound

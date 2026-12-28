@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.iff
+
 namespace Pure
 
 def isEven (x : Int) : Bool :=
@@ -12,3 +14,5 @@ def sameParity (x : Int) (y : Int) : Bool :=
   Int.tmod x 2 = Int.tmod y 2
 
 end Pure
+
+end LS.iff

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.arrayFind
+
 structure Entry where
   key : String
   val : Int
@@ -26,3 +28,5 @@ def hasEntry (entries : Array Entry) (key : String) : Bool :=
     false
 
 end Pure
+
+end LS.arrayFind

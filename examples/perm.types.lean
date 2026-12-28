@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.perm
+
 namespace Pure
 
 def countOn (xs : Array Bool) : Int :=
@@ -25,3 +27,5 @@ def countOnPerm (xs : Array Bool) (ys : Array Bool) : Bool :=
   true
 
 end Pure
+
+end LS.perm

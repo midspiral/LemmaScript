@@ -6,6 +6,8 @@ import «perm.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.perm
+
 method countOn (xs : Array Bool) returns (res : Int)
   ensures ensures_1: (0 ≤ res : Prop)
   ensures ensures_2: (res ≤ xs.size : Prop)
@@ -33,3 +35,5 @@ method countOnPerm (xs : Array Bool) (ys : Array Bool) returns (res : Bool)
   ensures ensures_1: (Pure.countOn xs = Pure.countOn ys : Prop)
   do
     return Pure.countOnPerm xs ys
+
+end LS.perm

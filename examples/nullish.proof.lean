@@ -2,6 +2,8 @@ import «nullish.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.nullish
+
 prove_correct classifyNullish by
   velvet_vcgen [classifyNullish] with
     (expose_names; tactic =>
@@ -27,3 +29,5 @@ prove_correct incrementNullish by
       cases value <;>
         simp_all [Nullish.isNull, Nullish.isUndefined, Nullish.isValue, Nullish.get] <;>
         simp [Nullish.isNull, Nullish.isUndefined] at *)
+
+end LS.nullish

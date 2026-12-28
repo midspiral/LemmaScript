@@ -6,6 +6,8 @@ import «mathMinMaxInt.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.mathMinMaxInt
+
 method singleValue (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
   do
@@ -91,3 +93,5 @@ method guardedHighest (xs : Array Int) returns (res : Int)
         let _t7 ← LemmaScript.maxOfArray xs
         return _t7)
     return _branch0
+
+end LS.mathMinMaxInt

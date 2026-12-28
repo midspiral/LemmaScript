@@ -2,6 +2,8 @@ import «conditionalCalls.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.conditionalCalls
+
 prove_correct checkedIncrement by
   velvet_vcgen [checkedIncrement] with finish
 
@@ -28,3 +30,5 @@ prove_correct choiceArgument by
 
 prove_correct optionalChoice by
   velvet_vcgen [optionalChoice] with finish
+
+end LS.conditionalCalls

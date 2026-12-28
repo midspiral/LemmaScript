@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.optionalLookup
+
 namespace Pure
 
 def optionalLookup (enabled : Bool) (values : Std.HashMap String Int) (key : String) : Option Int :=
@@ -13,3 +15,5 @@ _oc0_val else 0)
     Option.none
 
 end Pure
+
+end LS.optionalLookup

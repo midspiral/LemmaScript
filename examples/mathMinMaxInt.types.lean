@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.mathMinMaxInt
+
 namespace Pure
 
 def singleValue (x : Int) : Int :=
@@ -18,3 +20,5 @@ def lowestMixed (a : Nat) (b : Int) : Int :=
   Min.min (Max.max a a : Int) b
 
 end Pure
+
+end LS.mathMinMaxInt

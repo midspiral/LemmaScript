@@ -424,7 +424,7 @@ export function shadowedInt(Int: FakeInt, x: number): boolean {
   return r || Int.toNat === 0;
 }`;
   const shadowIntLean = compile(shadowIntSrc, "lean");
-  assert.match(shadowIntLean, /isZero \(_root_\.Int\.toNat \(\(x : Int\) - \(1 : Int\)\)\)/, shadowIntLean);
+  assert.match(shadowIntLean, /isZero \(_root_\.Int\.toNat \(\(x : _root_\.Int\) - \(1 : _root_\.Int\)\)\)/, shadowIntLean);
 
   const budgetSrc = `interface Budget { toNat: number; }
 export function spendBudget(budget: Budget): number {

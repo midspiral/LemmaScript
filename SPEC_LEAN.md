@@ -95,7 +95,7 @@ This follows Lean's do-notation desugaring rules (Ullrich & de Moura, "'do' Unch
 
 ## 3. Generated Lean files
 
-For `src/foo.ts`, `lsc gen` produces `src/foo.types.lean` and `src/foo.def.lean`.
+For `src/foo.ts`, `lsc gen` produces `src/foo.types.lean` and `src/foo.def.lean`. Both files wrap their emitted declarations in `namespace LS.<mod> ... end LS.<mod>` (where `<mod>` is the Lean module base, guillemet-quoted as `LS.«foo-bar»` when it is not a bare Lean identifier or is a Lean keyword). This isolates user declarations from Lean Prelude and Mathlib root names (such as `id`, `min`, `max`, `pure`, `get`, `Option`) as well as from other generated modules.
 
 `foo.types.lean` contains Lean type definitions derived from TS `type` declarations (string literal unions, discriminated unions, records), along with any pure mirrors or opaque extern declarations (§3.1). It is omitted when none of these declarations are needed.
 
@@ -112,14 +112,18 @@ import «foo.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.foo
+
 method foo (params...) returns (res : RetType)
   requires ...
   ensures ...
   do
     ...
+
+end LS.foo
 ```
 
-The generated file contains **only the method definition**, no `prove_correct`. The proof lives in `foo.proof.lean`.
+The generated file contains **only the method definition**, no `prove_correct`. The proof lives in `foo.proof.lean`. Any `.spec.lean` that references generated types or `Pure.*` mirrors should also wrap its definitions in `namespace LS.<mod> ... end LS.<mod>`.
 
 ### 3.1 Pure Function Mirrors
 
@@ -150,13 +154,19 @@ Deterministic extern declarations become opaque Lean functions. Impure externs a
 
 ## 4. User-Written `.proof.lean` File
 
+Reopen `namespace LS.<mod>` so `prove_correct`, method names, generated types, and `Pure.*` mirrors resolve directly without qualification:
+
 ```lean
 import «clamp.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.clamp
+
 prove_correct clamp by
   velvet_vcgen [clamp] with finish
+
+end LS.clamp
 ```
 
 Velvet 2 generates VCs and discharges them in one shared solver state. When some goals need interactive proofs:

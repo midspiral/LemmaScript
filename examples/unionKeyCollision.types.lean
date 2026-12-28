@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.unionKeyCollision
+
 structure KeyFields where
   a : Int
   b : Int
@@ -35,3 +37,5 @@ def useKeys  : Int :=
   countSecond (secondKeys) + countSecond (ArrayOf_a_b_Or_number_2.ArrayBranch #["b_"]) + countSecond (ArrayOf_a_b_Or_number_2.NonArrayBranch 0)
 
 end Pure
+
+end LS.unionKeyCollision

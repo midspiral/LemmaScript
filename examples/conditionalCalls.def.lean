@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.conditionalCalls
+
 method checkedIncrement (enabled : Bool) (value : Int) returns (res : Int)
   requires require_1: (enabled : Prop)
   ensures ensures_1: (res = value + 1 : Prop)
@@ -115,3 +117,5 @@ method optionalChoice (enabled : Bool) returns (res : Option Int)
       else
         return Option.none)
     return _branch8
+
+end LS.conditionalCalls

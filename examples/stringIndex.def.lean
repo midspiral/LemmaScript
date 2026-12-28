@@ -7,6 +7,8 @@ import LemmaScript.JSString
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.stringIndex
+
 method firstIsA (s : String) returns (res : Bool)
   ensures ensures_1: (res = (s.length > 0 ∧ (JSString.index (s) (0)) = "a") : Prop)
   do
@@ -28,3 +30,5 @@ method indexedChar (s : String) (i : Int) returns (res : String)
   ensures ensures_2: (res = JSString.slice s i (i + 1) : Prop)
   do
     return Pure.indexedChar s i
+
+end LS.stringIndex

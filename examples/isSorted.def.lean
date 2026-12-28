@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.isSorted
+
 method isSorted (arr : Array Int) returns (res : Bool)
   requires require_1: (arr.size > 0 : Prop)
   ensures ensures_1: (res = true → ∀ k : Nat, k + 1 < arr.size → arr[k]! ≤ arr[k + 1]! : Prop)
@@ -25,3 +27,5 @@ method isSorted (arr : Array Int) returns (res : Bool)
         break
       i := i + 1
     return result
+
+end LS.isSorted

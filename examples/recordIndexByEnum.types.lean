@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.recordIndexByEnum
+
 inductive Level where
   | low : Level
   | medium : Level
@@ -44,3 +46,5 @@ def lowOrMid (b : Budgets) (level : String) : Int :=
     b.medium
 
 end Pure
+
+end LS.recordIndexByEnum

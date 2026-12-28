@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.andChainStmt
+
 structure Inner where
   val : Int
 deriving Repr, Inhabited, DecidableEq
@@ -24,3 +26,5 @@ def plain (p : Bool) (q : Bool) : Bool :=
   p ∧ q
 
 end Pure
+
+end LS.andChainStmt

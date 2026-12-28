@@ -2,6 +2,8 @@ import «setSpread.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.setSpread
+
 private theorem length_eraseDupsBy_loop_le {α : Type} (r : α → α → Bool) :
     ∀ (as bs : List α), (List.eraseDupsBy.loop r as bs).length ≤ as.length + bs.length
   | [], bs => by simp [List.eraseDupsBy.loop]
@@ -20,3 +22,5 @@ prove_correct distinct by
 prove_correct distinctSample by
   velvet_vcgen [distinctSample] with expose_names
   all_goals decide
+
+end LS.setSpread

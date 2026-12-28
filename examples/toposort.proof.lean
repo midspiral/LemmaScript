@@ -3,6 +3,8 @@ import «toposort.def»
 set_option velvet.semantics.termination "total"
 set_option maxHeartbeats 400000
 
+namespace LS.toposort
+
 theorem allDistinct_means_no_dups (s : Array String) (n : Nat)
     (h : allDistinct s n) (hn : n ≤ s.size) :
     ∀ i j, i < j → j < n → s[i]! ≠ s[j]! := by
@@ -272,3 +274,5 @@ prove_correct topologicalSort by
        all_goals topo_solve)
 
 end TopoProof
+
+end LS.toposort

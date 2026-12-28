@@ -6,6 +6,8 @@ import «binarySearch.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.binarySearch
+
 method sortedFrom (arr : Array Int) (i : Nat) returns (res : Bool)
   do
     return Pure.sortedFrom arr i
@@ -44,3 +46,5 @@ method binarySearch (arr : Array Int) (target : Int) returns (res : Int)
       else
         hi := (mid : Int) - (1 : Int)
     return result
+
+end LS.binarySearch

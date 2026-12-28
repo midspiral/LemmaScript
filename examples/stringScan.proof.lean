@@ -2,6 +2,8 @@ import «stringScan.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.stringScan
+
 prove_correct nextAt by
   velvet_vcgen [nextAt] with (expose_names; try finish [Pure.nextAt])
   · unfold Pure.nextAt
@@ -26,3 +28,5 @@ prove_correct countOccurrences by
 example : Pure.nextAt "aba" "a" 1 = 2 := by decide
 example : Pure.nextAt "abc" "" 99 = 3 := by decide
 example : Pure.nextAt "abc" "a" (-5) = 0 := by decide
+
+end LS.stringScan

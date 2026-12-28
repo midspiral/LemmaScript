@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.mathTruncRound
+
 namespace Pure
 
 def truncDivision  : Bool :=
@@ -27,3 +29,5 @@ def roundInt (x : Int) : Int :=
   x
 
 end Pure
+
+end LS.mathTruncRound

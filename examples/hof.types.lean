@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.hof
+
 structure QuoteElement where
   QuoteId : String
   ConditionallyHidden : Option Bool
@@ -32,3 +34,5 @@ let ConditionallyHidden := _lambdaParam0.ConditionallyHidden
 QuoteId = quoteId && (match ConditionallyHidden with | .some _value => !(_value) | .none => true))
 
 end Pure
+
+end LS.hof

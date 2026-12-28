@@ -4,6 +4,8 @@
 import LemmaScript
 import LemmaScript.JSString
 
+namespace LS.spec
+
 inductive Priority where
   | low : Priority
   | medium : Priority
@@ -302,3 +304,5 @@ def dispatchProjectedPure (outcome : ProjectedOutcome) : Int :=
     0
 
 end Pure
+
+end LS.spec

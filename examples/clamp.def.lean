@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.clamp
+
 method clamp (x : Int) (lo : Int) (hi : Int) returns (res : Int)
   requires require_1: (lo ≤ hi : Prop)
   ensures ensures_1: (res ≥ lo : Prop)
@@ -17,3 +19,5 @@ method clamp (x : Int) (lo : Int) (hi : Int) returns (res : Int)
     if result > hi then
       result := hi
     return result
+
+end LS.clamp

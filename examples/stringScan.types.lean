@@ -4,9 +4,13 @@
 import LemmaScript
 import LemmaScript.JSString
 
+namespace LS.stringScan
+
 namespace Pure
 
 def nextAt (s : String) (c : String) («from» : Int) : Int :=
   JSString.indexOfFrom s c «from»
 
 end Pure
+
+end LS.stringScan

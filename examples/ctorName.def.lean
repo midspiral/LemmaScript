@@ -6,6 +6,8 @@ import «ctorName.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.ctorName
+
 method depthOf (k : CallKind) returns (res : Int)
   ensures ensures_1: (res ≥ 0 : Prop)
   do
@@ -18,3 +20,5 @@ method specPure (depth : Int) returns (res : CallKind)
 method plain  returns (res : CallKind)
   do
     return Pure.plain
+
+end LS.ctorName

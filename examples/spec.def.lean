@@ -6,6 +6,8 @@ import «spec.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.spec
+
 method evalPartial (e : Expr) returns (res : Int)
   ensures ensures_1: ((match e with | .lit _e_val => res = _e_val | _ => true) : Prop)
   ensures ensures_2: ((match e with | .add _e_a _e_b => res = _e_a + _e_b | _ => true) : Prop)
@@ -373,3 +375,5 @@ method dispatchProjected (outcome : ProjectedOutcome) returns (res : Int)
       return _t5
     else
       return 0
+
+end LS.spec

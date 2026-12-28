@@ -6,6 +6,8 @@ import «optionReassign.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.optionReassign
+
 method reassignInIf (input : Option Int) returns (res : Int)
   requires require_1: ((match input with | .some _value => _value == 1 | .none => false) : Prop)
   ensures ensures_1: (res = 5 : Prop)
@@ -36,3 +38,5 @@ method reassignOptionalField (input : Box) returns (res : Int)
       box := { box with val := some 5 }
       return ((box.val).get (by grind))
     return 0
+
+end LS.optionReassign

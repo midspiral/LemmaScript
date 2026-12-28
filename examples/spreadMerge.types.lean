@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.spreadMerge
+
 structure Budgets where
   low : Int
   high : Int
@@ -32,3 +34,5 @@ def mergeChain (a : Budgets) (b : Budgets) (c : Budgets) : Budgets :=
   { low := c.low, high := c.high }
 
 end Pure
+
+end LS.spreadMerge

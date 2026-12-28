@@ -6,6 +6,8 @@ import «andChainStmt.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.andChainStmt
+
 method total (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = xs.size : Prop)
   do
@@ -51,3 +53,5 @@ method plain (p : Bool) (q : Bool) returns (res : Bool)
   ensures ensures_1: (res = (p ∧ q) : Prop)
   do
     return Pure.plain p q
+
+end LS.andChainStmt

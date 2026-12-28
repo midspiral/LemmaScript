@@ -6,6 +6,8 @@ import «templateConcat.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.templateConcat
+
 method noSep (a : Int) (b : Int) returns (res : String)
   do
     return Pure.noSep a b
@@ -14,3 +16,5 @@ method bracketed (a : Int) (b : Int) returns (res : Int)
   ensures ensures_1: (res ≥ 4 : Prop)
   do
     return Pure.bracketed a b
+
+end LS.templateConcat

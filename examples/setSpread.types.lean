@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.setSpread
+
 namespace Pure
 
 def distinct (xs : Array Int) : Array Int :=
@@ -12,3 +14,5 @@ def distinctSample  : Array Int :=
   distinct #[2, 1, 2]
 
 end Pure
+
+end LS.setSpread

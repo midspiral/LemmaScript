@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.clampAll
+
 method clampElement (x : Int) (lo : Int) (hi : Int) returns (res : Int)
   requires require_1: (lo ≤ hi : Prop)
   ensures ensures_1: (res ≥ lo : Prop)
@@ -25,3 +27,5 @@ method clampAll (arr : Array Int) (lo : Int) (hi : Int) returns (res : Array Int
     let _t0 ← clampElement x lo hi
     return _t0)
     return _t1
+
+end LS.clampAll

@@ -6,6 +6,8 @@ import «optionalPush.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.optionalPush
+
 method readOnlyOpt (arr : Option (Array Int)) returns (res : Int)
   ensures ensures_1: ((match arr with | .some _arr_val => res = _arr_val.size | .none => true) : Prop)
   ensures ensures_2: ((match arr with | .some _ => false | .none => true) → res = 0 : Prop)
@@ -51,3 +53,5 @@ method pushNestedOpt (b : Option Box) returns (res : Int)
     else
       pure ()
     return (match b with | .some _b_val => (match _b_val.items with | .some _b_items_val => _b_items_val.size | .none => 0) | .none => 0)
+
+end LS.optionalPush

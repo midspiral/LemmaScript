@@ -72,7 +72,9 @@ function checkStandaloneLean(typesText: string, checkCode: string): void {
   try {
     // Replace `import LemmaScript` with `import Std` to mirror checking the generated
     // pure definition in isolation (issue #455).
-    const standalone = typesText.replace(/^import LemmaScript$/m, "import Std") + "\n" + checkCode + "\n";
+    const nsMatch = typesText.match(/^namespace (\S+)$/m);
+    const wrappedCheck = nsMatch ? `namespace ${nsMatch[1]}\n${checkCode}\nend ${nsMatch[1]}` : checkCode;
+    const standalone = typesText.replace(/^import LemmaScript$/m, "import Std") + "\n" + wrappedCheck + "\n";
     const filePath = join(dir, "check.lean");
     writeFileSync(filePath, standalone);
     const res = spawnSync("lean", [filePath], { encoding: "utf8", timeout: 60_000 });

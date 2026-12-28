@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.compoundNarrowing
+
 inductive Mode where
   | a (enabled : Bool) : Mode
   | b : Mode
@@ -37,3 +39,5 @@ def pickMixed (k : Int) (arr : Array Int) (x : Option Int) : Int :=
     0
 
 end Pure
+
+end LS.compoundNarrowing

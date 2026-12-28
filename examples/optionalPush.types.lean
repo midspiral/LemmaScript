@@ -3,6 +3,10 @@
 -/
 import LemmaScript
 
+namespace LS.optionalPush
+
 structure Box where
   items : Option (Array Int)
 deriving Repr, Inhabited, DecidableEq
+
+end LS.optionalPush

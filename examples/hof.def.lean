@@ -6,6 +6,8 @@ import «hof.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.hof
+
 method doubleAll (arr : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size = arr.size : Prop)
   do
@@ -28,3 +30,5 @@ method visibleElementsForQuote (comparisonElements : QuoteElements) (quoteId : S
   ensures ensures_2: (∀ e : QuoteElement, res.contains e → e.QuoteId = quoteId ∧ (match e.ConditionallyHidden with | .some _value => ¬(_value) | .none => true) : Prop)
   do
     return Pure.visibleElementsForQuote comparisonElements quoteId
+
+end LS.hof

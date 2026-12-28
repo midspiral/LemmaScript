@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.majority
+
 namespace Pure
 
 def occOf (arr : Array Int) (x : Int) (n : Nat) : Int :=
@@ -13,3 +15,5 @@ def occOf (arr : Array Int) (x : Int) (n : Nat) : Int :=
 termination_by n
 
 end Pure
+
+end LS.majority

@@ -2,6 +2,8 @@ import «unionKeyCollision.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.unionKeyCollision
+
 prove_correct readFirst by
   velvet_vcgen [readFirst] with finish
 
@@ -16,3 +18,5 @@ prove_correct countSecond by
 
 prove_correct useKeys by
   velvet_vcgen [useKeys] with finish [Pure.useKeys, Pure.countSecond, Pure.secondKeys]
+
+end LS.unionKeyCollision

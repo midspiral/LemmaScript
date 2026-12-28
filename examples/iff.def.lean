@@ -6,6 +6,8 @@ import «iff.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.iff
+
 method isEven (x : Int) returns (res : Bool)
   requires require_1: (x ≥ 0 : Prop)
   ensures ensures_1: (res ↔ Int.tmod x 2 = 0 : Prop)
@@ -18,3 +20,5 @@ method sameParity (x : Int) (y : Int) returns (res : Bool)
   ensures ensures_1: (res ↔ (Int.tmod x 2 = 0 ↔ Int.tmod y 2 = 0) : Prop)
   do
     return Pure.sameParity x y
+
+end LS.iff

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.optChainElse
+
 structure Box where
   tag : Int
 deriving Repr, Inhabited, DecidableEq
@@ -22,3 +24,5 @@ def ifOptChainElse (b : Option Box) : Int :=
     (((b).get (by grind))).tag
 
 end Pure
+
+end LS.optChainElse

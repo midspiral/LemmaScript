@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.packet
+
 inductive Packet where
   | syn (seq : Int) : Packet
   | ack (seq : Int) : Packet
@@ -24,3 +26,5 @@ def nextSeq (state : Int) (pkt : Packet) : Int :=
     state
 
 end Pure
+
+end LS.packet

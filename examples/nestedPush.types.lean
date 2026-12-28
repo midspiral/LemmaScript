@@ -3,6 +3,10 @@
 -/
 import LemmaScript
 
+namespace LS.nestedPush
+
 structure Bag where
   items : Array Int
 deriving Repr, Inhabited, DecidableEq
+
+end LS.nestedPush

@@ -2,6 +2,8 @@ import «indexedPathNarrowing.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.indexedPathNarrowing
+
 prove_correct firstVersion by
   velvet_vcgen [firstVersion] with finish [Pure.firstVersion]
 
@@ -16,3 +18,5 @@ prove_correct lookupVersion by
 
 prove_correct requireMapVersion by
   velvet_vcgen [requireMapVersion] with finish [Pure.requireMapVersion]
+
+end LS.indexedPathNarrowing

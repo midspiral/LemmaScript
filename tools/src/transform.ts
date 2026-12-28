@@ -429,8 +429,8 @@ function nullishToOptionMatch(scrutinee: Expr): Expr {
   return nullishMatch(
     scrutinee,
     bound,
-    { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }] },
-    { kind: "constructor", name: "none", type: "Option", args: [] },
+    { kind: "constructor", name: "some", type: "Option", args: [{ kind: "var", name: bound }], intrinsic: true },
+    { kind: "constructor", name: "none", type: "Option", args: [], intrinsic: true },
   );
 }
 
@@ -439,8 +439,8 @@ function optionToNullishMatch(scrutinee: Expr, absent: "null" | "undefined"): Ex
   const bound = matchBinder("value");
   const noneCtor = absent === "null" ? "nullishNull" : "nullishUndefined";
   return optionMatch(scrutinee, bound,
-    { kind: "constructor", name: "nullishValue", type: "Nullish", args: [varE(bound)] },
-    { kind: "constructor", name: noneCtor, type: "Nullish", args: [] });
+    { kind: "constructor", name: "nullishValue", type: "Nullish", args: [varE(bound)], intrinsic: true },
+    { kind: "constructor", name: noneCtor, type: "Nullish", args: [], intrinsic: true });
 }
 
 /** Lower `!x` (`negated = true`) or `!!x` (`negated = false`, synthesized by
@@ -611,22 +611,22 @@ function wrapOptionalBranch(expr: Expr, raw: TExpr): Expr {
   // The dotted form `.some`/`.none` would be ambiguous in expression positions
   // like the scrutinee of an outer match. Dafny treats `Option.Some` and bare
   // `Some` equivalently — the qualification is harmless there.
-  if (raw.kind === "var" && (raw.name === "undefined" || raw.name === "null")) return { kind: "constructor", name: "none", type: "Option", args: [] };
+  if (raw.kind === "var" && (raw.name === "undefined" || raw.name === "null")) return { kind: "constructor", name: "none", type: "Option", args: [], intrinsic: true };
   if (raw.ty.kind === "nullish" || (raw.ty.kind === "optional" && raw.ty.fromNullish)) {
     return nullishToOptionMatch(expr);
   }
   if (raw.ty.kind === "optional") return expr;  // already Option<T>, don't double-wrap
-  return { kind: "constructor", name: "some", type: "Option", args: [expr] };
+  return { kind: "constructor", name: "some", type: "Option", args: [expr], intrinsic: true };
 }
 
 /** Wrap an expression in Nullish.Undefined / Nullish.Null / Nullish.Value for
  *  nullish-typed conditionals and matches (#304). */
 function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
   if (raw.kind === "var" && raw.name === "undefined") {
-    return { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [] };
+    return { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [], intrinsic: true };
   }
   if (raw.kind === "var" && raw.name === "null") {
-    return { kind: "constructor", name: "nullishNull", type: "Nullish", args: [] };
+    return { kind: "constructor", name: "nullishNull", type: "Nullish", args: [], intrinsic: true };
   }
   if (raw.ty.kind === "nullish" || (raw.ty.kind === "optional" && raw.ty.fromNullish)) return expr;
   if (expr.kind === "if" && raw.kind === "conditional" && raw.ty.kind !== "optional") {
@@ -638,13 +638,13 @@ function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
       kind: "let",
       name: freshName(`_nullish${_liftCounter++}`),
       value: expr,
-      body: { kind: "constructor", name: ctor, type: "Nullish", args: [] },
+      body: { kind: "constructor", name: ctor, type: "Nullish", args: [], intrinsic: true },
     };
   }
   if (raw.ty.kind === "optional") {
     return optionToNullishMatch(expr, optAbsent(raw.ty));
   }
-  return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr] };
+  return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr], intrinsic: true };
 }
 
 /** Wrap using the source arm's type, even when path substitution changed it. */
@@ -656,7 +656,7 @@ function wrapBranch(expr: Expr, raw: TExpr, ty: Ty): Expr {
 
 function wrapCheckedUnwrapValue(expr: Expr, storageTy: Ty): Expr {
   if (storageTy.kind === "nullish") {
-    return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr] };
+    return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr], intrinsic: true };
   }
   return { kind: "app", fn: "Some", args: [expr], intrinsic: true };
 }
@@ -844,11 +844,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   switch (e.kind) {
     case "var":
       if (e.name === "undefined") {
-        if (e.ty.kind === "nullish") return { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [] };
+        if (e.ty.kind === "nullish") return { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [], intrinsic: true };
         return { kind: "var", name: "undefined" };
       }
       if (e.name === "null") {
-        if (e.ty.kind === "nullish") return { kind: "constructor", name: "nullishNull", type: "Nullish", args: [] };
+        if (e.ty.kind === "nullish") return { kind: "constructor", name: "nullishNull", type: "Nullish", args: [], intrinsic: true };
         return { kind: "var", name: "undefined" };
       }
       return { kind: "var", name: e.name };
@@ -1468,7 +1468,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         throw new Error(`Unsupported call expression: ${e.fn.kind}`);
       // Synthetic Nullish<T> constructors and widening/narrowing helpers (#304).
       if (e.intrinsic && e.fn.name === "NullishValue" && e.args.length === 1) {
-        return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)] };
+        return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)], intrinsic: true };
       }
       if (e.intrinsic && (e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
         return optionToNullishMatch(lowerExpr(e.args[0], binds), e.fn.name === "__optNullToNullish" ? "null" : "undefined");
@@ -1544,7 +1544,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                 const ef = nonDiscFields.find(f => f.name === vf.name);
                 if (ef) return lowerExpr(ef.value, binds);
                 if (vf.type?.kind === "nullish") {
-                  return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
+                  return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [], intrinsic: true };
                 }
                 return { kind: "var" as const, name: "undefined" };
               });
@@ -1781,7 +1781,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "nullishSentinel": {
       const ctor = e.sentinel === "null" ? "nullishNull" : "nullishUndefined";
-      const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+      const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [], intrinsic: true };
       const bindsBefore = binds?.length ?? 0;
       const lowered = lowerExpr(e.expr, binds);
       if (binds && binds.length > bindsBefore && lowered.kind === "var") {
@@ -2788,7 +2788,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           // Assigning `undefined`/`null` or an `Option<T>` value to a narrowed optional field:
           // write directly to the enclosing record field without double-wrapping in `Some`.
           const optExpr: Expr = isUndefRhs
-            ? { kind: "constructor", name: "none", type: "Option", args: [] }
+            ? { kind: "constructor", name: "none", type: "Option", args: [], intrinsic: true }
             : expr;
           if (frame.fields.length > 0) {
             return [
@@ -3629,9 +3629,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     }
   }
 
-  const base = mod.file.split("/").pop()?.replace(/\.ts$/, "") ?? "module";
+  const base = (mod.file.split("/").pop()?.replace(/\.ts$/, "")) || "module";
   // Lean module base — overridable via `//@ lean-module` (see lsc.ts). Only the
-  // def→types import below reads it; Dafny never passes an override.
+  // def→types import and module namespace below read it; Dafny ignores it.
   const moduleBase = moduleBaseOverride ?? base;
 
   // Externs: effectively pure declarations become uninterpreted functions;
@@ -3852,6 +3852,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       comment: "  Generated by lsc — Lean types and pure function mirrors.",
       imports: typesImports,
       options: [],
+      ...(_opts.backend === "lean" ? { namespace: moduleBase } : {}),
       decls,
     };
   }
@@ -3864,6 +3865,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     options: [
       { key: "velvet.semantics.termination", value: '"total"' },
     ],
+    ...(_opts.backend === "lean" ? { namespace: moduleBase } : {}),
     decls: [...(constantsInTypes ? [] : constDecls), ...defByMethods, ...methods, ...classDecls],
   };
 

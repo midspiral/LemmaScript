@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.truthiness
+
 namespace Pure
 
 def boolCond (b : Bool) : Int :=
@@ -109,3 +111,5 @@ def optPresent (o : Option Int) : Int :=
     0
 
 end Pure
+
+end LS.truthiness

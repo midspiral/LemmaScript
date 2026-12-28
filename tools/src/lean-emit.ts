@@ -15,8 +15,8 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 
 function tyToLean(ty: Ty): string {
   switch (ty.kind) {
-    case "nat": return "Nat";
-    case "int": return "Int";
+    case "nat": return qualIntrinsic("Nat");
+    case "int": return qualIntrinsic("Int");
     case "real":
       // Real arithmetic isn't supported by the Lean backend yet: ℝ is
       // noncomputable and needs Mathlib's real-number development, so we fail
@@ -33,13 +33,14 @@ function tyToLean(ty: Ty): string {
       // `import Mathlib.Data.Real.Basic`, `noncomputable def`s for real-valued
       // functions, and the Int→ℝ coercion (see the stashed WIP for a sketch).
       throw new Error("real arithmetic is not supported by the Lean backend (needs noncomputable ℝ / Mathlib).");
-    case "bool": return "Bool";
-    case "string": return "String";
-    case "void": return "Unit";
-    case "null": return "Unit";
+    case "bool": return qualIntrinsic("Bool");
+    case "string": return qualIntrinsic("String");
+    case "void": return qualIntrinsic("Unit");
+    case "null": return qualIntrinsic("Unit");
     case "array": {
       const elem = tyToLean(ty.elem);
-      return elem.includes(" ") ? `Array (${elem})` : `Array ${elem}`;
+      const arr = qualIntrinsic("Array");
+      return elem.includes(" ") ? `${arr} (${elem})` : `${arr} ${elem}`;
     }
     case "tuple":
       // Right-nested Prod: `A × B × C` = `A × (B × C)`. Parenthesize any element
@@ -53,24 +54,27 @@ function tyToLean(ty: Ty): string {
       const v = tyToLean(ty.value);
       const kStr = k.includes(" ") ? `(${k})` : k;
       const vStr = v.includes(" ") ? `(${v})` : v;
-      return `Std.HashMap ${kStr} ${vStr}`;
+      return `${qualIntrinsic("Std.HashMap")} ${kStr} ${vStr}`;
     }
     case "set": {
       const elem = tyToLean(ty.elem);
-      return elem.includes(" ") ? `Std.HashSet (${elem})` : `Std.HashSet ${elem}`;
+      const hs = qualIntrinsic("Std.HashSet");
+      return elem.includes(" ") ? `${hs} (${elem})` : `${hs} ${elem}`;
     }
     case "optional": {
       const inner = tyToLean(ty.inner);
-      return inner.includes(" ") ? `Option (${inner})` : `Option ${inner}`;
+      const opt = qualIntrinsic("Option");
+      return inner.includes(" ") ? `${opt} (${inner})` : `${opt} ${inner}`;
     }
     case "nullish": {
       _needsNullish = true;
       const inner = tyToLean(ty.inner);
-      return inner.includes(" ") ? `Nullish (${inner})` : `Nullish ${inner}`;
+      const nul = qualIntrinsic("Nullish");
+      return inner.includes(" ") ? `${nul} (${inner})` : `${nul} ${inner}`;
     }
     case "user": return escapeName(ty.name);
     case "fn": {
-      const params = ty.params.length === 0 ? ["Unit"] : ty.params.map(p => {
+      const params = ty.params.length === 0 ? [qualIntrinsic("Unit")] : ty.params.map(p => {
         const s = tyToLean(p);
         return s.includes(" ") ? `(${s})` : s;
       });
@@ -131,7 +135,12 @@ function escapeName(name: string): string {
   // as the method's return-value identifier (matches `returns (res : T)`).
   if (name === "\\result") return _resultName;
   if (name.includes(".")) {
-    return name.split(".").map(seg => LEAN_KEYWORDS.has(seg) ? `«${seg}»` : seg).join(".");
+    const escaped = name.split(".").map(seg => LEAN_KEYWORDS.has(seg) ? `«${seg}»` : seg).join(".");
+    if (name.startsWith("Pure.") && _fileNamespace &&
+        (_fileNamespace === "Pure" || _topDecls.has("Pure") || _fileBinders.has("Pure"))) {
+      return `_root_.LS.${leanNsSegment(_fileNamespace)}.${escaped}`;
+    }
+    return escaped;
   }
   return LEAN_KEYWORDS.has(name) ? `«${name}»` : name;
 }
@@ -170,12 +179,25 @@ const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
 const _topDecls = new Set<string>();
 let _fileBinders = new Set<string>();
+let _fileNamespace: string | null = null;
 
-/** Qualify a bare Lean intrinsic only when an emitted declaration or local
- *  binder (including spec quantifiers) shares its name — preventing capture
- *  without triggering on non-binding member names like `arr.some(...)` (#582). */
+/** Qualify a bare Lean intrinsic only when an emitted declaration, local
+ *  binder (including spec quantifiers), or the enclosing `LS.<mod>` namespace
+ *  segment shares its name — preventing capture without triggering on
+ *  non-binding member names like `arr.some(...)` (#582, #561). */
 const intrinsic = (name: string, qualified: string): string =>
-  _topDecls.has(name) || _fileBinders.has(name) ? qualified : name;
+  _topDecls.has(name) || _fileBinders.has(name) || _fileNamespace === name ? qualified : name;
+const qualIntrinsic = (dotted: string): string => {
+  if (dotted.startsWith("_root_.")) return dotted;
+  const dot = dotted.indexOf(".");
+  if (dot < 0) return intrinsic(dotted, `_root_.${dotted}`);
+  const head = dotted.slice(0, dot);
+  return `${intrinsic(head, `_root_.${head}`)}${dotted.slice(dot)}`;
+};
+const leanNsSegment = (name: string): string =>
+  name !== "_" && /^[A-Za-z_][A-Za-z0-9_']*$/.test(name) && !LEAN_KEYWORDS.has(name)
+    ? name
+    : `«${name}»`;
 const optSome = (): string => intrinsic("some", "_root_.Option.some");
 const optNone = (): string => intrinsic("none", "_root_.Option.none");
 
@@ -195,10 +217,10 @@ function collectBinders(decls: Decl[], into = new Set<string>()): Set<string> {
     forEachStmtChild(s, addExpr, addStmt);
   };
   for (const d of decls) {
+    if (d.kind === "namespace") { collectBinders(d.decls, into); continue; }
     into.add(d.name);
     if ("typeParams" in d && d.typeParams) d.typeParams.forEach(t => into.add(t));
-    if (d.kind === "namespace") collectBinders(d.decls, into);
-    else if (d.kind === "def") { d.params.forEach(p => into.add(p.name)); addExpr(d.body); if (d.decreases) addExpr(d.decreases); }
+    if (d.kind === "def") { d.params.forEach(p => into.add(p.name)); addExpr(d.body); if (d.decreases) addExpr(d.decreases); }
     else if (d.kind === "method") { d.params.forEach(p => into.add(p.name)); d.requires.forEach(addExpr); d.ensures.forEach(addExpr); d.body.forEach(addStmt); }
     else if (d.kind === "extern") { d.params.forEach(p => into.add(p.name)); d.requires.forEach(addExpr); d.ensures.forEach(addExpr); }
     else if (d.kind === "const") addExpr(d.value);
@@ -250,7 +272,7 @@ function registerInductives(decls: Decl[]): void {
 /** Deriving clause, dropping `Repr`/`DecidableEq` for opaque-tainted types. */
 function emitDeriving(name: string, deriving: string[]): string {
   const der = _taintedTypes.has(name) ? deriving.filter(x => x !== "Repr" && x !== "DecidableEq") : deriving;
-  return der.length > 0 ? `\nderiving ${der.join(", ")}` : "";
+  return der.length > 0 ? `\nderiving ${der.map(qualIntrinsic).join(", ")}` : "";
 }
 
 let _needsJSString = false;
@@ -384,11 +406,11 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
     if (method === "reduce" && args.length === 2) return `(${obj}.foldl ${args[0]} ${args[1]})`;
     if (method === "includes") return args.length > 1 ? `(${obj}.extract ${args[1]} ${obj}.size).contains ${args[0]}` : `${obj}.contains ${args[0]}`;
     if (method === "find")     return `${obj}.find? ${args[0]}`;
-    if (method === "join")     return `(String.intercalate ${args[0]} ${obj}.toList)`;
+    if (method === "join")     return `(${qualIntrinsic("String.intercalate")} ${args[0]} ${obj}.toList)`;
     if (method === "with")     return `${obj}.set! ${args[0]} ${args[1]}`;
-    if (method === "push")     return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
+    if (method === "push")     return args.length === 1 ? `${qualIntrinsic("Array.push")} ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
     if (method === "unshift")  return `(#[${args.join(", ")}] ++ ${obj})`;
-    if (method === "concat")   return args.length === 1 ? `Array.push ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
+    if (method === "concat")   return args.length === 1 ? `${qualIntrinsic("Array.push")} ${obj} ${args[0]}` : `${obj} ++ #[${args.join(", ")}]`;
     // arr.slice → Array.extract. No-arg slice is a full copy (Array is a value
     // type in Lean, so the receiver itself); one arg drops the prefix, two args
     // give the half-open range. Matches JS for non-negative bounds (negative
@@ -405,14 +427,14 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
       }
       _needsJSString = true;
       return args.length === 1
-        ? `JSString.indexOf ${obj} ${args[0]}`
-        : `JSString.indexOfFrom ${obj} ${args[0]} ${args[1]}`;
+        ? `${qualIntrinsic("JSString.indexOf")} ${obj} ${args[0]}`
+        : `${qualIntrinsic("JSString.indexOfFrom")} ${obj} ${args[0]} ${args[1]}`;
     }
     if (method === "slice") {
       _needsJSString = true;
       return args.length === 1
-        ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
-        : `JSString.slice ${obj} ${args[0]} ${args[1]}`;
+        ? `${qualIntrinsic("JSString.slice")} ${obj} ${args[0]} (${obj}.length : ${qualIntrinsic("Int")})`
+        : `${qualIntrinsic("JSString.slice")} ${obj} ${args[0]} ${args[1]}`;
     }
   }
   // Map methods
@@ -424,11 +446,11 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
       }
       if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
         _needsNullish = true;
-        return `(match ${obj}.get? ${args[0]} with | ${optSome()} (${optSome()} _mv) => Nullish.value _mv | ${optSome()} ${optNone()} => Nullish.null | ${optNone()} => Nullish.undefined)`;
+        return `(match ${obj}.get? ${args[0]} with | ${optSome()} (${optSome()} _mv) => ${qualIntrinsic("Nullish.value")} _mv | ${optSome()} ${optNone()} => ${qualIntrinsic("Nullish.null")} | ${optNone()} => ${qualIntrinsic("Nullish.undefined")})`;
       }
       if (valTy?.kind === "nullish") {
         _needsNullish = true;
-        return `(match ${obj}.get? ${args[0]} with | ${optSome()} _mv => _mv | ${optNone()} => Nullish.undefined)`;
+        return `(match ${obj}.get? ${args[0]} with | ${optSome()} _mv => _mv | ${optNone()} => ${qualIntrinsic("Nullish.undefined")})`;
       }
       return `${obj}.get? ${args[0]}`;
     }
@@ -478,7 +500,7 @@ function emitIfCond(cond: Expr): string {
 function emitExpr(e: Expr, parentPrec?: number): string {
   switch (e.kind) {
     // `undefined` is the IR's spelling of the absent optional (mirrors dafny-emit's None)
-    case "var": return e.name === "undefined" ? optNone() : escapeName(e.name);
+    case "var": return e.name === "undefined" ? optNone() : e.name === "Int.ofNat" ? qualIntrinsic("Int.ofNat") : escapeName(e.name);
     case "num": return decimalNumberLiteral(e.value);
     // Already canonical decimal; Lean's `Int` is mathematical, so no `n` suffix.
     case "bigint": return e.value;
@@ -491,7 +513,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // like `match ... | .none => Type.some x` where elaboration can't infer).
       // Without type: emit `.name` (dotted form; works in pattern positions
       // and where the expected type is clear from context).
-      const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
+      const head = e.type
+        ? `${e.intrinsic ? qualIntrinsic(e.type) : escapeName(e.type)}.${leanCtorName(e.name)}`
+        : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a => {
         const s = emitExpr(a);
@@ -502,7 +526,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "arrayLiteral":
       if (e.elems.length === 0) return `#[]`;
       return `#[${e.elems.map(el => emitExpr(el)).join(", ")}]`;
-    case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
+    case "arrayRange": return `((${qualIntrinsic("Array.range")} ${emitExpr(e.length)}).map ${qualIntrinsic("Int.ofNat")})`;
     case "seqDistinct": {
       const s = emitExpr(e.expr);
       const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
@@ -530,7 +554,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       );
     }
     case "emptySet": return `∅`;
-    case "default": return `(default : ${tyToLean(e.type)})`;
+    case "default": return `(${intrinsic("default", "_root_.Inhabited.default")} : ${tyToLean(e.type)})`;
     case "doBlock": return `(do\n${emitStmts(e.body, 2)})`;
 
     case "methodCall": {
@@ -576,7 +600,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "lambda": {
       const params = e.params.length === 0
-        ? (e.typedParams ? "(_ : Unit)" : "()")
+        ? (e.typedParams ? `(_ : ${qualIntrinsic("Unit")})` : "()")
         : e.params.map(p => e.typedParams ? `(${escapeName(p.name)} : ${tyToLean(p.type)})` : escapeName(p.name)).join(" ");
       // Single return statement → expression lambda
       if (e.body.length === 1 && e.body[0].kind === "return") {
@@ -695,11 +719,13 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         if (e.fn === "Some" && args.length === 1) return `${optSome()} ${args[0]}`;
         if (e.fn === "None" && args.length === 0) return optNone();
         if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
-        if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
+        if (e.fn === "SetFromSeq" && args.length === 1) return `${qualIntrinsic("Std.HashSet.ofList")} ${args[0]}.toList`;
         if (e.fn === "ToString" && args.length === 1) return `${intrinsic("toString", "_root_.ToString.toString")} ${args[0]}`;
-        if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;
-        if (e.fn === "JSTruncDiv" && args.length === 2) return `Int.tdiv ${args[0]} ${args[1]}`;
+        if (e.fn === "JSRem" && args.length === 2) return `${qualIntrinsic("Int.tmod")} ${args[0]} ${args[1]}`;
+        if (e.fn === "JSTruncDiv" && args.length === 2) return `${qualIntrinsic("Int.tdiv")} ${args[0]} ${args[1]}`;
         if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
+        const fnName = qualIntrinsic(e.fn);
+        return args.length ? `${fnName} ${args.join(" ")}` : fnName;
       }
       const fnName = escapeName(e.fn);
       return args.length ? `${fnName} ${args.join(" ")}` : fnName;
@@ -733,7 +759,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
               const pats = owner.fields.map((_, i) => (i === idx ? "_v" : "_")).join(" ");
               return `| .${leanCtorName(owner.name)} ${pats} => _v`;
             });
-            const fallback = owners.length < ctors.length ? ` | _ => (default : ${fty})` : "";
+            const fallback = owners.length < ctors.length ? ` | _ => (${intrinsic("default", "_root_.Inhabited.default")} : ${fty})` : "";
             return `(match ${emitExpr(e.obj)} with ${arms.join(" ")}${fallback})`;
           }
         }
@@ -750,7 +776,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return wrap ? `(${inner}).toNat` : `${inner}.toNat`;
     }
 
-    case "toInt": return `(${emitExpr(e.expr)} : Int)`;
+    case "toInt": return `(${emitExpr(e.expr)} : ${qualIntrinsic("Int")})`;
 
     case "checkedUnwrap":
       return `((${emitExpr(e.expr)}).get (by grind))`;
@@ -765,7 +791,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "stringIndex":
       _needsJSString = true;
-      return `(JSString.index (${emitExpr(e.str)}) (${emitExpr(e.idx)}))`;
+      return `(${qualIntrinsic("JSString.index")} (${emitExpr(e.str)}) (${emitExpr(e.idx)}))`;
 
     case "index": {
       const arr = emitExpr(e.arr);
@@ -884,7 +910,8 @@ function isPropValued(e: Expr): boolean {
 
 function emitStmts(stmts: Stmt[], indent: number): string {
   const pad = "  ".repeat(indent);
-  if (stmts.length === 0) return `${pad}pure ()`;
+  const pureUnit = `${intrinsic("pure", "_root_.Pure.pure")} ()`;
+  if (stmts.length === 0) return `${pad}${pureUnit}`;
   const out: string[] = [];
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
@@ -906,7 +933,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
   // Lean `do` blocks cannot end with a `let` / `let ←` declaration.
   const last = stmts[stmts.length - 1];
   if (last.kind === "let" || last.kind === "let-bind" || last.kind === "ghostLet") {
-    out.push(`${pad}pure ()`);
+    out.push(`${pad}${pureUnit}`);
   }
   return out.join("\n");
 }
@@ -962,7 +989,7 @@ function emitStmt(s: Stmt, indent: number): string {
 
     case "if": {
       const emitBlock = (stmts: Stmt[], ind: number): string =>
-        stmts.length === 0 ? `${"  ".repeat(ind)}pure ()` : emitStmts(stmts, ind);
+        stmts.length === 0 ? `${"  ".repeat(ind)}${intrinsic("pure", "_root_.Pure.pure")} ()` : emitStmts(stmts, ind);
       const hasCU = anyExprInStmts(s.then, needsDepProof) ||
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
@@ -1033,7 +1060,8 @@ function emitStmt(s: Stmt, indent: number): string {
       // Preserve the range endpoint used by the old rule, including on `break`.
       const stop = freshName(`_rangeStop${_rangeIndex++}`);
       const idx = escapeName(s.idx);
-      const lines = [`${pad}let ${stop} : Nat := ${emitExpr(s.bound)}`,
+      const natTy = qualIntrinsic("Nat");
+      const lines = [`${pad}let ${stop} : ${natTy} := ${emitExpr(s.bound)}`,
         `${pad}for ${idx} in [:${stop}]`];
       const prevBoolCtx = _boolCtx;
       _boolCtx = false;
@@ -1041,10 +1069,10 @@ function emitStmt(s: Stmt, indent: number): string {
       for (const inv of invariants)
         lines.push(`${pad}  invariant invariant_${++_invariantIndex}: ${inv}`);
       if (invariants.length > 0)
-        lines.push(`${pad}  done_with (let ${idx} : Nat := ${stop}; ${invariants.join(" ∧ ")})`);
+        lines.push(`${pad}  done_with (let ${idx} : ${natTy} := ${stop}; ${invariants.join(" ∧ ")})`);
       _boolCtx = prevBoolCtx;
       lines.push(`${pad}do`);
-      lines.push(`${pad}  let ${idx} : Nat := ${idx}`);
+      lines.push(`${pad}  let ${idx} : ${natTy} := ${idx}`);
       lines.push(emitStmts(s.body, indent + 1));
       return lines.join("\n");
     }
@@ -1190,7 +1218,7 @@ function emitDecl(d: Decl): string {
       // a whole and stays in the more proof-friendly Prop form. Other return types
       // only have connectives inside (Decidable) conditions, where Prop is fine.
       const prevBoolCtx = _boolCtx;
-      _boolCtx = tyToLean(d.returnType) === "Bool" && needsBoolConnectives(d.body);
+      _boolCtx = d.returnType.kind === "bool" && needsBoolConnectives(d.body);
       const body = emitPureExpr(d.body, 1);
       _boolCtx = prevBoolCtx;
       let out = `def ${escapeName(d.name)} ${params} : ${tyToLean(d.returnType)} :=\n${body}`;
@@ -1376,6 +1404,7 @@ export function resetLeanModule(): void {
   _taintedTypes.clear();
   _topDecls.clear();
   _fileBinders = new Set();
+  _fileNamespace = null;
   _needsJSString = false;
   _needsNullish = false;
   _needsUnknown = false;
@@ -1402,6 +1431,7 @@ export function emitLeanFile(file: Module): string {
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
+  _fileNamespace = file.namespace ?? null;
   for (const d of file.decls) {
     if (d.kind !== "namespace") _topDecls.add(d.name);
   }
@@ -1479,6 +1509,11 @@ export function emitLeanFile(file: Module): string {
     lines.push("import LemmaScript.Nullish");
   if (file.options.length > 0) lines.push("");
   for (const opt of file.options) lines.push(`set_option ${opt.key} ${opt.value}`);
-  lines.push(...declLines);
+  if (file.namespace) {
+    const ns = `LS.${leanNsSegment(file.namespace)}`;
+    lines.push("", `namespace ${ns}`, ...declLines, "", `end ${ns}`);
+  } else {
+    lines.push(...declLines);
+  }
   return lines.join("\n") + "\n";
 }

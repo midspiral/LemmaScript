@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.safeInteger
+
 namespace Pure
 
 def isSafeInteger (n : Int) : Bool :=
@@ -19,3 +21,5 @@ def isSafeBigIntQuotient (a : Int) (b : Int) : Bool :=
   false
 
 end Pure
+
+end LS.safeInteger

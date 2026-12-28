@@ -2,6 +2,8 @@ import «compoundNarrowing.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.compoundNarrowing
+
 prove_correct bothEqual by
   velvet_vcgen [bothEqual] with finish [Pure.bothEqual]
 
@@ -16,3 +18,5 @@ prove_correct allowed by
 
 prove_correct pickMixed by
   velvet_vcgen [pickMixed] with finish [Pure.pickMixed]
+
+end LS.compoundNarrowing

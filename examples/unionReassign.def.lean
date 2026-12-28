@@ -6,6 +6,8 @@ import «unionReassign.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.unionReassign
+
 method sharedFieldAfterReassignToNext (input : Shape) (next : Shape) returns (res : Int)
   requires require_1: ((match input with | .a .. => true | _ => false) : Prop)
   requires require_2: ((match input with | .a _v => _v | _ => (default : Int)) = 0 : Prop)
@@ -73,3 +75,5 @@ method bumpMixed (sh : MixedOpt) (nextVal : Int) returns (res : MixedOpt)
   ensures ensures_2: ((match sh with | .b _sh_value => (match res with | .b .. => true | _ => false) ∧ (match (match res with | .b _v => _v | _ => (default : Option Int)) with | .some _value => _value == nextVal | .none => false) | _ => true) : Prop)
   do
     return Pure.bumpMixed sh nextVal
+
+end LS.unionReassign

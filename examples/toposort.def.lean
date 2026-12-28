@@ -6,6 +6,8 @@ import «toposort.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.toposort
+
 method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.HashSet String)) returns (res : Array String)
   requires require_1: (allDistinct nodeIds nodeIds.size : Prop)
   ensures ensures_1: (res.size ≤ nodeIds.size : Prop)
@@ -125,3 +127,5 @@ _value == 0 else false then
               queue := queue ++ #[neighbor]
               enqueued := enqueued.insert neighbor
     return sorted
+
+end LS.toposort

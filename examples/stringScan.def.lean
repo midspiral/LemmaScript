@@ -7,6 +7,8 @@ import LemmaScript.JSString
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.stringScan
+
 method nextAt (s : String) (c : String) («from» : Int) returns (res : Int)
   requires require_1: (c.length > 0 : Prop)
   ensures ensures_1: (res = -1 ∨ 0 ≤ res ∧ res + c.length ≤ s.length ∧ JSString.slice s res (res + c.length) = c : Prop)
@@ -35,3 +37,5 @@ method countOccurrences (s : String) (c : String) returns (res : Int)
       count := count + 1
       pos := found + 1
     return count
+
+end LS.stringScan

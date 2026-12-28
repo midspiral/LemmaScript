@@ -4,6 +4,8 @@
 import LemmaScript
 import LemmaScript.Nullish
 
+namespace LS.objectDefaults
+
 structure Options where
   limit : Option Int
   next : Option Int
@@ -53,3 +55,5 @@ def selectedValue (map : Std.HashMap String Int) (key : String) : Option Int :=
   value
 
 end Pure
+
+end LS.objectDefaults

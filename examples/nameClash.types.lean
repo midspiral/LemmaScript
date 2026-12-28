@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.nameClash
+
 inductive ClashVerdict where
   | ok : ClashVerdict
   | error (error : String) : ClashVerdict
@@ -62,3 +64,5 @@ def useBox (b : _Box) : Int :=
   b.x
 
 end Pure
+
+end LS.nameClash

@@ -254,7 +254,7 @@ end Nullish
       examples.push(`example (i : Int) (a b : Option String) : (${invMatch[1]}) → True := fun _ => trivial`);
 
       const checkFile = join(dir, "Check560.lean");
-      writeFileSync(checkFile, `${nullishDef}\n${stripped}\n${examples.join("\n")}\n`);
+      writeFileSync(checkFile, `${nullishDef}\n${stripped}\nnamespace LS.«decidable-cond»\n${examples.join("\n")}\nend LS.«decidable-cond»\n`);
       const res = spawnSync("lean", [checkFile], { encoding: "utf8", timeout: 60_000 });
       assert.equal(res.status, 0, res.stdout + res.stderr);
 
@@ -263,7 +263,7 @@ end Nullish
       assert.ok(shadowEns, shadowed.def);
       writeFileSync(
         shadowFile,
-        `${shadowed.types.replace(/import LemmaScript\n/g, "")}\nexample ${shadowEns[1]} : ${shadowEns[2].replace(/\bres\b/g, "(Pure.nonEmptyShadow a b)")} := by unfold Pure.nonEmptyShadow; grind\n`,
+        `${shadowed.types.replace(/import LemmaScript\n/g, "")}\nnamespace LS.«decide-shadow»\nexample ${shadowEns[1]} : ${shadowEns[2].replace(/\bres\b/g, "(Pure.nonEmptyShadow a b)")} := by unfold Pure.nonEmptyShadow; grind\nend LS.«decide-shadow»\n`,
       );
       const shadowRes = spawnSync("lean", [shadowFile], { encoding: "utf8", timeout: 60_000 });
       assert.equal(shadowRes.status, 0, shadowRes.stdout + shadowRes.stderr);

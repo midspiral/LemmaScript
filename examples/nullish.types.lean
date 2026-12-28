@@ -4,6 +4,8 @@
 import LemmaScript
 import LemmaScript.Nullish
 
+namespace LS.nullish
+
 namespace Pure
 
 def classifyNullish (value : Nullish Int) : Int :=
@@ -39,3 +41,5 @@ def widenNullish (value : Option Int) (fallback : Option Int) (useValue : Bool) 
       Nullish.undefined
 
 end Pure
+
+end LS.nullish

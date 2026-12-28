@@ -217,7 +217,7 @@ export function earlyExitVoid(b: boolean, v: Shape | undefined): void {
   assert.match(lean, /method voidCall[\s\S]*?do\n    let _t\d+ ← check v\n    pure \(\)/, lean);
   assert.match(lean, /if _h\d+ : \(b\) = true then\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    else\n      let _t\d+ ← check s\n      pure \(\)\n    return 0/, lean);
   assert.match(lean, /i := i \+ 1\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    return i/, lean);
-  assert.match(lean, /method earlyExitVoid[\s\S]*?else\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n$/, lean);
+  assert.match(lean, /method earlyExitVoid[\s\S]*?else\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n\nend LS\.trailing_empty_switch\n$/, lean);
 });
 
 test("Lean omits redundant default on exhaustive switch while still evaluating a checked scrutinee once", () => {

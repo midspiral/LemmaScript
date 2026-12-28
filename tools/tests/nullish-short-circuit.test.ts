@@ -489,8 +489,10 @@ export function doubleNegFlagAndArr(flag: boolean, xs: number[]): boolean {
       const pureBody = types
         .replace(/^\/-[\s\S]*?-\/\n?/gm, "")
         .replace(/^import .*\n/gm, "") +
-        `\nexample : Pure.runDirectVoidCb false = false := by decide\n` +
-        `example : Pure.runStoredVoidCb false = false := by decide\n`;
+        `\nnamespace LS.nullish_short_circuit\n` +
+        `example : Pure.runDirectVoidCb false = false := by decide\n` +
+        `example : Pure.runStoredVoidCb false = false := by decide\n` +
+        `end LS.nullish_short_circuit\n`;
       const leanCheck = path.join(workDir, "CondOptBoolCheck.lean");
       writeFileSync(leanCheck, pureBody);
       const res = spawnSync("lean", [leanCheck], { encoding: "utf8", timeout: 60_000 });
@@ -571,10 +573,11 @@ export function nested(a: Date | null | undefined, b: Date | null | undefined, t
       const inhabCheck = path.join(workDir, "NoInhabitedCheck.lean");
       writeFileSync(
         inhabCheck,
-        `import LemmaScript.Nullish\n\n${typesBody}\n\n#check (inferInstance : Inhabited Date)\n`,
+        `import LemmaScript.Nullish\n\n${typesBody}\n\nnamespace LS.nullish_short_circuit\n#check (inferInstance : Inhabited Date)\nend LS.nullish_short_circuit\n`,
       );
       const inhabRes = spawnSync("lean", ["--root", workDir, inhabCheck], { env, encoding: "utf8", timeout: 60_000 });
       assert.notEqual(inhabRes.status, 0, `opaque Date must NOT have an Inhabited instance:\n${inhabRes.stdout}\n${inhabRes.stderr}`);
+      assert.match(inhabRes.stdout + inhabRes.stderr, /failed to synthesize/, inhabRes.stdout + inhabRes.stderr);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
