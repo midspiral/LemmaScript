@@ -1,0 +1,142 @@
+# Extra Case Studies (on-demand + nightly on main)
+#
+# Runs additional case studies outside the main PR CI matrix so everyday PRs
+# stay fast while the broader suite can still be checked on any branch or
+# before a release.
+#
+# How to trigger via `gh` CLI:
+#   # All extra case studies against main:
+#   gh workflow run case-studies-extra.yml
+#
+#   # All extra case studies against a PR/feature branch:
+#   gh workflow run case-studies-extra.yml -f ref=<branch>
+#   # (or `--ref <branch>` to run that branch's copy of this workflow)
+#
+#   # One repo against main (full `owner/repo` or short repo name):
+#   gh workflow run case-studies-extra.yml -f repo=CHARM-BDF/charmdec
+#   gh workflow run case-studies-extra.yml -f repo=charmdec
+#
+#   # One repo against a PR/feature branch:
+#   gh workflow run case-studies-extra.yml -f ref=<branch> -f repo=midspiral/raft-lemmascript
+#
+# Or from the GitHub UI: Actions -> Extra Case Studies -> Run workflow.
+# When `ref` is not `main`, each job uses `<pinned>-<ref>` if that staging
+# branch exists in the case-study repo (matching ci.yml).
+
+name: Extra Case Studies
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'LemmaScript branch or ref to test (default: workflow ref)'
+        required: false
+        default: ''
+      repo:
+        description: 'Single case-study repo to run (e.g. CHARM-BDF/charmdec or charmdec; empty = all)'
+        required: false
+        default: ''
+  schedule:
+    - cron: '0 7 * * *'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      ls_ref: ${{ steps.select.outputs.ls_ref }}
+    steps:
+      - name: Select case studies
+        id: select
+        env:
+          FILTER: ${{ inputs.repo || '' }}
+          TARGET_REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const all = [
+              { repo: "midspiral/toolgate-lemmascript", branch: "main" },
+              { repo: "midspiral/optimist-lemmascript", branch: "main" },
+              { repo: "midspiral/quintet-lemmascript", branch: "main" },
+              { repo: "midspiral/baton-lemmascript", branch: "main" },
+              { repo: "midspiral/folio-lemmascript", branch: "main" },
+              { repo: "midspiral/runoff-lemmascript", branch: "main" },
+              { repo: "midspiral/raft-lemmascript", branch: "main" },
+              { repo: "midspiral/cordis-lemmascript", branch: "main" },
+              { repo: "midspiral/theseus-lemmascript", branch: "main" },
+              { repo: "metareflection/turing-tissue", branch: "main" },
+              { repo: "metareflection/waymark", branch: "main" },
+              { repo: "CHARM-BDF/charmdec", branch: "main" },
+            ];
+            const f = (process.env.FILTER || "").trim();
+            const selected = !f
+              ? all
+              : all.filter(x => x.repo === f || x.repo.endsWith("/" + f));
+            if (selected.length === 0) {
+              console.error(`Unknown repo "${f}". Available:\n` + all.map(x => "  " + x.repo).join("\n"));
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: selected })}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `ls_ref=${process.env.TARGET_REF}\n`);
+          '
+
+  case-studies-dafny:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.ls_ref }}
+
+      # Staging override: on a non-main branch <b>, if the case-study repo has a
+      # branch named <pinned>-<b>, clone that instead of the pinned branch.
+      - name: Clone case study
+        env:
+          DEFAULT_BRANCH: ${{ matrix.branch }}
+          LS_BRANCH: ${{ needs.prepare.outputs.ls_ref }}
+        run: |
+          repo="https://github.com/${{ matrix.repo }}.git"
+          branch="$DEFAULT_BRANCH"
+          if [ "$LS_BRANCH" != "main" ]; then
+            staging="$DEFAULT_BRANCH-$LS_BRANCH"
+            if git ls-remote --exit-code --heads "$repo" "$staging" >/dev/null; then
+              echo "Using staging branch $staging (default: $DEFAULT_BRANCH)"
+              echo "- \`${{ matrix.repo }}\`: staging branch \`$staging\` in place of \`$DEFAULT_BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+              branch="$staging"
+            fi
+          fi
+          git clone --branch "$branch" "$repo" ../case-study
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            tools/package-lock.json
+
+      - run: cd tools && npm ci
+
+      - uses: ./.github/actions/setup-dafny
+
+      - name: Regenerate and verify Dafny
+        working-directory: ../case-study
+        run: '"$GITHUB_WORKSPACE/tools/check.sh" dafny'
+
+      - name: Verify extra Dafny files
+        working-directory: ../case-study
+        run: test -f ./check-extra.sh && ./check-extra.sh || true
+
+      - name: Check generated Dafny files are up to date
+        working-directory: ../case-study
+        run: |
+          git diff --exit-code -- '*.dfy.gen' '*.dfy'
+          untracked=$(git ls-files --others --exclude-standard -- '*.dfy.gen')
+          if [ -n "$untracked" ]; then
+            echo "ERROR: Untracked generated Dafny files:"
+            echo "$untracked"
+            exit 1
+          fi

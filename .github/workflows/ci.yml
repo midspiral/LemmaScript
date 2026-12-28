@@ -324,30 +324,6 @@ jobs:
             branch: main
           - repo: midspiral/multiset-example-lemmascript
             branch: main
-          - repo: midspiral/toolgate-lemmascript
-            branch: main
-          - repo: midspiral/optimist-lemmascript
-            branch: main
-          - repo: midspiral/quintet-lemmascript
-            branch: main
-          - repo: midspiral/baton-lemmascript
-            branch: main
-          - repo: midspiral/folio-lemmascript
-            branch: main
-          - repo: midspiral/runoff-lemmascript
-            branch: main
-          - repo: midspiral/raft-lemmascript
-            branch: main
-          - repo: midspiral/cordis-lemmascript
-            branch: main
-          - repo: midspiral/theseus-lemmascript
-            branch: main
-          - repo: metareflection/turing-tissue
-            branch: main
-          - repo: metareflection/waymark
-            branch: main
-          - repo: CHARM-BDF/charmdec
-            branch: main
     steps:
       - uses: actions/checkout@v6
 
