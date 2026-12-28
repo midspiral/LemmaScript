@@ -266,6 +266,12 @@ let _depIfCounter = 0;
 // built only from decidable atoms (comparisons, Bool-returning calls) coerces fine
 // and stays in the more proof-friendly Prop form.
 let _boolCtx = false;
+// True while emitting a `Prop`-context condition that Lean must synthesize
+// `Decidable` for (e.g., `if _h : <condProp>`). Forces explicit `= true`
+// outside non-coercible Bool atoms (`match`, discriminators, Bool `if`/`let`)
+// under `∧`/`∨`/`¬`/`↔`/`→` so Lean does not push `· = true` into match arms
+// where `Decidable` synthesis fails (#560).
+let _decidablePropCtx = false;
 
 const LEAN_CTOR_MAP: Record<string, string> = {
   "nullishUndefined": "undefined",
@@ -443,12 +449,108 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
     ? `(${inner})` : inner;
 }
 
+/** True for expressions whose Lean elaboration is inherently `Prop` (comparisons,
+ *  implications, quantifiers), as opposed to `∧`/`∨`/`¬` which switch to `&&`/`||`/`!`
+ *  in `_boolCtx`. */
+function isIntrinsicPropAtom(e: Expr): boolean {
+  if (e.kind === "binop" && !matchDiscriminator(e)) {
+    return ["=", "≠", "≥", "≤", ">", "<", "↔"].includes(e.op);
+  }
+  return e.kind === "implies" || e.kind === "forall" || e.kind === "exists";
+}
+
+/** True when `e` elaborates to `Prop` (not `Bool`) in `!_boolCtx`, including
+ *  `match`/`if`/`let` expressions whose branches carry a `Prop` term. */
+function exprReturnsProp(e: Expr): boolean {
+  if (isPropValued(e)) return true;
+  if (e.kind === "match") return e.arms.some(a => exprReturnsProp(a.body));
+  if (e.kind === "if") return exprReturnsProp(e.then) || exprReturnsProp(e.else);
+  if (e.kind === "let") return exprReturnsProp(e.body);
+  return false;
+}
+
+/** True for atoms that break `Decidable` synthesis if Lean pushes `· = true`
+ *  inside them under a `Prop` connective (`∧`/`∨`/`¬`/`↔`/`→`). */
+function isBoolAtomNeedingWrap(e: Expr): boolean {
+  if (e.kind === "match") return !exprReturnsProp(e);
+  if (matchDiscriminator(e) !== undefined) return true;
+  if ((e.kind === "if" || e.kind === "let") && !exprReturnsProp(e)) return true;
+  return false;
+}
+
+/** Emit a `Prop`-returning `match` as a `Decidable` `Prop` by deciding each
+ *  `Prop`-valued arm inside the `Bool` match and comparing the result to `true`. */
+function emitDecidablePropMatch(e: Extract<Expr, { kind: "match" }>): string {
+  const prevDec = _decidablePropCtx;
+  _decidablePropCtx = false;
+  const scrut = emitExpr(e.scrutinee);
+  _decidablePropCtx = prevDec;
+  const arms = e.arms.map(a => {
+    const body = exprReturnsProp(a.body)
+      ? `${intrinsic("decide", "_root_.Decidable.decide")} (${emitDepCondProp(a.body)})`
+      : emitExpr(a.body);
+    return `| ${renderLeanPattern(a.pattern)} => ${body}`;
+  });
+  return `((match ${scrut} with ${arms.join(" ")}) = true)`;
+}
+
+/** Emit a non-coercible Bool atom as an explicit `Decidable` `Prop` (`(... = true)`). */
+function emitDecidableAtom(e: Expr): string {
+  const inner = emitExpr(e);
+  const wrapped = e.kind === "if" || e.kind === "let" ? `(${inner})` : inner;
+  return `(${wrapped} = true)`;
+}
+
+/** Emit a condition as a Lean `Decidable` `Prop` for `if _h : <condProp>`. */
+function emitDepCondProp(cond: Expr): string {
+  const prevDec = _decidablePropCtx;
+  const prevBool = _boolCtx;
+  // In `_boolCtx`, keep pure-Bool guards (e.g. `!(x.isNull) && !(x.isUndefined)`)
+  // as Bool, but switch to Prop+Decidable when a Prop comparison (`k < arr.size`)
+  // is combined with a non-coercible Bool atom (which cannot use `&&`).
+  if (_boolCtx && anyExpr(cond, isIntrinsicPropAtom)) _boolCtx = false;
+  if (!_boolCtx) _decidablePropCtx = true;
+  try {
+    const c = emitExpr(cond);
+    return (!_boolCtx && exprReturnsProp(cond)) || (_boolCtx && isPropValued(cond)) ? c : `(${c}) = true`;
+  } finally {
+    _decidablePropCtx = prevDec;
+    _boolCtx = prevBool;
+  }
+}
+
+/** Emit an operand of a `Prop` connective (`∧`/`∨`/`↔`/`→`), wrapping
+ *  non-coercible Bool atoms with `= true` when `_decidablePropCtx` is active. */
+function emitPropConnectiveOperand(sub: Expr, parentPrec: number): string {
+  if (_decidablePropCtx && !_boolCtx && isBoolAtomNeedingWrap(sub)) {
+    return emitDecidableAtom(sub);
+  }
+  return wrapOperand(sub, parentPrec);
+}
+
+/** Emit a condition for a dependent `if _h : <condProp>` expression (`case "if"`).
+ *  Preserves pure-Bool `&&`/`||` form when no `Prop` comparison is mixed in,
+ *  and falls back to `emitDepCondProp` when a `Prop` atom is present. */
+function emitDepIfCond(cond: Expr): string {
+  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand) && !anyExpr(cond, isIntrinsicPropAtom)) {
+    const c = emitIfCond(cond);
+    return isPropValued(cond) ? c : `(${c}) = true`;
+  }
+  return emitDepCondProp(cond);
+}
+
 /** Switch to Bool connectives for an `if` condition that puts a `match` or
- *  discriminator under ∧/∨/¬ (Lean cannot synthesize `Decidable` through a Prop match). */
+ *  discriminator under ∧/∨/¬ (Lean cannot synthesize `Decidable` through a Prop match).
+ *  When a `Prop` comparison is also present (`k < arr.size ∧ x !== undefined`),
+ *  emit a `Decidable` `Prop` instead of ill-typed `Prop && Bool`. */
 function emitIfCond(cond: Expr): string {
-  const prev = _boolCtx;
-  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) _boolCtx = true;
-  try { return emitExpr(cond); } finally { _boolCtx = prev; }
+  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) {
+    if (anyExpr(cond, isIntrinsicPropAtom)) return emitDepCondProp(cond);
+    const prev = _boolCtx;
+    _boolCtx = true;
+    try { return emitExpr(cond); } finally { _boolCtx = prev; }
+  }
+  return emitExpr(cond);
 }
 
 function emitExpr(e: Expr, parentPrec?: number): string {
@@ -563,7 +665,11 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "unop": {
-      if (e.op === "¬") return _boolCtx ? `!(${emitExpr(e.expr)})` : `¬(${emitExpr(e.expr)})`;
+      if (e.op === "¬") {
+        if (_boolCtx) return `!(${emitExpr(e.expr)})`;
+        if (_decidablePropCtx && isBoolAtomNeedingWrap(e.expr)) return `¬${emitDecidableAtom(e.expr)}`;
+        return `¬(${emitExpr(e.expr)})`;
+      }
       if (e.op !== "-") throw new Error(`Unsupported Lean unary operator: ${e.op}`);
       if (e.expr.kind === "num" || e.expr.kind === "bigint") return `-${e.expr.value}`;
       const inner = emitExpr(e.expr);
@@ -598,9 +704,8 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // hypothesis in context. Emit dependent `if _h : ...` when the RHS contains
       // a `checkedUnwrap` so Lean puts the presence guard in scope for `grind`.
       if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, needsDepProof)) {
-        const l = emitExpr(e.left);
+        const condProp = emitDepCondProp(e.left);
         const r = emitExpr(e.right);
-        const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
         const h = freshName(`_h${_depIfCounter++}`);
         const tVal = _boolCtx ? "true" : intrinsic("True", "_root_.True");
         const fVal = _boolCtx ? "false" : intrinsic("False", "_root_.False");
@@ -617,7 +722,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // precedence right operand must be parenthesized: `a - (b - c)` would
       // otherwise emit as `a - b - c`, i.e. `(a - b) - c`.
       const rightPrec = ["-", "/", "%"].includes(e.op) ? prec(e.op) + 1 : childPrec;
-      const s = `${wrapOperand(e.left, childPrec)} ${op} ${wrapOperand(e.right, rightPrec)}`;
+      const isPropConn = !_boolCtx && (e.op === "∧" || e.op === "∨" || e.op === "↔");
+      const leftStr = isPropConn ? emitPropConnectiveOperand(e.left, childPrec) : wrapOperand(e.left, childPrec);
+      const rightStr = isPropConn ? emitPropConnectiveOperand(e.right, rightPrec) : wrapOperand(e.right, rightPrec);
+      const s = `${leftStr} ${op} ${rightStr}`;
       return (parentPrec !== undefined && prec(e.op) < parentPrec) ? `(${s})` : s;
     }
 
@@ -633,16 +741,15 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const tailHasCU = (idx: number): boolean =>
         anyExpr(e.conclusion, needsDepProof) ||
         e.premises.slice(idx + 1).some(p => anyExpr(p, needsDepProof));
-      let acc = wrapIff(e.conclusion) ?? emitExpr(e.conclusion);
+      let acc = wrapIff(e.conclusion) ?? (_decidablePropCtx && !_boolCtx && isBoolAtomNeedingWrap(e.conclusion) ? emitDecidableAtom(e.conclusion) : emitExpr(e.conclusion));
       for (let i = e.premises.length - 1; i >= 0; i--) {
         const p = e.premises[i];
         if (tailHasCU(i)) {
-          const pStr = emitExpr(p);
-          const pProp = isPropValued(p) ? pStr : `(${pStr}) = true`;
+          const pProp = emitDepCondProp(p);
           const h = freshName(`_h${_depIfCounter++}`);
           acc = `∀ (${h} : ${pProp}), ${acc}`;
         } else {
-          acc = `${wrapOperand(p, prec("→"))} → ${acc}`;
+          acc = `${emitPropConnectiveOperand(p, prec("→"))} → ${acc}`;
         }
       }
       return parentPrec !== undefined ? `(${acc})` : acc;
@@ -797,8 +904,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitIfCond(e.cond);
-        const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
+        const condProp = emitDepIfCond(e.cond);
         const h = freshName(`_h${_depIfCounter++}`);
         const t = emitExpr(e.then);
         const f = emitExpr(e.else);
@@ -810,6 +916,9 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
 
     case "match": {
+      if (_decidablePropCtx && !_boolCtx && exprReturnsProp(e)) {
+        return emitDecidablePropMatch(e);
+      }
       // Always parenthesize inline matches — Lean parses alternatives greedily,
       // so any token after an arm body (`→`, another match's `|`, etc.) would
       // bleed into the last `.none` case without explicit bracketing.
@@ -818,8 +927,16 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       return `(match ${scrut} with ${arms.join(" ")})`;
     }
 
-    case "forall": return `∀ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
-    case "exists": return `∃ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
+    case "forall": {
+      const prev = _decidablePropCtx;
+      _decidablePropCtx = false;
+      try { return `∀ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`; } finally { _decidablePropCtx = prev; }
+    }
+    case "exists": {
+      const prev = _decidablePropCtx;
+      _decidablePropCtx = false;
+      try { return `∃ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`; } finally { _decidablePropCtx = prev; }
+    }
 
     case "let": {
       const letName = escapeName(e.name);
@@ -868,8 +985,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
         anyExprInStmts(rest, needsDepProof)) {
-      const c = emitExpr(s.cond);
-      const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
+      const condProp = emitDepCondProp(s.cond);
       const h = freshName(`_h${_depIfCounter++}`);
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
       return out.join("\n");
@@ -939,11 +1055,7 @@ function emitStmt(s: Stmt, indent: number): string {
       const hasCU = anyExprInStmts(s.then, needsDepProof) ||
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
-        ? (() => {
-          const c = emitExpr(s.cond);
-          const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-          return `${freshName(`_h${_depIfCounter++}`)} : ${condProp}`;
-        })()
+        ? `${freshName(`_h${_depIfCounter++}`)} : ${emitDepCondProp(s.cond)}`
         : emitExpr(s.cond);
       let out = `${pad}if ${condText} then\n${emitBlock(s.then, indent + 1)}`;
       if (s.else.length > 0) {
@@ -1274,8 +1386,7 @@ function emitPureExpr(e: Expr, indent: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitIfCond(e.cond);
-        const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
+        const condProp = emitDepIfCond(e.cond);
         const h = freshName(`_h${_depIfCounter++}`);
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
@@ -1317,7 +1428,9 @@ export function resetLeanModule(): void {
   _needsUnknown = false;
   _unknownEmitted = false;
   _depIfCounter = 0;
+  _decidablePropCtx = false;
   _boolCtx = false;
+  _decidablePropCtx = false;
 }
 
 const isTypeDecl = (d: Decl): boolean =>
@@ -1338,6 +1451,7 @@ export function emitLeanFile(file: Module): string {
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
+  _decidablePropCtx = false;
   for (const d of file.decls) {
     if (d.kind !== "namespace") _topDecls.add(d.name);
   }
