@@ -211,12 +211,12 @@ export function usesGhost(x: number): number {
 
 test("field.intrinsic: generic Result/Box types and generic receivers preserve collection vs user fields", () => {
   const src = `
+type T = bigint;
 type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
-interface Box<T> { items: T }
+type Box<T> = { ok: true; items: T } | { ok: false };
 interface Row { tags: string[] }
 type Nums = number[];
 type Dict = Map<string, number>;
-type Count = number;
 interface Metrics { length: number }
 
 export function id<T>(x: T): T { return x; }
@@ -225,38 +225,31 @@ export function last<T>(a: T, b: T): T { return b; }
 //@ requires xs.length > 0
 export function first<T>(xs: T[]): T { return xs[0]; }
 
-//@ ensures \\result.ok && \\result.value.length === xs.length
-export function wrap(xs: Nums): Result<Nums, string> {
-  return { ok: true, value: xs };
-}
-
-//@ ensures r.ok ==> \\result === r.value.length
+//@ ensures \\result >= 0
 export function unwrapLen(r: Result<Nums, string>): number {
   if (!r.ok) return 0;
   return r.value.length;
 }
 
-//@ requires r.ok
-//@ ensures \\result === (k in r.value.keys) && r.value.size >= 0
-export function unwrapMap(r: Result<Dict, string>, k: string): boolean {
-  if (!r.ok) return false;
-  return r.value.has(k);
-}
-
-//@ requires r.ok && r.value >= 0
-//@ ensures \\result === r.value.toNat
-export function unwrapCount(r: Result<Count, string>): number {
+//@ ensures \\result >= 0
+export function unwrapMapSize(r: Result<Dict, string>): number {
   if (!r.ok) return 0;
-  return r.value;
+  return r.value.size;
 }
 
-//@ ensures \\result === b.items.length
+//@ ensures \\result >= 0
 export function boxLen(b: Box<string>): number {
+  if (!b.ok) return 0;
   return b.items.length;
 }
 
 //@ ensures \\result === xs.length
 export function viaIdArray(xs: number[]): number {
+  return id(xs).length;
+}
+
+//@ ensures \\result === xs.length
+export function viaIdTuple(xs: [number, number]): number {
   return id(xs).length;
 }
 
@@ -288,10 +281,7 @@ export function wrapMetrics(m: Metrics): Result<Metrics, string> {
 }
 `;
   const dfy = compileDafny(src, "generic-results.ts");
-  assert.match(dfy, /\|wrap\(xs\)\.value\|/, dfy);
   assert.match(dfy, /\|r\.value\|/, dfy);
-  assert.match(dfy, /r\.value\.Keys/, dfy);
-  assert.doesNotMatch(dfy, /\.toNat/, dfy);
   assert.match(dfy, /\|b\.items\|/, dfy);
   assert.match(dfy, /\|id\(xs\)\|/, dfy);
   assert.match(dfy, /id\(m\)\.length/, dfy);
@@ -302,16 +292,102 @@ export function wrapMetrics(m: Metrics): Result<Metrics, string> {
   assert.equal(res.status, 0, res.output);
 });
 
-test("field.intrinsic: intrinsicField does not alter TExpr.ty or weaken generic soundness", () => {
-  // Mixed bigint/number array passed to generic last() must not fold Number.isSafeInteger to false.
-  assert.throws(
-    () => compileDafny(`
+test("field.intrinsic: optional chains preserve intrinsic vs user .length/.size evidence", () => {
+  const src = `
+interface Metrics { length: number }
+interface Row { tags: string[] }
+
+//@ ensures \\result >= 0
+export function optCallArrLen(get: (() => string[]) | undefined): number {
+  return get?.().length ?? 0;
+}
+
+//@ ensures \\result >= 0
+export function optCallNestedArrLen(get: (() => Row) | undefined): number {
+  return get?.().tags.length ?? 0;
+}
+
+//@ ensures \\result >= 0
+export function optCallStrLen(get: (() => string) | undefined): number {
+  return get?.().length ?? 0;
+}
+
+//@ ensures \\result >= 0
+export function optCallMapSize(get: (() => Map<string, number>) | undefined): number {
+  return get?.().size ?? 0;
+}
+
+//@ ensures \\result >= 0
+export function optCallTupleLen(get: (() => [number, number]) | undefined): number {
+  return get?.().length ?? 0;
+}
+
+export function optCallUserLen(get: (() => Metrics) | undefined): number {
+  return get?.().length ?? 0;
+}
+`;
+  const dfy = compileDafny(src, "opt-chain-intrinsic.ts");
+  assert.match(dfy, /function optCallArrLen[\s\S]*?\|i_oc\d+_val\(\)\|/, dfy);
+  assert.match(dfy, /function optCallNestedArrLen[\s\S]*?\|i_oc\d+_val\(\)\.tags\|/, dfy);
+  assert.match(dfy, /function optCallStrLen[\s\S]*?\|i_oc\d+_val\(\)\|/, dfy);
+  assert.match(dfy, /function optCallMapSize[\s\S]*?\|i_oc\d+_val\(\)\|/, dfy);
+  assert.match(dfy, /function optCallTupleLen[\s\S]*?\|i_oc\d+_val\(\)\|/, dfy);
+  assert.match(dfy, /function optCallUserLen[\s\S]*?i_oc\d+_val\(\)\.length/, dfy);
+  assert.doesNotMatch(dfy, /function optCallUserLen[\s\S]*?\|i_oc\d+_val\(\)\|/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("field.intrinsic: no textual generic substitution and heterogeneous tuples stay non-intrinsic", () => {
+  // Mixed bigint/number array, module alias T = bigint capturing pack<T>,
+  // type int = bigint in Box<int>, and Record<string, number> payload .size ?? 0
+  // must all fail closed (never reparse generic type arguments by spelling).
+  const compileRejectCases = [
+    ["mixed array Number.isSafeInteger", `
 function last<T>(xs: T[]): T { return xs[xs.length - 1]; }
 //@ ensures \\result === false
 export function test(): boolean { return Number.isSafeInteger(last([1n, 2])); }
-`, "mixed-array-is-safe-integer.ts"),
-    /Unsupported Dafny method call: \.isSafeInteger/,
-  );
+`],
+    ["module alias T = bigint capturing pack<T>", `
+type T = bigint;
+type Box<U> = { ok: true; value: U } | { ok: false; value: U };
+function pack<T>(x: T): Box<T> { return { ok: true, value: x }; }
+//@ ensures \\result === false
+export function test(): boolean { return Number.isSafeInteger(pack(1).value); }
+`],
+    ["type int = bigint passed as Box<int>", `
+type int = bigint;
+type Box<U> = { ok: true; value: U } | { ok: false; value: U };
+//@ ensures \\result === true
+export function test(b: Box<int>): boolean { return Number.isSafeInteger(b.value); }
+`],
+    ["generic Record payload .size ?? 0", `
+type Box<U> = { ok: true; value: U } | { ok: false; value: U };
+//@ ensures \\result === 1
+export function test(): number {
+  const b: Box<Record<string, number>> = { ok: true, value: { a: 1 } };
+  return b.value.size ?? 0;
+}
+`],
+  ] as const;
+  for (const [label, src] of compileRejectCases) {
+    let dfy: string | null = null;
+    try {
+      dfy = compileDafny(src, `${label.replace(/[^a-z0-9]/gi, "-")}.ts`);
+    } catch {
+      continue; // rejected at compile time (fail closed)
+    }
+    assert.notEqual(verifyDafny(dfy).status, 0, `${label}: false proof must fail closed:\n${dfy}`);
+  }
+
+  // Heterogeneous tuple [number, string] lowers to a Dafny tuple, not a seq:
+  // id(xs).length must not lower to |id(xs)|.
+  const heteroDfy = compileDafny(`
+function id<T>(x: T): T { return x; }
+export function heteroLen(xs: [number, string]): number { return id(xs).length; }
+`, "hetero-tuple.ts");
+  assert.doesNotMatch(heteroDfy, /\|id\(xs\)\|/, heteroDfy);
+  assert.notEqual(verifyDafny(heteroDfy).status, 0, heteroDfy);
 
   // Conflicted null/undefined generic calls and lying type predicates fail closed.
   const failClosedCases = [

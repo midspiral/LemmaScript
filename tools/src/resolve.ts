@@ -430,59 +430,6 @@ function findDecl(ctx: Ctx, name: string): TypeDeclInfo | undefined {
   return declOfDotted(ctx.typeDecls, name);
 }
 
-function splitTypeArgs(raw: string): string[] {
-  const out: string[] = [];
-  for (let i = 0, depth = 0, start = 0; i <= raw.length; i++) {
-    const c = raw[i];
-    if (c === "<" || c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ">" || c === ")" || c === "]" || c === "}") depth--;
-    else if (i === raw.length || (c === "," && depth === 0)) {
-      const part = raw.slice(start, i).trim();
-      if (part) out.push(part);
-      start = i + 1;
-    }
-  }
-  return out;
-}
-
-function substTy(ty: Ty, subst: ReadonlyMap<string, { ty: Ty; raw: string }>): Ty {
-  if (ty.kind === "user") {
-    const hit = subst.get(ty.name);
-    if (hit) return hit.ty;
-    const lt = ty.name.indexOf("<");
-    if (lt > 0 && ty.name.endsWith(">")) {
-      const subRaw = (s: string): string => {
-        const h = subst.get(s);
-        if (h) return h.raw;
-        const i = s.indexOf("<");
-        return i > 0 && s.endsWith(">")
-          ? `${s.slice(0, i)}<${splitTypeArgs(s.slice(i + 1, -1)).map(subRaw).join(", ")}>` : s;
-      };
-      return { kind: "user", name: `${ty.name.slice(0, lt)}<${splitTypeArgs(ty.name.slice(lt + 1, -1)).map(subRaw).join(", ")}>` };
-    }
-    return ty;
-  }
-  if (ty.kind === "array" || ty.kind === "set") return { ...ty, elem: substTy(ty.elem, subst) };
-  if (ty.kind === "map") return { ...ty, key: substTy(ty.key, subst), value: substTy(ty.value, subst) };
-  if (ty.kind === "optional" || ty.kind === "nullish") return { ...ty, inner: substTy(ty.inner, subst) };
-  if (ty.kind === "tuple") return { ...ty, elems: ty.elems.map(e => substTy(e, subst)) };
-  if (ty.kind === "fn") return { ...ty, params: ty.params.map(p => substTy(p, subst)), result: substTy(ty.result, subst) };
-  return ty;
-}
-
-/** Positional substitution for explicit generic instantiations (`Result<Nums, Err>`, `Box<string>`). */
-function instantiateGenericTy(fieldTy: Ty, ownerName: string, typeParams: readonly string[] | undefined, typeDecls: TypeDeclInfo[]): Ty {
-  const lt = typeParams?.length ? ownerName.indexOf("<") : -1;
-  if (lt <= 0 || !ownerName.endsWith(">")) return fieldTy;
-  const rawArgs = splitTypeArgs(ownerName.slice(lt + 1, -1));
-  if (rawArgs.length !== typeParams!.length) return fieldTy;
-  const subst = new Map<string, { ty: Ty; raw: string }>();
-  for (let i = 0; i < rawArgs.length; i++) {
-    try { subst.set(typeParams![i].replace(/\(.*\)$/, ""), { ty: expandAlias(parseSpecType(rawArgs[i]), typeDecls), raw: rawArgs[i] }); } catch { /* ignore */ }
-  }
-  return subst.size > 0 ? substTy(fieldTy, subst) : fieldTy;
-}
-
 /** Expand alias-kind typeDecls when the alias target is structural (array,
  *  map, set, optional, or another user type). Primitive-typed aliases like
  *  `type TaskId = number` stay as `user("TaskId")` so the generated Dafny
@@ -493,11 +440,11 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
     const dot = ty.name.lastIndexOf(".");
     const enumDecl = typeDecls.find(d => d.name === ty.name.slice(0, dot));
     if (dot > 0 && enumDecl?.constEnumMembers?.some(m => m.name === ty.name.slice(dot + 1))) return { kind: "int" };
-    const decl = declOfDotted(typeDecls, tyBaseName(ty.name));
+    const decl = declOfDotted(typeDecls, ty.name);
     if (decl?.kind === "alias" && decl.aliasOfTy) {
       // Numeric enums must behave as numbers (not truthy user objects).
       if (decl.constEnumMembers) return { kind: "int" };
-      const target = instantiateGenericTy(decl.aliasOfTy, ty.name, decl.typeParams, typeDecls);
+      const target = decl.aliasOfTy;
       // Stop here when target resolves to a primitive (primitiveValueType
       // returns a non-user Ty); fall through to expand structural user aliases.
       if (target.kind === "user" && primitiveValueType(target, typeDecls, seen).kind !== "user") {
@@ -1254,13 +1201,12 @@ function lookupFieldTy(rawObjTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscr
     const decl = findDecl(ctx, baseTyName);
     if (decl?.kind === "record") {
       const f = decl.fields?.find(f => f.name === field);
-      if (f) return { ty: instantiateGenericTy(f.type!, objTy.name, decl.typeParams, ctx.typeDecls), isDiscriminant };
+      if (f) return { ty: f.type!, isDiscriminant };
     }
     if (decl?.kind === "discriminated-union" && decl.variants) {
       const matches = decl.variants
         .map(v => v.fields.find(f => f.name === field)?.type)
-        .filter((t): t is Ty => t !== undefined)
-        .map(t => instantiateGenericTy(t, objTy.name, decl.typeParams, ctx.typeDecls));
+        .filter((t): t is Ty => t !== undefined);
       if (matches.length > 0 && matches.every(t => tyEqual(t, matches[0]))) {
         return { ty: matches[0], isDiscriminant };
       }
@@ -1828,7 +1774,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           const f = decl?.variants?.find(v => v.name === variantName)?.fields.find(f => f.name === e.field);
           if (f?.type) {
             ofVariant = variantName;
-            if (ty.kind === "unknown") ty = instantiateGenericTy(f.type, expandedObjTy.name, decl?.typeParams, ctx.typeDecls);
+            if (ty.kind === "unknown") ty = f.type;
           }
         }
       }
@@ -1891,7 +1837,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       for (const step of e.chain) {
         if (step.kind === "field") {
           const fieldTy = lookupFieldTy(stepInTy, step.name, ctx).ty;
-          chain.push({ kind: "field", name: step.name, ty: fieldTy });
+          chain.push({ kind: "field", name: step.name, ty: fieldTy,
+            ...(step.intrinsicField ? { intrinsicField: step.intrinsicField } : {}) });
           stepInTy = fieldTy;
         } else if (step.kind === "index") {
           let idx = resolveExpr(step.idx, ctx);

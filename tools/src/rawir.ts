@@ -73,7 +73,7 @@ export function foldObjectLiteral(entries: RawObjectEntry[]): RawExpr {
  *  call:  `?.foo()` or `.foo()` / `()` after `?.`.
  *  index: `?.[i]` or `[i]` after `?.`. */
 export type RawChainStep =
-  | { kind: "field"; name: string }
+  | { kind: "field"; name: string; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "call"; args: RawExpr[] }
   | { kind: "index"; idx: RawExpr };
 
