@@ -1163,6 +1163,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "field", obj: transformExpr(e.obj), field: "length", intrinsic: true };
       if (e.field === "size" && (objTy.kind === "map" || objTy.kind === "set"))
         return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize", intrinsic: true };
+      if (_inSpec && e.field === "keys" && objTy.kind === "map")
+        return { kind: "field", obj: transformExpr(e.obj), field: "keys", intrinsic: true };
       if (e.field === "toNat" && (isIntegral(objTy) || (_inSpec && objTy.kind === "unknown")))
         return { kind: "toNat", expr: transformExpr(e.obj) };
       if (_inSpec && objTy.kind === "unknown" &&
@@ -1173,8 +1175,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
       // as bare truthiness checks. Emit as the Dafny discriminator predicate for the
       // 'true' variant: result.ok → result.true_?
-      if (e.isDiscriminant && e.obj.ty.kind === "user") {
-        const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
+      if (e.isDiscriminant && objTy.kind === "user") {
+        const decl = unionDeclOfTy(_typeDecls, objTy);
         if (decl?.variants?.some(v => v.name === "true")) {
           return { kind: "field", obj: transformExpr(e.obj), field: "true_?", intrinsic: true };
         }
@@ -1192,8 +1194,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // is a data field of one of its variants. Dafny reads the destructor
       // directly; Lean has no field projection on a multi-ctor inductive, so tag
       // the node with the union's base name and let the Lean emitter `match`.
-      if (e.obj.ty.kind === "user") {
-        const baseName = tyBaseName(e.obj.ty.name);
+      if (objTy.kind === "user") {
+        const baseName = tyBaseName(objTy.name);
         const decl = declOfKind(_typeDecls, baseName, "discriminated-union");
         const owners = decl?.variants?.filter(v => v.fields.some(f => f.name === e.field)) ?? [];
         if (owners.length > 0) {

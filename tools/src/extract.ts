@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
+import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeChecker, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { forEachTyChild } from "./typedir.js";
@@ -388,6 +388,40 @@ const SPEC_BUILTIN_GLOBALS = new Set([
   "Math", "Array", "String", "Number", "Object", "Boolean", "BigInt",
   "JSON", "Map", "Set", "Infinity", "NaN",
 ]);
+const INTRINSIC_CALL_NAMES = ["Number", "BigInt", "perm", "MaxOfSeq", "MinOfSeq"] as const;
+const DEFAULT_LIB_CALL_INTRINSICS = new Set<string>(["Number", "BigInt"]);
+
+function hasLocalValueDecl(sf: SourceFile, name: string): boolean {
+  for (const stmt of sf.getStatements()) {
+    if ((Node.isFunctionDeclaration(stmt) || Node.isClassDeclaration(stmt) || Node.isEnumDeclaration(stmt)) &&
+        stmt.getName() === name) return true;
+    if (Node.isVariableStatement(stmt) && stmt.getDeclarationList().getDeclarations().some(d => {
+      const n = d.getNameNode();
+      return Node.isIdentifier(n) ? n.getText() === name
+        : n.getDescendantsOfKind(SyntaxKind.BindingElement).some(be => be.getName() === name);
+    })) return true;
+    if (Node.isImportDeclaration(stmt) && !stmt.isTypeOnly()) {
+      if (stmt.getDefaultImport()?.getText() === name || stmt.getNamespaceImport()?.getText() === name) return true;
+      if (stmt.getNamedImports().some(ni => !ni.isTypeOnly() && (ni.getAliasNode() ?? ni.getNameNode()).getText() === name)) return true;
+    }
+  }
+  return false;
+}
+
+function computeShadowedIntrinsics(loc: Node, checker: TypeChecker): string[] {
+  const sf = loc.getSourceFile();
+  const scopeLoc = Node.isSourceFile(loc) ? loc : (loc.getParent() ?? sf);
+  const program = sf.getProject().getProgram().compilerObject;
+  return INTRINSIC_CALL_NAMES.filter(name => {
+    if (hasLocalValueDecl(sf, name)) return true;
+    const sym = unwrapAliasSymbol(checker.resolveName(name, scopeLoc, ts.SymbolFlags.Value, false));
+    if (!sym) return false;
+    if (!DEFAULT_LIB_CALL_INTRINSICS.has(name)) return true;
+    return sym.getDeclarations().some(d =>
+      !Node.isInterfaceDeclaration(d) && !Node.isTypeAliasDeclaration(d) &&
+      !program.isSourceFileDefaultLibrary(d.getSourceFile().compilerNode));
+  });
+}
 
 function collectUserTypeNames(ty: Ty | undefined, out: Set<string>): void {
   if (!ty) return;
@@ -1713,7 +1747,10 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   if (isDefaultLibCollectionSymbol(type.getSymbol())) {
     throw new Error(`Collection type alias '${name}' cannot preserve declared type arguments`);
   }
-  if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
+  if (type.isObject() || type.isIntersection()) {
+    const rec = extractRecord(name, type, decl, undefined, extraDecls);
+    return rec && tpField ? { ...rec, typeParams: tpField } : rec;
+  }
   // Primitive type alias: type TaskId = number → alias.
   // Skip self-referential fallback when a cross-file unmodelable alias (e.g.
   // `type Thing<T> = T | number`) is imported under a different local alias:
@@ -1726,7 +1763,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   }
   const tsType = typeToString(type);
   if (tsType !== name) {
-    return { name, kind: "alias", aliasOf: tsType, aliasOfTy: extractTy(type, undefined, ctx) };
+    return { name, typeParams: tpField, kind: "alias", aliasOf: tsType, aliasOfTy: extractTy(type, undefined, ctx) };
   }
   return null;
 }
@@ -1751,7 +1788,9 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
       if (override) overrides.set(member.getName(), override);
     }
   }
-  return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  const rec = extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  const typeParams = decl.getTypeParameters().map(tp => tp.getName());
+  return rec && typeParams.length > 0 ? { ...rec, typeParams } : rec;
 }
 
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
@@ -4394,6 +4433,15 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     }
   }
 
+  // Stamp lexical intrinsic shadowing per extern (in its own defining file) and
+  // for this module so imported contracts are never captured by caller shadows
+  // and unselected/skipped same-file declarations still shadow globals.
+  for (const [qualified, ext] of _externs.entries()) {
+    const origin = _externOrigins.get(qualified);
+    if (origin) ext.shadowedIntrinsics = computeShadowedIntrinsics(origin.sourceDecl, checker);
+  }
+  const shadowedIntrinsics = computeShadowedIntrinsics(sourceFile, checker);
+
   // Clear the synth-union accumulator so typeToString reverts to plain
   // union stringification outside of an extractModule call.
   _synthArrayUnions = null;
@@ -4407,6 +4455,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
     constants,
     functions,
     classes,
+    shadowedIntrinsics,
   };
 }
 

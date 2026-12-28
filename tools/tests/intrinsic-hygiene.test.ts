@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Project, ScriptTarget } from "ts-morph";
+import { ModuleKind, ModuleResolutionKind, Project, ScriptTarget } from "ts-morph";
 import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
@@ -13,19 +13,26 @@ import { peepholeModule } from "../src/peephole.ts";
 import { emitDafnyFile } from "../src/dafny-emit.ts";
 import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 
-function parse(source: string, fileName: string) {
+function parse(source: string, fileName: string, dependencies: Record<string, string> = {}) {
   const project = new Project({
-    compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true },
+    compilerOptions: {
+      strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+      module: ModuleKind.NodeNext, moduleResolution: ModuleResolutionKind.NodeNext,
+    },
     useInMemoryFileSystem: true,
   });
-  const sf = project.createSourceFile(fileName, source, { overwrite: true });
+  for (const [depName, depSrc] of Object.entries(dependencies)) {
+    project.createSourceFile(`/${depName}`, depSrc, { overwrite: true });
+  }
+  const path = fileName.startsWith("/") ? fileName : `/${fileName}`;
+  const sf = project.createSourceFile(path, source, { overwrite: true });
   const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
   assert.deepEqual(diags, [], `invalid TS in ${fileName}: ${JSON.stringify(diags)}`);
   return narrowModule(resolveModule(extractModule(sf)));
 }
 
-function compileDafny(source: string, fileName = "repro.ts"): string {
-  const { typesFile, defFile } = transformModuleDafny(parse(source, fileName));
+function compileDafny(source: string, fileName = "repro.ts", dependencies: Record<string, string> = {}): string {
+  const { typesFile, defFile } = transformModuleDafny(parse(source, fileName, dependencies));
   const combined = peepholeModule({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "dafny");
   return emitDafnyFile(combined, fileName);
 }
@@ -334,6 +341,286 @@ export function numericRecordKeys(m: Record<number, number>): number[] {
   const dfy = compileDafny(src, "lifted-intrinsics.ts");
   assert.match(dfy, /function MaxOfSeq\(/, dfy);
   assert.doesNotMatch(dfy, /\bNumber\(/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("#525: caller-local perm does not capture imported perm contract (and provider-local perm is not rewritten)", () => {
+  const dep = `
+//@ ensures perm(\\result, xs)
+export function sort(xs: number[]): number[] {
+  return xs;
+}
+`;
+  const badDfy = compileDafny(`
+import { sort } from "./dep.js";
+
+export function perm(a: number[], b: number[]): boolean {
+  return false;
+}
+
+//@ ensures false
+export function bad(xs: number[]): boolean {
+  const ys = sort(xs);
+  return ys.length === -1;
+}
+`, "main.ts", { "dep.ts": dep });
+  assert.match(badDfy, /ensures Perm\(sort\(xs\), xs\)/, badDfy);
+  assert.notEqual(verifyDafny(badDfy).status, 0, "false postcondition via captured imported perm must be rejected");
+
+  const okDfy = compileDafny(`
+import { sort } from "./dep.js";
+
+export function perm(a: number[], b: number[]): boolean {
+  return false;
+}
+
+//@ ensures \\result === sort(xs)
+export function ok(xs: number[]): number[] {
+  return sort(xs);
+}
+`, "main-ok.ts", { "dep.ts": dep });
+  const okRes = verifyDafny(okDfy);
+  assert.equal(okRes.status, 0, okRes.output);
+
+  const shadowedDep = `
+export function perm(a: number[], b: number[]): boolean {
+  return false;
+}
+//@ ensures perm(\\result, xs)
+export function sort(xs: number[]): number[] {
+  return xs;
+}
+`;
+  const provDfy = compileDafny(`
+import { sort } from "./dep.js";
+export function call(xs: number[]): number[] {
+  return sort(xs);
+}
+`, "main-prov.ts", { "dep.ts": shadowedDep });
+  assert.doesNotMatch(provDfy, /ensures Perm\(/, provDfy);
+});
+
+test("#525: caller-local Number/BigInt do not capture imported contracts", () => {
+  const dep = `
+//@ ensures \\result === Number(x)
+export function idNum(x: number): number {
+  return x;
+}
+//@ ensures \\result === BigInt(x)
+export function idBig(x: number): bigint {
+  return BigInt(x);
+}
+`;
+  const badDfy = compileDafny(`
+import { idNum, idBig } from "./dep.js";
+
+export function Number(x: number): number {
+  return x + 1;
+}
+export function BigInt(x: number): bigint {
+  return 0n;
+}
+
+//@ ensures \\result === x + 1
+export function badNum(x: number): number {
+  return idNum(x);
+}
+//@ ensures \\result === 0n
+export function badBig(x: number): bigint {
+  return idBig(x);
+}
+`, "main-num.ts", { "dep.ts": dep });
+  assert.match(badDfy, /ensures \(idNum\(x\) == x\)/, badDfy);
+  assert.match(badDfy, /ensures \(idBig\(x\) == x\)/, badDfy);
+  assert.notEqual(verifyDafny(badDfy).status, 0, "false postcondition via captured imported Number/BigInt must be rejected");
+
+  const okDfy = compileDafny(`
+import { idNum, idBig } from "./dep.js";
+
+export function Number(x: number): number {
+  return x + 1;
+}
+export function BigInt(x: number): bigint {
+  return 0n;
+}
+
+//@ ensures \\result === x
+export function okNum(x: number): number {
+  return idNum(x);
+}
+//@ ensures \\result === idBig(x)
+export function okBig(x: number): bigint {
+  return idBig(x);
+}
+`, "main-num-ok.ts", { "dep.ts": dep });
+  const okRes = verifyDafny(okDfy);
+  assert.equal(okRes.status, 0, okRes.output);
+});
+
+test("#525: selective //@ verify and //@ skip do not hide module-level Number shadows", () => {
+  const cases = [
+    ["unselected module function", `
+function Number(x: number): number {
+  return x + 1;
+}
+//@ verify
+//@ ensures \\result === x
+export function target(x: number): number {
+  return Number(x);
+}
+`],
+    ["skipped function", `
+//@ skip
+function Number(x: number): number {
+  return x + 1;
+}
+//@ ensures \\result === x
+export function target(x: number): number {
+  return Number(x);
+}
+`],
+    ["top-level const arrow", `
+const Number = (x: number): number => x + 1;
+//@ verify
+//@ ensures \\result === x
+export function target(x: number): number {
+  return Number(x);
+}
+`],
+    ["class method selective verify", `
+function Number(x: number): number {
+  return x + 1;
+}
+export class C {
+  //@ verify
+  //@ ensures \\result === x
+  target(x: number): number {
+    return Number(x);
+  }
+}
+`],
+  ] as const;
+
+  for (const [label, src] of cases) {
+    const dfy = compileDafny(src, `${label.replace(/\s+/g, "-")}.ts`);
+    assert.match(dfy, /\bNumber\(x\)/, `${label}: Number(x) must not be erased:\n${dfy}`);
+    assert.notEqual(verifyDafny(dfy).status, 0, `${label}: false proof must fail closed`);
+  }
+
+  const unshadowed = compileDafny(`
+//@ verify
+//@ ensures \\result === x
+export function target(x: number): number {
+  return Number(x);
+}
+`, "selective-unshadowed.ts");
+  assert.doesNotMatch(unshadowed, /\bNumber\(/, unshadowed);
+  assert.equal(verifyDafny(unshadowed).status, 0);
+});
+
+test("field.intrinsic: generic Result/Box/function return types preserve collection vs user fields", () => {
+  const src = `
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+interface Box<T> { items: T }
+type Nums = number[];
+type Dict = Map<string, number>;
+type Count = number;
+interface Metrics { length: number }
+
+export function id<T>(x: T): T {
+  return x;
+}
+
+//@ ensures \\result.ok && \\result.value.length === xs.length
+export function wrap(xs: Nums): Result<Nums, string> {
+  return { ok: true, value: xs };
+}
+
+//@ ensures r.ok ==> \\result === r.value.length
+export function unwrapLen(r: Result<Nums, string>): number {
+  if (!r.ok) return 0;
+  return r.value.length;
+}
+
+//@ requires r.ok
+//@ ensures \\result === (k in r.value.keys) && r.value.size >= 0
+export function unwrapMap(r: Result<Dict, string>, k: string): boolean {
+  if (!r.ok) return false;
+  return r.value.has(k);
+}
+
+//@ requires r.ok && r.value >= 0
+//@ ensures \\result === r.value.toNat && \\result === Number(r.value)
+export function unwrapCount(r: Result<Count, string>): number {
+  if (!r.ok) return 0;
+  return Number(r.value);
+}
+
+//@ ensures \\result === b.items.length
+export function boxLen(b: Box<string>): number {
+  return b.items.length;
+}
+
+//@ ensures \\result === id(xs).length
+export function viaIdArray(xs: number[]): number {
+  return id(xs).length;
+}
+
+//@ ensures \\result === id(m).length
+export function viaIdRecord(m: Metrics): number {
+  return id(m).length;
+}
+
+//@ ensures \\result === Number(id(n))
+export function viaIdNum(n: number): number {
+  return Number(id(n));
+}
+
+//@ ensures \\result.ok && \\result.value.length === m.length
+export function wrapMetrics(m: Metrics): Result<Metrics, string> {
+  return { ok: true, value: m };
+}
+`;
+  const dfy = compileDafny(src, "generic-results.ts");
+  assert.match(dfy, /\|wrap\(xs\)\.value\|/, dfy);
+  assert.match(dfy, /\|r\.value\|/, dfy);
+  assert.match(dfy, /r\.value\.Keys/, dfy);
+  assert.doesNotMatch(dfy, /\.toNat/, dfy);
+  assert.doesNotMatch(dfy, /\bNumber\(/, dfy);
+  assert.match(dfy, /\|b\.items\|/, dfy);
+  assert.match(dfy, /\|id\(xs\)\|/, dfy);
+  assert.match(dfy, /id\(m\)\.length/, dfy);
+  assert.match(dfy, /wrapMetrics\(m\)\.value\.length/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
+
+test("field.intrinsic: typed Map/Record and alias .keys lower to .Keys in specs", () => {
+  const src = `
+type Dict = Map<string, number>;
+
+//@ ensures \\result === (k in m.keys)
+//@ ensures m.keys.size === m.size
+export function hasMapKey(m: Map<string, number>, k: string): boolean {
+  return m.has(k);
+}
+
+//@ ensures \\result === (k in d.keys)
+export function hasAliasKey(d: Dict, k: string): boolean {
+  return d.has(k);
+}
+
+//@ ensures \\result === (k in r.keys)
+export function hasRecordKey(r: Record<string, number>, k: string): boolean {
+  return k in r;
+}
+`;
+  const dfy = compileDafny(src, "typed-map-keys.ts");
+  assert.match(dfy, /\(k in m\.Keys\)/, dfy);
+  assert.match(dfy, /\|m\.Keys\| == \|m\|/, dfy);
+  assert.match(dfy, /\(k in d\.Keys\)/, dfy);
+  assert.match(dfy, /\(k in r\.Keys\)/, dfy);
   const res = verifyDafny(dfy);
   assert.equal(res.status, 0, res.output);
 });

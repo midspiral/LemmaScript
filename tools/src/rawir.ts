@@ -302,6 +302,7 @@ export interface RawExtern {
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)
   pureEnsures?: "inline" | "lemma";  // explicit //@ inline-ensures or //@ lemma-ensures on a same-file //@ extern (rejected by Dafny)
+  shadowedIntrinsics?: string[];     // intrinsic call names shadowed in the extern's own defining scope
 }
 
 export interface RawModule {
@@ -311,6 +312,7 @@ export interface RawModule {
   constants: RawConst[];
   functions: RawFunction[];
   classes: RawClass[];
+  shadowedIntrinsics?: string[];     // intrinsic call names shadowed in this module's lexical scope
 }
 
 // ── Traversal ────────────────────────────────────────────────
