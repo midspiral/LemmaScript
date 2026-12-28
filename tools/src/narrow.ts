@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -706,8 +706,14 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   // Do not reserve a body's names because of a contract's \result (or another
   // function's paths). Keep the shared counter's traversal order unchanged.
   const typeParams = new Set(fn.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
-  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
-  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
+  const specUsed = new Set(fn.params.map(p => p.name));
+  for (const r of fn.requires) collectTExprNames(r, specUsed);
+  for (const e of fn.ensures) collectTExprNames(e, specUsed);
+  if (fn.decreases) collectTExprNames(fn.decreases, specUsed);
+  const bodyUsed = new Set(fn.params.map(p => p.name));
+  for (const s of fn.body) collectTStmtNames(s, bodyUsed);
+  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames, binders: { names: new Map(), used: specUsed } };
+  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames, binders: { names: new Map(), used: bodyUsed } };
   return {
     ...fn,
     requires: fn.requires.map(e => walkExpr(e, specCtx, true)),
@@ -717,20 +723,44 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   };
 }
 
+function narrowExtern(ext: NonNullable<TModule["externs"]>[number], ctx: CondCtx): NonNullable<TModule["externs"]>[number] {
+  const typeParams = new Set(ext.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
+  const used = new Set(ext.params.map(p => p.name));
+  for (const r of ext.requires) collectTExprNames(r, used);
+  for (const e of ext.ensures) collectTExprNames(e, used);
+  const specCtx: CondCtx = {
+    decls: ctx.decls,
+    oc: ctx.oc,
+    typeParams,
+    classNames: ctx.classNames,
+    binders: { names: new Map(), used },
+  };
+  return {
+    ...ext,
+    requires: ext.requires.map(e => walkExpr(e, specCtx, true)),
+    ensures: ext.ensures.map(e => walkExpr(e, specCtx, true)),
+  };
+}
+
 export function narrowModule(mod: TModule): TModule {
   const ctx: CondCtx = {
     decls: mod.typeDecls,
     oc: { n: 0 },
     classNames: new Set(mod.classes.map(c => c.name)),
   };
+  const constants = mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) }));
+  const functions = mod.functions.map(fn => narrowFunction(fn, ctx));
+  const classes = mod.classes.map(cls => ({
+    ...cls,
+    methods: cls.methods.map(m => narrowFunction(m, ctx)),
+  }));
+  const externs = mod.externs?.map(ext => narrowExtern(ext, ctx));
   const narrowed: TModule = {
     ...mod,
-    constants: mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) })),
-    functions: mod.functions.map(fn => narrowFunction(fn, ctx)),
-    classes: mod.classes.map(cls => ({
-      ...cls,
-      methods: cls.methods.map(m => narrowFunction(m, ctx)),
-    })),
+    constants,
+    functions,
+    classes,
+    ...(externs !== undefined ? { externs } : {}),
   };
   return insertCheckedUnwraps(narrowed);
 }

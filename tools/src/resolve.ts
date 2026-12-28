@@ -13,7 +13,7 @@ import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
-import { freshName } from "./names.js";
+import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
 import {
@@ -77,11 +77,20 @@ function extend(env: Env | null, name: string, ty: Ty): Env {
   return { name, ty, parent: env };
 }
 
+function envContains(env: Env | null, name: string): boolean {
+  for (let cur = env; cur; cur = cur.parent) {
+    if (cur.name === name || cur.emittedName === name) return true;
+  }
+  return false;
+}
+
 /** A quantified variable that reuses the name of a binding in scope is emitted
  *  under a fresh name, so no later pass confuses it with that binding. */
 function quantified(env: Env | null, name: string, ty: Ty): Env {
   const frame = extend(env, name, ty);
-  if (binding(env, name)) frame.emittedName = freshName(name);
+  if (envContains(env, name)) {
+    frame.emittedName = freshNameWhere(name, n => isUserName(n) || envContains(env, n));
+  }
   return frame;
 }
 
@@ -3030,13 +3039,27 @@ export function resolveModule(raw: RawModule): TModule {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
     const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
-    const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
-    const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
+    let reqCtx = baseCtx;
+    const requires = ext.requires.map(s => {
       try {
-        return resolveSpec(s, ctx);
+        const resolved = resolveSpec(s, reqCtx);
+        reqCtx = withFlow(reqCtx, assume(reqCtx.flow, resolved, true, flowCtxOf(reqCtx)));
+        return resolved;
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
-        throw new Error(`extern ${ext.qualified}: //@ ${kind} ${s}: ${reason}`);
+        throw new Error(`extern ${ext.qualified}: //@ requires ${s}: ${reason}`);
+      }
+    });
+    const ensuresCtx: Ctx = withFlow(
+      { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true },
+      addInAtoms(baseCtx.flow, requires.flatMap(extractInAtoms)),
+    );
+    const ensures = ext.ensures.map(s => {
+      try {
+        return resolveSpec(s, ensuresCtx);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        throw new Error(`extern ${ext.qualified}: //@ ensures ${s}: ${reason}`);
       }
     });
     return {
@@ -3045,8 +3068,8 @@ export function resolveModule(raw: RawModule): TModule {
       typeParams: ext.typeParams,
       params: ext.params.map((p, i) => ({ name: p.name, ty: declared.params[i] })),
       returnTy: declared.returnTy,
-      requires: resolveClauses("requires", baseCtx),
-      ensures: resolveClauses("ensures", ensuresCtx),
+      requires,
+      ensures,
       impure: ext.impure,
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };

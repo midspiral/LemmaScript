@@ -88,7 +88,10 @@ The position name `_x_idx` of a for-of variable follows a rename of `x`.
 
 A quantified variable is not a TypeScript symbol, so extraction cannot rename
 it. Resolve does: `exists(p: int, …)` where `p` is already in scope binds a
-fresh name (`p'`), keeping the invariant for annotations too.
+fresh name (`p'`) against both source identifiers and the active lexical
+environment (covering nested quantifiers and lifted extern contracts whose
+parameters may not appear in the importing file), keeping the invariant for
+annotations too.
 Ghost bindings have a separate scoped environment: a ghost can shadow a name
 in annotations without changing runtime reads.
 
@@ -97,6 +100,40 @@ JavaScript would initialize it before invocation. The current backend model
 cannot construct a closure before its captured local exists; binding to an
 outer namesake would change the program. Callback parameter defaults have a
 [separate initialization model](TOOLS.md#callback-binding-and-lowering).
+
+## Why path replacement needs no scope stack
+
+The deeper design principle is that **every pass introducing bindings must
+preserve the no-shadowing invariant, so subsequent passes can remain simple.**
+Extraction establishes it for TypeScript bindings, [resolve](tools/src/resolve.ts)
+preserves it for spec quantifiers, and [narrow](tools/src/narrow.ts) preserves
+it when minting payload binders.
+
+Under this invariant, `replacePathInTExpr` and `replacePathInTStmts` in
+[typedir.ts](tools/src/typedir.ts) remain plain structural rewrites
+(`mapTExpr` / `mapTStmt`) with no scope stack and no inner α-renaming. Two
+conditions make that sound:
+
+1. **The path being replaced keeps its meaning.** No inner binding (`let`, loop
+   variable, callback parameter, or quantifier) rebinds the path's root
+   variable inside the narrowed scope, because extraction renamed shadowing
+   source bindings and `resolve`'s `quantified` freshened shadowing quantifiers
+   against the lexical environment (including lifted extern parameters).
+2. **The replacement binder is fresh throughout the affected scope.** When
+   `narrow` allocates a `someMatch` binder (such as `_x_val`), it reserves all
+   variable and binder names already present in that scope — separately for
+   contracts, function bodies, and lifted externs — including annotation-only
+   quantifiers like `exists(_x_val: number, ...)` that do not appear in
+   TypeScript tokens. No inner binder can therefore capture the replacement.
+
+**Why arbitrary expression substitution still needs capture avoidance.** Path
+replacement introduces a single freshly minted variable. By contrast,
+`replaceVar` in [transform.ts](tools/src/transform.ts) substitutes arbitrary
+expressions whose free names already exist — for example, replacing `\result`
+with a pure extern call `f(x, y)` inside an already-narrowed `ensures` clause.
+Because `f`, `x`, and `y` were not freshly minted for that term, they can
+collide with `match`, `forall`, `exists`, `let`, or `lambda` binders inside it,
+so `replaceVar` must still check for shadowing and α-rename colliding binders.
 
 See [TOOLS.md](TOOLS.md#scoping) for extension rules and
 [SPEC.md §4.1](SPEC.md#41-basic-statements) for the language contract.

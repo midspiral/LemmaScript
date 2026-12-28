@@ -527,6 +527,26 @@ export function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
     collected.length === path.fields.length && collected.every((f, i) => f === path.fields[i]);
 }
 
+/** Collect every variable and binder name appearing in `e` (including nested
+ *  quantifiers, lambdas, `someMatch` binders, and statement locals). */
+export function collectTExprNames(e: TExpr, into = new Set<string>()): Set<string> {
+  if (e.kind === "var") into.add(e.name);
+  else if (e.kind === "forall" || e.kind === "exists") into.add(e.var);
+  else if (e.kind === "someMatch") into.add(e.binder);
+  else if (e.kind === "lambda") e.params.forEach(p => into.add(p.name));
+  forEachTExprChild(e, c => collectTExprNames(c, into), s => collectTStmtNames(s, into));
+  return into;
+}
+
+export function collectTStmtNames(s: TStmt, into = new Set<string>()): Set<string> {
+  if (s.kind === "let" || s.kind === "ghostLet") into.add(s.name);
+  else if (s.kind === "assign" || s.kind === "ghostAssign") into.add(s.target);
+  else if (s.kind === "forof") { s.names.forEach(n => into.add(n)); into.add(s.idx); }
+  else if (s.kind === "someMatch") into.add(s.binder);
+  forEachTStmtChild(s, e => collectTExprNames(e, into), c => collectTStmtNames(c, into), true);
+  return into;
+}
+
 /** Replace every read of `path` with `var(binder, binderTy)`. */
 export function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
   return mapTExpr(expr, e =>

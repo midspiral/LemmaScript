@@ -8,7 +8,7 @@
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
 import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachExprChild, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -3445,15 +3445,58 @@ function findReassignedNames(stmts: TStmt[], names: Set<string>): Set<string> {
 }
 
 /** Replace all occurrences of variable `name` with `replacement`. */
+function collectExprVarNames(e: Expr): string[] {
+  const names = new Set<string>();
+  const walk = (x: Expr) => {
+    if (x.kind === "var") names.add(x.name);
+    else if (x.kind === "app") { names.add(x.fn); x.args.forEach(walk); }
+    else forEachExprChild(x, walk);
+  };
+  walk(e);
+  return [...names];
+}
+
 export function replaceVar(e: Expr, name: string, replacement: Expr): Expr {
-  return mapExpr(e, x => {
+  const introduced = collectExprVarNames(replacement);
+  const sub = (expr: Expr): Expr => mapExpr(expr, x => {
     if (x.kind === "var" && x.name === name) return replacement;
-    // Don't descend past bindings that shadow the name
-    if (x.kind === "forall" && x.var === name) return x;
-    if (x.kind === "exists" && x.var === name) return x;
-    if (x.kind === "let" && x.name === name) return { ...x, value: replaceVar(x.value, name, replacement) };
+    if (x.kind === "match") return substIntoMatch(x, name, introduced, sub);
+    if (x.kind === "forall" || x.kind === "exists") {
+      if (x.var === name) return x;
+      if (introduced.includes(x.var) && anyExpr(x.body, y => y.kind === "var" && y.name === name)) {
+        const fresh = freshNameWhere(x.var, n => isUserName(n) || introduced.includes(n) || anyExpr(x.body, y => y.kind === "var" && y.name === n));
+        return { ...x, var: fresh, body: sub(renameFreeVar(x.body, x.var, fresh)) };
+      }
+      return { ...x, body: sub(x.body) };
+    }
+    if (x.kind === "let") {
+      const value = sub(x.value);
+      if (x.name === name) return { ...x, value };
+      if (introduced.includes(x.name) && anyExpr(x.body, y => y.kind === "var" && y.name === name)) {
+        const fresh = freshNameWhere(x.name, n => isUserName(n) || introduced.includes(n) || anyExpr(x.body, y => y.kind === "var" && y.name === n));
+        return { ...x, name: fresh, value, body: sub(renameFreeVar(x.body, x.name, fresh)) };
+      }
+      return { ...x, value, body: sub(x.body) };
+    }
+    if (x.kind === "lambda") {
+      if (x.params.some(p => p.name === name)) return x;
+      let params = x.params;
+      let body = x.body;
+      if (params.some(p => introduced.includes(p.name)) && anyExprInStmts(body, y => y.kind === "var" && y.name === name)) {
+        const used = new Set(params.map(p => p.name));
+        params = params.map(p => {
+          if (!introduced.includes(p.name)) return p;
+          const fresh = freshNameWhere(p.name, n => isUserName(n) || introduced.includes(n) || used.has(n) || anyExprInStmts(body, y => y.kind === "var" && y.name === n));
+          used.add(fresh);
+          body = (mapLambdaBody({ kind: "lambda", params: [], body }, p.name, y => renameFreeVar(y, p.name, fresh)) as Expr & { kind: "lambda" }).body;
+          return { ...p, name: fresh };
+        });
+      }
+      return mapLambdaBody({ ...x, params, body }, name, sub);
+    }
     return null;
   });
+  return sub(e);
 }
 
 // ── Top-level transform ──────────────────────────────────────
