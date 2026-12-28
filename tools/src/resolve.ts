@@ -273,7 +273,7 @@ function coerceStr(expr: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr 
 function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
   return {
     kind: "call", fn: { kind: "var", name: "Some", ty: optionalTy },
-    args: [value], ty: optionalTy, callKind: "pure",
+    args: [value], ty: optionalTy, callKind: "pure", intrinsic: true,
   };
 }
 
@@ -281,7 +281,7 @@ function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
 function wrapNullishValue(value: TExpr, nullishTy: Ty): TExpr {
   return {
     kind: "call", fn: { kind: "var", name: "NullishValue", ty: nullishTy },
-    args: [value], ty: nullishTy, callKind: "pure",
+    args: [value], ty: nullishTy, callKind: "pure", intrinsic: true,
   };
 }
 
@@ -341,6 +341,7 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         args: [value],
         ty: targetTy,
         callKind: "pure",
+        intrinsic: true,
       };
     }
     return wrapNullishValue(value, targetTy);
@@ -354,6 +355,7 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         args: [value],
         ty: targetTy,
         callKind: "pure",
+        intrinsic: true,
       };
     }
     if (value.ty.kind !== "optional") {
@@ -1580,7 +1582,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const b = resolveExpr(e.args[1], ctx);
         // Let the backend check argument types, including calls to proof helpers.
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
-        return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
+        return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure", intrinsic: true };
       }
       // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
       // callee is declared via `//@ extern` or cross-file auto-extern, and the
@@ -2212,7 +2214,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
       const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure", intrinsic: true };
     }
 
     case "setClone": {
