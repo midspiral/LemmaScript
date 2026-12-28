@@ -277,7 +277,7 @@ export interface TClass {
 export interface TConst {
   name: string;
   ty: Ty;
-  value: TExpr;
+  value?: TExpr;
 }
 
 /** Resolved counterpart of RawExtern. */

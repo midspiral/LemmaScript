@@ -98,7 +98,7 @@ export function checkNarrowedModule(mod: TModule, userNames: ReadonlySet<string>
     }
   }
   for (const c of mod.constants) {
-    walkExpr(c.value, { types: new Map(globals), binders: [] }, { mod, fn: c.name, userNames, out });
+    if (c.value) walkExpr(c.value, { types: new Map(globals), binders: [] }, { mod, fn: c.name, userNames, out });
   }
   return out;
 }

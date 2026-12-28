@@ -1126,7 +1126,9 @@ function emitDecl(d: Decl): string {
       throw new Error(`Lean class support not yet implemented: ${d.name}`);
 
     case "const":
-      return `def ${escapeName(d.name)} : ${tyToLean(d.type)} := ${emitExpr(d.value)}`;
+      return d.value
+        ? `def ${escapeName(d.name)} : ${tyToLean(d.type)} := ${emitExpr(d.value)}`
+        : `opaque ${escapeName(d.name)} : ${tyToLean(d.type)}`;
 
     case "extern": {
       const sig = emitExternOpaque(d);

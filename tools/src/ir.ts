@@ -185,7 +185,7 @@ export interface ConstDecl {
   kind: "const";
   name: string;
   type: Ty;
-  value: Expr;
+  value?: Expr;
 }
 
 export interface TypeAlias {

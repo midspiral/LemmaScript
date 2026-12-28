@@ -279,7 +279,7 @@ export interface RawConst {
   name: string;
   tsType: string;
   type?: Ty;
-  value: RawExpr;
+  value?: RawExpr;
 }
 
 /** Externally-declared function — auto-detected during call extraction when
