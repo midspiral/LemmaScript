@@ -934,8 +934,11 @@ export function test(x: number[] | undefined): boolean {
   // Positive controls: valid generic programs and generic Result<T, string> wrapper verify cleanly.
   const validGenerics = compileDafny(`
 type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+interface Row { tags: string[]; count: number }
 function ok<T>(value: T): Result<T, string> { return { ok: true, value }; }
 function last<T>(a: T, b: T): T { return b; }
+//@ requires xs.length > 0
+function first<T>(xs: T[]): T { return xs[0]; }
 
 //@ ensures \\result === xs.length
 export function viaOk(xs: number[]): number {
@@ -948,8 +951,135 @@ export function viaLastNum(): number { return last(1, -1); }
 
 //@ ensures \\result === xs.length
 export function viaLastArr(xs: number[]): number { return last([], xs).length; }
+
+//@ requires rows.length > 0
+//@ ensures \\result === rows[0].tags.length
+export function viaFirstFieldLen(rows: Row[]): number { return first(rows).tags.length; }
+
+//@ requires rows.length > 0
+//@ ensures \\result === rows[0].count
+export function viaFirstFieldNum(rows: Row[]): number { return Number(first(rows).count); }
 `, "valid-generic-programs.ts");
   assert.match(validGenerics, /\|r\.value\|/, validGenerics);
   assert.match(validGenerics, /\|last\(\[\], xs\)\|/, validGenerics);
+  assert.match(validGenerics, /\|first\(rows\)\.tags\|/, validGenerics);
+  assert.doesNotMatch(validGenerics, /\bNumber\(/, validGenerics);
   assert.equal(verifyDafny(validGenerics).status, 0);
+});
+
+test("#525: generated Dafny preamble helpers cannot capture imported or brownfield non-intrinsic calls", () => {
+  // Exact reviewer reproducer: provider shadows MaxOfSeq, client uses Math.max spread.
+  assert.throws(
+    () => compileDafny(
+      `
+import { zero } from "./provider";
+//@ ensures \\result === 0
+export function client(): number {
+  return zero([7n]) - Math.max(...[7]);
+}
+`,
+      "preamble-capture-maxofseq.ts",
+      {
+        "provider.ts": `
+function MaxOfSeq(xs: bigint[]): number { return 0; }
+//@ requires xs.length > 0
+//@ ensures \\result === MaxOfSeq(xs)
+export function zero(xs: bigint[]): number { return 0; }
+`,
+      },
+    ),
+    /Non-intrinsic reference 'MaxOfSeq' collides with generated Dafny preamble helper 'MaxOfSeq'/,
+  );
+
+  // MinOfSeq + Math.min spread.
+  assert.throws(
+    () => compileDafny(
+      `
+import { zero } from "./provider";
+//@ ensures \\result === 0
+export function client(): number {
+  return zero([7n]) - Math.min(...[7]);
+}
+`,
+      "preamble-capture-minofseq.ts",
+      {
+        "provider.ts": `
+function MinOfSeq(xs: bigint[]): number { return 0; }
+//@ requires xs.length > 0
+//@ ensures \\result === MinOfSeq(xs)
+export function zero(xs: bigint[]): number { return 0; }
+`,
+      },
+    ),
+    /Non-intrinsic reference 'MinOfSeq' collides with generated Dafny preamble helper 'MinOfSeq'/,
+  );
+
+  // Unlifted provider const MathMax + client Math.max(7, 0).
+  assert.throws(
+    () => compileDafny(
+      `
+import { zero } from "./provider";
+//@ ensures \\result === 0
+export function client(): number {
+  return zero(7, 0) - Math.max(7, 0);
+}
+`,
+      "preamble-capture-mathmax.ts",
+      {
+        "provider.ts": `
+const MathMax = (a: number, b: number): number => 0;
+//@ ensures \\result === MathMax(a, b)
+export function zero(a: number, b: number): number { return 0; }
+`,
+      },
+    ),
+    /Non-intrinsic reference 'MathMax' collides with generated Dafny preamble helper 'MathMax'/,
+  );
+
+  // Unlifted provider const Some + OptionType emitted for optional return type.
+  assert.throws(
+    () => compileDafny(
+      `
+import { absent } from "./provider";
+//@ ensures \\result !== undefined
+export function client(x: number): number | undefined {
+  return absent(x);
+}
+`,
+      "preamble-capture-some.ts",
+      {
+        "provider.ts": `
+const Some = (x: number): number | undefined => undefined;
+//@ ensures \\result === Some(x)
+export function absent(x: number): number | undefined { return undefined; }
+`,
+      },
+    ),
+    /Non-intrinsic reference 'Some' collides with generated Dafny preamble helper 'Some'/,
+  );
+
+  // Brownfield unselected local MaxOfSeq + Math.max spread in same file.
+  assert.throws(
+    () => compileDafny(
+      `
+function MaxOfSeq(xs: bigint[]): number { return 0; }
+//@ verify
+//@ ensures \\result === 0
+export function client(): number {
+  return MaxOfSeq([7n]) - Math.max(...[7]);
+}
+`,
+      "brownfield-preamble-capture-maxofseq.ts",
+    ),
+    /Non-intrinsic reference 'MaxOfSeq' collides with generated Dafny preamble helper 'MaxOfSeq'/,
+  );
+
+  // Positive control: provider itself verifies cleanly when no MaxOfSeq preamble is emitted.
+  const providerOnly = compileDafny(`
+function MaxOfSeq(xs: bigint[]): number { return 0; }
+//@ requires xs.length > 0
+//@ ensures \\result === MaxOfSeq(xs)
+export function zero(xs: bigint[]): number { return 0; }
+`, "provider-maxofseq-ok.ts");
+  assert.equal(verifyDafny(providerOnly).status, 0);
 });

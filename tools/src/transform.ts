@@ -1167,7 +1167,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "field", obj: transformExpr(e.obj), field: "keys", intrinsic: true };
       if (e.field === "toNat" && (isIntegral(objTy) || (_inSpec && objTy.kind === "unknown")))
         return { kind: "toNat", expr: transformExpr(e.obj) };
-      if (e.intrinsicField && objTy.kind === "user" && !declOfTy(_typeDecls, objTy) && !_classNames.has(tyBaseName(objTy.name)))
+      if (e.intrinsicField &&
+          (objTy.kind === "unknown" || (objTy.kind === "user" && !declOfTy(_typeDecls, objTy) && !_classNames.has(tyBaseName(objTy.name)))))
         return { kind: "field", obj: transformExpr(e.obj), field: e.intrinsicField, intrinsic: true };
       if (_inSpec && objTy.kind === "unknown" &&
           (e.field === "length" || e.field === "size" || e.field === "keys"))

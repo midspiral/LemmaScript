@@ -1656,7 +1656,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const resTy: Ty | null = argTy.kind === "int" || argTy.kind === "nat"
           ? (e.fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" })
           : e.fn.name === "Number" && argTy.kind === "real" ? { kind: "real" }
-          : e.intrinsicNumeric && argTy.kind === "user" && !findDecl(ctx, tyBaseName(argTy.name)) ? arg.ty : null;
+          : e.intrinsicNumeric && (argTy.kind === "unknown" || (argTy.kind === "user" && !findDecl(ctx, tyBaseName(argTy.name)))) ? arg.ty : null;
         if (resTy) {
           return {
             kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },

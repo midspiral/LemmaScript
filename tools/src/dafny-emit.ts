@@ -3,7 +3,7 @@
  */
 
 import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, bindsNameInStmts, capturesResult, decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, capturesResult, decimalNumberLiteral, exactIntegerLiteral, forEachExprChild, patternBinders, usesName, usesNameInStmts } from "./ir.js";
 import { replaceVar } from "./transform.js";
 import type { Ty } from "./typedir.js";
 import { optAbsent } from "./typedir.js";
@@ -793,6 +793,8 @@ function emitExpr(e: Expr): string {
         if (e.fn === "SetLiteral") return `{${args.join(", ")}}`;
         const preambles = Object.hasOwn(DAFNY_APP_PREAMBLES, e.fn) ? DAFNY_APP_PREAMBLES[e.fn] : undefined;
         if (preambles) for (const p of preambles) needPreamble(p);
+      } else if (!e.ctorOf) {
+        _nonIntrinsicRefs.add(escapeName(e.fn));
       }
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
@@ -1182,6 +1184,8 @@ function emitDecl(d: Decl): string {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
       const params = d.params.map(p => ({ name: escapeName(p.name), type: tyToDafny(p.type) }));
       const returnType = tyToDafny(d.returnType);
+      const externBound = new Set([...d.params.map(p => p.name), _resultName, "\\result"]);
+      for (const c of [...d.requires, ...d.ensures]) collectFreeVarNames(c, externBound, _nonIntrinsicRefs);
       if (d.impure) {
         const scope = { requires: d.requires, ensures: d.ensures, body: [] as Stmt[] };
         const lines = [methodHeader(
@@ -1247,6 +1251,25 @@ const DAFNY_APP_PREAMBLES: Record<string, readonly DafnyPreambleKey[]> = {
 };
 const _neededPreambles = new Set<DafnyPreambleKey>();
 function needPreamble(key: DafnyPreambleKey) { _neededPreambles.add(key); }
+let _nonIntrinsicRefs = new Set<string>();
+
+function collectFreeVarNames(e: Expr, bound: ReadonlySet<string>, out: Set<string>): void {
+  if (e.kind === "var") { if (!bound.has(e.name)) out.add(escapeName(e.name)); return; }
+  if (e.kind === "forall" || e.kind === "exists") {
+    collectFreeVarNames(e.body, new Set([...bound, e.var]), out); return;
+  }
+  if (e.kind === "let") {
+    collectFreeVarNames(e.value, bound, out);
+    collectFreeVarNames(e.body, new Set([...bound, e.name]), out); return;
+  }
+  if (e.kind === "match") {
+    collectFreeVarNames(e.scrutinee, bound, out);
+    for (const a of e.arms) collectFreeVarNames(a.body, new Set([...bound, ...patternBinders(a.pattern)]), out);
+    return;
+  }
+  if (e.kind === "lambda") return;
+  forEachExprChild(e, c => collectFreeVarNames(c, bound, out));
+}
 
 /** Preamble keys required by the most recent `emitDafnyFile` call. */
 export function activePreambleKeys(): ReadonlySet<DafnyPreambleKey> {
@@ -1426,6 +1449,7 @@ export function emitDafnyFile(
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();
+  _nonIntrinsicRefs.clear();
   _emittedExternAxioms = [];
   _emittedAxioms = [];
   _emittedUnprobedAxioms = [];
@@ -1441,12 +1465,14 @@ export function emitDafnyFile(
   // emitter state.
   const emitDeclTx = (d: Decl): string => {
     const saved = new Set(_neededPreambles);
+    const savedRefs = new Set(_nonIntrinsicRefs);
     const savedAxioms = _emittedExternAxioms.length;
     try {
       return emitDecl(d);
     } catch (e) {
       _neededPreambles.clear();
       for (const k of saved) _neededPreambles.add(k);
+      _nonIntrinsicRefs = savedRefs;
       _emittedExternAxioms.length = savedAxioms;
       throw e;
     }
@@ -1503,13 +1529,18 @@ export function emitDafnyFile(
     for (const inc of includes) lines.push(`include ${JSON.stringify(inc)}`);
   }
 
+  const emittedPreambleNames = new Set<string>();
   const emittedAxiomsList: DafnyAxiomInfo[] = [];
   const unprobedList: UnprobedAxiom[] = [];
   for (const key of DAFNY_PREAMBLE_KEYS) {
     if (!_neededPreambles.has(key)) continue;
+    for (const n of declaredNames(renderPreamble(key, false))) emittedPreambleNames.add(n);
+    if (key === "OptionType") { emittedPreambleNames.add("Some"); emittedPreambleNames.add("None"); }
+    if (key === "NullishType") { emittedPreambleNames.add("Value"); emittedPreambleNames.add("Null"); emittedPreambleNames.add("Undefined"); }
     const override = preambleOverrides[key];
     if (override) {
       if (override.inline !== undefined) {
+        for (const n of declaredNames(override.inline)) emittedPreambleNames.add(n);
         lines.push("");
         lines.push(override.inline);
         unprobedList.push(...findAxiomTokens(override.inline, { preamble: key }));
@@ -1521,6 +1552,11 @@ export function emitDafnyFile(
     lines.push(rendered);
     const builtinAxioms = BUILTIN_PREAMBLE_AXIOMS[key];
     if (builtinAxioms) emittedAxiomsList.push(...builtinAxioms);
+  }
+  for (const name of _nonIntrinsicRefs) {
+    if (emittedPreambleNames.has(name)) {
+      throw new Error(`Non-intrinsic reference '${name}' collides with generated Dafny preamble helper '${name}'`);
+    }
   }
   lines.push(...declLines);
   emittedAxiomsList.push(..._emittedExternAxioms);
