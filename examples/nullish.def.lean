@@ -37,7 +37,7 @@ method incrementNullish (value : Nullish Int) returns (res : Nullish Int)
   do
     let mut result : Nullish Int := value
     if _h3 : !((value).isNull) && !((value).isUndefined) then
-      result := Nullish.value (((value).get (by grind)) + 1)
+      result := _root_.Nullish.value (((value).get (by grind)) + 1)
     return result
 
 end LS.nullish

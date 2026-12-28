@@ -11,13 +11,13 @@ def singleValue (x : Int) : Int :=
   x
 
 def highestInteger (a : Int) (b : Int) (c : Int) : Int :=
-  Max.max (Max.max a b) c
+  _root_.Max.max (_root_.Max.max a b) c
 
 def lowestNatural (a : Nat) (b : Nat) (c : Nat) : Nat :=
-  Min.min (Min.min a b) c
+  _root_.Min.min (_root_.Min.min a b) c
 
 def lowestMixed (a : Nat) (b : Int) : Int :=
-  Min.min (Max.max a a : Int) b
+  _root_.Min.min (_root_.Max.max a a : Int) b
 
 end Pure
 

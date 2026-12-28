@@ -10,14 +10,14 @@ namespace LS.iff
 
 method isEven (x : Int) returns (res : Bool)
   requires require_1: (x ≥ 0 : Prop)
-  ensures ensures_1: (res ↔ Int.tmod x 2 = 0 : Prop)
+  ensures ensures_1: (res ↔ _root_.Int.tmod x 2 = 0 : Prop)
   do
     return Pure.isEven x
 
 method sameParity (x : Int) (y : Int) returns (res : Bool)
   requires require_1: (x ≥ 0 : Prop)
   requires require_2: (y ≥ 0 : Prop)
-  ensures ensures_1: (res ↔ (Int.tmod x 2 = 0 ↔ Int.tmod y 2 = 0) : Prop)
+  ensures ensures_1: (res ↔ (_root_.Int.tmod x 2 = 0 ↔ _root_.Int.tmod y 2 = 0) : Prop)
   do
     return Pure.sameParity x y
 

@@ -31,7 +31,7 @@ def countSecond (keys : ArrayOf_a_b_Or_number_2) : Int :=
   | .ArrayBranch _keys_arr =>
     _keys_arr.size
   | _ =>
-    (match keys with | .NonArrayBranch _v => _v | _ => (default : Int))
+    (match keys with | .NonArrayBranch _v => _v | _ => (_root_.Inhabited.default : Int))
 
 def useKeys  : Int :=
   countSecond (secondKeys) + countSecond (ArrayOf_a_b_Or_number_2.ArrayBranch #["b_"]) + countSecond (ArrayOf_a_b_Or_number_2.NonArrayBranch 0)

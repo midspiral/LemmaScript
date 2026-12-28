@@ -185,7 +185,7 @@ export function nullishAndOpt(a: string | null | undefined, b: string | undefine
   );
   assert.match(
     types,
-    /def unionBoolField[\s\S]*?if \(match m with \| \.a \.\. => true \| _ => false\) && \(match m with \| \.a _v => _v \| _ => \(default : Bool\)\) && k > 0 then/,
+    /def unionBoolField[\s\S]*?if \(match m with \| \.a \.\. => true \| _ => false\) && \(match m with \| \.a _v => _v \| _ => \(_root_\.Inhabited\.default : Bool\)\) && k > 0 then/,
     types,
   );
   assert.match(

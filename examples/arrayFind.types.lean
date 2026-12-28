@@ -14,7 +14,7 @@ namespace Pure
 
 def lookup (entries : Array Entry) (key : String) : Int :=
   let e := entries.find? (fun x => x.key = key)
-  match (match e with | .some _oc0_val => Option.some _oc0_val.val | .none => Option.none) with
+  match (match e with | .some _oc0_val => _root_.Option.some _oc0_val.val | .none => _root_.Option.none) with
   | .some _oc1_val =>
     _oc1_val
   | .none =>

@@ -36,7 +36,7 @@ method sumFirsts (pairs : Array (Int × String)) returns (res : Array Int)
       let _n_elem := pairs[_n_idx]!
       let n := _n_elem.1
       let label := _n_elem.2
-      out := Array.push out n
+      out := _root_.Array.push out n
     return out
 
 method homogeneousStaysSeq (xs : Array Int) returns (res : Int)

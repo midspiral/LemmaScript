@@ -10,9 +10,9 @@ namespace LS.unionReassign
 
 method sharedFieldAfterReassignToNext (input : Shape) (next : Shape) returns (res : Int)
   requires require_1: ((match input with | .a .. => true | _ => false) : Prop)
-  requires require_2: ((match input with | .a _v => _v | _ => (default : Int)) = 0 : Prop)
+  requires require_2: ((match input with | .a _v => _v | _ => (_root_.Inhabited.default : Int)) = 0 : Prop)
   requires require_3: ((match next with | .b .. => true | _ => false) : Prop)
-  requires require_4: ((match next with | .b _v => _v | _ => (default : Int)) = 7 : Prop)
+  requires require_4: ((match next with | .b _v => _v | _ => (_root_.Inhabited.default : Int)) = 7 : Prop)
   ensures ensures_1: (res = 7 : Prop)
   do
     let mut sh : Shape := input
@@ -20,29 +20,29 @@ method sharedFieldAfterReassignToNext (input : Shape) (next : Shape) returns (re
       sh := next
       return (match sh with | .a _v => _v | .b _v => _v)
     else
-      return (match sh with | .b _v => _v | _ => (default : Int))
+      return (match sh with | .b _v => _v | _ => (_root_.Inhabited.default : Int))
 
 method tagChangingSpread (input : Shape) returns (res : Shape)
   requires require_1: ((match input with | .a .. => true | _ => false) : Prop)
-  requires require_2: ((match input with | .a _v => _v | _ => (default : Int)) = 7 : Prop)
+  requires require_2: ((match input with | .a _v => _v | _ => (_root_.Inhabited.default : Int)) = 7 : Prop)
   ensures ensures_1: ((match res with | .b .. => true | _ => false) : Prop)
-  ensures ensures_2: ((match res with | .b _v => _v | _ => (default : Int)) = 7 : Prop)
+  ensures ensures_2: ((match res with | .b _v => _v | _ => (_root_.Inhabited.default : Int)) = 7 : Prop)
   do
     let mut sh : Shape := input
     if (match sh with | .a .. => true | _ => false) then
-      sh := Shape.b (match sh with | .a _v => _v | _ => (default : Int))
+      sh := Shape.b (match sh with | .a _v => _v | _ => (_root_.Inhabited.default : Int))
       return sh
     else
       return sh
 
 method binderNoCapture (input : Pair) (_f1 : Int) returns (res : Pair)
   requires require_1: ((match input with | .a .. => true | _ => false) : Prop)
-  requires require_2: ((match input with | .a _v _ => _v | _ => (default : Int)) = 1 : Prop)
-  requires require_3: ((match input with | .a _ _v => _v | _ => (default : Int)) = 2 : Prop)
+  requires require_2: ((match input with | .a _v _ => _v | _ => (_root_.Inhabited.default : Int)) = 1 : Prop)
+  requires require_3: ((match input with | .a _ _v => _v | _ => (_root_.Inhabited.default : Int)) = 2 : Prop)
   requires require_4: (_f1 = 9 : Prop)
   ensures ensures_1: ((match res with | .a .. => true | _ => false) : Prop)
-  ensures ensures_2: ((match res with | .a _v _ => _v | _ => (default : Int)) = 9 : Prop)
-  ensures ensures_3: ((match res with | .a _ _v => _v | _ => (default : Int)) = 2 : Prop)
+  ensures ensures_2: ((match res with | .a _v _ => _v | _ => (_root_.Inhabited.default : Int)) = 9 : Prop)
+  ensures ensures_3: ((match res with | .a _ _v => _v | _ => (_root_.Inhabited.default : Int)) = 2 : Prop)
   do
     let mut sh : Pair := input
     if (match sh with | .a .. => true | _ => false) then
@@ -53,26 +53,26 @@ method binderNoCapture (input : Pair) (_f1 : Int) returns (res : Pair)
 
 method popUnionField (input : Bag) returns (res : Int)
   requires require_1: ((match input with | .list .. => true | _ => false) : Prop)
-  requires require_2: (((match input with | .list _v => _v | _ => (default : Array Int))).size = 2 : Prop)
+  requires require_2: (((match input with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int))).size = 2 : Prop)
   ensures ensures_1: (res = 1 : Prop)
   do
     let mut b : Bag := input
     if (match b with | .list .. => true | _ => false) then
-      let last := (match b with | .list _v => _v | _ => (default : Array Int))[((match b with | .list _v => _v | _ => (default : Array Int))).size - 1]!
-      b := (match b with | .list _ => Bag.list ((match b with | .list _v => _v | _ => (default : Array Int)).extract 0 (((match b with | .list _v => _v | _ => (default : Array Int))).size - 1)) | _other => _other)
-      return ((match b with | .list _v => _v | _ => (default : Array Int))).size
+      let last := (match b with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int))[((match b with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int))).size - 1]!
+      b := (match b with | .list _ => Bag.list ((match b with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int)).extract 0 (((match b with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int))).size - 1)) | _other => _other)
+      return ((match b with | .list _v => _v | _ => (_root_.Inhabited.default : Array Int))).size
     else
       return 0
 
 method makeA  returns (res : Colliding)
   ensures ensures_1: ((match res with | .a .. => true | _ => false) : Prop)
-  ensures ensures_2: ((match res with | .a _v => _v | _ => (default : Int)) = 5 : Prop)
+  ensures ensures_2: ((match res with | .a _v => _v | _ => (_root_.Inhabited.default : Int)) = 5 : Prop)
   do
     return Pure.makeA
 
 method bumpMixed (sh : MixedOpt) (nextVal : Int) returns (res : MixedOpt)
-  ensures ensures_1: ((match sh with | .a _sh_value => (match res with | .a .. => true | _ => false) ∧ (match res with | .a _v => _v | _ => (default : Int)) = nextVal | _ => true) : Prop)
-  ensures ensures_2: ((match sh with | .b _sh_value => (match res with | .b .. => true | _ => false) ∧ (match (match res with | .b _v => _v | _ => (default : Option Int)) with | .some _value => _value == nextVal | .none => false) | _ => true) : Prop)
+  ensures ensures_1: ((match sh with | .a _sh_value => (match res with | .a .. => true | _ => false) ∧ (match res with | .a _v => _v | _ => (_root_.Inhabited.default : Int)) = nextVal | _ => true) : Prop)
+  ensures ensures_2: ((match sh with | .b _sh_value => (match res with | .b .. => true | _ => false) ∧ (match (match res with | .b _v => _v | _ => (_root_.Inhabited.default : Option Int)) with | .some _value => _value == nextVal | .none => false) | _ => true) : Prop)
   do
     return Pure.bumpMixed sh nextVal
 

@@ -17,7 +17,7 @@ method readOnlyOpt (arr : Option (Array Int)) returns (res : Int)
       let _arr_val := (arr).get h_arr
       n := _arr_val.size
     else
-      pure ()
+      _root_.Pure.pure ()
     return n
 
 method pushOpt (arr : Option (Array Int)) returns (res : Int)
@@ -28,10 +28,10 @@ method pushOpt (arr : Option (Array Int)) returns (res : Int)
     if h_arr : (arr).isSome = true then
       let _arr_val := (arr).get h_arr
       let mut _arr_val : Array Int := _arr_val
-      _arr_val := Array.push _arr_val 9
+      _arr_val := _root_.Array.push _arr_val 9
       arr := Option.some _arr_val
     else
-      pure ()
+      _root_.Pure.pure ()
     return (match arr with | .some _arr_val => _arr_val.size | .none => 0)
 
 method pushNestedOpt (b : Option Box) returns (res : Int)
@@ -45,13 +45,13 @@ method pushNestedOpt (b : Option Box) returns (res : Int)
       if h__b_val_items : (_b_val.items).isSome = true then
         let _b_items_val := (_b_val.items).get h__b_val_items
         let mut _b_items_val : Array Int := _b_items_val
-        _b_items_val := Array.push _b_items_val 9
+        _b_items_val := _root_.Array.push _b_items_val 9
         _b_val := { _b_val with items := Option.some _b_items_val }
         b := Option.some _b_val
       else
-        pure ()
+        _root_.Pure.pure ()
     else
-      pure ()
+      _root_.Pure.pure ()
     return (match b with | .some _b_val => (match _b_val.items with | .some _b_items_val => _b_items_val.size | .none => 0) | .none => 0)
 
 end LS.optionalPush

@@ -69,7 +69,7 @@ export function switchOnBWithEmptyArm(t: B): number {
   assert.notEqual(startB, -1, lean);
   const bodyB = lean.slice(startB);
   assert.match(bodyB, /if t = B\.skip then\n\s+x := 1\n\s+else\n\s+x := 2/, bodyB);
-  assert.match(bodyB, /if t = B\.skip then\n\s+pure \(\)\n\s+else\n\s+x := 2/, bodyB);
+  assert.match(bodyB, /if t = B\.skip then\n\s+_root_\.Pure\.pure \(\)\n\s+else\n\s+x := 2/, bodyB);
   assert.doesNotMatch(bodyB, /A\.skip/, bodyB);
 });
 

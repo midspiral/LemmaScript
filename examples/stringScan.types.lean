@@ -9,7 +9,7 @@ namespace LS.stringScan
 namespace Pure
 
 def nextAt (s : String) (c : String) («from» : Int) : Int :=
-  JSString.indexOfFrom s c «from»
+  _root_.JSString.indexOfFrom s c «from»
 
 end Pure
 

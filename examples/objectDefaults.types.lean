@@ -24,7 +24,7 @@ def readLimit (options : Options) : Int :=
 
 def nullableLimit (options : NullableOptions) : Option Int :=
   let _destr1 := options.limit
-  let result := if (_destr1).isUndefined then Option.some 10 else (match _destr1 with | .value _value => Option.some _value | .null => Option.none | .undefined => Option.none)
+  let result := if (_destr1).isUndefined then _root_.Option.some 10 else (match _destr1 with | .value _value => _root_.Option.some _value | .null => _root_.Option.none | .undefined => _root_.Option.none)
   result
 
 def dependentDefault (options : Options) : Int :=
@@ -42,12 +42,12 @@ def mixedRecordDefaults (options : Options) : Int :=
   let next := (match _destr17 with | .some __destr17_val => __destr17_val | .none => 20)
   value + next
 
-def stringMapNumericDefault (map : Std.HashMap String Int) : Int :=
+def stringMapNumericDefault (map : _root_.Std.HashMap String Int) : Int :=
   let _destr23 := map.get? "0"
   let value := (match _destr23 with | .some __destr23_val => __destr23_val | .none => 10)
   value
 
-def selectedValue (map : Std.HashMap String Int) (key : String) : Option Int :=
+def selectedValue (map : _root_.Std.HashMap String Int) (key : String) : Option Int :=
   let _destr24 := map
   let _destr25 := key
   let value := _destr24.get? _destr25

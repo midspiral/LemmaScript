@@ -8,7 +8,7 @@ set_option velvet.semantics.termination "total"
 
 namespace LS.optionalLookup
 
-method optionalLookup (enabled : Bool) (values : Std.HashMap String Int) (key : String) returns (res : Option Int)
+method optionalLookup (enabled : Bool) (values : _root_.Std.HashMap String Int) (key : String) returns (res : Option Int)
   ensures ensures_1: (¬(enabled) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: (enabled → ¬(values.contains key) → (match res with | .some _value => _value == 0 | .none => false) : Prop)
   ensures ensures_3: (enabled → values.contains key → (match res with | .some _value => _value == values.get! key | .none => false) : Prop)

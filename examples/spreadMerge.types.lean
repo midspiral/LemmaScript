@@ -21,7 +21,7 @@ def mergeComplete (base : Budgets) (over : Budgets) : Budgets :=
   { low := over.low, high := over.high }
 
 def withDefaults (base : Config) (over : Config) : Config :=
-  { retries := (match over.retries with | .some _m0 => Option.some _m0 | .none => base.retries), timeout := (match over.timeout with | .some _m1 => Option.some _m1 | .none => base.timeout) }
+  { retries := (match over.retries with | .some _m0 => _root_.Option.some _m0 | .none => base.retries), timeout := (match over.timeout with | .some _m1 => _root_.Option.some _m1 | .none => base.timeout) }
 
 def applyOverride (base : Budgets) (over : Option Budgets) : Budgets :=
   match over with

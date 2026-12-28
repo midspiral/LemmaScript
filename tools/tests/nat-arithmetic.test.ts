@@ -388,7 +388,7 @@ export function assignMaxSpread(xs: number[]): number {
   return v;
 }`;
   const assignLean = compile(assignBuiltinSrc, "lean");
-  assert.match(assignLean, /v ← LemmaScript\.maxOfArray xs/, assignLean);
+  assert.match(assignLean, /v ← _root_\.LemmaScript\.maxOfArray xs/, assignLean);
   assert.doesNotMatch(assignLean, /v ← MaxOfSeq xs/, assignLean);
 
   const orMeasureSrc = `export function loopOrMeasure(x: number): number {

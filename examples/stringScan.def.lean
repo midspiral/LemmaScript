@@ -11,7 +11,7 @@ namespace LS.stringScan
 
 method nextAt (s : String) (c : String) («from» : Int) returns (res : Int)
   requires require_1: (c.length > 0 : Prop)
-  ensures ensures_1: (res = -1 ∨ 0 ≤ res ∧ res + c.length ≤ s.length ∧ JSString.slice s res (res + c.length) = c : Prop)
+  ensures ensures_1: (res = -1 ∨ 0 ≤ res ∧ res + c.length ≤ s.length ∧ _root_.JSString.slice s res (res + c.length) = c : Prop)
   do
     return Pure.nextAt s c «from»
 
@@ -31,7 +31,7 @@ method countOccurrences (s : String) (c : String) returns (res : Int)
       decreasing ((n : Int) - (pos : Int)).toNat
       done_with (0 ≤ count ∧ count ≤ n : Prop)
     do
-      let found := JSString.indexOfFrom s c pos
+      let found := _root_.JSString.indexOfFrom s c pos
       if found < 0 then
         break
       count := count + 1

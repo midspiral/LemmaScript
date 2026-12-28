@@ -34,7 +34,7 @@ method checkedBigInt (enabled : Bool) (n : Int) returns (res : Int)
   ensures ensures_1: (res = n : Prop)
   do
     if !(enabled) then
-      assertGadget ((false) = true)
+      _root_.assertGadget ((false) = true)
     let mut value : Int := n
     value := value + 0
     return value

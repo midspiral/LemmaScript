@@ -26,7 +26,7 @@ def visibility (post : Post) : String :=
     "live"
 
 def hasTag (post : Post) (tag : String) : Bool :=
-  match (match post.tags with | .some _oc0_val => Option.some (_oc0_val.contains tag) | .none => Option.none) with
+  match (match post.tags with | .some _oc0_val => _root_.Option.some (_oc0_val.contains tag) | .none => _root_.Option.none) with
   | .some _oc1_val =>
     _oc1_val
   | .none =>

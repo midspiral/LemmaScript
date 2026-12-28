@@ -7,12 +7,12 @@ namespace LS.optionalLookup
 
 namespace Pure
 
-def optionalLookup (enabled : Bool) (values : Std.HashMap String Int) (key : String) : Option Int :=
+def optionalLookup (enabled : Bool) (values : _root_.Std.HashMap String Int) (key : String) : Option Int :=
   if enabled then
-    Option.some (if values.contains key then let _oc0_val := values[key]!
+    _root_.Option.some (if values.contains key then let _oc0_val := values[key]!
 _oc0_val else 0)
   else
-    Option.none
+    _root_.Option.none
 
 end Pure
 

@@ -161,10 +161,10 @@ def replaceAtInt (arr : Array Int) (i : Int) (v : Int) : Array Int :=
   arr.set! i.toNat v
 
 def findSubstr (s : String) (sub : String) : Int :=
-  JSString.indexOf s sub
+  _root_.JSString.indexOf s sub
 
 def getSlice (s : String) (start : Nat) («end» : Nat) : String :=
-  JSString.slice s start «end»
+  _root_.JSString.slice s start «end»
 
 def deepAccess (t : Tree) : Int :=
   match t.middle with
@@ -182,59 +182,59 @@ def ocField (o : Option Outer) : Option Inner :=
   | .some _oc0_val =>
     _oc0_val.inner
   | .none =>
-    Option.none
+    _root_.Option.none
 
 def ocChain (o : Option Outer) : Option Int :=
-  match (match o with | .some _oc1_val => _oc1_val.inner | .none => Option.none) with
+  match (match o with | .some _oc1_val => _oc1_val.inner | .none => _root_.Option.none) with
   | .some _oc2_val =>
-    Option.some _oc2_val.val
+    _root_.Option.some _oc2_val.val
   | .none =>
-    Option.none
+    _root_.Option.none
 
-def ocMethodCall (s : Option (Std.HashSet String)) (k : String) : Option Bool :=
+def ocMethodCall (s : Option (_root_.Std.HashSet String)) (k : String) : Option Bool :=
   match s with
   | .some _oc3_val =>
-    Option.some (_oc3_val.contains k)
+    _root_.Option.some (_oc3_val.contains k)
   | .none =>
-    Option.none
+    _root_.Option.none
 
-def ocIndex (m : Option (Std.HashMap String String)) (k : String) : Option String :=
+def ocIndex (m : Option (_root_.Std.HashMap String String)) (k : String) : Option String :=
   match m with
   | .some _oc4_val =>
     _oc4_val.get? k
   | .none =>
-    Option.none
+    _root_.Option.none
 
 def nullishVar (o : Option Inner) (fallback : Int) : Int :=
-  match (match o with | .some _oc5_val => Option.some _oc5_val.val | .none => Option.none) with
+  match (match o with | .some _oc5_val => _root_.Option.some _oc5_val.val | .none => _root_.Option.none) with
   | .some _oc6_val =>
     _oc6_val
   | .none =>
     fallback
 
-def nullishMapGet (m : Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
+def nullishMapGet (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
   if m.contains k then
     let _oc7_val := m[k]!
     _oc7_val
   else
     fallback
 
-def inCheckRecordGet (m : Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
+def inCheckRecordGet (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
   if m.contains k then
     m.get! k
   else
     fallback
 
-def requiresInMap (m : Std.HashMap String Int) (k : String) : Int :=
+def requiresInMap (m : _root_.Std.HashMap String Int) (k : String) : Int :=
   m.get! k
 
-def ifInMapBlock (m : Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
+def ifInMapBlock (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
   if m.contains k then
     m.get! k
   else
     fallback
 
-def ifNotInMapEarlyReturn (m : Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
+def ifNotInMapEarlyReturn (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) : Int :=
   if ¬(m.contains k) then
     fallback
   else

@@ -13,7 +13,7 @@ method pushItem (items : Array Int) (v : Int) returns (res : Array Int)
   ensures ensures_2: (res[items.size]! = v : Prop)
   do
     let mut b : Bag := { items := items }
-    b := { b with items := Array.push b.items v }
+    b := { b with items := _root_.Array.push b.items v }
     return b.items
 
 end LS.nestedPush

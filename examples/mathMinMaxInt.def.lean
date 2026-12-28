@@ -41,7 +41,7 @@ method highestInArray (xs : Array Int) returns (res : Int)
   ensures ensures_1: (∀ i : Nat, i < xs.size → xs[i]! ≤ res : Prop)
   ensures ensures_2: (∃ i : Nat, i < xs.size ∧ xs[i]! = res : Prop)
   do
-    let _t0 ← LemmaScript.maxOfArray xs
+    let _t0 ← _root_.LemmaScript.maxOfArray xs
     return _t0
 
 method lowestInArray (xs : Array Int) returns (res : Int)
@@ -49,14 +49,14 @@ method lowestInArray (xs : Array Int) returns (res : Int)
   ensures ensures_1: (∀ i : Nat, i < xs.size → res ≤ xs[i]! : Prop)
   ensures ensures_2: (∃ i : Nat, i < xs.size ∧ xs[i]! = res : Prop)
   do
-    let _t1 ← LemmaScript.minOfArray xs
+    let _t1 ← _root_.LemmaScript.minOfArray xs
     return _t1
 
 method lowestOrZero (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res ≤ 0 : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → res ≤ xs[i]! : Prop)
   do
-    let _t2 ← LemmaScript.minOfArray (#[] ++ xs ++ #[(0 : Int)])
+    let _t2 ← _root_.LemmaScript.minOfArray (#[] ++ xs ++ #[(0 : Int)])
     return _t2
 
 method highestMixedArrays (ns : Array Nat) (xs : Array Int) returns (res : Int)
@@ -64,14 +64,14 @@ method highestMixedArrays (ns : Array Nat) (xs : Array Int) returns (res : Int)
   ensures ensures_1: (∀ i : Nat, i < ns.size → ns[i]! ≤ res : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → xs[i]! ≤ res : Prop)
   do
-    let _t3 ← LemmaScript.maxOfArray (Array.map Int.ofNat ns ++ xs)
+    let _t3 ← _root_.LemmaScript.maxOfArray (_root_.Array.map _root_.Int.ofNat ns ++ xs)
     return _t3
 
 method highestWithNatural (xs : Array Int) (n : Nat) returns (res : Int)
   ensures ensures_1: (res ≥ n : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → xs[i]! ≤ res : Prop)
   do
-    let _t4 ← LemmaScript.maxOfArray (xs ++ #[(n : Int)])
+    let _t4 ← _root_.LemmaScript.maxOfArray (xs ++ #[(n : Int)])
     return _t4
 
 method arrayRange (xs : Array Int) returns (res : Int)
@@ -90,7 +90,7 @@ method guardedHighest (xs : Array Int) returns (res : Int)
       if xs.size = 0 then
         return 0
       else
-        let _t7 ← LemmaScript.maxOfArray xs
+        let _t7 ← _root_.LemmaScript.maxOfArray xs
         return _t7)
     return _branch0
 

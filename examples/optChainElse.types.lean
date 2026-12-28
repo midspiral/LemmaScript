@@ -12,13 +12,13 @@ deriving Repr, Inhabited, DecidableEq
 namespace Pure
 
 def ternaryOptChainElse (b : Option Box) : Int :=
-  if _h0 : ((match (match b with | .some _oc0_val => Option.some _oc0_val.tag | .none => Option.none) with | .some _value => _value != 1 | .none => true)) = true then
+  if _h0 : ((match (match b with | .some _oc0_val => _root_.Option.some _oc0_val.tag | .none => _root_.Option.none) with | .some _value => _value != 1 | .none => true)) = true then
     0
   else
     (((b).get (by grind))).tag
 
 def ifOptChainElse (b : Option Box) : Int :=
-  if _h1 : ((match (match b with | .some _oc1_val => Option.some _oc1_val.tag | .none => Option.none) with | .some _value => _value != 1 | .none => true)) = true then
+  if _h1 : ((match (match b with | .some _oc1_val => _root_.Option.some _oc1_val.tag | .none => _root_.Option.none) with | .some _value => _value != 1 | .none => true)) = true then
     0
   else
     (((b).get (by grind))).tag

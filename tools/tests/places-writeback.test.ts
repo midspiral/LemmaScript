@@ -443,7 +443,7 @@ test("review regressions (#49): union variant field/index assign, optional field
     if (typesFile) emitLeanFile(typesFile);
     const leanDef = emitLeanFile(defFile);
     assert.match(leanDef, /let mut _arr_val/, "Lean should shadow mutated someMatch binder with let mut");
-    assert.match(leanDef, /arr := Option\.some _arr_val/, "Lean should write back Option.some");
+    assert.match(leanDef, /arr := _root_\.Option\.some _arr_val/, "Lean should write back Option.some");
     assert.match(leanDef, /u := \(match u with \| \.b _ => Item\.b/, "Lean should update union storage directly without variant binder shadows");
   } finally {
     rmSync(workDir, { recursive: true, force: true });

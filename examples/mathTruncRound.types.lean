@@ -8,16 +8,16 @@ namespace LS.mathTruncRound
 namespace Pure
 
 def truncDivision  : Bool :=
-  Int.tdiv (-7) 2 = -3 ∧ Int.tdiv 7 2 = 3 ∧ Int.tdiv 7 (-2) = -3 ∧ Int.tdiv (-7) (-2) = 3 ∧ Int.tdiv (-6) 3 = -2
+  _root_.Int.tdiv (-7) 2 = -3 ∧ _root_.Int.tdiv 7 2 = 3 ∧ _root_.Int.tdiv 7 (-2) = -3 ∧ _root_.Int.tdiv (-7) (-2) = 3 ∧ _root_.Int.tdiv (-6) 3 = -2
 
 def truncDiv (a : Int) (b : Int) : Int :=
-  Int.tdiv a b
+  _root_.Int.tdiv a b
 
 def truncNatQuotient (a : Nat) (b : Nat) : Int :=
-  Int.tdiv a b
+  _root_.Int.tdiv a b
 
 def truncMixed (a : Int) (b : Nat) : Int :=
-  Int.tdiv a b
+  _root_.Int.tdiv a b
 
 def elementAt (xs : Array Int) (i : Nat) : Int :=
   xs[i]!

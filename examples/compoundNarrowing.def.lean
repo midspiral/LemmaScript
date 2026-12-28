@@ -35,7 +35,7 @@ method hasMatch (arr : Array Int) (x : Option Int) returns (res : Bool)
       return false
 
 method unionBoolField (m : Mode) (k : Int) returns (res : Int)
-  ensures ensures_1: (res = (if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (default : Bool)) && k > 0 then 1 else 0) : Prop)
+  ensures ensures_1: (res = (if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (_root_.Inhabited.default : Bool)) && k > 0 then 1 else 0) : Prop)
   do
     return Pure.unionBoolField m k
 

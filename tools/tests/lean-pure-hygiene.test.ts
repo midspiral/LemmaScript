@@ -84,8 +84,8 @@ export function lookupNullish(m: Map<string, number | null | undefined>, k: stri
   assert.match(types, /def none\s+: Option Int :=\n  _root_\.Option\.some 1/, types);
   assert.match(types, /def emptyWrap\s+: Wrapped :=\n  \{ value := _root_\.Option\.none \}/, types);
   assert.ok(types.includes("| _root_.Option.some _mv => _mv | _root_.Option.none => _root_.Option.none"), types);
-  assert.ok(types.includes("| _root_.Option.some (_root_.Option.some _mv) => Nullish.value _mv | _root_.Option.some _root_.Option.none => Nullish.null | _root_.Option.none => Nullish.undefined"), types);
-  assert.ok(types.includes("| _root_.Option.some _mv => _mv | _root_.Option.none => Nullish.undefined"), types);
+  assert.ok(types.includes("| _root_.Option.some (_root_.Option.some _mv) => _root_.Nullish.value _mv | _root_.Option.some _root_.Option.none => _root_.Nullish.null | _root_.Option.none => _root_.Nullish.undefined"), types);
+  assert.ok(types.includes("| _root_.Option.some _mv => _mv | _root_.Option.none => _root_.Nullish.undefined"), types);
 });
 
 test("#582: qualifies decide when shadowed by a Pure def", () => {
@@ -361,8 +361,8 @@ export function firstPos(xs: number[]): number {
 }
 `, "no-false-positive-some.ts");
 
-  assert.doesNotMatch(types, /_root_\./, types);
-  assert.doesNotMatch(def, /_root_\./, def);
+  assert.doesNotMatch(types, /_root_\.ToString\.toString/, types);
+  assert.doesNotMatch(def, /_root_\.Option\.some/, def);
   assert.match(def, /_loopRet := some xs\[i\.toNat\]!/, def);
 });
 

@@ -21,7 +21,7 @@ deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 
-def delKey (d : Std.HashMap String Int) (k : String) : Std.HashMap String Int :=
+def delKey (d : _root_.Std.HashMap String Int) (k : String) : _root_.Std.HashMap String Int :=
   let rest := d.erase k
   rest
 
@@ -29,7 +29,7 @@ def single (n : Int) : Array Int :=
   #[n]
 
 def anyOdd (n : Int) : Bool :=
-  (single n).any (fun n_2 => Int.tmod n_2 2 = 1)
+  (single n).any (fun n_2 => _root_.Int.tmod n_2 2 = 1)
 
 def underscoreVsMangled (i_x : Int) : Int :=
   let _x := 1

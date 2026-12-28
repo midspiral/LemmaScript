@@ -246,3 +246,148 @@ export function usePure(Pure: number): number {
     }
   }
 });
+
+test("#561 P1 invariants: forward/cyclic user calls, _root_.assertGadget, sibling LS.Int.tmod, and _root_ binder hygiene", () => {
+  // 1a. Acyclic forward call to user method `pure` orders `pure` before `caller`.
+  const fwd = compileLean(
+    `
+export function caller(): number {
+  let r = 0;
+  r = pure(4);
+  return r;
+}
+export function pure(x: number): number {
+  let y = x + 1;
+  return y;
+}
+`,
+    "fwd_pure.ts",
+  );
+  assert.ok(fwd.def.indexOf("method pure ") < fwd.def.indexOf("method caller "), fwd.def);
+
+  // 1b. Cyclic mutual recursion involving `pure` (methods) and `id` (Pure defs)
+  // qualifies the not-yet-emitted callee so Lean rejects it instead of falling back to Prelude.
+  const cycMethods = compileLean(
+    `
+export function pure(x: number): number {
+  let r = x + 1;
+  if (x > 10) r = caller(x - 1);
+  return r;
+}
+export function caller(x: number): number {
+  let r = 0;
+  if (x > 0) r = pure(x);
+  return r;
+}
+`,
+    "cyc_pure.ts",
+  );
+  assert.match(cycMethods.def, /_root_\.LS\.cyc_pure\.pure/, cycMethods.def);
+
+  const cycPure = compileLean(
+    `
+//@ pure
+export function id(x: number): number {
+  return x > 10 ? caller(x - 1) : x + 1;
+}
+//@ pure
+export function caller(x: number): number {
+  return x > 0 ? id(x) : 0;
+}
+`,
+    "cyc_id.ts",
+  );
+  assert.match(cycPure.types, /_root_\.LS\.cyc_id\.Pure\.id/, cycPure.types);
+
+  // 2. User method named `assertGadget` cannot capture compiler assertions.
+  const assertClash = compileLean(
+    `
+export function assertGadget(p: boolean): void {}
+export function boom(): number {
+  //@ assert false
+  return 0;
+}
+`,
+    "assert_clash.ts",
+  );
+  assert.match(assertClash.def, /_root_\.assertGadget/, assertClash.def);
+
+  // 3. Dotted intrinsics (Int.tmod, etc.) are unconditionally `_root_.`-qualified so
+  // an imported sibling module `LS.Int` declaring `tmod` cannot capture them.
+  const intSibling = compileLean(
+    `
+//@ pure
+export function tmod(a: number, b: number): number { return 0; }
+`,
+    "Int.ts",
+  );
+  const remClient = compileLean(
+    `
+//@ pure
+export function rem(a: number, b: number): number { return a % b; }
+`,
+    "rem_client.ts",
+  );
+  assert.match(remClient.types, /_root_\.Int\.tmod a b/, remClient.types);
+
+  // 4. Source binders, declarations, and module names named `_root_` are shifted
+  // bijectively (`_root_'`) so they can never capture `_root_.<intrinsic>`.
+  const rootBinder = compileLean(
+    `
+export interface OptLike { none: number }
+export interface Box { Option: OptLike }
+//@ pure
+export function okNone(_root_: Box, none: number): number | undefined {
+  return undefined;
+}
+//@ pure
+export function readRoot(_root_: Box): number {
+  return _root_.Option.none;
+}
+`,
+    "_root_.ts",
+  );
+  assert.match(rootBinder.types, /^namespace LS\._root_'$/m, rootBinder.types);
+  assert.match(rootBinder.types, /def okNone \(_root_' : Box\) \(none : Int\) : Option Int :=\n  _root_\.Option\.none/, rootBinder.types);
+  assert.match(rootBinder.types, /def readRoot \(_root_' : Box\) : Int :=\n  \(_root_'\.Option\)\.none/, rootBinder.types);
+
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-561-p1-"));
+    try {
+      // Cyclic `id ↔ caller` fails compilation instead of resolving to `_root_.id`.
+      const fCyc = join(dir, "CycId.lean");
+      writeFileSync(fCyc, cycPure.types.replace(/import LemmaScript\n/g, ""));
+      const rCyc = spawnSync("lean", [fCyc], { encoding: "utf8", timeout: 60_000 });
+      assert.notEqual(rCyc.status, 0, `cyclic Pure id must fail compilation:\n${cycPure.types}`);
+      assert.match(rCyc.stdout + rCyc.stderr, /Unknown identifier.*_root_\.LS\.cyc_id\.Pure\.id/);
+
+      // Sibling `LS.Int.tmod` in scope cannot capture `_root_.Int.tmod` in `rem_client`.
+      const fSib = join(dir, "SibInt.lean");
+      writeFileSync(fSib, [
+        intSibling.types.replace(/import LemmaScript\n/g, ""),
+        remClient.types.replace(/import LemmaScript\n/g, ""),
+        "namespace LS.rem_client",
+        "example : Pure.rem 5 2 = 1 := rfl",
+        "example : Pure.rem (-5) 2 = -1 := rfl",
+        "end LS.rem_client",
+      ].join("\n"));
+      const rSib = spawnSync("lean", [fSib], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(rSib.status, 0, rSib.stdout + rSib.stderr);
+
+      // Parameter & module named `_root_` cannot capture `_root_.Option.none`.
+      const fRoot = join(dir, "RootBinder.lean");
+      writeFileSync(fRoot, [
+        rootBinder.types.replace(/import LemmaScript\n/g, ""),
+        "namespace LS._root_'",
+        "example : Pure.okNone { Option := { none := 7 } } 99 = _root_.Option.none := rfl",
+        "example : Pure.readRoot { Option := { none := 7 } } = 7 := rfl",
+        "end LS._root_'",
+      ].join("\n"));
+      const rRoot = spawnSync("lean", [fRoot], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(rRoot.status, 0, rRoot.stdout + rRoot.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

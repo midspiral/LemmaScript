@@ -37,18 +37,18 @@ method allVersionsNonEmpty (rs : Array R) returns (res : Bool)
         if _v_val.length = 0 then
           ok := false
       else
-        pure ()
+        _root_.Pure.pure ()
       i := i + 1
     return ok
 
-method lookupVersion (m : Std.HashMap String R) (k : String) returns (res : Array String)
+method lookupVersion (m : _root_.Std.HashMap String R) (k : String) returns (res : Array String)
   ensures ensures_1: (∀ (_h13 : (m.contains k) = true), ∀ (_h12 : ((match (m.get! k).version with | .some _ => true | .none => false)) = true), res = #[(((m.get! k).version).get (by grind))] : Prop)
   ensures ensures_2: (¬(m.contains k) → res.size = 0 : Prop)
   ensures ensures_3: (m.contains k → (match (m.get! k).version with | .some _ => false | .none => true) → res.size = 0 : Prop)
   do
     return Pure.lookupVersion m k
 
-method requireMapVersion (m : Std.HashMap String R) (k : String) returns (res : Array String)
+method requireMapVersion (m : _root_.Std.HashMap String R) (k : String) returns (res : Array String)
   requires require_1: (m.contains k : Prop)
   requires require_2: ((match (m.get! k).version with | .some _ => true | .none => false) : Prop)
   ensures ensures_1: (∀ (_h14 : ((match (m.get! k).version with | .some _ => true | .none => false)) = true), res = #[(((m.get! k).version).get (by grind))] : Prop)
