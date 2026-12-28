@@ -828,7 +828,52 @@ export function fromB(s: string): number { return Number(s); }
 `,
       },
     ),
-    /collides with transitive extern 'Number'/,
+    /Unsupported Number\(\.\.\.\) conversion/,
+  );
+
+  // Unresolved unshadowed Number/BigInt conversions in imported specs (e.g.
+  // referencing a provider constant `k` not in the extern's param scope) must
+  // reject instead of falling through to a caller-local Number/BigInt function.
+  assert.throws(
+    () => compileDafny(
+      `
+import { seven } from "./provider";
+const k = 7;
+function Number(x: number): number { return 0; }
+//@ ensures \\result === 0
+export function client(): number { return seven() + k - k; }
+`,
+      "unresolved-imported-number.ts",
+      {
+        "provider.ts": `
+const k = 7;
+//@ ensures \\result === Number(k)
+export function seven(): number { return Number(k); }
+`,
+      },
+    ),
+    /Unsupported Number\(\.\.\.\) conversion/,
+  );
+
+  assert.throws(
+    () => compileDafny(
+      `
+import { seven } from "./provider";
+const k = 7;
+function BigInt(x: number): bigint { return 0n; }
+//@ ensures \\result === 0n
+export function client(): bigint { return seven() + BigInt(k) - BigInt(k); }
+`,
+      "unresolved-imported-bigint.ts",
+      {
+        "provider.ts": `
+const k = 7;
+//@ ensures \\result === BigInt(k)
+export function seven(): bigint { return BigInt(k); }
+`,
+      },
+    ),
+    /Unsupported BigInt\(\.\.\.\) conversion/,
   );
 
   // Positive control: transitive helper with no collision verifies cleanly.

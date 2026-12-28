@@ -1650,21 +1650,23 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // in the current defining scope (resolved before caller fnReturns/fnParams
       // so caller-local `Number`/`BigInt` cannot capture imported extern specs).
       if (e.fn.kind === "var" && (e.fn.name === "BigInt" || e.fn.name === "Number") &&
-          e.args.length === 1 && isUnshadowed(e.fn.name)) {
-        const arg = resolveExpr(e.args[0], ctx);
-        const argTy = primitiveValueType(expandAlias(arg.ty, ctx.typeDecls), ctx.typeDecls);
-        const resTy: Ty | null = argTy.kind === "int" || argTy.kind === "nat"
-          ? (e.fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" })
-          : e.fn.name === "Number" && argTy.kind === "real" ? { kind: "real" }
-          : e.intrinsicNumeric && (argTy.kind === "unknown" || (argTy.kind === "user" && !findDecl(ctx, tyBaseName(argTy.name)))) ? arg.ty : null;
-        if (resTy) {
-          return {
-            kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
-            args: [arg], ty: resTy, callKind: ctx.inSpec ? "pure" : "method", intrinsic: true,
-          };
+          isUnshadowed(e.fn.name)) {
+        if (e.args.length === 1) {
+          const arg = resolveExpr(e.args[0], ctx);
+          const argTy = primitiveValueType(expandAlias(arg.ty, ctx.typeDecls), ctx.typeDecls);
+          const resTy: Ty | null = argTy.kind === "int" || argTy.kind === "nat"
+            ? (e.fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" })
+            : e.fn.name === "Number" && argTy.kind === "real" ? { kind: "real" }
+            : e.intrinsicNumeric && (argTy.kind === "unknown" || (argTy.kind === "user" && !findDecl(ctx, tyBaseName(argTy.name)))) ? arg.ty : null;
+          if (resTy) {
+            return {
+              kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
+              args: [arg], ty: resTy, callKind: ctx.inSpec ? "pure" : "method", intrinsic: true,
+            };
+          }
         }
-        if (ctx.externs.has(e.fn.name)) {
-          throw new Error(`Unsupported ${e.fn.name}(...) call (collides with transitive extern '${e.fn.name}')`);
+        if (ctx.inSpec || ctx.fnReturns.has(e.fn.name) || ctx.externs.has(e.fn.name)) {
+          throw new Error(`Unsupported ${e.fn.name}(...) conversion`);
         }
       }
       // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
