@@ -605,7 +605,7 @@ function runFile(
   // `//@ lean-import <module>` imports an already-verified Lean module's
   // `«<module>.types»` instead of re-emitting its types or turning its pure
   // functions into `opaque` + `axiom` stubs (Lean-only, zero-axiom cross-file).
-  const leanImports = [...fullText.matchAll(/\/\/@ lean-import ([A-Za-z0-9_.\-]+)/g)].map(m => m[1]);
+  const leanImports = [...new Set([...fullText.matchAll(/\/\/@ lean-import ([A-Za-z0-9_.\-]+)/g)].map(m => m[1]))];
 
   // Validate the actual dependency graph, not unrelated files in the tsconfig.
   // Library selection may differ; only the string model changes contract meaning.

@@ -91,6 +91,7 @@ export type Wrapper = { expr: Expr; cost: number };
 
 //@ pure
 export function wrapExpr(e: Expr): Wrapper {
+  //@ ensures \\result.cost === exprCost(e)
   return { expr: e, cost: exprCost(e) };
 }
 `,
@@ -118,6 +119,7 @@ export function exprCost(e: Expr): number {
   assert.doesNotMatch(types, /opaque exprCost/, types);
   assert.doesNotMatch(types, /axiom exprCost/, types);
   assert.match(types, /Pure\.exprCost e/, types);
+  assert.match(def, /ensures ensures_1: \(res\.cost = Pure\.exprCost e : Prop\)/, def);
   assert.doesNotMatch(def, /opaque exprCost/, def);
   assert.doesNotMatch(def, /axiom exprCost/, def);
 });
@@ -188,12 +190,22 @@ export function testGuard(existing: number | undefined, target: number): number 
   }
   return out;
 }
+export function testGuardRhsOnly(existing: number | undefined, target: number): number {
+  let hit = 0;
+  if (existing !== undefined && checkPair(existing, target)) {
+    hit = 1;
+  } else {
+    hit = -1;
+  }
+  return hit;
+}
 `, "dependent_and.ts");
 
-  // Must nest `if _h : (existing.isSome) = true then` around the monadic RHS and then-branch
+  // Must nest `if _h : (match existing ...) = true then` around the monadic RHS and then-branch
   // instead of flattening through a mutable `_branch` boolean that erases `existing.isSome`.
   assert.doesNotMatch(def, /let mut _branch/, def);
   assert.match(def, /if _h\d+ : \(\(match existing with \| \.some _ => true \| \.none => false\)\) = true then[\s\S]*?← checkPair \(\(existing\)\.get \(by grind\)\) target[\s\S]*?out := \(\(existing\)\.get \(by grind\)\)/, def);
+  assert.match(def, /method testGuardRhsOnly[\s\S]*?if _h\d+ : \(\(match existing with \| \.some _ => true \| \.none => false\)\) = true then[\s\S]*?← checkPair \(\(existing\)\.get \(by grind\)\) target[\s\S]*?hit := 1/, def);
 });
 
 test("pure wrapper methods emit ensures_pure without shifting user ensures indices", () => {

@@ -2996,7 +2996,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           const thenStmts = transformStmts(s.then, typeDecls);
           const elseStmts = transformStmts(s.else, typeDecls);
           const needsGuard = (e: Expr) => e.kind === "checkedUnwrap" || e.kind === "checkedToNat";
-          if (anyExprInStmts(thenStmts, needsGuard)) {
+          if (anyExprInStmts(thenStmts, needsGuard) || anyExprInStmts(rightArm.binds, needsGuard) || anyExpr(rightArm.expr, needsGuard)) {
             const leftArm = liftMethodCalls(asCondition(s.cond.left));
             if (elseStmts.length === 0) {
               return [
