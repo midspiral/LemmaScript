@@ -924,6 +924,7 @@ function emitExpr(e: Expr): string {
     // No Dafny producer: the only `default` source is the Lean return-in-loop
     // rewrite, which never runs on the Dafny path (native in-loop returns).
     case "default": throw new Error("default-value expression not produced on the Dafny path");
+    case "doBlock": throw new Error("doBlock expression not produced on the Dafny path");
   }
 }
 
@@ -969,6 +970,8 @@ function emitStmt(s: Stmt, indent: number): string {
           (s.value.kind === "arrayLiteral" && s.value.elems.length === 0))
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)} := ${emitExpr(s.value)};`;
       return `${pad}var ${escapeName(s.name)} := ${emitExpr(s.value)};`;
+    case "declare":
+      return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)};`;
     case "assign":
       // Transform.ts lowers a bare expression statement to an assign with target _
       // so special case this to Dafny's anonymous binding.
@@ -1413,6 +1416,9 @@ const CTOR_MAP: Record<string, string> = {
 function translatePattern(p: MatchPattern): string {
   if (p.kind === "wild") return "_";
   if (p.kind === "literal") return emitExpr({ kind: "str", value: p.value });
+  if (p.ctor === "nullishValue" || p.ctor === "nullishNull" || p.ctor === "nullishUndefined") {
+    needPreamble("NullishType");
+  }
   const ctorName = (Object.hasOwn(CTOR_MAP, p.ctor) ? CTOR_MAP[p.ctor] : undefined) ?? dafnyCtorName(p.ctor);
   if (p.binders.length === 0) return ctorName;
   return `${ctorName}(${p.binders.map(b => b === "_" ? "_" : escapeName(b)).join(", ")})`;

@@ -26,7 +26,7 @@ method moduleUrlToBrowserUrl(moduleUrl: string, base: string) returns (res: stri
   ensures ((|base| == 0) ==> ([moduleUrl[0]] != ".") ==> ([moduleUrl[0]] != "/") ==> (res == wrapId(moduleUrl)))
 {
   var browserUrl := (if (([moduleUrl[0]] != ".") && ([moduleUrl[0]] != "/")) then wrapId(moduleUrl) else moduleUrl);
-  var i_branch0: string := *;
+  var i_branch0: string;
   if (|base| > 0) {
     var i_t0 := joinUrlSegments(base, browserUrl);
     i_branch0 := i_t0;

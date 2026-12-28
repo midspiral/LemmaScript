@@ -84,10 +84,10 @@ method guardedHighest (xs : Array Int) returns (res : Int)
   ensures ensures_1: (xs.size = 0 → res = 0 : Prop)
   ensures ensures_2: (∀ i : Nat, i < xs.size → xs[i]! ≤ res : Prop)
   do
-    let mut _branch0 : Int := (default : Int)
-    if xs.size = 0 then
-      _branch0 := 0
-    else
-      let _t7 ← LemmaScript.maxOfArray xs
-      _branch0 := _t7
+    let _branch0 : Int ← (do
+      if xs.size = 0 then
+        return 0
+      else
+        let _t7 ← LemmaScript.maxOfArray xs
+        return _t7)
     return _branch0

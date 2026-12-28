@@ -46,6 +46,7 @@ export type Expr =
   | { kind: "let"; name: string; type?: Ty; value: Expr; body: Expr }
   | { kind: "havoc"; type: Ty }
   | { kind: "default"; type: Ty }                              // default value of T (Lean: `(default : T)` via Inhabited). Only produced by the return-in-loop→break rewrite, which is Lean-gated since Dafny keeps native in-loop returns; hence no Dafny producer today.
+  | { kind: "doBlock"; type: Ty; body: Stmt[] }                          // Lean `(do ...)` expression block returning a value without requiring `Inhabited`
 
 /** A match-arm pattern. Backend-neutral: `.some x`, `.syn seq`, `.none` are held
  *  structurally and rendered to each backend's constructor syntax by its emitter
@@ -90,6 +91,7 @@ export interface MatchArm {
 
 export type Stmt =
   | { kind: "let"; name: string; type: Ty; mutable: boolean; value: Expr }
+  | { kind: "declare"; name: string; type: Ty }           // Dafny-only uninitialized local (definite assignment checked by Dafny)
   | { kind: "assign"; target: string; value: Expr }
   | { kind: "bind"; target: string; value: Expr }         // x ← f a b (mutation)
   | { kind: "let-bind"; name: string; value: Expr }       // let x ← f a b (new binding)
@@ -296,7 +298,7 @@ export function forEachExprChild(
     case "arrayRange": onExpr(e.length); return;
     case "mapLiteral": e.entries.forEach(en => { onExpr(en.key); onExpr(en.value); }); return;
     case "methodCall": onExpr(e.obj); e.args.forEach(onExpr); return;
-    case "lambda": if (onStmt) e.body.forEach(onStmt); return;
+    case "lambda": case "doBlock": if (onStmt) e.body.forEach(onStmt); return;
     case "if": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
     case "match": onExpr(e.scrutinee); e.arms.forEach(a => onExpr(a.body)); return;
     case "forall": case "exists": onExpr(e.body); return;
@@ -318,7 +320,7 @@ export function forEachStmtChild(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": ex(s.value); return;
     case "assert": ex(s.expr); return;
-    case "break": case "continue": return;
+    case "break": case "continue": case "declare": return;
     case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
     case "match": ex(s.scrutinee); s.arms.forEach(a => a.body.forEach(st)); return;
     case "while":
@@ -369,7 +371,7 @@ export function mapExprChildren(
     case "forall": case "exists": return { ...e, body: onExpr(e.body) };
     case "let": return { ...e, value: onExpr(e.value), body: onExpr(e.body) };
     case "methodCall": return { ...e, obj: onExpr(e.obj), args: e.args.map(onExpr) };
-    case "lambda": return onStmts ? { ...e, body: onStmts(e.body) } : e;
+    case "lambda": case "doBlock": return onStmts ? { ...e, body: onStmts(e.body) } : e;
   }
 }
 
@@ -385,7 +387,7 @@ export function mapStmtChildren(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": return { ...s, value: onExpr(s.value) };
     case "assert": return { ...s, expr: onExpr(s.expr) };
-    case "break": case "continue": return s;
+    case "break": case "continue": case "declare": return s;
     case "if": return { ...s, cond: onExpr(s.cond), then: onStmts(s.then), else: onStmts(s.else) };
     case "match": return { ...s, scrutinee: onExpr(s.scrutinee), arms: s.arms.map(a => ({ ...a, body: onStmts(a.body) })) };
     case "while":
@@ -493,13 +495,16 @@ export function capturesResult(e: Expr, name: string): boolean {
  *  local still duplicate-declares against a method's out-parameter in Dafny. */
 export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
   let hit = false;
+  const checkExpr = (e: Expr): void => {
+    if (!hit) e.kind === "doBlock" ? e.body.forEach(check) : forEachExprChild(e, checkExpr);
+  };
   const check = (s: Stmt): void => {
     if (hit) return;
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
+    if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
     if ((s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") && s.target === name) { hit = true; return; }
     if (s.kind === "forin" && s.idx === name) { hit = true; return; }
     if (s.kind === "match" && s.arms.some(a => patternBinds(a.pattern, name))) { hit = true; return; }
-    forEachStmtChild(s, undefined, check, false);
+    forEachStmtChild(s, checkExpr, check, false);
   };
   for (const s of stmts) { check(s); if (hit) return true; }
   return false;

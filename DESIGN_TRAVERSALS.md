@@ -192,9 +192,10 @@ boundaries:
 1. **`optChain.chain`, `emptyCollection.initElems`, and `lambda` param defaults.**
    The shallow combinators visit all of these. Passes whose semantics depend on
    stopping earlier must guard them explicitly before delegating — for example:
-   - `narrow.ts:containsMethodCall` and `autohavoc.ts` (`forEachChildExpr`,
-     `rewriteExpr`) visit only `e.obj` on `optChain` so chain call arguments are
-     not rewritten or misclassified as hoisted calls.
+   - `autohavoc.ts` visits only the receiver of a residual `optChain`.
+     Normalized chains expose their arguments in the present arm of
+     `someMatch`. For static builtins such as `Math.abs`, visit the arguments
+     and preserve the resolved callee.
    - `resolve.ts:collectCallsStmts` skips `emptyCollection` and `optChain`
      (matching its pre-consolidation call-graph boundary).
    - `narrow.ts:recurseExpr` and `autohavoc.ts` handle `lambda` directly so

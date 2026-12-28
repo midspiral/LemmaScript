@@ -388,6 +388,12 @@ export function assume(state: FlowState, cond: TExpr, truth: boolean, ctx: FlowC
   return assumeFalse(state, cond, ctx);
 }
 
+export function assumePresent(state: FlowState, obj: TExpr, inner: Ty, ctx: FlowCtx): FlowState {
+  if (obj.kind === "var") return refineVar(state, obj.name, inner, ctx.canonicalVar);
+  const path = asTExprAccessPath(obj, ctx.inSpec);
+  return path ? addPath(state, { path, narrowedTy: inner }) : state;
+}
+
 function assumeTrue(state: FlowState, cond: TExpr, ctx: FlowCtx): FlowState {
   if (cond.kind === "binop" && cond.op === "&&") {
     return assumeTrue(assumeTrue(state, cond.left, ctx), cond.right, ctx);
@@ -395,22 +401,12 @@ function assumeTrue(state: FlowState, cond: TExpr, ctx: FlowCtx): FlowState {
   let next = addInAtoms(state, extractInAtoms(cond));
 
   const f = presentFact(cond);
-  if (f && !f.negated) {
-    if (f.scrutinee.kind === "var") {
-      return refineVar(next, f.scrutinee.name, f.innerTy, ctx.canonicalVar);
-    }
-    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
-    return path ? addPath(next, { path, narrowedTy: f.innerTy }) : next;
-  }
+  if (f && !f.negated) return assumePresent(next, f.scrutinee, f.innerTy, ctx);
 
   // Bare optional chain in truthy position (`opt?.startsWith(p)`, `opt?.flag`):
   // when `opt` is absent the chain evaluates to `undefined` (falsy).
   if (cond.kind === "optChain" && cond.obj.ty.kind === "optional" && !cond.obj.ty.fromNullish) {
-    if (cond.obj.kind === "var") {
-      return refineVar(next, cond.obj.name, cond.obj.ty.inner, ctx.canonicalVar);
-    }
-    const path = asTExprAccessPath(cond.obj, ctx.inSpec);
-    return path ? addPath(next, { path, narrowedTy: cond.obj.ty.inner }) : next;
+    return assumePresent(next, cond.obj, cond.obj.ty.inner, ctx);
   }
 
   const dv = discriminantVariantWhen(cond, true, ctx);
@@ -434,14 +430,7 @@ function assumeFalse(state: FlowState, cond: TExpr, ctx: FlowCtx): FlowState {
   let next = addInAtoms(state, extractInAtomsNegated(cond));
 
   const f = presentFact(cond);
-  if (f && f.negated) {
-    if (f.scrutinee.kind === "var") {
-      next = refineVar(next, f.scrutinee.name, f.innerTy, ctx.canonicalVar);
-    } else if (f.scrutinee.kind === "field" || (ctx.inSpec && f.scrutinee.kind === "index")) {
-      const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
-      if (path) next = addPath(next, { path, narrowedTy: f.innerTy });
-    }
-  }
+  if (f && f.negated) next = assumePresent(next, f.scrutinee, f.innerTy, ctx);
 
   const oc = optChainPresentWhenFalse(cond, ctx);
   if (oc) {

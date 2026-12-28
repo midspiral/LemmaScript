@@ -141,8 +141,8 @@ function requireUnwrapped(e: TExpr, role: string, scope: Scope, ctx: Ctx): void 
   if (isNullable(valueTy(e, scope, ctx))) report(ctx, "unwrapped-optional", e, `optional value used as ${role}`);
 }
 
-function withBinder(scope: Scope, binder: string, binderTy: Ty, scrutinee: TExpr, ctx: Ctx): Scope {
-  const path = pathKey(scrutinee);
+function withBinder(scope: Scope, binder: string, binderTy: Ty, scrutinee: TExpr, ctx: Ctx, preBound?: true): Scope {
+  const path = preBound ? null : pathKey(scrutinee);
   if (ctx.userNames.has(binder)) {
     report(ctx, "binder-collision", binder, `binder for ${show(scrutinee)} equals a user identifier`);
   }
@@ -226,7 +226,7 @@ function walkExpr(e: TExpr, scope: Scope, ctx: Ctx): void {
       return;
     case "someMatch":
       walkScrutinee(e.scrutinee, scope, ctx);
-      walkExpr(e.someBody, withBinder(scope, e.binder, e.binderTy, e.scrutinee, ctx), ctx);
+      walkExpr(e.someBody, withBinder(scope, e.binder, e.binderTy, e.scrutinee, ctx, e.preBound), ctx);
       walkExpr(e.noneBody, scope, ctx);
       return;
     case "forall": case "exists":

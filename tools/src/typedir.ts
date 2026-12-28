@@ -193,7 +193,7 @@ export type TExpr =
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }
   | { kind: "nullish"; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
-      someBody: TExpr; noneBody: TExpr; ty: Ty }
+      someBody: TExpr; noneBody: TExpr; ty: Ty; preBound?: true }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;
       cases: { variant: string; body: TExpr }[];
       fallthrough: TExpr | null; ty: Ty }
@@ -490,13 +490,49 @@ export function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
   return mapTStmtChildren(s, x => mapTExpr(x, f), ss => ss.map(t => mapTStmt(t, f)));
 }
 
-export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean {
+export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false, enterLambdas = false): boolean {
   if (pred(e)) return true;
-  if (e.kind === "lambda") return false;
+  if (e.kind === "lambda") return enterLambdas && anyTStmt(e.body, () => false, x => anyTExpr(x, pred, enterQuantifiers, true), true);
   if ((e.kind === "forall" || e.kind === "exists") && !enterQuantifiers) return false;
   let hit = false;
-  forEachTExprChild(e, c => { if (!hit && anyTExpr(c, pred, enterQuantifiers)) hit = true; });
+  forEachTExprChild(e, c => { if (!hit && anyTExpr(c, pred, enterQuantifiers, enterLambdas)) hit = true; });
   return hit;
+}
+
+/** A pure access path — chain of field accesses rooted at a var. */
+export interface AccessPath { rootVar: string; fields: string[] }
+
+export function asTAccessPath(e: TExpr): AccessPath | null {
+  if (e.kind === "var") return { rootVar: e.name, fields: [] };
+  if (e.kind === "checkedUnwrap") return asTAccessPath(e.expr);
+  if (e.kind === "field") {
+    const inner = asTAccessPath(e.obj);
+    return inner ? { rootVar: inner.rootVar, fields: [...inner.fields, e.field] } : null;
+  }
+  return null;
+}
+
+/** Does TExpr `e` match the given access path exactly? */
+export function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
+  const collected: string[] = [];
+  let cur = e;
+  while (cur.kind === "field" || cur.kind === "checkedUnwrap") {
+    if (cur.kind === "field") { collected.unshift(cur.field); cur = cur.obj; }
+    else { cur = cur.expr; }
+  }
+  return cur.kind === "var" && cur.name === path.rootVar &&
+    collected.length === path.fields.length && collected.every((f, i) => f === path.fields[i]);
+}
+
+/** Replace every read of `path` with `var(binder, binderTy)`. */
+export function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
+  return mapTExpr(expr, e =>
+    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
+}
+
+export function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
+  return stmts.map(s => mapTStmt(s, e =>
+    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
 }
 
 export function anyTStmt(

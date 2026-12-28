@@ -48,7 +48,7 @@ function verifyDafny(dfy: string): void {
   }
 }
 
-test("narrow: containsMethodCall does not descend into optChain call arguments", () => {
+test("narrow: a lifted optional-chain argument keeps the ternary fallback guarded", () => {
   const dfy = compileDafny(`
 //@ impure
 //@ extern
@@ -64,7 +64,7 @@ export function pick(x: number | undefined, xs: number[] | null | undefined, n: 
   verifyDafny(dfy);
 });
 
-test("autohavoc: rewriteExpr and forEachChildExpr do not descend into optChain chain steps", () => {
+test("autohavoc: static builtins survive inside optional-chain arguments", () => {
   const dfyNullish = compileDafny(`
 //@ autohavoc
 export function check(xs: number[] | null | undefined, x: number): boolean {

@@ -23,6 +23,7 @@ import {
   type FlowCtx,
   type InvalidateOpts,
   assume,
+  assumePresent,
   invalidate,
   join,
   joinAll,
@@ -161,14 +162,69 @@ function resolveRawType(ty: Ty | undefined, tsType: string, overrides: Map<strin
   return ty ?? parseSpecType(tsType);
 }
 
+function joinIntNat(a: Ty, b: Ty): Ty | null {
+  if ((a.kind === "int" || a.kind === "nat") &&
+      (b.kind === "int" || b.kind === "nat")) {
+    if (isBigInt(a) !== isBigInt(b)) {
+      throw new Error("cannot mix number and bigint in a single expression (conflates number and bigint)");
+    }
+    return { ...a, kind: a.kind === "int" || b.kind === "int" ? "int" : "nat" };
+  }
+  return null;
+}
+
+function isNullableTy(ty: Ty): ty is Extract<Ty, { kind: "optional" | "nullish" }> {
+  return ty.kind === "optional" || ty.kind === "nullish";
+}
+
+/** True when two non-sentinel fallback payloads can share a single backend type
+ *  (prevents stamping heterogeneous `arr || flag` / `s ?? flag` with `left.ty.inner`). */
+function compatibleFallback(aRaw: Ty, bRaw: Ty, decls: TypeDeclInfo[]): boolean {
+  const a = expandAlias(aRaw, decls), b = expandAlias(isNullableTy(bRaw) ? bRaw.inner : bRaw, decls);
+  if (a.kind === "unknown" || b.kind === "unknown") return true;
+  if (a.kind === b.kind) return a.kind !== "user" || tyBaseName(a.name) === tyBaseName((b as { kind: "user"; name: string }).name);
+  const isNum = (t: Ty) => t.kind === "int" || t.kind === "nat" || t.kind === "real";
+  if (isNum(a) && isNum(b)) return true;
+  const userFits = (u: Ty, o: Ty): boolean => {
+    const d = u.kind === "user" ? declOfDotted(decls, tyBaseName(u.name)) : undefined;
+    if (d?.kind === "string-union") return o.kind === "string";
+    return d?.kind === "discriminated-union" && d.discriminant === "__isArray__" &&
+      !!d.variants?.some(v => v.fields[0]?.type && compatibleFallback(v.fields[0].type, o, decls));
+  };
+  return userFits(a, b) || userFits(b, a);
+}
+
+/** Propagate an `int` widening through value-forwarding fallback expressions
+ *  (`?:`, `??`, `||`) so nested branch temps do not stay typed as `nat` / `Option<nat>`. */
+function widenNatToInt(e: TExpr, targetPayload: Ty): TExpr {
+  const payload = isNullableTy(e.ty) ? e.ty.inner : e.ty;
+  if (targetPayload.kind !== "int" || payload.kind !== "nat") return e;
+  const ty = isNullableTy(e.ty) ? { ...e.ty, inner: targetPayload } : targetPayload;
+  if (e.kind === "conditional") return { ...e, then: widenNatToInt(e.then, targetPayload), else: widenNatToInt(e.else, targetPayload), ty };
+  if (e.kind === "nullish" || (e.kind === "binop" && e.op === "||")) return { ...e, left: widenNatToInt(e.left, targetPayload), right: widenNatToInt(e.right, targetPayload), ty };
+  return e;
+}
+
+/** Join a fallback expression's numeric type with `leftTy` (widening `nat` to
+ *  `int` across plain or nullable RHS types and nested fallbacks) while
+ *  rejecting mixed `number`/`bigint` and heterogeneous non-compatible types. */
+function joinFallbackNumeric(
+  leftTy: Ty, right: TExpr, fallbackTy: Ty, typeDecls?: TypeDeclInfo[],
+): { ty: Ty; right: TExpr } {
+  const inner = joinIntNat(leftTy, isNullableTy(right.ty) ? right.ty.inner : right.ty);
+  const ty = inner
+    ? (isNullableTy(right.ty) ? { ...right.ty, inner } : inner)
+    : (typeDecls && !compatibleFallback(leftTy, right.ty, typeDecls) ? { kind: "unknown" as const } : fallbackTy);
+  const payload = isNullableTy(ty) ? ty.inner : ty;
+  return { ty, right: widenNatToInt(right, payload) };
+}
+
 /** Infer a conditional's result type after its branches have been resolved or
  *  contextually coerced. `void` is `undefined`, `null` is `null`; mixing both
  *  sentinels yields `nullish<T>` so `null !== undefined` is preserved (#304). */
 function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
-  if ((thenTy.kind === "int" || thenTy.kind === "nat") &&
-      (elseTy.kind === "int" || elseTy.kind === "nat")) {
-    return { ...thenTy, kind: thenTy.kind === "int" || elseTy.kind === "int" ? "int" : "nat" };
-  }
+  const joinedNum = joinIntNat(thenTy, elseTy);
+  if (joinedNum) return joinedNum;
   const hasNull = (t: Ty) => t.kind === "null" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "null");
   const hasUndef = (t: Ty) => t.kind === "void" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "undefined");
   const payloadOf = (t: Ty): Ty | null =>
@@ -179,7 +235,7 @@ function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
   if (bothNull || bothUndef) {
     const p1 = payloadOf(thenTy);
     const p2 = payloadOf(elseTy);
-    const inner = p1 ?? p2;
+    const inner = p1 && p2 ? (joinIntNat(p1, p2) ?? p1) : (p1 ?? p2);
     if (inner) {
       if (bothNull && bothUndef) return { kind: "nullish", inner };
       if (bothNull) return { kind: "optional", inner, absent: "null" };
@@ -205,6 +261,7 @@ function coerceStr(expr: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr 
   if (expr.kind === "conditional") {
     const then_ = coerceStr(expr.then, payloadTy, typeDecls);
     const else_ = coerceStr(expr.else, payloadTy, typeDecls);
+    if (then_ === expr.then && else_ === expr.else) return expr;
     return { ...expr, then: then_, else: else_, ty: conditionalResultTy(then_.ty, else_.ty) };
   }
   return expr;
@@ -1425,10 +1482,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             : { kind: "optional", inner: left.ty.inner };
         } else if (e.right.kind === "var" && e.right.name === "null") {
           ty = { kind: "optional", inner: left.ty.inner, absent: "null" };
-        } else if (right.ty.kind === "optional" || right.ty.kind === "nullish") {
-          ty = right.ty;
         } else {
-          ty = left.ty.inner;
+          const fallbackTy = (right.ty.kind === "optional" || right.ty.kind === "nullish") ? right.ty : left.ty.inner;
+          ({ ty, right } = joinFallbackNumeric(left.ty.inner, right, fallbackTy, ctx.typeDecls));
         }
       }
       else if (e.op === "||" && (
@@ -1440,7 +1496,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ? { kind: "optional", inner: left.ty, absent: "null" }
           : { kind: "optional", inner: left.ty };
       }
-      else if (e.op === "||") ty = right.ty;
+      else if (e.op === "||") {
+        ({ ty, right } = joinFallbackNumeric(left.ty, right, right.ty));
+      }
       else if (e.op === "/") {
         // `number / number` is real (floating-point) division: 3 / 2 === 1.5,
         // never 1 — an integer quotient requires an explicit Math.floor (which
@@ -1744,11 +1802,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // `??` is only total when its default is: with a nullable/null/undefined
       // right operand (`x ?? undefined`, `ruleA(e) ?? ruleB(e) ?? null`), the
       // result keeps the right operand's nullability.
-      let ty: Ty = inner;
-      if (right.ty.kind === "optional" || right.ty.kind === "nullish") ty = right.ty;
-      else if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) ty = { kind: "optional", inner };
-      else if (right.ty.kind === "null" || (right.kind === "var" && right.name === "null")) ty = { kind: "optional", inner, absent: "null" };
-      return { kind: "nullish", left, right, ty };
+      if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) {
+        return { kind: "nullish", left, right, ty: { kind: "optional", inner } };
+      }
+      if (right.ty.kind === "null" || (right.kind === "var" && right.name === "null")) {
+        return { kind: "nullish", left, right, ty: { kind: "optional", inner, absent: "null" } };
+      }
+      const fallbackTy = (right.ty.kind === "optional" || right.ty.kind === "nullish") ? right.ty : inner;
+      const joined = joinFallbackNumeric(inner, right, fallbackTy, ctx.typeDecls);
+      return { kind: "nullish", left, right: joined.right, ty: joined.ty };
     }
 
     case "optChain": {
@@ -1761,6 +1823,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const isObjArrayIndex = obj.kind === "index" && obj.obj.ty.kind === "array";
       const isObjNullable = obj.ty.kind === "optional" || obj.ty.kind === "nullish";
       let stepInTy = (obj.ty.kind === "optional" || obj.ty.kind === "nullish") ? obj.ty.inner : obj.ty;
+      // Computed keys and call arguments only run with the receiver present.
+      if (isObjNullable) ctx = withFlow(ctx, assumePresent(ctx.flow, obj, stepInTy, flowCtxOf(ctx)));
       const chain: import("./typedir.js").TChainStep[] = [];
       for (const step of e.chain) {
         if (step.kind === "field") {
@@ -2134,7 +2198,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       then_ = coerceStr(then_, else_.ty, ctx.typeDecls);
       else_ = coerceStr(else_, then_.ty, ctx.typeDecls);
       const ty = conditionalResultTy(then_.ty, else_.ty);
-      return { kind: "conditional", cond, then: then_, else: else_, ty };
+      const p = isNullableTy(ty) ? ty.inner : ty;
+      return { kind: "conditional", cond, then: widenNatToInt(then_, p), else: widenNatToInt(else_, p), ty };
     }
 
     case "setFromArray": {

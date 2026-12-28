@@ -6,7 +6,7 @@
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
+import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders, patternCtor } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { containsNat, forEachTyChild, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
@@ -406,6 +406,14 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
     ? `(${inner})` : inner;
 }
 
+/** Switch to Bool connectives for an `if` condition that puts a `match` or
+ *  discriminator under ∧/∨/¬ (Lean cannot synthesize `Decidable` through a Prop match). */
+function emitIfCond(cond: Expr): string {
+  const prev = _boolCtx;
+  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) _boolCtx = true;
+  try { return emitExpr(cond); } finally { _boolCtx = prev; }
+}
+
 function emitExpr(e: Expr, parentPrec?: number): string {
   switch (e.kind) {
     // `undefined` is the IR's spelling of the absent optional (mirrors dafny-emit's None)
@@ -424,9 +432,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // and where the expected type is clear from context).
       const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
-      const args = e.args.map(a =>
-        (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
-      );
+      const args = e.args.map(a => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || s.startsWith("-")) ? `(${s})` : s;
+      });
       return `${head} ${args.join(" ")}`;
     }
     case "arrayLiteral":
@@ -461,6 +470,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
+    case "doBlock": return `(do\n${emitStmts(e.body, 2)})`;
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
@@ -755,7 +765,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
         const h = freshName(`_h${_depIfCounter++}`);
         const t = emitExpr(e.then);
@@ -764,7 +774,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const fExpr = _boolCtx && isPropValued(e.else) ? `decide (${f})` : f;
         return `(if ${h} : ${condProp} then (${tExpr}) else (${fExpr}))`;
       }
-      return `if ${emitExpr(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
+      return `if ${emitIfCond(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
     }
 
     case "match": {
@@ -781,7 +791,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "let": {
       const letName = escapeName(e.name);
-      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish")) {
+      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish") || e.name.startsWith("_truthy")) {
         return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
       return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
@@ -860,6 +870,8 @@ function emitStmt(s: Stmt, indent: number): string {
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
+    case "declare":
+      throw new Error("declare statement not produced on the Lean path");
     case "assign": return `${pad}${escapeName(s.target)} := ${emitExpr(s.value)}`;
     case "ghostLet":
       return `${pad}let mut ${escapeName(s.name)} : ${tyToLean(s.type)} := ${emitExpr(s.value)}`;
@@ -879,7 +891,12 @@ function emitStmt(s: Stmt, indent: number): string {
       return `${pad}assertGadget (${wrapped})`;
     }
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
-    case "let-bind": return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
+    case "let-bind":
+      if (s.value.kind === "doBlock") {
+        const ty = s.value.type.kind !== "unknown" ? ` : ${tyToLean(s.value.type)}` : "";
+        return `${pad}let ${escapeName(s.name)}${ty} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
+      }
+      return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
     case "break": return `${pad}break`;
     case "continue": return `${pad}continue`;
@@ -911,40 +928,29 @@ function emitStmt(s: Stmt, indent: number): string {
 
     case "match": {
       const scrut = emitExpr(s.scrutinee);
-      // Option match (.some/.none) → emit as if/let for WPGen.if compatibility
+      // WPGen.if uses the presence proof to justify .get in the selected arm.
       if (s.arms.length === 2) {
-        const someArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some");
-        const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
-        if (someArm && noneArm) {
-          const boundVar = escapeName(patternBinders(someArm.pattern)[0]); // ".some x" ⇒ "x"
+        const present = s.arms.find(a => patternCtor(a.pattern) === "some" || patternCtor(a.pattern) === "nullishValue");
+        const nullish = present && patternCtor(present.pattern) === "nullishValue";
+        const absent = s.arms.find(a => nullish ? a.pattern.kind === "wild" : patternCtor(a.pattern) === "none");
+        if (present && absent) {
+          if (nullish) _needsNullish = true;
+          const boundVar = escapeName(patternBinders(present.pattern)[0]);
           const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
-          const lines = [
-            `${pad}if ${hName} : (${scrut}).isSome = true then`,
+          return [
+            `${pad}if ${hName} : (${scrut}).${nullish ? "isValue" : "isSome"} = true then`,
             `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
-          ];
-          if (someArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(someArm.body, indent + 1));
-          }
-          lines.push(`${pad}else`);
-          if (noneArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(noneArm.body, indent + 1));
-          }
-          return lines.join("\n");
+            emitStmts(present.body, indent + 1),
+            `${pad}else`,
+            emitStmts(absent.body, indent + 1),
+          ].join("\n");
         }
       }
       // General match
       const lines = [`${pad}match ${scrut} with`];
       for (const arm of s.arms) {
         lines.push(`${pad}| ${renderLeanPattern(arm.pattern)} =>`);
-        if (arm.body.length === 0) {
-          lines.push(`${pad}  pure ()`);
-        } else {
-          lines.push(emitStmts(arm.body, indent + 1));
-        }
+        lines.push(emitStmts(arm.body, indent + 1));
       }
       return lines.join("\n");
     }
@@ -1177,12 +1183,12 @@ function emitPureExpr(e: Expr, indent: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
         const h = freshName(`_h${_depIfCounter++}`);
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
-      return `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
+      return `${pad}if ${emitIfCond(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
     }
     case "match": {
       const lines = [`${pad}match ${emitExpr(e.scrutinee)} with`];

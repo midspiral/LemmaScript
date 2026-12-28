@@ -136,10 +136,10 @@ function extendScope(scope: Scope, names: { name: string; ty: Ty }[]): Scope {
   return { types: extendStorageTypes(scope.types, names) };
 }
 
-function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty): Scope {
+function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty, preBound?: true): Scope {
   const types = new Map(scope.types);
   types.set(binder, binderTy);
-  const key = pathKey(scrutinee);
+  const key = preBound ? null : pathKey(scrutinee);
   if (key !== null) types.set(key, binderTy);
   return { types };
 }
@@ -327,17 +327,8 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       return { ...e, body: rewriteStmts(e.body, inner, mod) };
     }
     case "someMatch": {
-      // Do NOT unwrap the scrutinee itself (it is supposed to remain Option<T>),
-      // but DO rewrite subexpressions inside non-var scrutinees (e.g. `box.inner`
-      // or `(flag ? x : undefined)`).
-      const scrutinee = e.scrutinee.kind === "field"
-        ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod) }
-        : e.scrutinee.kind === "index"
-          ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod), idx: rewriteExpr(e.scrutinee.idx, scope, mod) }
-          : e.scrutinee.kind === "var"
-            ? e.scrutinee
-            : rewriteExpr(e.scrutinee, scope, mod);
-      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
+      const scrutinee = rewritePresenceOperand(e.scrutinee, scope, mod);
+      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy, e.preBound);
       return {
         ...e,
         scrutinee,

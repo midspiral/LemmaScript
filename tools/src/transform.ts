@@ -6,14 +6,14 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { anyTExpr, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, mapTExpr, mapTStmt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
-import { applyChain, excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
+import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
 import { coversAllVariants, declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
@@ -46,7 +46,7 @@ function mapLambdaBody(x: Expr & { kind: "lambda" }, name: string, f: (e: Expr) 
     body.push(s.kind === "forin" && s.idx === name
       ? { ...s, bound: mapExpr(s.bound, f) }
       : mapStmt(s, f));
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) shadowed = true;
+    if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) shadowed = true;
   }
   return { ...x, body };
 }
@@ -119,15 +119,18 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
   return false;
 }
 
-/** Whether a non-optional expression can be constant-folded to `true` (or `!e`
- *  to `false`). A function value is always truthy, but evaluating an arbitrary
- *  expression to obtain it (e.g. `fs[0]` without `noUncheckedIndexedAccess`)
- *  may produce `undefined` at runtime, so only fold function-typed operands
- *  when they are already-bound variables. */
-function canFoldAlwaysTruthyExpr(e: TExpr): boolean {
-  if (!isKnownAlwaysTruthy(e.ty)) return false;
-  if (isFunctionTy(e.ty)) return e.kind === "var";
-  return true;
+/** Constant JS truthiness for always-falsy (`null` / literal `undefined`) and
+ *  known always-truthy expressions, or `null` when truthiness depends on the
+ *  runtime value. Arbitrary `void` expressions do not fold because TypeScript
+ *  allows `() => T` to inhabit `() => void`, so a `void`-typed result may be
+ *  truthy at runtime. Logical `&&`/`||` never fold as a whole because `resolve`
+ *  types them by their RHS even when the LHS can short-circuit to falsy.
+ *  Function values fold only for bound variables (`fs[0]` may be `undefined`). */
+function constantTruthiness(e: TExpr): boolean | null {
+  if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return null;
+  if (e.ty.kind === "null" || (e.kind === "var" && e.name === "undefined")) return false;
+  if (!isKnownAlwaysTruthy(e.ty)) return null;
+  return !isFunctionTy(e.ty) || e.kind === "var" ? true : null;
 }
 
 /** Names of functions that get a `Pure.` mirror (Lean). A bare reference to one
@@ -368,28 +371,44 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
-  if (e.ty.kind === "bool") return e;
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
     return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
+  if (e.ty.kind === "bool") return e;
   if (e.ty.kind === "int" || e.ty.kind === "nat")
     return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
   if (e.ty.kind === "string")
     return { kind: "binop", op: ">",
       left: { kind: "field", obj: e, field: "length", ty: { kind: "nat" } },
       right: { kind: "num", value: 0, ty: { kind: "nat" } }, ty: bool };
-  if (e.ty.kind === "void" || e.ty.kind === "null")
-    return { kind: "bool", value: false, ty: bool };
   // Nullish<T> and indexed Option<T> truthiness in `if (x)` / `while (x)` /
   // `x ? a : b` / `x ==> b`: lower as `!(!x)` so `lowerExpr`'s double-negation
   // truthiness rule handles both falsy-capable and always-truthy inners uniformly.
   if (e.ty.kind === "nullish" || e.ty.kind === "optional")
     return { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool };
-  // Arrays, records, discriminated unions, classes, maps, sets, tuples, and
-  // non-empty string-literal unions are always truthy in JS (even `[]`/`{}`).
-  // Undeclared/opaque user types are left un-folded so verification fails closed.
-  if (canFoldAlwaysTruthyExpr(e))
-    return { kind: "bool", value: true, ty: bool };
+  // Constant-truthiness types (`void`/`null` → false; arrays, records, classes,
+  // discriminated unions, maps, sets, tuples, non-empty string-literal unions → true).
+  // Undeclared/opaque user types stay un-folded so verification fails closed.
+  // Preserve expressions with preconditions (calls, indexing, etc.) via `!(!e)`
+  // so lowering still verifies them on the selected branch.
+  const truthy = constantTruthiness(e);
+  if (truthy !== null)
+    return hasPreconditionExpr(e)
+      ? { kind: "unop", op: "!", expr: { kind: "unop", op: "!", expr: e, ty: bool }, ty: bool }
+      : { kind: "bool", value: truthy, ty: bool };
   return e;
+}
+
+const asBoolLogical = (e: TExpr): TExpr =>
+  e.kind === "binop" && (e.op === "||" || e.op === "&&") ? asCondition(e) : e;
+
+/** Evaluate a constant-truthiness operand for its preconditions/side effects
+ *  before yielding its boolean truthiness (`truthy` for `!!e`, `!truthy` for `!e`). */
+function lowerConstantTruthy(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
+  const val: Expr = { kind: "bool", value: result };
+  const bindsBefore = binds?.length ?? 0;
+  const lowered = lowerExpr(e, binds);
+  if (!hasPreconditionExpr(e) || (binds && binds.length > bindsBefore && lowered.kind === "var")) return val;
+  return { kind: "let", name: freshName(`_truthy${_liftCounter++}`), value: lowered, body: val };
 }
 
 function optionMatch(scrutinee: Expr, binder: string, someBody: Expr, noneBody: Expr): Expr {
@@ -452,67 +471,80 @@ function lowerNullableTruthy(inner: TExpr, negated: boolean, binds: Stmt[] | nul
   return match(innerExpr, bound, present, { kind: "bool", value: negated });
 }
 
-/** Value-returning `||`. A present payload may still be falsy, unlike `??`.
- *  Boolean connectives have their own short-circuit path in lowerExpr. */
+/** True for a pure variable or non-union field path that emits cleanly inline
+ *  without duplicating complex expressions (such as matches or checked unwraps). */
+function isSimpleScrutinee(e: Expr): boolean {
+  if (e.kind === "var") return true;
+  if (e.kind === "field" && !e.fromUnion) return isSimpleScrutinee(e.obj);
+  return false;
+}
+
+/** Bind a complex statement-match scrutinee once before matching so multi-use
+ *  emitters (e.g. Lean's `if h : (x).isSome then (x).get h`) never duplicate a
+ *  match/unwrap expression, while keeping simple var/field paths byte-stable. */
+function bindScrutinee(scrutinee: Expr, scrutTy: Ty, binds: Stmt[]): Expr {
+  if (isSimpleScrutinee(scrutinee)) return scrutinee;
+  const scrutName = freshName(`_scrut${_liftCounter++}`);
+  binds.push({ kind: "let", name: scrutName, type: scrutTy, mutable: false, value: scrutinee });
+  return varE(scrutName);
+}
+
+/** Lean returns a typed result locally. Dafny declares an uninitialized local
+ *  and assigns it on every path (checked statically by definite assignment). */
+function liftBranch(
+  resTy: Ty,
+  binds: Stmt[],
+  buildStmt: (finish: (arm: LoweredExpr) => Stmt[]) => Stmt,
+): Expr {
+  const name = freshName(`_branch${_branchCounter++}`);
+  if (_opts.backend === "lean") {
+    binds.push({
+      kind: "let-bind", name,
+      value: { kind: "doBlock", type: resTy, body: [buildStmt(arm => [...arm.binds, { kind: "return", value: arm.expr }])] },
+    });
+    return varE(name);
+  }
+  binds.push({ kind: "declare", name, type: resTy });
+  binds.push(buildStmt(arm => assignArm(name, arm)));
+  return varE(name);
+}
+
+function lowerIf(cond: Expr, yes: LoweredExpr, no: LoweredExpr, resTy: Ty, binds: Stmt[] | null): Expr {
+  if (binds && (yes.binds.length || no.binds.length)) {
+    return liftBranch(resTy, binds, finish => ({ kind: "if", cond, then: finish(yes), else: finish(no) }));
+  }
+  return { kind: "if", cond, then: yes.expr, else: no.expr };
+}
+
+/** Scalar fallback. Nullable payloads are handled by narrow as someMatch. */
 function lowerValueOr(e: TExpr & { kind: "binop" }, binds: Stmt[] | null): Expr {
   const { left, right, ty } = e;
-  const rhsIsSentinel = right.kind === "var" && (right.name === "undefined" || right.name === "null");
+  const absent = right.kind === "var" && (right.name === "undefined" || right.name === "null");
+  const present = (v: Expr) => ty.kind === "optional" || ty.kind === "nullish" || absent
+    ? wrapCheckedUnwrapValue(v, ty) : v;
 
-  // Keep the selected value in the representation of the whole expression.
-  // A null condition means the payload is always truthy.
-  function select(value: Expr, truthy: Expr | null, fallback: Expr): Expr {
-    let present = value;
-    if (ty.kind === "nullish") {
-      present = { kind: "constructor", name: "nullishValue", type: "Nullish", args: [value] };
-    } else if (ty.kind === "optional" && left.ty.kind === "nullish") {
-      // Preserve the qualified constructor for Nullish → Option.
-      present = { kind: "constructor", name: "some", type: "Option", args: [value] };
-    } else if (ty.kind === "optional" || (rhsIsSentinel && left.ty.kind !== "nullish")) {
-      present = { kind: "app", fn: "Some", args: [value] };
-    }
-    return truthy ? { kind: "if", cond: truthy, then: present, else: fallback } : present;
-  }
-
-  if (left.ty.kind === "optional" || left.ty.kind === "nullish") {
-    const scrutinee = lowerExpr(left, binds);
-    const orNone = left.ty.kind === "optional" && rhsIsSentinel;
-    const fallback = orNone ? varE("undefined") : lowerExpr(right, binds);
-    const binder = matchBinder("value");
-    const value = varE(binder);
-    const truthy = valueTruthyCond(value, left.ty.inner);
-    // An Option with an always-truthy payload already has the right shape
-    // for `x || undefined`. Some(0), on the other hand, must become None.
-    if (orNone && !truthy) return scrutinee;
-    const match = left.ty.kind === "optional" ? optionMatch : nullishMatch;
-    return match(scrutinee, binder, select(value, truthy, fallback), fallback);
-  }
-
-  // Guard the lookup separately from the truthiness of the stored value.
   if (left.kind === "index" && left.obj.ty.kind === "map") {
     const map = lowerExpr(left.obj, binds);
     const key = lowerExpr(left.idx, binds);
-    const fallback = lowerExpr(right, binds);
     const value: Expr = { kind: "index", arr: map, idx: key };
-    return {
-      kind: "if", cond: { kind: "binop", op: "in", left: key, right: map },
-      then: select(value, valueTruthyCond(value, left.obj.ty.value), fallback),
-      else: fallback,
-    };
+    const inMap: Expr = { kind: "binop", op: "in", left: key, right: map };
+    const truthy = valueTruthyCond(value, left.obj.ty.value);
+    const cond: Expr = truthy ? { kind: "if", cond: inMap, then: truthy, else: { kind: "bool", value: false } } : inMap;
+    return lowerIf(cond, pureArm(present(value)), lowerArm(right, binds), ty, binds);
   }
-
   const value = lowerExpr(left, binds);
-  // Even [] is truthy. Skip lowering the RHS; the use site handles any wrapping.
   if (left.ty.kind === "array") return value;
-  if (left.ty.kind === "bool" && rhsIsSentinel) return select(value, value, varE("undefined"));
-  const fallback = lowerExpr(right, binds);
-  if (left.ty.kind === "string" || isIntegral(left.ty)) {
-    return select(value, valueTruthyCond(value, left.ty), fallback);
+  if (left.ty.kind === "bool" && absent)
+    return { kind: "if", cond: value, then: present(value), else: varE("undefined") };
+  if (left.ty.kind === "string" || isIntegral(left.ty) || (left.ty.kind === "user" && right.ty.kind === "string")) {
+    const fallback = lowerArm(right, binds);
+    const ref = binds && fallback.binds.length ? bindScrutinee(value, left.ty, binds) : value;
+    const cond: Expr = left.ty.kind === "user"
+      ? { kind: "binop", op: ">", left: { kind: "field", obj: ref, field: "size" }, right: { kind: "num", value: 0 } }
+      : valueTruthyCond(ref, left.ty)!;
+    return lowerIf(cond, pureArm(present(ref)), fallback, ty, binds);
   }
-  if (left.ty.kind === "user" && right.ty.kind === "string") {
-    const size: Expr = { kind: "field", obj: value, field: "size" };
-    return select(value, { kind: "binop", op: ">", left: size, right: { kind: "num", value: 0 } }, fallback);
-  }
-  return { kind: "binop", op: OP_MAP[e.op], left: value, right: fallback };
+  return { kind: "binop", op: OP_MAP[e.op], left: value, right: lowerExpr(right, binds) };
 }
 
 /** Lower one-sided `Nullish<T>` or `Option<T>` comparisons against a sentinel
@@ -771,17 +803,19 @@ function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null)
 
 interface LoweredExpr { binds: Stmt[]; expr: Expr }
 
+function pureArm(expr: Expr): LoweredExpr {
+  return { binds: [], expr };
+}
+
 /** Each arm collects its own statements. A pure context disables lifting. */
 function lowerArm(e: TExpr, outer: Stmt[] | null): LoweredExpr {
   return outer ? liftMethodCalls(e) : { binds: [], expr: transformExpr(e) };
 }
 
-/** Boolean connectives start with their left operand. In a two-arm branch,
- *  both arms assign the result before it is read. */
-function branchTemp(binds: Stmt[], type: Ty, initial?: Expr): string {
+/** Boolean connectives initialize their branch temporary with the left operand. */
+function branchTemp(binds: Stmt[], type: Ty, value: Expr): string {
   const name = freshName(`_branch${_branchCounter++}`);
-  binds.push({ kind: "let", name, type, mutable: true,
-    value: initial ?? { kind: _opts.backend === "dafny" ? "havoc" : "default", type } });
+  binds.push({ kind: "let", name, type, mutable: true, value });
   return name;
 }
 
@@ -847,6 +881,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Keep the resolved type so a contextually real literal retains its cast.
       if (e.op === "-" && e.expr.kind === "num")
         return lowerExpr({ ...e.expr, value: -e.expr.value, ty: e.ty }, binds);
+      // Double-negated / negated logical connective: distribute condition coercion over operands.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!" &&
+          e.expr.expr.kind === "binop" && (e.expr.expr.op === "||" || e.expr.expr.op === "&&"))
+        return lowerExpr(asCondition(e.expr.expr), binds);
+      if (e.op === "!" && e.expr.kind === "binop" && (e.expr.op === "||" || e.expr.op === "&&"))
+        return { kind: "unop", op: "¬", expr: lowerExpr(asCondition(e.expr), binds) };
       // String truthiness: !str → str == ""
       if (e.op === "!" && e.expr.ty.kind === "string")
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "str", value: "" } };
@@ -861,12 +901,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Number truthiness: !n → n == 0
       if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
         return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
-      // Object truthiness: known always-truthy types (arrays, records, classes,
-      // discriminated unions, maps, sets, tuples) have `!x === false`. Undeclared
-      // or opaque user types stay un-folded so Dafny rejects them (fail closed).
-      if (e.op === "!" && canFoldAlwaysTruthyExpr(e.expr)) {
-        lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
-        return { kind: "bool", value: false };
+      // Constant-truthiness types (`void`/`null` → false; arrays, records, classes,
+      // discriminated unions, maps, sets, tuples → true), preserving any preconditions
+      // or lifted side effects on the operand.
+      if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!") {
+        const truthy = constantTruthiness(e.expr.expr);
+        if (truthy !== null) return lowerConstantTruthy(e.expr.expr, truthy, binds);
+      }
+      if (e.op === "!") {
+        const truthy = constantTruthiness(e.expr);
+        if (truthy !== null) return lowerConstantTruthy(e.expr, !truthy, binds);
       }
       const inner = lowerExpr(e.expr, binds);
       if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {
@@ -881,7 +925,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const { premises, conclusion } = flattenImpl(e);
         return {
           kind: "implies",
-          premises: premises.map(p => transformExpr(p.ty.kind === "optional" || p.ty.kind === "nullish" ? asCondition(p) : p)),
+          premises: premises.map(p => transformExpr(p.ty.kind === "optional" || p.ty.kind === "nullish" ? asCondition(p) : asBoolLogical(p))),
           conclusion: transformExpr(conclusion),
         };
       }
@@ -1712,46 +1756,12 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const no = lowerArm(e.else, binds);
       yes.expr = wrapBranch(yes.expr, e.then, e.ty);
       no.expr = wrapBranch(no.expr, e.else, e.ty);
-      if (binds && (yes.binds.length || no.binds.length)) {
-        const name = branchTemp(binds, e.ty);
-        binds.push({ kind: "if", cond, then: assignArm(name, yes), else: assignArm(name, no) });
-        return varE(name);
-      }
-      return { kind: "if", cond, then: yes.expr, else: no.expr };
+      return lowerIf(cond, yes, no, e.ty, binds);
     }
 
-    case "optChain": {
-      if (e.obj.ty.kind === "nullish") {
-        const scrutinee = lowerExpr(e.obj, binds);
-        const binder = freshName(`_oc${_liftCounter++}_val`);
-        const bodyT = applyChain({ kind: "var", name: binder, ty: e.obj.ty.inner }, e.chain);
-        let valBody = lowerExpr(bodyT, binds);
-        let absentBody: Expr;
-        if (e.ty.kind === "nullish") {
-          valBody = wrapNullishBranch(valBody, bodyT);
-          absentBody = { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [] };
-        } else {
-          valBody = wrapOptionalBranch(valBody, bodyT);
-          absentBody = { kind: "constructor", name: "none", type: "Option", args: [] };
-        }
-        return nullishMatch(scrutinee, binder, valBody, absentBody);
-      }
-      // Narrow should have rewritten non-nullish optChain to someMatch.
-      throw new Error(`optChain reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
-    }
-
-    case "nullish": {
-      if (e.left.ty.kind === "nullish") {
-        const scrutinee = lowerExpr(e.left, binds);
-        const binder = freshName(`_oc${_liftCounter++}_val`);
-        const rawBinder: TExpr = { kind: "var", name: binder, ty: e.left.ty.inner };
-        const right = lowerExpr(e.right, binds);
-        return nullishMatch(scrutinee, binder,
-          wrapBranch(varE(binder), rawBinder, e.ty), wrapBranch(right, e.right, e.ty));
-      }
-      // Narrow should have rewritten non-nullish ?? to someMatch.
-      throw new Error(`nullish reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 300)}`);
-    }
+    case "optChain":
+    case "nullish":
+      throw new Error(`${e.kind} reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
 
     case "havoc":
       // Dafny's * only works in var/assign positions — lift to own declaration
@@ -1781,7 +1791,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
 
     case "someMatch": {
       const scrutinee = lowerExpr(e.scrutinee, binds);
-      const path = asTAccessPath(e.scrutinee);
+      const path = e.preBound ? null : asTAccessPath(e.scrutinee);
       // Path scrutinees need substitution; complex scrutinees already use
       // the binder. Keep lifted calls in the arm that introduces that binder.
       const replaced = path
@@ -1791,15 +1801,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const none = lowerArm(e.noneBody, binds);
       some.expr = wrapBranch(some.expr, e.someBody, e.ty);
       none.expr = wrapBranch(none.expr, e.noneBody, e.ty);
+      const nullish = isNullishStorageTy(e.scrutinee.ty);
       if (binds && (some.binds.length || none.binds.length)) {
-        const name = branchTemp(binds, e.ty);
-        binds.push({ kind: "match", scrutinee, arms: [
-          { pattern: pCtor("some", e.binder), body: assignArm(name, some) },
-          { pattern: pCtor("none"), body: assignArm(name, none) },
-        ] });
-        return varE(name);
+        const ref = bindScrutinee(scrutinee, e.scrutinee.ty, binds);
+        return liftBranch(e.ty, binds, finish => ({
+          kind: "match", scrutinee: ref,
+          arms: [
+            { pattern: pCtor(nullish ? "nullishValue" : "some", e.binder), body: finish(some) },
+            { pattern: nullish ? pWild() : pCtor("none"), body: finish(none) },
+          ],
+        }));
       }
-      return optionMatch(scrutinee, e.binder, some.expr, none.expr);
+      const match = nullish ? nullishMatch : optionMatch;
+      return match(scrutinee, e.binder, some.expr, none.expr);
     }
 
     case "tagMatch": {
@@ -2485,15 +2499,12 @@ let _cmpCounter = 0;
 // from firing inside specifications.
 let _inSpec = false;
 
-function transformSpecExpr(e: TExpr): Expr {
+function inSpec<T>(f: () => T): T {
   const prev = _inSpec;
   _inSpec = true;
-  try {
-    return transformExpr(e);
-  } finally {
-    _inSpec = prev;
-  }
+  try { return f(); } finally { _inSpec = prev; }
 }
+const transformSpecExpr = (e: TExpr): Expr => inSpec(() => transformExpr(asBoolLogical(e)));
 
 /** Resolve a named type alias in `typeDecls` to its underlying type. */
 function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
@@ -2566,13 +2577,13 @@ function transformDecreasesExpr(e: TExpr): Expr {
   if (_opts.backend === "lean") {
     const natExpr = tryLowerAsNat(e);
     if (natExpr) return natExpr;
-    const lowered = transformSpecExpr(e);
+    const lowered = inSpec(() => transformExpr(e));
     if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
       return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
     }
     return lowered;
   }
-  return transformSpecExpr(e);
+  return inSpec(() => transformExpr(e));
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
@@ -3003,10 +3014,10 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "ghostLet":
-      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: transformSpecExpr(s.init) }];
+      return [{ kind: "ghostLet", name: s.name, type: s.ty, value: inSpec(() => transformExpr(s.init)) }];
 
     case "ghostAssign":
-      return [{ kind: "ghostAssign", target: s.target, value: transformSpecExpr(s.value) }];
+      return [{ kind: "ghostAssign", target: s.target, value: inSpec(() => transformExpr(s.value)) }];
 
     case "assert":
       return [{ kind: "assert", expr: transformSpecExpr(s.expr), assumed: s.assumed }];
@@ -3200,47 +3211,6 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
   const scrutinee: Expr = ef ? ef.scrutinee : lowerExpr(s.expr, binds);
   return { kind: "match", scrutinee, arms, ...(ctorDecl ? { unionType: ctorDecl.name } : {}) };
 }
-
-/** A pure access path — chain of field accesses rooted at a var. */
-interface AccessPath { rootVar: string; fields: string[] }
-
-function asTAccessPath(e: TExpr): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, fields: [] };
-  if (e.kind === "checkedUnwrap") return asTAccessPath(e.expr);
-  if (e.kind === "field") {
-    const inner = asTAccessPath(e.obj);
-    if (!inner) return null;
-    return { rootVar: inner.rootVar, fields: [...inner.fields, e.field] };
-  }
-  return null;
-}
-
-/** Does TExpr `e` match the given access path exactly? */
-function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
-  const collected: string[] = [];
-  let cur = e;
-  while (cur.kind === "field" || cur.kind === "checkedUnwrap") {
-    if (cur.kind === "field") { collected.unshift(cur.field); cur = cur.obj; }
-    else { cur = cur.expr; }
-  }
-  if (cur.kind !== "var" || cur.name !== path.rootVar) return false;
-  if (collected.length !== path.fields.length) return false;
-  return collected.every((f, i) => f === path.fields[i]);
-}
-
-/** Replace every read of `path` with `var(binder, binderTy)`. Extraction
- *  leaves no binding that shadows another (see LexicalNames), so the name
- *  identifies the variable, also inside a lambda that captures it. */
-function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
-  return mapTExpr(expr, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
-}
-
-function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
-  return stmts.map(s => mapTStmt(s, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
-}
-
 
 // ── Pure function generation ─────────────────────────────────
 
@@ -3680,7 +3650,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       for (const e of fn.ensures) {
         const m = ensuresToMatch(e, mod.typeDecls);
         if (m) ensures.push(m);
-        else ensures.push(transformExpr(e));
+        else ensures.push(transformExpr(asBoolLogical(e)));
       }
     } finally {
       _inSpec = prevInSpec;
@@ -3729,7 +3699,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       returnType: fn.returnTy,
       requires: fn.requires.map(transformSpecExpr),
       ensures,
-      decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+      decreases: fn.decreases ? inSpec(() => transformExpr(fn.decreases!)) : null,
       body,
     };
   });

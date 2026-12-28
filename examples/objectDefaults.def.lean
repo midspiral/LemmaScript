@@ -43,12 +43,12 @@ method lazyDefault (options : NullableOptions) returns (res : Option Int)
   ensures ensures_3: (∀ (_h1 : ((options.limit).isValue) = true), (match res with | .some _value => _value == ((options.limit).get (by grind)) | .none => false) : Prop)
   do
     let _destr4 := options.limit
-    let mut _branch0 : Option Int := (default : Option Int)
-    if (_destr4).isUndefined then
-      let _t0 ← checkedDefault ((options.limit).isUndefined)
-      _branch0 := Option.some _t0
-    else
-      _branch0 := (match _destr4 with | .value _value => Option.some _value | .null => Option.none | .undefined => Option.none)
+    let _branch0 : Option Int ← (do
+      if (_destr4).isUndefined then
+        let _t0 ← checkedDefault ((options.limit).isUndefined)
+        return Option.some _t0
+      else
+        return (match _destr4 with | .value _value => Option.some _value | .null => Option.none | .undefined => Option.none))
     let limit := _branch0
     return limit
 
@@ -57,13 +57,13 @@ method lazyOptionalDefault (options : Options) returns (res : Int)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
   do
     let _destr5 := options.limit
-    let mut _branch1 : Int := (default : Int)
-    if h__destr5 : (_destr5).isSome = true then
-      let __destr5_val := (_destr5).get h__destr5
-      _branch1 := __destr5_val
-    else
-      let _t1 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
-      _branch1 := _t1
+    let _branch1 : Int ← (do
+      if h__destr5 : (_destr5).isSome = true then
+        let __destr5_val := (_destr5).get h__destr5
+        return __destr5_val
+      else
+        let _t1 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
+        return _t1)
     let limit := _branch1
     return limit
 
@@ -72,26 +72,26 @@ method checkedPresent (value : Option Int) returns (res : Option Int)
   ensures ensures_1: ((match value with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match value with | .some _value_val => (match res with | .some _value => _value == 10 | .none => false) | .none => true) : Prop)
   do
-    let mut _branch2 : Option Int := (default : Option Int)
-    if h_value : (value).isSome = true then
-      let _value_val := (value).get h_value
-      let _t2 ← checkedDefault (_value_val ≥ 0)
-      _branch2 := Option.some _t2
-    else
-      _branch2 := Option.none
+    let _branch2 : Option Int ← (do
+      if h_value : (value).isSome = true then
+        let _value_val := (value).get h_value
+        let _t2 ← checkedDefault (_value_val ≥ 0)
+        return Option.some _t2
+      else
+        return Option.none)
     return _branch2
 
 method coalesceDefault (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
   do
-    let mut _branch3 : Int := (default : Int)
-    if h_options_limit : (options.limit).isSome = true then
-      let _oc0_val := (options.limit).get h_options_limit
-      _branch3 := _oc0_val
-    else
-      let _t3 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
-      _branch3 := _t3
+    let _branch3 : Int ← (do
+      if h_options_limit : (options.limit).isSome = true then
+        let _oc0_val := (options.limit).get h_options_limit
+        return _oc0_val
+      else
+        let _t3 ← checkedDefault ((match options.limit with | .some _ => false | .none => true))
+        return _t3)
     return _branch3
 
 method mapDefault (map : Std.HashMap String Int) (key : String) returns (res : Int)
@@ -101,13 +101,13 @@ method mapDefault (map : Std.HashMap String Int) (key : String) returns (res : I
     let mut _destr6 : Std.HashMap String Int := map
     let _destr7 := key
     let _destr8 := _destr6.get? _destr7
-    let mut _branch4 : Int := (default : Int)
-    if h__destr8 : (_destr8).isSome = true then
-      let __destr8_val := (_destr8).get h__destr8
-      _branch4 := __destr8_val
-    else
-      let _t4 ← checkedDefault (if map.contains key then false else true)
-      _branch4 := _t4
+    let _branch4 : Int ← (do
+      if h__destr8 : (_destr8).isSome = true then
+        let __destr8_val := (_destr8).get h__destr8
+        return __destr8_val
+      else
+        let _t4 ← checkedDefault (if map.contains key then false else true)
+        return _t4)
     let value := _branch4
     let mut rest : Std.HashMap String Int := _destr6.erase _destr7
     assertGadget (¬(rest.contains key))
