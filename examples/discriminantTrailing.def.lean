@@ -7,6 +7,7 @@ import «discriminantTrailing.types»
 set_option velvet.semantics.termination "total"
 
 method classify (s : Shape) returns (res : String)
+  ensures ensures_pure: (res = Pure.classify s : Prop)
   do
     return Pure.classify s
 
@@ -14,8 +15,8 @@ method tally (s : Shape) returns (res : Int)
   ensures ensures_1: (res ≥ 10 : Prop)
   do
     let mut n : Int := 0
-    if (match s with | .circle => true | _ => false) then
+    if s = Shape.circle then
       n := 1
-    else if (match s with | .square => true | _ => false) then
+    else if s = Shape.square then
       n := 2
     return n + 10

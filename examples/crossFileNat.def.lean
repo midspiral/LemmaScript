@@ -9,5 +9,6 @@ set_option velvet.semantics.termination "total"
 method useNatHelpers (k : Nat) returns (res : Int)
   ensures ensures_1: (res = k + k : Prop)
   ensures ensures_2: (res ≥ 0 : Prop)
+  ensures ensures_pure: (res = Pure.useNatHelpers k : Prop)
   do
     return Pure.useNatHelpers k

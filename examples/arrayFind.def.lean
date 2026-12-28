@@ -7,9 +7,11 @@ import «arrayFind.types»
 set_option velvet.semantics.termination "total"
 
 method lookup (entries : Array Entry) (key : String) returns (res : Int)
+  ensures ensures_pure: (res = Pure.lookup entries key : Prop)
   do
     return Pure.lookup entries key
 
 method hasEntry (entries : Array Entry) (key : String) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.hasEntry entries key : Prop)
   do
     return Pure.hasEntry entries key

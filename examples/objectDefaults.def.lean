@@ -10,6 +10,7 @@ set_option velvet.semantics.termination "total"
 method readLimit (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.readLimit options : Prop)
   do
     return Pure.readLimit options
 
@@ -17,6 +18,7 @@ method nullableLimit (options : NullableOptions) returns (res : Option Int)
   ensures ensures_1: ((options.limit).isUndefined → (match res with | .some _value => _value == 10 | .none => false) : Prop)
   ensures ensures_2: ((options.limit).isNull → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_3: (∀ (_h0 : ((options.limit).isValue) = true), (match res with | .some _value => _value == ((options.limit).get (by grind)) | .none => false) : Prop)
+  ensures ensures_pure: (res = Pure.nullableLimit options : Prop)
   do
     return Pure.nullableLimit options
 
@@ -24,6 +26,7 @@ method dependentDefault (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.next with | .some _options_next_val => res = _options_next_val | .none => true) : Prop)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => (match options.next with | .some _ => false | .none => true) → res = _options_limit_val + 1 | .none => true) : Prop)
   ensures ensures_3: ((match options.next with | .some _ => false | .none => true) → (match options.limit with | .some _ => false | .none => true) → res = 11 : Prop)
+  ensures ensures_pure: (res = Pure.dependentDefault options : Prop)
   do
     return Pure.dependentDefault options
 
@@ -132,6 +135,7 @@ method mapDependentDefault (map : Std.HashMap String Int) (first : String) (seco
 
 method mixedRecordDefaults (options : Options) returns (res : Int)
   ensures ensures_1: (res = (match options.limit with | .some _options_limit_val => _options_limit_val | .none => 10) + (match options.next with | .some _options_next_val => _options_next_val | .none => 20) : Prop)
+  ensures ensures_pure: (res = Pure.mixedRecordDefaults options : Prop)
   do
     return Pure.mixedRecordDefaults options
 
@@ -151,11 +155,13 @@ method numericMapDefaults (map : Std.HashMap Int Int) (key : Int) returns (res :
 
 method stringMapNumericDefault (map : Std.HashMap String Int) returns (res : Int)
   ensures ensures_1: (res = ((if _h8 : (if map.contains "0" then false else true) = true then (10) else (((map.get? "0").get (by grind))))) : Prop)
+  ensures ensures_pure: (res = Pure.stringMapNumericDefault map : Prop)
   do
     return Pure.stringMapNumericDefault map
 
 method selectedValue (map : Std.HashMap String Int) (key : String) returns (res : Option Int)
   ensures ensures_1: (res = map.get? key : Prop)
+  ensures ensures_pure: (res = Pure.selectedValue map key : Prop)
   do
     return Pure.selectedValue map key
 

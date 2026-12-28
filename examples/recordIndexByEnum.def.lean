@@ -8,15 +8,18 @@ set_option velvet.semantics.termination "total"
 
 method budgetFor (b : Budgets) (level : Level) returns (res : Int)
   ensures ensures_1: (res = b.low ∨ res = b.medium ∨ res = b.high : Prop)
+  ensures ensures_pure: (res = Pure.budgetFor b level : Prop)
   do
     return Pure.budgetFor b level
 
 method maybeBudget (b : OptBudgets) (level : String) returns (res : Option Int)
   ensures ensures_1: (res = b.low ∨ res = b.high : Prop)
+  ensures ensures_pure: (res = Pure.maybeBudget b level : Prop)
   do
     return Pure.maybeBudget b level
 
 method lowOrMid (b : Budgets) (level : String) returns (res : Int)
   ensures ensures_1: (res = b.low ∨ res = b.medium : Prop)
+  ensures ensures_pure: (res = Pure.lowOrMid b level : Prop)
   do
     return Pure.lowOrMid b level

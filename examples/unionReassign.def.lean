@@ -65,11 +65,13 @@ method popUnionField (input : Bag) returns (res : Int)
 method makeA  returns (res : Colliding)
   ensures ensures_1: ((match res with | .a .. => true | _ => false) : Prop)
   ensures ensures_2: ((match res with | .a _v => _v | _ => (default : Int)) = 5 : Prop)
+  ensures ensures_pure: (res = Pure.makeA : Prop)
   do
     return Pure.makeA
 
 method bumpMixed (sh : MixedOpt) (nextVal : Int) returns (res : MixedOpt)
   ensures ensures_1: ((match sh with | .a _sh_value => (match res with | .a .. => true | _ => false) ∧ (match res with | .a _v => _v | _ => (default : Int)) = nextVal | _ => true) : Prop)
   ensures ensures_2: ((match sh with | .b _sh_value => (match res with | .b .. => true | _ => false) ∧ (match (match res with | .b _v => _v | _ => (default : Option Int)) with | .some _value => _value == nextVal | .none => false) | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.bumpMixed sh nextVal : Prop)
   do
     return Pure.bumpMixed sh nextVal

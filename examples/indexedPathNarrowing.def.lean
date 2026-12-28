@@ -9,6 +9,7 @@ set_option velvet.semantics.termination "total"
 method firstVersion (rs : Array R) returns (res : Array String)
   ensures ensures_1: (∀ (_h1 : rs.size > 0), ∀ (_h0 : ((match (rs[0]!).version with | .some _ => true | .none => false)) = true), res = #[(((rs[0]!).version).get (by grind))] : Prop)
   ensures ensures_2: (rs.size = 0 ∨ (match (rs[0]!).version with | .some _ => false | .none => true) → res.size = 0 : Prop)
+  ensures ensures_pure: (res = Pure.firstVersion rs : Prop)
   do
     return Pure.firstVersion rs
 
@@ -16,6 +17,7 @@ method versions (rs : Array R) returns (res : Array String)
   ensures ensures_1: (rs.size = 0 → res.size = 0 : Prop)
   ensures ensures_2: (∀ (_h3 : rs.size > 0), ∀ (_h2 : ((match (rs[0]!).version with | .some _ => true | .none => false)) = true), res = #[(((rs[0]!).version).get (by grind))] ++ Pure.versions (rs.extract 1 rs.size) : Prop)
   ensures ensures_3: (rs.size > 0 → (match (rs[0]!).version with | .some _ => false | .none => true) → res = Pure.versions (rs.extract 1 rs.size) : Prop)
+  ensures ensures_pure: (res = Pure.versions rs : Prop)
   do
     return Pure.versions rs
 
@@ -43,6 +45,7 @@ method lookupVersion (m : Std.HashMap String R) (k : String) returns (res : Arra
   ensures ensures_1: (∀ (_h13 : (m.contains k) = true), ∀ (_h12 : ((match (m.get! k).version with | .some _ => true | .none => false)) = true), res = #[(((m.get! k).version).get (by grind))] : Prop)
   ensures ensures_2: (¬(m.contains k) → res.size = 0 : Prop)
   ensures ensures_3: (m.contains k → (match (m.get! k).version with | .some _ => false | .none => true) → res.size = 0 : Prop)
+  ensures ensures_pure: (res = Pure.lookupVersion m k : Prop)
   do
     return Pure.lookupVersion m k
 
@@ -50,5 +53,6 @@ method requireMapVersion (m : Std.HashMap String R) (k : String) returns (res : 
   requires require_1: (m.contains k : Prop)
   requires require_2: ((match (m.get! k).version with | .some _ => true | .none => false) : Prop)
   ensures ensures_1: (∀ (_h14 : ((match (m.get! k).version with | .some _ => true | .none => false)) = true), res = #[(((m.get! k).version).get (by grind))] : Prop)
+  ensures ensures_pure: (res = Pure.requireMapVersion m k : Prop)
   do
     return Pure.requireMapVersion m k

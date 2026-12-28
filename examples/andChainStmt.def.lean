@@ -8,11 +8,13 @@ set_option velvet.semantics.termination "total"
 
 method total (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = xs.size : Prop)
+  ensures ensures_pure: (res = Pure.total xs : Prop)
   do
     return Pure.total xs
 
 method use (v : Int) returns (res : Int)
   ensures ensures_1: (res = v : Prop)
+  ensures ensures_pure: (res = Pure.use v : Prop)
   do
     return Pure.use v
 
@@ -49,5 +51,6 @@ method fieldPath (b : Box) returns (res : Unit)
 
 method plain (p : Bool) (q : Bool) returns (res : Bool)
   ensures ensures_1: (res = (p ∧ q) : Prop)
+  ensures ensures_pure: (res = Pure.plain p q : Prop)
   do
     return Pure.plain p q

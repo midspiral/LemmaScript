@@ -8,22 +8,26 @@ set_option velvet.semantics.termination "total"
 
 method isSafeInteger (n : Int) returns (res : Bool)
   ensures ensures_1: (res ↔ -9007199254740991 ≤ n ∧ n ≤ 9007199254740991 : Prop)
+  ensures ensures_pure: (res = Pure.isSafeInteger n : Prop)
   do
     return Pure.isSafeInteger n
 
 method isSafeBigInt (n : Int) returns (res : Bool)
   ensures ensures_1: (¬(res) : Prop)
+  ensures ensures_pure: (res = Pure.isSafeBigInt n : Prop)
   do
     return Pure.isSafeBigInt n
 
 method integerBoundaries  returns (res : Bool)
   ensures ensures_1: (res : Prop)
+  ensures ensures_pure: (res = Pure.integerBoundaries : Prop)
   do
     return Pure.integerBoundaries
 
 method isSafeBigIntQuotient (a : Int) (b : Int) returns (res : Bool)
   requires require_1: (b ≠ 0 : Prop)
   ensures ensures_1: (¬(res) : Prop)
+  ensures ensures_pure: (res = Pure.isSafeBigIntQuotient a b : Prop)
   do
     return Pure.isSafeBigIntQuotient a b
 

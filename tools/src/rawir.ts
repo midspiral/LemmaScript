@@ -301,6 +301,8 @@ export interface RawExtern {
   ensures: string[];       // copied `//@ ensures` annotation strings
   impure: boolean;         // effective call-by-call nondeterminism (Dafny method)
   pureEnsures?: "inline" | "lemma";  // explicit //@ inline-ensures or //@ lemma-ensures on a same-file //@ extern (rejected by Dafny)
+  /** Lean module base of the file this extern was imported from (absent for local //@ extern). */
+  sourceModule?: string;
 }
 
 export interface RawModule {

@@ -7,10 +7,12 @@ import «binarySearch.spec»
 set_option velvet.semantics.termination "total"
 
 method sortedFrom (arr : Array Int) (i : Nat) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.sortedFrom arr i : Prop)
   do
     return Pure.sortedFrom arr i
 
 method sorted (arr : Array Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.sorted arr : Prop)
   do
     return Pure.sorted arr
 

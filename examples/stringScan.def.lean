@@ -10,6 +10,7 @@ set_option velvet.semantics.termination "total"
 method nextAt (s : String) (c : String) («from» : Int) returns (res : Int)
   requires require_1: (c.length > 0 : Prop)
   ensures ensures_1: (res = -1 ∨ 0 ≤ res ∧ res + c.length ≤ s.length ∧ JSString.slice s res (res + c.length) = c : Prop)
+  ensures ensures_pure: (res = Pure.nextAt s c «from» : Prop)
   do
     return Pure.nextAt s c «from»
 

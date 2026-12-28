@@ -9,33 +9,39 @@ set_option velvet.semantics.termination "total"
 method delKey (d : Std.HashMap String Int) (k : String) returns (res : Std.HashMap String Int)
   ensures ensures_1: (¬(res.contains k) : Prop)
   ensures ensures_2: (∀ j : String, j ≠ k → d.contains j → res.contains j ∧ res.get! j = d.get! j : Prop)
+  ensures ensures_pure: (res = Pure.delKey d k : Prop)
   do
     return Pure.delKey d k
 
 method single (n : Int) returns (res : Array Int)
   ensures ensures_1: (res.size = 1 : Prop)
   ensures ensures_2: (res[0]! = n : Prop)
+  ensures ensures_pure: (res = Pure.single n : Prop)
   do
     return Pure.single n
 
 method anyOdd (n : Int) returns (res : Bool)
   ensures ensures_1: (res → Int.tmod n 2 = 1 : Prop)
   ensures ensures_2: (Int.tmod n 2 = 1 → res : Prop)
+  ensures ensures_pure: (res = Pure.anyOdd n : Prop)
   do
     return Pure.anyOdd n
 
 method underscoreVsMangled (i_x : Int) returns (res : Int)
   ensures ensures_1: (res = i_x : Prop)
+  ensures ensures_pure: (res = Pure.underscoreVsMangled i_x : Prop)
   do
     return Pure.underscoreVsMangled i_x
 
 method keywordVsMangled («match» : Int) returns (res : Int)
   ensures ensures_1: (res = «match» : Prop)
+  ensures ensures_pure: (res = Pure.keywordVsMangled «match» : Prop)
   do
     return Pure.keywordVsMangled «match»
 
 method passThrough (res : Int) returns (res' : Int)
   ensures ensures_1: (res' = res + 0 : Prop)
+  ensures ensures_pure: (res' = Pure.passThrough res : Prop)
   do
     return Pure.passThrough res
 
@@ -57,6 +63,7 @@ method sumTo (x : Int) returns (res' : Int)
 
 method callee (x : Int) returns (res : Int)
   ensures ensures_1: (res = x + 1 : Prop)
+  ensures ensures_pure: (res = Pure.callee x : Prop)
   do
     return Pure.callee x
 
@@ -71,6 +78,7 @@ method tempClash (_t0 : Int) (i_t0 : Int) returns (res : Int)
 
 method someEscCollision (_x : Int) (i_x : Int) returns (res : Bool)
   ensures ensures_1: (res → _x > 0 : Prop)
+  ensures ensures_pure: (res = Pure.someEscCollision _x i_x : Prop)
   do
     return Pure.someEscCollision _x i_x
 
@@ -84,25 +92,30 @@ method resAssignOnly (x : Int) returns (res' : Int)
 method constructorVsLocal (error : String) returns (res : ClashVerdict)
   ensures ensures_1: ((match res with | .error .. => true | _ => false) : Prop)
   ensures ensures_2: ((match res with | .error _result_error => _result_error = error | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.constructorVsLocal error : Prop)
   do
     return Pure.constructorVsLocal error
 
 method isRpcError (verdict : HyphenVerdict) returns (res : Bool)
   ensures ensures_1: (res → (match verdict with | .«rpc-error» .. => true | _ => false) : Prop)
+  ensures ensures_pure: (res = Pure.isRpcError verdict : Prop)
   do
     return Pure.isRpcError verdict
 
 method _foo (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
+  ensures ensures_pure: (res = Pure._foo x : Prop)
   do
     return Pure._foo x
 
 method i_foo (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
+  ensures ensures_pure: (res = Pure.i_foo x : Prop)
   do
     return Pure.i_foo x
 
 method useBox (b : _Box) returns (res : Int)
   ensures ensures_1: (res = b.x : Prop)
+  ensures ensures_pure: (res = Pure.useBox b : Prop)
   do
     return Pure.useBox b

@@ -12,12 +12,12 @@ deriving Repr, Inhabited, DecidableEq
 inductive ArrayOf_a_b_Or_number where
   | ArrayBranch (arr : Array String) : ArrayOf_a_b_Or_number
   | NonArrayBranch (val : Int) : ArrayOf_a_b_Or_number
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive ArrayOf_a_b_Or_number_2 where
   | ArrayBranch (arr : Array String) : ArrayOf_a_b_Or_number_2
   | NonArrayBranch (val : Int) : ArrayOf_a_b_Or_number_2
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

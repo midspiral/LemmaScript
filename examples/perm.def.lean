@@ -9,27 +9,32 @@ set_option velvet.semantics.termination "total"
 method countOn (xs : Array Bool) returns (res : Int)
   ensures ensures_1: (0 ≤ res : Prop)
   ensures ensures_2: (res ≤ xs.size : Prop)
+  ensures ensures_pure: (res = Pure.countOn xs : Prop)
   do
     return Pure.countOn xs
 
 method permRefl (xs : Array Bool) returns (res : Bool)
   ensures ensures_1: ((xs.toList).Perm (xs.toList) : Prop)
+  ensures ensures_pure: (res = Pure.permRefl xs : Prop)
   do
     return Pure.permRefl xs
 
 method permSymm (xs : Array Bool) (ys : Array Bool) returns (res : Bool)
   requires require_1: ((xs.toList).Perm (ys.toList) : Prop)
   ensures ensures_1: ((ys.toList).Perm (xs.toList) : Prop)
+  ensures ensures_pure: (res = Pure.permSymm xs ys : Prop)
   do
     return Pure.permSymm xs ys
 
 method permConcatComm (xs : Array Bool) (ys : Array Bool) returns (res : Bool)
   ensures ensures_1: (((xs ++ ys).toList).Perm ((ys ++ xs).toList) : Prop)
+  ensures ensures_pure: (res = Pure.permConcatComm xs ys : Prop)
   do
     return Pure.permConcatComm xs ys
 
 method countOnPerm (xs : Array Bool) (ys : Array Bool) returns (res : Bool)
   requires require_1: ((xs.toList).Perm (ys.toList) : Prop)
   ensures ensures_1: (Pure.countOn xs = Pure.countOn ys : Prop)
+  ensures ensures_pure: (res = Pure.countOnPerm xs ys : Prop)
   do
     return Pure.countOnPerm xs ys

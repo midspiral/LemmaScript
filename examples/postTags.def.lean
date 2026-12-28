@@ -10,15 +10,18 @@ method hasTagFrom (tags : Array String) (tag : String) («from» : Int) returns 
   requires require_1: (0 ≤ «from» : Prop)
   requires require_2: («from» ≤ tags.size : Prop)
   ensures ensures_1: (res = true → ∃ k : Nat, k < tags.size ∧ tags[k]! = tag : Prop)
+  ensures ensures_pure: (res = Pure.hasTagFrom tags tag «from» : Prop)
   do
     return Pure.hasTagFrom tags tag «from»
 
 method visibility (post : Post) returns (res : String)
   ensures ensures_1: (res = "draft" ∨ res = "live" : Prop)
+  ensures ensures_pure: (res = Pure.visibility post : Prop)
   do
     return Pure.visibility post
 
 method hasTag (post : Post) (tag : String) returns (res : Bool)
   ensures ensures_1: ((match post.tags with | .some _ => false | .none => true) → res = false : Prop)
+  ensures ensures_pure: (res = Pure.hasTag post tag : Prop)
   do
     return Pure.hasTag post tag

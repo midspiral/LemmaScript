@@ -3040,6 +3040,7 @@ export function resolveModule(raw: RawModule): TModule {
       ensures: resolveClauses("ensures", ensuresCtx),
       impure: ext.impure,
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
+      ...(ext.sourceModule !== undefined ? { sourceModule: ext.sourceModule } : {}),
     };
   });
   const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };

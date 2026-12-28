@@ -8,6 +8,7 @@ set_option velvet.semantics.termination "total"
 
 method transition (state : State) (event : Event) returns (res : State)
   ensures ensures_1: (event = Event.timeout → res = State.idle : Prop)
+  ensures ensures_pure: (res = Pure.transition state event : Prop)
   do
     return Pure.transition state event
 

@@ -137,6 +137,7 @@ function constantTruthiness(e: TExpr): boolean | null {
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
+let _leanImportedPureFns: Set<string> = new Set();
 /** Lean `while`-condition lowering (#465): same-file top-level declarations
  *  that actually emitted a `Pure` mirror (safe to emit as `Pure.<fn>` in a
  *  Velvet `while` guard). As with other Lean `Pure.` call sites (lambdas, HOFs,
@@ -1476,6 +1477,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return nullishToOptionMatch(lowerExpr(e.args[0], binds));
       }
       let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
+      if (_opts.backend === "lean" && _leanImportedPureFns.has(e.fn.name)) {
+        prefix = "Pure.";
+      }
       if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn && _leanWhilePureMirrors.has(e.fn.name)) {
         prefix = "Pure.";
       }
@@ -1711,7 +1715,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Set with initial elements: new Set([a, b]) → {a, b}
       if (e.ty.kind === "set") return { kind: "app", fn: "SetLiteral", args: e.elems.map(el => lowerExpr(el, binds)) };
       if (e.ty.kind === "tuple") return { kind: "tupleLiteral", elems: e.elems.map(el => lowerExpr(el, binds)) };
-      return { kind: "arrayLiteral", elems: e.elems.map(el => lowerExpr(el, binds)) };
+      return { kind: "arrayLiteral", elems: e.elems.map(el => {
+        const lowered = lowerExpr(el, binds);
+        if (_opts.backend === "lean" && e.ty.kind === "array" && e.ty.elem.kind === "int" &&
+            (isNat(el.ty) || isGuaranteedLeanNat(el))) {
+          return asLeanInt(lowered);
+        }
+        return lowered;
+      }) };
 
     case "lambda": {
       if (e.params.some(p => p.rest || p.defaultValue)) {
@@ -2975,6 +2986,48 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "if": {
+      // On Lean, lowering `if (A && B) { T } else { E }` with a monadic `B` via
+      // `let mut _branch := A; if _branch then _branch := B; if _branch then T`
+      // loses the dependent guard `A` inside `T`, breaking `checkedUnwrap` /
+      // `checkedToNat` proofs in `T`. Preserve `A` in local scope via nested `if`.
+      if (_opts.backend === "lean" && s.cond.kind === "binop" && s.cond.op === "&&") {
+        const rightArm = liftMethodCalls(asCondition(s.cond.right));
+        if (rightArm.binds.length > 0) {
+          const thenStmts = transformStmts(s.then, typeDecls);
+          const elseStmts = transformStmts(s.else, typeDecls);
+          const needsGuard = (e: Expr) => e.kind === "checkedUnwrap" || e.kind === "checkedToNat";
+          if (anyExprInStmts(thenStmts, needsGuard)) {
+            const leftArm = liftMethodCalls(asCondition(s.cond.left));
+            if (elseStmts.length === 0) {
+              return [
+                ...leftArm.binds,
+                {
+                  kind: "if",
+                  cond: leftArm.expr,
+                  then: [...rightArm.binds, { kind: "if", cond: rightArm.expr, then: thenStmts, else: [] }],
+                  else: [],
+                },
+              ];
+            }
+            const elseFlag = freshName(`_else${_branchCounter++}`);
+            const setElse: Stmt = { kind: "assign", target: elseFlag, value: { kind: "bool", value: true } };
+            return [
+              ...leftArm.binds,
+              { kind: "let", name: elseFlag, type: { kind: "bool" }, mutable: true, value: { kind: "bool", value: false } },
+              {
+                kind: "if",
+                cond: leftArm.expr,
+                then: [
+                  ...rightArm.binds,
+                  { kind: "if", cond: rightArm.expr, then: thenStmts, else: [setElse] },
+                ],
+                else: [setElse],
+              },
+              { kind: "if", cond: varE(elseFlag), then: elseStmts, else: [] },
+            ];
+          }
+        }
+      }
       // Lift from condition only (Lean rule: don't lift from branches).
       const { binds, expr: cond } = liftMethodCalls(asCondition(s.cond));
       return [...binds, { kind: "if", cond, then: transformStmts(s.then, typeDecls), else: transformStmts(s.else, typeDecls) }];
@@ -3247,7 +3300,10 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         // immutable pure locals so Lean enforces the Nat type rather than silently
         // inferring Int (#429).
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
-        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        const type = _opts.backend === "lean" && (
+          containsNat(s.ty, resolveAliasTy) ||
+          (s.ty.kind === "int" && isGuaranteedLeanNat(s.init))
+        ) ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
@@ -3279,6 +3335,26 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
           };
         }
         throw new Error(`someMatch pure-body scrutinee must be a pure access path, got ${s.scrutinee.kind}`);
+      }
+      case "expr": {
+        // Functional collection updates on a bare variable (`m.set(k, v)`, `m.delete(k)`,
+        // `s.add(x)`, `s.delete(x)`, `arr.push(x)`, `arr.unshift(x)`) lower to a
+        // shadowing `let` in pure Lean bodies — in TypeScript, `const m2 = new Map(m); m2.set(k, v)`
+        // is the only idiomatic way to build an updated Map/Set.
+        if (_opts.backend === "lean" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
+            s.expr.fn.obj.kind === "var" &&
+            isMutatingCollectionMethod(s.expr.fn.obj.ty, s.expr.fn.field) &&
+            s.expr.fn.field !== "sort") {
+          const restExpr = transformPureBody(rest, typeDecls);
+          if (!restExpr) return null;
+          return {
+            kind: "let",
+            name: s.expr.fn.obj.name,
+            value: transformExpr(s.expr),
+            body: restExpr,
+          };
+        }
+        return null;
       }
       default: return null;
     }
@@ -3388,7 +3464,7 @@ function transformTypeDecl(d: TypeDeclInfo): Decl {
         name: v.name,
         fields: v.fields.map(f => ({ name: f.name, type: f.type! })),
       })),
-      deriving: ["Repr", "Inhabited"],
+      deriving: ["Repr", "Inhabited", "DecidableEq"],
     };
   } else if (d.kind === "alias") {
     return {
@@ -3458,11 +3534,16 @@ export function replaceVar(e: Expr, name: string, replacement: Expr): Expr {
 // ── Top-level transform ──────────────────────────────────────
 
 /** Transform for Lean backend — same logic, Lean options. */
-export function transformModuleLean(mod: TModule, specImport?: string, moduleBase?: string): { typesFile: Module | null; defFile: Module } {
+export function transformModuleLean(
+  mod: TModule,
+  specImport?: string,
+  moduleBase?: string,
+  leanImports: string[] = [],
+): { typesFile: Module | null; defFile: Module } {
   const prev = _opts;
   _opts = LEAN_OPTIONS;
   try {
-    return transformModule(mod, specImport, moduleBase);
+    return transformModule(mod, specImport, moduleBase, leanImports);
   } finally {
     _opts = prev;
   }
@@ -3479,7 +3560,7 @@ export function transformModuleDafny(mod: TModule): { typesFile: Module | null; 
   }
 }
 
-export function transformModule(mod: TModule, specImport?: string, moduleBaseOverride?: string): { typesFile: Module | null; defFile: Module } {
+export function transformModule(mod: TModule, specImport?: string, moduleBaseOverride?: string, leanImports: string[] = []): { typesFile: Module | null; defFile: Module } {
   _forofCounters.clear();
   _liftCounter = 0;
   _callbackCounter = 0;
@@ -3493,9 +3574,25 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _classNames = new Set(mod.classes.map(c => c.name));
   _classFields = new Map(mod.classes.map(c => [c.name, c.fields]));
   _neededKindHelpers = new Map();
-  _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
-  _leanWhilePureMirrors = new Set();
-  const typeDecls = mod.typeDecls.map(transformTypeDecl);
+  const leanImportSet = new Set(_opts.backend === "lean" ? leanImports : []);
+  _leanImportedPureFns = new Set(
+    (mod.externs ?? [])
+      .filter(ext => !ext.impure && ext.sourceModule !== undefined && leanImportSet.has(ext.sourceModule))
+      .map(ext => ext.flat),
+  );
+  _pureDefNames = new Set([
+    ...mod.functions.filter(f => f.isPure).map(f => f.name),
+    ..._leanImportedPureFns,
+  ]);
+  _leanWhilePureMirrors = new Set(_leanImportedPureFns);
+  const typeDecls = mod.typeDecls.map(d => {
+    const td = transformTypeDecl(d);
+    if (d.sourceModule !== undefined && leanImportSet.has(d.sourceModule) &&
+        (td.kind === "inductive" || td.kind === "structure" || td.kind === "type-alias" || td.kind === "opaque-type")) {
+      return { ...td, leanImported: true };
+    }
+    return td;
+  });
 
   // Module-level constants
   const constDecls: ConstDecl[] = (mod.constants ?? []).map(c => ({
@@ -3594,7 +3691,9 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // impure declarations become body-less methods with independent results.
   // Contracts come along in either case. A pure extern's `\result` denotes its
   // application; an impure extern keeps `\result` for the method out-parameter.
-  const externDecls: Decl[] = (mod.externs ?? []).map(ext => {
+  const externDecls: Decl[] = (mod.externs ?? [])
+    .filter(ext => !_leanImportedPureFns.has(ext.flat))
+    .map(ext => {
     _typeParams = typeParamSet(ext.typeParams);
     const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })) };
     return {
@@ -3786,7 +3885,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const opaqueImports: Decl[] = [...referenced]
     .filter(n => !knownTypeNames.has(n) && !allTypeParams.has(n))
     .map(n => ({ kind: "opaque-type" as const, name: n }));
-  const typesImports: string[] = ["LemmaScript"];
+  const typesImports: string[] = ["LemmaScript", ...(_opts.backend === "lean" ? leanImports.map(m => `«${m}.types»`) : [])];
   let typesFile: Module | null = null;
   const pureNamespace: Decl[] = pureDefs.length > 0
     ? [{ kind: "namespace", name: "Pure", decls: pureDefs }]
@@ -3795,7 +3894,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // by pure functions must precede `namespace Pure` in `.types.lean` (`.def.lean`
   // imports `.types.lean` and reuses them).
   const constantsInTypes = _opts.backend === "lean" && pureDefs.length > 0;
-  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
+  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0 || (_opts.backend === "lean" && leanImports.length > 0)) {
     // Declaration order differs by backend. Dafny allows forward references, so
     // externs go first to be in scope everywhere. Lean requires definition-before-use:
     // an extern's signature may reference a declared type (e.g. `estimateTokens(m: AgentMessage)`),

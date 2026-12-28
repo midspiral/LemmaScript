@@ -9,16 +9,19 @@ set_option velvet.semantics.termination "total"
 method swap (p : Int × String) returns (res : String × Int)
   ensures ensures_1: (res.1 = p.2 : Prop)
   ensures ensures_2: (res.2 = p.1 : Prop)
+  ensures ensures_pure: (res = Pure.swap p : Prop)
   do
     return Pure.swap p
 
 method middle (t : Int × String × Bool) returns (res : String)
   ensures ensures_1: (res = t.2.1 : Prop)
+  ensures ensures_pure: (res = Pure.middle t : Prop)
   do
     return Pure.middle t
 
 method addFirstTwo (p : Int × Int × String) returns (res : Int)
   ensures ensures_1: (res = p.1 + p.2.1 : Prop)
+  ensures ensures_pure: (res = Pure.addFirstTwo p : Prop)
   do
     return Pure.addFirstTwo p
 
@@ -40,5 +43,6 @@ method sumFirsts (pairs : Array (Int × String)) returns (res : Array Int)
 method homogeneousStaysSeq (xs : Array Int) returns (res : Int)
   requires require_1: (xs.size = 2 : Prop)
   ensures ensures_1: (res = xs[0]! + xs[1]! : Prop)
+  ensures ensures_pure: (res = Pure.homogeneousStaysSeq xs : Prop)
   do
     return Pure.homogeneousStaysSeq xs

@@ -291,6 +291,7 @@ export interface TExtern {
   ensures: TExpr[];
   impure: boolean;
   pureEnsures?: "inline" | "lemma";
+  sourceModule?: string;
 }
 
 export interface TModule {

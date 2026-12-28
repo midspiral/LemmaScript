@@ -8,6 +8,7 @@ set_option velvet.semantics.termination "total"
 
 method truncDivision  returns (res : Bool)
   ensures ensures_1: (res = true : Prop)
+  ensures ensures_pure: (res = Pure.truncDivision : Prop)
   do
     return Pure.truncDivision
 
@@ -15,33 +16,39 @@ method truncDiv (a : Int) (b : Int) returns (res : Int)
   requires require_1: (b ≠ 0 : Prop)
   ensures ensures_1: (b > 0 → a ≥ 0 → res ≥ 0 : Prop)
   ensures ensures_2: (b > 0 → a ≤ 0 → res ≤ 0 : Prop)
+  ensures ensures_pure: (res = Pure.truncDiv a b : Prop)
   do
     return Pure.truncDiv a b
 
 method truncNatQuotient (a : Nat) (b : Nat) returns (res : Int)
   requires require_1: (b > 0 : Prop)
   ensures ensures_1: (res = a / b : Prop)
+  ensures ensures_pure: (res = Pure.truncNatQuotient a b : Prop)
   do
     return Pure.truncNatQuotient a b
 
 method truncMixed (a : Int) (b : Nat) returns (res : Int)
   requires require_1: (b > 0 : Prop)
   ensures ensures_1: (res = (-(Int.tdiv ((-(a : Int))) b : Int)) : Prop)
+  ensures ensures_pure: (res = Pure.truncMixed a b : Prop)
   do
     return Pure.truncMixed a b
 
 method elementAt (xs : Array Int) (i : Nat) returns (res : Int)
   requires require_1: (i < xs.size : Prop)
   ensures ensures_1: (res = xs[i]! : Prop)
+  ensures ensures_pure: (res = Pure.elementAt xs i : Prop)
   do
     return Pure.elementAt xs i
 
 method truncInt (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
+  ensures ensures_pure: (res = Pure.truncInt x : Prop)
   do
     return Pure.truncInt x
 
 method roundInt (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
+  ensures ensures_pure: (res = Pure.roundInt x : Prop)
   do
     return Pure.roundInt x

@@ -322,6 +322,7 @@ function detectCrossFileExtern(
       requires: fnSig.requires,
       ensures: fnSig.ensures,
       impure,
+      sourceModule: leanModuleNameOf(signatureSource.getSourceFile()),
     } };
   }
 
@@ -370,7 +371,20 @@ function detectCrossFileExtern(
   const annots = collectFunctionAnnotations(externalDecl);
   const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
-  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure } };
+  const sourceModule = leanModuleNameOf(externalDecl.getSourceFile());
+  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure, sourceModule } };
+}
+
+/** Lean module base of a source file: `//@ lean-module <name>` override or basename without `.ts`. */
+function leanModuleNameOf(sf: SourceFile): string {
+  const m = sf.getFullText().match(/\/\/@ lean-module ([A-Za-z0-9_.\-]+)/);
+  if (m) return m[1];
+  return sf.getBaseNameWithoutExtension();
+}
+
+function stampSourceModule(decl: TypeDeclInfo, sf: SourceFile, currentFile: SourceFile): TypeDeclInfo {
+  if (sf === currentFile) return decl;
+  return { ...decl, sourceModule: leanModuleNameOf(sf) };
 }
 
 interface SpecRefs {
@@ -1236,7 +1250,7 @@ const KEYWORDS = ["requires", "ensures", "contract", "invariant", "decreases", "
 /** The other directives (SPEC §2.1) besides options, read by keyword elsewhere.
  *  `guarded` is consumed by lemmascript-guard's manifest sweep. */
 const DIRECTIVES = ["verify", "pure", "impure", "inline-ensures", "lemma-ensures", "skip", "extern", "havoc", "autohavoc", "assert", "assume",
-  "ghost", "declare-type", "backend", "lean-module", "guarded"];
+  "ghost", "declare-type", "backend", "lean-module", "lean-import", "guarded"];
 export type AnnotKind = (typeof KEYWORDS)[number];
 /** `line` is set only for annotations in the file being extracted. */
 interface Annotation { kind: AnnotKind; expr: string; line?: number }
@@ -3686,9 +3700,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractTypeDecl(d, extra);
-              typeDecls.push(...extra);
+              const dFile = d.getSourceFile();
+              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
               if (added) {
-                const emitted = added.name === resolvedName ? added : { ...added, name: resolvedName };
+                const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
+                const emitted = stampSourceModule(named, dFile, sourceFile);
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -3699,9 +3715,11 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractInterface(d, extra);
-              typeDecls.push(...extra);
+              const dFile = d.getSourceFile();
+              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
               if (added) {
-                const emitted = added.name === resolvedName ? added : { ...added, name: resolvedName };
+                const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
+                const emitted = stampSourceModule(named, dFile, sourceFile);
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -4183,15 +4201,22 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             const extra: TypeDeclInfo[] = [];
             const info = extractTypeDecl(decls[0], extra);
             if (info) {
-              typeDecls.push(...extra);
-              typeDecls.push(info.name === aliasName ? info : { ...info, name: aliasName });
+              const dFile = decls[0].getSourceFile();
+              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+              const named = info.name === aliasName ? info : { ...info, name: aliasName };
+              typeDecls.push(stampSourceModule(named, dFile, sourceFile));
               knownTypes.add(aliasName);
             }
           } else if (t.getProperties().length > 0) {
             // Alias declaration not available (e.g. intersection type) — extract from properties
             const extra: TypeDeclInfo[] = [];
             const info = extractRecord(aliasName, t, locationNode, undefined, extra);
-            if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(aliasName); }
+            if (info) {
+              const dFile = decls[0]?.getSourceFile() ?? sourceFile;
+              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+              typeDecls.push(stampSourceModule(info, dFile, sourceFile));
+              knownTypes.add(aliasName);
+            }
           }
         }
       }
@@ -4257,7 +4282,14 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (!knownTypes.has(name)) {
         const extra: TypeDeclInfo[] = [];
         info = extractRecord(name, t, locationNode, undefined, extra) ?? undefined;
-        if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(name); }
+        if (info) {
+          const dFile = canonicalSym?.getDeclarations()[0]?.getSourceFile() ?? sourceFile;
+          typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+          const stamped = stampSourceModule(info, dFile, sourceFile);
+          typeDecls.push(stamped);
+          info = stamped;
+          knownTypes.add(name);
+        }
       }
       // Local records are already known, but their field types can still be
       // imported. Follow their modeled fields too, respecting field overrides.

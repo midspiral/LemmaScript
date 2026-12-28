@@ -8,6 +8,7 @@ set_option velvet.semantics.termination "total"
 
 method weight (p : Perm) returns (res : Int)
   ensures ensures_1: (res ≥ 1 : Prop)
+  ensures ensures_pure: (res = Pure.weight p : Prop)
   do
     return Pure.weight p
 

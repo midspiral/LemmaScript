@@ -6,7 +6,7 @@ import LemmaScript
 inductive Shape where
   | circle (r : Int) : Shape
   | rect (w : Int) (h : Int) : Shape
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

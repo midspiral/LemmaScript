@@ -18,5 +18,5 @@ theorem hashset_size_le_insert [BEq α] [Hashable α] [EquivBEq α] [LawfulHasha
 @[grind, simp]
 theorem array_contains_getElem! [BEq α] [LawfulBEq α] [Inhabited α]
     (arr : Array α) (i : Nat) (h : i < arr.size) : arr.contains arr[i]! = true := by
-  rw [getElem!_pos arr i h, Array.contains_iff]
+  rw [getElem!_pos arr i h, Array.contains_iff_mem]
   exact Array.getElem_mem h

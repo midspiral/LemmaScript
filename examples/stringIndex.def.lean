@@ -9,6 +9,7 @@ set_option velvet.semantics.termination "total"
 
 method firstIsA (s : String) returns (res : Bool)
   ensures ensures_1: (res = (s.length > 0 ∧ (JSString.index (s) (0)) = "a") : Prop)
+  ensures ensures_pure: (res = Pure.firstIsA s : Prop)
   do
     return Pure.firstIsA s
 
@@ -18,6 +19,7 @@ method sameAt (s : String) (t : String) (i : Int) (j : Int) returns (res : Bool)
   requires require_3: (0 ≤ j : Prop)
   requires require_4: (j < t.length : Prop)
   ensures ensures_1: (res = (JSString.slice s i (i + 1) = JSString.slice t j (j + 1)) : Prop)
+  ensures ensures_pure: (res = Pure.sameAt s t i j : Prop)
   do
     return Pure.sameAt s t i j
 
@@ -26,5 +28,6 @@ method indexedChar (s : String) (i : Int) returns (res : String)
   requires require_2: (i < s.length : Prop)
   ensures ensures_1: (res.length = 1 : Prop)
   ensures ensures_2: (res = JSString.slice s i (i + 1) : Prop)
+  ensures ensures_pure: (res = Pure.indexedChar s i : Prop)
   do
     return Pure.indexedChar s i
