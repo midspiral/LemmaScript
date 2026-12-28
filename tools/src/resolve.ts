@@ -13,7 +13,7 @@ import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
-import { freshName } from "./names.js";
+import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
 import {
@@ -77,11 +77,20 @@ function extend(env: Env | null, name: string, ty: Ty): Env {
   return { name, ty, parent: env };
 }
 
+function envContains(env: Env | null, name: string): boolean {
+  for (let cur = env; cur; cur = cur.parent) {
+    if (cur.name === name || cur.emittedName === name) return true;
+  }
+  return false;
+}
+
 /** A quantified variable that reuses the name of a binding in scope is emitted
  *  under a fresh name, so no later pass confuses it with that binding. */
 function quantified(env: Env | null, name: string, ty: Ty): Env {
   const frame = extend(env, name, ty);
-  if (binding(env, name)) frame.emittedName = freshName(name);
+  if (envContains(env, name)) {
+    frame.emittedName = freshNameWhere(name, n => isUserName(n) || envContains(env, n));
+  }
   return frame;
 }
 

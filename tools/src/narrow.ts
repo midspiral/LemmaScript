@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -706,12 +706,14 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   // Do not reserve a body's names because of a contract's \result (or another
   // function's paths). Keep the shared counter's traversal order unchanged.
   const typeParams = new Set(fn.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
-  const specUsed = new Set<string>();
+  const specUsed = new Set(fn.params.map(p => p.name));
   for (const r of fn.requires) collectTExprNames(r, specUsed);
   for (const e of fn.ensures) collectTExprNames(e, specUsed);
   if (fn.decreases) collectTExprNames(fn.decreases, specUsed);
+  const bodyUsed = new Set(fn.params.map(p => p.name));
+  for (const s of fn.body) collectTStmtNames(s, bodyUsed);
   const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames, binders: { names: new Map(), used: specUsed } };
-  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
+  const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames, binders: { names: new Map(), used: bodyUsed } };
   return {
     ...fn,
     requires: fn.requires.map(e => walkExpr(e, specCtx, true)),

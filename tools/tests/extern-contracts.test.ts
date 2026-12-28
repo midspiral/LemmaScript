@@ -1449,7 +1449,7 @@ export function bad(k: Key): number {
     ...sfDfyPair.defFile,
     decls: [...(sfDfyPair.typesFile?.decls ?? []), ...sfDfyPair.defFile.decls],
   });
-  assert.match(sfDfy, /forall x: Key :: \(x\.val == 1\)/, sfDfy);
+  assert.match(sfDfy, /forall x': Key :: \(x'\.val == 1\)/, sfDfy);
   assert.notEqual(verifyDafnyText(sfDfy).status, 0, `false proof via shadowed forall must fail:\n${sfDfy}`);
 
   // P1 #2: generated `_x_val` match binder must NOT capture `exists(_x_val: number, ...)`.
@@ -1472,6 +1472,25 @@ export function bad(): number {
   });
   assert.match(ceDfy, /case Some\(i_x_val'\) => exists i_x_val: int :: \(i_x_val == \(i_x_val' \+ 1\)\)/, ceDfy);
   assert.notEqual(verifyDafnyText(ceDfy).status, 0, `false proof via captured exists must fail:\n${ceDfy}`);
+
+  // Function-body quantified assertion: `_x_val` inside `//@ assert` under a
+  // narrowed `if (x !== undefined)` must not be captured by the match binder.
+  const bodyCaptureSrc = `
+export function badBody(x?: number): number {
+  if (x !== undefined) {
+    //@ assert !exists(_x_val: number, _x_val === x + 1)
+  }
+  return 0;
+}
+`;
+  const bcMod = narrowModule(resolve(bodyCaptureSrc, {}, true));
+  const bcDfyPair = transformModuleDafny(bcMod);
+  const bcDfy = emitDafnyFile({
+    ...bcDfyPair.defFile,
+    decls: [...(bcDfyPair.typesFile?.decls ?? []), ...bcDfyPair.defFile.decls],
+  });
+  assert.match(bcDfy, /case Some\(i_x_val'\) =>[\s\S]*assert !\(exists i_x_val: int :: \(i_x_val == \(i_x_val' \+ 1\)\)\)/, bcDfy);
+  assert.notEqual(verifyDafnyText(bcDfy).status, 0, `false proof via body quantified assertion capture must fail:\n${bcDfy}`);
 
   // P2 #1 & #2: top-level forall containing a narrowed match AND parameter named `_h0`.
   const leanEdgeDep = `
