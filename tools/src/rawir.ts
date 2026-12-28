@@ -280,6 +280,10 @@ export interface RawConst {
   tsType: string;
   type?: Ty;
   value: RawExpr;
+  /** Lean module base of the file this constant was imported from (absent for local consts). */
+  sourceModule?: string;
+  /** Original declaration name in `sourceModule`. */
+  sourceExport?: string;
 }
 
 /** Externally-declared function — auto-detected during call extraction when
@@ -303,6 +307,8 @@ export interface RawExtern {
   pureEnsures?: "inline" | "lemma";  // explicit //@ inline-ensures or //@ lemma-ensures on a same-file //@ extern (rejected by Dafny)
   /** Lean module base of the file this extern was imported from (absent for local //@ extern). */
   sourceModule?: string;
+  /** Original exported declaration name in `sourceModule` (preserves identity across `import { a as b }`). */
+  sourceExport?: string;
 }
 
 export interface RawModule {

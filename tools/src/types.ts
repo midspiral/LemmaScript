@@ -44,6 +44,8 @@ export interface TypeDeclInfo {
   constEnumMembers?: { name: string; value: number }[];
   /** Lean module base of the file this type was imported from (absent for local declarations). */
   sourceModule?: string;
+  /** Original declaration name in `sourceModule` (detects renamed imports like `Foo as Bar`). */
+  sourceExport?: string;
 }
 
 /** Render a Ty in LemmaScript canonical syntax — backend-neutral, side-effect-free.

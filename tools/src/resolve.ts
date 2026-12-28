@@ -1605,6 +1605,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             kind: "call", fn, args, ty: ext.returnTy,
             callKind: ext.impure ? "method" : "pure",
             paramTys: ext.params,
+            externRef: ext.flat,
           };
         }
       }
@@ -1677,6 +1678,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
+      const externRef = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
+        ctx.externs.has(e.fn.name) ? e.fn.name : undefined;
       const isFnField = fn.kind === "field" && fn.ty.kind === "fn" && !builtinId &&
         !isMethodField(fn.obj.ty, fn.field, fn.ofVariant, ctx);
       const callKind: CallKind = isFnField ? "pure" : classifyCall(e.fn, ctx);
@@ -1684,7 +1687,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ...(builtinId ? { builtinId } : {}),
         ...(isFnField ? { fnField: true as const } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
-        ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
+        ...(isTopLevelFn ? { topLevelFn: true as const } : {}),
+        ...(externRef ? { externRef } : {}) };
     }
 
     case "index": {
@@ -3043,6 +3047,7 @@ export function resolveModule(raw: RawModule): TModule {
       impure: ext.impure,
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
       ...(ext.sourceModule !== undefined ? { sourceModule: ext.sourceModule } : {}),
+      ...(ext.sourceExport !== undefined ? { sourceExport: ext.sourceExport } : {}),
     };
   });
   const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
@@ -3057,7 +3062,11 @@ export function resolveModule(raw: RawModule): TModule {
     // TypeScript's number defaults to int, but fractional initializers need real.
     const ty = declaredTy.kind === "int" && value.ty.kind === "real" ? value.ty : declaredTy;
     constantEnv = extend(constantEnv, c.name, ty);
-    return { name: c.name, ty, value: coerceToTargetTy(value, ty, raw.typeDecls) };
+    return {
+      name: c.name, ty, value: coerceToTargetTy(value, ty, raw.typeDecls),
+      ...(c.sourceModule !== undefined ? { sourceModule: c.sourceModule } : {}),
+      ...(c.sourceExport !== undefined ? { sourceExport: c.sourceExport } : {}),
+    };
   });
   const moduleConstants = new Map<string, Ty>(constants.map(c => [c.name, c.ty]));
 

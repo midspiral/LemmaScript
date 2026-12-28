@@ -312,6 +312,8 @@ function detectCrossFileExtern(
       const rtn = signatureDecl.getReturnTypeNode();
       if (rtn) typeNodesOut.push(rtn);
     }
+    const srcSF = signatureSource.getSourceFile();
+    const sourceExport = signatureSource.getParent() === srcSF ? signatureSource.getName() ?? undefined : undefined;
     return { source: signatureSource, extern: {
       qualified,
       flat,
@@ -322,7 +324,8 @@ function detectCrossFileExtern(
       requires: fnSig.requires,
       ensures: fnSig.ensures,
       impure,
-      sourceModule: leanModuleNameOf(signatureSource.getSourceFile()),
+      sourceModule: leanModuleNameOf(srcSF),
+      ...(sourceExport !== undefined ? { sourceExport } : {}),
     } };
   }
 
@@ -371,8 +374,15 @@ function detectCrossFileExtern(
   const annots = collectFunctionAnnotations(externalDecl);
   const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
-  const sourceModule = leanModuleNameOf(externalDecl.getSourceFile());
-  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure, sourceModule } };
+  const extSF = externalDecl.getSourceFile();
+  const sourceModule = leanModuleNameOf(extSF);
+  const sourceExport =
+    Node.isVariableDeclaration(externalDecl) && externalDecl.getVariableStatement()?.getParent() === extSF
+      ? externalDecl.getName()
+      : Node.isFunctionDeclaration(externalDecl) && externalDecl.getParent() === extSF
+        ? externalDecl.getName() ?? undefined
+        : undefined;
+  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure, sourceModule, ...(sourceExport !== undefined ? { sourceExport } : {}) } };
 }
 
 /** Lean module base of a source file: `//@ lean-module <name>` override or basename without `.ts`. */
@@ -382,9 +392,9 @@ function leanModuleNameOf(sf: SourceFile): string {
   return sf.getBaseNameWithoutExtension();
 }
 
-function stampSourceModule(decl: TypeDeclInfo, sf: SourceFile, currentFile: SourceFile): TypeDeclInfo {
+function stampSourceModule(decl: TypeDeclInfo, sf: SourceFile, currentFile: SourceFile, sourceExport?: string): TypeDeclInfo {
   if (sf === currentFile) return decl;
-  return { ...decl, sourceModule: leanModuleNameOf(sf) };
+  return { ...decl, sourceModule: leanModuleNameOf(sf), sourceExport: sourceExport ?? decl.name };
 }
 
 interface SpecRefs {
@@ -484,6 +494,8 @@ function registerSpecHelperExtern(name: string, decl: FunctionDeclaration, canon
     if (rtn) _externTypeNodes.push(rtn);
   }
   const impure = externIsImpure(decl, name);
+  const declSF = decl.getSourceFile();
+  const sourceExport = decl.getParent() === declSF ? decl.getName() ?? undefined : undefined;
   _externs.set(name, {
     qualified: name,
     flat: name,
@@ -494,6 +506,8 @@ function registerSpecHelperExtern(name: string, decl: FunctionDeclaration, canon
     requires: fnSig.requires,
     ensures: fnSig.ensures,
     impure,
+    sourceModule: leanModuleNameOf(declSF),
+    ...(sourceExport !== undefined ? { sourceExport } : {}),
   });
   _externOrigins.set(name, { sourceDecl: decl, canonSym, explicit: false });
 }
@@ -831,6 +845,8 @@ function extractExpr(node: Expression): RawExpr {
             tsType: constTy.elem.kind === "string" ? "string[]" : `${elem ? typeToString(elem) : "unknown"}[]`,
             type: constTy,
             value,
+            sourceModule: leanModuleNameOf(decl.getSourceFile()),
+            sourceExport: decl.getName(),
           };
           _importedArrays.set(localName, constant);
         }
@@ -3703,8 +3719,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
               const dFile = d.getSourceFile();
               typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
               if (added) {
+                const origName = added.name;
                 const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
-                const emitted = stampSourceModule(named, dFile, sourceFile);
+                const emitted = stampSourceModule(named, dFile, sourceFile, origName);
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -3718,8 +3735,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
               const dFile = d.getSourceFile();
               typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
               if (added) {
+                const origName = added.name;
                 const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
-                const emitted = stampSourceModule(named, dFile, sourceFile);
+                const emitted = stampSourceModule(named, dFile, sourceFile, origName);
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -4203,8 +4221,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             if (info) {
               const dFile = decls[0].getSourceFile();
               typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+              const origName = info.name;
               const named = info.name === aliasName ? info : { ...info, name: aliasName };
-              typeDecls.push(stampSourceModule(named, dFile, sourceFile));
+              typeDecls.push(stampSourceModule(named, dFile, sourceFile, origName));
               knownTypes.add(aliasName);
             }
           } else if (t.getProperties().length > 0) {
@@ -4284,8 +4303,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
         info = extractRecord(name, t, locationNode, undefined, extra) ?? undefined;
         if (info) {
           const dFile = canonicalSym?.getDeclarations()[0]?.getSourceFile() ?? sourceFile;
+          const origName = canonicalSym?.getName() ?? info.name;
           typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
-          const stamped = stampSourceModule(info, dFile, sourceFile);
+          const stamped = stampSourceModule(info, dFile, sourceFile, origName);
           typeDecls.push(stamped);
           info = stamped;
           knownTypes.add(name);

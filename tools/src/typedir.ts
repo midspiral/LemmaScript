@@ -174,6 +174,9 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
+      /** Flat name of the resolved extern when the callee resolves directly to an
+       *  unshadowed extern (absent when shadowed by a local or parameter binding). */
+      externRef?: string;
       /** True for compiler-synthesized intrinsic calls (`Some`, `Perm`, `SetFromSeq`, etc.). */
       intrinsic?: true;
       freshClone?: true }
@@ -280,6 +283,8 @@ export interface TConst {
   name: string;
   ty: Ty;
   value: TExpr;
+  sourceModule?: string;
+  sourceExport?: string;
 }
 
 /** Resolved counterpart of RawExtern. */
@@ -294,6 +299,7 @@ export interface TExtern {
   impure: boolean;
   pureEnsures?: "inline" | "lemma";
   sourceModule?: string;
+  sourceExport?: string;
 }
 
 export interface TModule {
