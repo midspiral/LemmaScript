@@ -147,7 +147,7 @@ export type CallKind = "pure" | "method" | "spec-pure" | "unknown"
  *  matched the registry at resolve time. Downstream passes read
  *  classification off the stamp instead of re-recognizing by spelling. */
 export type TChainStep =
-  | { kind: "field"; name: string; ty: Ty }
+  | { kind: "field"; name: string; ty: Ty; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
   | { kind: "index"; idx: TExpr; ty: Ty };
 
@@ -181,6 +181,7 @@ export type TExpr =
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
       ofVariant?: string;                   // which union variant the field is read from, when narrowing determined it
+      intrinsicField?: "size" | "length" | "collectionSize";
       freshClone?: true }
   | { kind: "record"; spread: TExpr | null; fields: { name: string; value: TExpr }[]; ty: Ty;
       ofVariant?: string;

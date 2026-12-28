@@ -72,7 +72,7 @@ export function buildNestedFieldExpr(
     for (let i = 0; i < len; i++) {
       const u = unionsByDepth?.[i];
       const unionTag = u ? { fromUnion: u.ctorOf, ctor: u.ctor } : {};
-      cur = { kind: "field", obj: cur, field: fields[i], ...unionTag, datatypeField: true };
+      cur = { kind: "field", obj: cur, field: fields[i], ...unionTag };
     }
     return cur;
   };

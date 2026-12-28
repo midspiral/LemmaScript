@@ -9,7 +9,7 @@ import path from "path";
 import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
-import { forEachTyChild } from "./typedir.js";
+import { forEachTyChild, tyEqual } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import { parseExpr } from "./specparser.js";
 import {
@@ -852,13 +852,48 @@ function extractExpr(node: Expression): RawExpr {
   if (Node.isPropertyAccessExpression(node)) {
     const obj = extractExpr(node.getExpression());
     const field = node.getName();
+    // Intrinsic field evidence for uninstantiated generic or optional-chain
+    // receivers (`id(xs).length`, `first(rows).tags.length`, `get?.().length`):
+    // only stamped when TS proves the receiver is unambiguously a built-in
+    // array/homogeneous-tuple/string/map/set.
+    let intrinsicField: "size" | "length" | "collectionSize" | undefined;
+    if (field === "length" || field === "size") {
+      const objT = node.getExpression().getType();
+      const checkT = node.hasQuestionDotToken() || obj.kind === "optChain"
+        ? objT.getNonNullableType() : objT;
+      if (field === "length") {
+        if (checkT.isTuple()) {
+          if (!checkT.getAliasSymbol() && !isVariadicOrRestTuple(checkT)) {
+            const pureCtx: ExtractTypeCtx = { ...currentTypeCtx(), synthArrayUnions: null, onSymbolName: undefined };
+            try {
+              const elems = checkT.getTupleElements().map(t => extractTy(t, undefined, pureCtx));
+              if (elems.length === 0 || elems.every(t => tyEqual(t, elems[0]))) intrinsicField = "size";
+            } catch { /* unsupported element type */ }
+          }
+        } else if (isBuiltinArrayType(checkT)) {
+          intrinsicField = "size";
+        } else if (checkT.isString() || checkT.isStringLiteral() ||
+            (checkT.isUnion() && !checkT.getAliasSymbol() && checkT.getUnionTypes().length > 0 &&
+              checkT.getUnionTypes().every(t => t.isString() || t.isStringLiteral()))) {
+          intrinsicField = "length";
+        }
+      } else {
+        const sym = unwrapAliasSymbol(checkT.getSymbol());
+        if (sym && isDefaultLibSymbol(sym) &&
+            (sym.getName() === "Map" || sym.getName() === "Set" || sym.getName() === "ReadonlyMap" || sym.getName() === "ReadonlySet")) {
+          intrinsicField = "collectionSize";
+        }
+      }
+    }
+    const step: { kind: "field"; name: string; intrinsicField?: "size" | "length" | "collectionSize" } =
+      { kind: "field", name: field, ...(intrinsicField ? { intrinsicField } : {}) };
     if (node.hasQuestionDotToken()) {
-      return { kind: "optChain", obj, chain: [{ kind: "field", name: field }] };
+      return { kind: "optChain", obj, chain: [step] };
     }
     if (obj.kind === "optChain") {
-      return { ...obj, chain: [...obj.chain, { kind: "field", name: field }] };
+      return { ...obj, chain: [...obj.chain, step] };
     }
-    return { kind: "field", obj, field };
+    return { kind: "field", obj, field, ...(intrinsicField ? { intrinsicField } : {}) };
   }
 
   // Element access: arr[i] or arr?.[i]

@@ -1184,12 +1184,16 @@ function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
 }
 
 /** Look up the type of `field` on `objTy`. Returns `unknown` if not found. */
-function lookupFieldTy(objTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscriminant: boolean } {
+function lookupFieldTy(rawObjTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscriminant: boolean } {
+  const objTy = expandAlias(rawObjTy, ctx.typeDecls);
   if (field === "length" && (objTy.kind === "array" || objTy.kind === "string")) {
     return { ty: { kind: "nat" }, isDiscriminant: false };
   }
   if (field === "size" && (objTy.kind === "map" || objTy.kind === "set")) {
     return { ty: { kind: "nat" }, isDiscriminant: false };
+  }
+  if (ctx.inSpec && field === "keys" && objTy.kind === "map") {
+    return { ty: { kind: "set", elem: objTy.key }, isDiscriminant: false };
   }
   if (objTy.kind === "user") {
     const baseTyName = tyBaseName(objTy.name);
@@ -1761,11 +1765,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // itself was also narrowed in `ctx.flow.paths`, e.g. a nested union) and
       // supplies the field's type when not already narrowed.
       let ofVariant: string | undefined;
-      if (ctx.flow.paths.length > 0 && obj.ty.kind === "user") {
+      const expandedObjTy = expandAlias(obj.ty, ctx.typeDecls);
+      if (ctx.flow.paths.length > 0 && expandedObjTy.kind === "user") {
         const objPath = asTExprAccessPath(obj);
         const variantName = objPath ? lookupPathVariant(ctx.flow, objPath) : undefined;
         if (variantName) {
-          const decl = findDecl(ctx, tyBaseName(obj.ty.name));
+          const decl = findDecl(ctx, tyBaseName(expandedObjTy.name));
           const f = decl?.variants?.find(v => v.name === variantName)?.fields.find(f => f.name === e.field);
           if (f?.type) {
             ofVariant = variantName;
@@ -1780,7 +1785,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         isDiscriminant = lookup.isDiscriminant;
       }
 
-      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant };
+      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant,
+        ...(e.intrinsicField ? { intrinsicField: e.intrinsicField } : {}) };
     }
 
     case "nullish": {
@@ -1831,7 +1837,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       for (const step of e.chain) {
         if (step.kind === "field") {
           const fieldTy = lookupFieldTy(stepInTy, step.name, ctx).ty;
-          chain.push({ kind: "field", name: step.name, ty: fieldTy });
+          chain.push({ kind: "field", name: step.name, ty: fieldTy,
+            ...(step.intrinsicField ? { intrinsicField: step.intrinsicField } : {}) });
           stepInTy = fieldTy;
         } else if (step.kind === "index") {
           let idx = resolveExpr(step.idx, ctx);
