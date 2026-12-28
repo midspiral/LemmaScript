@@ -91,7 +91,7 @@ export function buildNestedFieldExpr(
 }
 
 function optionSome(value: Expr): Expr {
-  return { kind: "constructor", name: "some", type: "Option", args: [value] };
+  return { kind: "constructor", name: "some", type: "Option", args: [value], intrinsic: true };
 }
 
 /**
