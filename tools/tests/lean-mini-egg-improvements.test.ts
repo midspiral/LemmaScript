@@ -11,8 +11,6 @@ import { emitLeanFile, resetLeanModule } from "../src/lean-emit.ts";
 function compileLean(
   tsText: string,
   fileName: string,
-  extraFiles?: Record<string, string>,
-  leanImports?: string[],
 ): { types: string; def: string; full: string } {
   const project = new Project({
     compilerOptions: {
@@ -24,20 +22,12 @@ function compileLean(
     },
     useInMemoryFileSystem: true,
   });
-  if (extraFiles) {
-    for (const [name, content] of Object.entries(extraFiles)) {
-      project.createSourceFile(name, content, { overwrite: true });
-    }
-  }
   const sf = project.createSourceFile(fileName, tsText, { overwrite: true });
   const diags = project.getPreEmitDiagnostics().map(d => d.getMessageText());
   assert.deepEqual(diags, [], `invalid TS in ${fileName}: ${JSON.stringify(diags)}`);
   resetLeanModule();
   const { typesFile, defFile } = transformModuleLean(
     narrowModule(resolveModule(extractModule(sf))),
-    undefined,
-    undefined,
-    leanImports,
   );
   const optTypes = typesFile ? peepholeModule(typesFile, "lean") : null;
   const optDef = peepholeModule(defFile, "lean");
@@ -79,49 +69,6 @@ export function touch(e: Expr, r: Rule, c: CacheState, t: Tree, w: WithCallback)
   // Function-bearing struct drops BOTH Repr and DecidableEq even after resetLeanModule().
   assert.match(types, /structure WithCallback where[\s\S]*?deriving Inhabited\n/, types);
   assert.doesNotMatch(types, /structure WithCallback where[\s\S]*?(Repr|DecidableEq)/, types);
-});
-
-test("lean-import imports another Lean module's types and pure functions without duplicates or axioms", () => {
-  const { types, def } = compileLean(
-    `
-//@ lean-import baseMod
-import { type Expr, exprCost } from "./baseMod.js";
-
-export type Wrapper = { expr: Expr; cost: number };
-
-//@ pure
-export function wrapExpr(e: Expr): Wrapper {
-  //@ ensures \\result.cost === exprCost(e)
-  return { expr: e, cost: exprCost(e) };
-}
-`,
-    "consumer.ts",
-    {
-      "baseMod.ts": `
-export type Expr =
-  | { tag: "lit"; val: number }
-  | { tag: "neg"; inner: Expr };
-
-//@ pure
-export function exprCost(e: Expr): number {
-  switch (e.tag) {
-    case "lit": return 1;
-    case "neg": return 1 + exprCost(e.inner);
-  }
-}
-`,
-    },
-    ["baseMod"],
-  );
-
-  assert.match(types, /import «baseMod\.types»/, types);
-  assert.doesNotMatch(types, /inductive Expr/, types);
-  assert.doesNotMatch(types, /opaque exprCost/, types);
-  assert.doesNotMatch(types, /axiom exprCost/, types);
-  assert.match(types, /Pure\.exprCost e/, types);
-  assert.match(def, /ensures ensures_1: \(res\.cost = Pure\.exprCost e : Prop\)/, def);
-  assert.doesNotMatch(def, /opaque exprCost/, def);
-  assert.doesNotMatch(def, /axiom exprCost/, def);
 });
 
 test("pure functions lower functional Map/Set/Array updates to shadowing let bindings on Lean", () => {
@@ -172,12 +119,27 @@ export function prepend(xs: number[]): number[] {
 export function literalLen(xs: number[]): number[] {
   return [-1, xs.length];
 }
+
+//@ pure
+export function hasLen(xs: number[], ys: number[], zs: number[]): boolean {
+  const lengths = [xs.length, ys.length];
+  return lengths.includes(zs.length);
+}
+
+//@ pure
+export function trimFromArray(xs: number[], ys: number[]): number[] {
+  const n = xs.length;
+  const starts = [n];
+  return ys.slice(starts[0]);
+}
 `, "nat_int_coerce.ts");
 
   assert.match(types, /let id := parent\.size\n\s+parent \+\+ #\[\(id : Int\)\]/, types);
   assert.match(types, /let n := xs\.size\n\s+ys\.extract n ys\.size/, types);
   assert.match(types, /\(#\[\(xs\.size : Int\)\] \+\+ ys\)/, types);
-  assert.match(types, /\(xs\.size : Int\)/, types);
+  assert.match(types, /#\[-1, \(xs\.size : Int\)\]/, types);
+  assert.match(types, /let lengths := #\[xs\.size, ys\.size\]\n\s+lengths\.contains zs\.size/, types);
+  assert.match(types, /let starts := #\[n\]\n\s+ys\.extract starts\[0\]! ys\.size/, types);
 });
 
 test("short-circuit && with monadic RHS preserves dependent guard for checked unwrap in then-branch", () => {
@@ -236,116 +198,7 @@ export function addOne(x: number): number {
   assert.match(def, /ensures ensures_pure: \(res = Pure\.addOne x : Prop\)/, def);
 });
 
-test("lean-import preserves binding identity across renamed imports, callback shadowing, spec-only imports, and imported constants", () => {
-  const baseMod = `
-//@ pure
-export function plus(x: number): number { return x + 1; }
-//@ pure
-export function minus(x: number): number { return x - 1; }
-export const nums: number[] = [1, 2];
-export type Pair = { a: number; b: number };
-`;
-
-  // Renamed import `plus as minus` must qualify as `Pure.plus`, not `Pure.minus`.
-  const aliasOut = compileLean(
-    `
-//@ lean-import baseMod
-import { plus as minus } from "./baseMod.js";
-//@ pure
-export function callAliased(x: number): number { return minus(x); }
-`,
-    "use_alias.ts",
-    { "baseMod.ts": baseMod },
-    ["baseMod"],
-  );
-  assert.match(aliasOut.types, /Pure\.plus x/, aliasOut.types);
-  assert.doesNotMatch(aliasOut.types, /Pure\.minus/, aliasOut.types);
-
-  // Callback parameter shadowing an imported function must call the parameter, not Pure.plus.
-  const shadowOut = compileLean(
-    `
-//@ lean-import baseMod
-import { plus } from "./baseMod.js";
-//@ pure
-export function imported(x: number): number { return plus(x); }
-//@ pure
-export function shadowed(plus: (x: number) => number, x: number): number { return plus(x); }
-`,
-    "use_shadow.ts",
-    { "baseMod.ts": baseMod },
-    ["baseMod"],
-  );
-  assert.match(shadowOut.types, /def imported[\s\S]*?Pure\.plus x/, shadowOut.types);
-  assert.match(shadowOut.types, /def shadowed \(plus : Int → Int\) \(x : Int\) : Int :=\n  plus x/, shadowOut.types);
-
-  // Spec-only imported pure helper emits Pure.plus without opaque/axiom stubs.
-  const specOut = compileLean(
-    `
-//@ lean-import baseMod
-import { plus } from "./baseMod.js";
-//@ pure
-export function checkSpec(x: number): number {
-  //@ ensures plus(\\result) > 0
-  return 1;
-}
-`,
-    "use_spec.ts",
-    { "baseMod.ts": baseMod },
-    ["baseMod"],
-  );
-  assert.doesNotMatch(specOut.types, /opaque plus/, specOut.types);
-  assert.doesNotMatch(specOut.types, /axiom plus/, specOut.types);
-  assert.match(specOut.def, /Pure\.plus res/, specOut.def);
-
-  // Imported constant array is not redeclared under //@ lean-import.
-  const constOut = compileLean(
-    `
-//@ lean-import baseMod
-import { nums, plus } from "./baseMod.js";
-//@ pure
-export function total(x: number): number { return nums.length + plus(x); }
-`,
-    "use_const.ts",
-    { "baseMod.ts": baseMod },
-    ["baseMod"],
-  );
-  assert.doesNotMatch(constOut.types, /def nums/, constOut.types);
-  assert.match(constOut.types, /Pure\.plus x/, constOut.types);
-
-  // Renamed type and constant imports fail closed under //@ lean-import.
-  assert.throws(
-    () =>
-      compileLean(
-        `
-//@ lean-import baseMod
-import { type Pair as Duo } from "./baseMod.js";
-//@ pure
-export function getA(p: Duo): number { return p.a; }
-`,
-        "use_renamed_type.ts",
-        { "baseMod.ts": baseMod },
-        ["baseMod"],
-      ),
-    /Renamed type import 'Pair as Duo' is not supported/,
-  );
-  assert.throws(
-    () =>
-      compileLean(
-        `
-//@ lean-import baseMod
-import { nums as other } from "./baseMod.js";
-//@ pure
-export function len(): number { return other.length; }
-`,
-        "use_renamed_const.ts",
-        { "baseMod.ts": baseMod },
-        ["baseMod"],
-      ),
-    /Renamed constant import 'nums as other' is not supported/,
-  );
-});
-
-test("pure collection updates reject narrowed optional binders and aliased parameters, and annotate fresh empty Maps", () => {
+test("pure collection updates reject narrowed binders, nested mutators, and aliasing, and annotate fresh empty Maps", () => {
   // Narrowed optional binder (`someMatch`) must fail closed (cannot write back to outer `xs`).
   assert.throws(
     () =>
@@ -379,6 +232,59 @@ export function aliasParam(a: number[]): number {
       ),
     /function by method is not supported for Lean backend/,
   );
+
+  // Post-allocation local aliasing (`const b = a; a.push(1)`) must fail closed.
+  assert.throws(
+    () =>
+      compileLean(
+        `
+//@ pure
+export function aliasAfter(): number {
+  const a: number[] = [];
+  const b = a;
+  a.push(1);
+  return b.length;
+}
+`,
+        "alias_after.ts",
+      ),
+    /function by method is not supported for Lean backend/,
+  );
+
+  // Escaping a fresh local into another collection before mutating it must fail closed.
+  assert.throws(
+    () =>
+      compileLean(
+        `
+//@ pure
+export function aliasInMap(): number {
+  const m = new Map<string, number[]>();
+  const a = [1];
+  m.set("k", a);
+  a.push(2);
+  const got = m.get("k");
+  return got === undefined ? 0 : got.length;
+}
+`,
+        "alias_in_map.ts",
+      ),
+    /function by method is not supported for Lean backend/,
+  );
+
+  // Nested collection mutators in arguments, returns, initializers, conditions, or lambdas must fail closed.
+  for (const [name, body] of [
+    ["nested_arg.ts", `const s = new Set<number>(); s.add(s.add(7).size); return s.size;`],
+    ["nested_ret.ts", `const s = new Set<number>(); return s.add(7).size;`],
+    ["nested_let.ts", `const s = new Set<number>(); const n = s.add(7).size; return n + s.size;`],
+    ["nested_if.ts", `const s = new Set<number>(); if (s.add(7).size > 0) return s.size; return 0;`],
+    ["nested_lambda.ts", `const s = new Set<number>(); const xs = [1].map(x => s.add(x).size); return xs.length + s.size;`],
+  ]) {
+    assert.throws(
+      () => compileLean(`//@ pure\nexport function f(): number {\n  ${body}\n}\n`, name),
+      /function by method is not supported for Lean backend/,
+      `expected ${name} to fail closed`,
+    );
+  }
 
   // Fresh empty Map gets an explicit type annotation so Lean resolves `.insert`.
   const emptyOut = compileLean(

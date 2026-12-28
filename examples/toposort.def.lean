@@ -41,7 +41,7 @@ method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.
       let id := nodeIds[_id_idx2]!
       if deps.contains id then
         let _nodeDeps_val := deps[id]!
-        inDegree := inDegree.insert id (_nodeDeps_val.size : Int)
+        inDegree := inDegree.insert id _nodeDeps_val.size
         let _dep_seq := _nodeDeps_val.toArray
         let _rangeStop2 : Nat := _dep_seq.size
         for _dep_idx in [:_rangeStop2]

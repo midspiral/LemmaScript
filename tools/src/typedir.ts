@@ -174,12 +174,11 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
-      /** Flat name of the resolved extern when the callee resolves directly to an
-       *  unshadowed extern (absent when shadowed by a local or parameter binding). */
-      externRef?: string;
       /** True for compiler-synthesized intrinsic calls (`Some`, `Perm`, `SetFromSeq`, etc.). */
       intrinsic?: true;
-      freshClone?: true }
+      freshClone?: true;
+      /** True for synthesized `.delete()` / `.set()` calls that copy their receiver (object rest / spread). */
+      nonMutating?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
@@ -283,8 +282,6 @@ export interface TConst {
   name: string;
   ty: Ty;
   value: TExpr;
-  sourceModule?: string;
-  sourceExport?: string;
 }
 
 /** Resolved counterpart of RawExtern. */
@@ -298,8 +295,6 @@ export interface TExtern {
   ensures: TExpr[];
   impure: boolean;
   pureEnsures?: "inline" | "lemma";
-  sourceModule?: string;
-  sourceExport?: string;
 }
 
 export interface TModule {

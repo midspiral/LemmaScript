@@ -137,12 +137,14 @@ function constantTruthiness(e: TExpr): boolean | null {
  *  in a higher-order position resolves to the monadic method, so it must be
  *  redirected to the pure mirror. Set once per module transform. */
 let _pureDefNames: Set<string> = new Set();
-let _leanImportedPureFns: Map<string, string> = new Map();
 /** Immutable pure locals bound without `: Int` whose initializer is a non-literal
  *  Lean `Nat` term (e.g. `const id = xs.length` → `let id := xs.size`). Tracked so
- *  downstream `Array<int>` literals/appends coerce `(id : Int)` while `Nat`-expecting
- *  calls like `ys.slice(id)` keep native `Nat`. */
+ *  downstream `Array<int>` concats/unshift/mixed literals coerce `(id : Int)` while
+ *  `Nat`-expecting calls like `ys.slice(id)` and all-`Nat` arrays keep native `Nat`. */
 let _leanPureNatVars: ReadonlySet<string> = new Set();
+/** Pure locals bound to an all-`Nat` array literal (e.g. `const lengths = [xs.length]`)
+ *  whose Lean type is `Array Nat` rather than `Array Int`. */
+let _leanPureNatArrayVars: ReadonlySet<string> = new Set();
 /** Lean `while`-condition lowering (#465): same-file top-level declarations
  *  that actually emitted a `Pure` mirror (safe to emit as `Pure.<fn>` in a
  *  Velvet `while` guard). As with other Lean `Pure.` call sites (lambdas, HOFs,
@@ -279,6 +281,50 @@ function isLeanNatTerm(e: TExpr): boolean {
     isGuaranteedLeanNat(e) ||
     (e.kind === "var" && _leanPureNatVars.has(e.name))
   );
+}
+
+/** True when `e` is a non-empty array literal whose elements are all Lean `Nat`
+ *  (non-negative literals, `.length`/`.size`, `nat` terms, or `_leanPureNatVars`),
+ *  so Lean elaborates it as `Array Nat` unless coerced into an `Array Int` context. */
+function isAllLeanNatArrayLiteral(e: TExpr): boolean {
+  return e.kind === "arrayLiteral" && e.elems.length > 0 &&
+    e.elems.every(el => isNat(el.ty) || isGuaranteedLeanNat(el) || (el.kind === "var" && _leanPureNatVars.has(el.name)));
+}
+
+function isPureNatArray(e: TExpr): boolean {
+  if (isAllLeanNatArrayLiteral(e)) return true;
+  if (e.kind === "var" && _leanPureNatArrayVars.has(e.name)) return true;
+  if (e.kind === "binop" && e.op === "arrayConcat") return isPureNatArray(e.left) && isPureNatArray(e.right);
+  return false;
+}
+
+function hasMutatingCollectionCall(e: TExpr): boolean {
+  return anyTExpr(e, x =>
+    x.kind === "call" && !x.nonMutating && x.fn.kind === "field" &&
+    (isMutatingCollectionMethod(x.fn.obj.ty, x.fn.field) || isArrayMutatorWithResult(x.fn.obj.ty, x.fn.field)),
+    true, true,
+  );
+}
+
+/** True for JS immutable value types (numbers, booleans, strings, and optionals
+ *  wrapping them) that cannot hold a mutable reference or closure alias. */
+function isPureValueTy(ty: Ty, resolveAlias: (name: string) => Ty | undefined): boolean {
+  const u = unwrapAlias(ty, resolveAlias);
+  if (u.kind === "int" || u.kind === "nat" || u.kind === "bool" || u.kind === "string") return true;
+  if (u.kind === "optional" || u.kind === "nullish") return isPureValueTy(u.inner, resolveAlias);
+  return false;
+}
+
+/** Evict any variable in `mutLocals` referenced by `e` (including inside lambdas),
+ *  because `e` is being stored in a non-value binding or collection where later
+ *  shadowing mutations would diverge from JS aliasing semantics. */
+function evictReferencedVars(e: TExpr, mutLocals: Set<string>): void {
+  if (mutLocals.size === 0) return;
+  for (const v of [...mutLocals]) {
+    if (anyTExpr(e, x => x.kind === "var" && x.name === v, true, true)) {
+      mutLocals.delete(v);
+    }
+  }
 }
 
 function tyContainsUnknown(ty: Ty): boolean {
@@ -1186,6 +1232,26 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           };
         }
       }
+      if (_opts.backend === "lean" && e.op === "arrayConcat" &&
+          e.ty.kind === "array" && e.ty.elem.kind === "int" &&
+          (!isPureNatArray(e.left) || !isPureNatArray(e.right))) {
+        const lowerConcatSide = (side: TExpr): Expr => {
+          if (side.kind === "arrayLiteral") {
+            return {
+              kind: "arrayLiteral",
+              elems: side.elems.map(el => {
+                const lowered = lowerExpr(el, binds);
+                return isLeanNatTerm(el) ? asLeanInt(lowered) : lowered;
+              }),
+            };
+          }
+          if (side.kind === "binop" && side.op === "arrayConcat") {
+            return { kind: "binop", op: "arrayConcat", left: lowerConcatSide(side.left), right: lowerConcatSide(side.right) };
+          }
+          return lowerExpr(side, binds);
+        };
+        return { kind: "binop", op: "arrayConcat", left: lowerConcatSide(e.left), right: lowerConcatSide(e.right) };
+      }
       return {
         kind: "binop",
         op: OP_MAP[e.op] ?? e.op,
@@ -1435,6 +1501,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // mirrors the historical HOF_METHODS set).
         const isHOF = spec?.hof !== undefined && spec.hof.shape !== "comparator";
         const recvObjTy = e.fn.obj.ty;
+        const recvIsIntArray = recvObjTy.kind === "array" && recvObjTy.elem.kind === "int" && !isPureNatArray(e.fn.obj);
         const args = e.args.map((a, i) => {
           const lowered = lowerExpr(a, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
@@ -1447,10 +1514,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           // — registry `intArgPositions`.
           const isArrIdxArg = spec?.intArgPositions !== undefined && spec.intArgPositions.includes(i);
           if (isArrIdxArg && !isNat(a.ty)) return { kind: "toNat" as const, expr: lowered };
-          // Collection element/value args typed as Int (e.g. `unshift(xs.length)`, `push(xs.length)`)
-          // need explicit `(e : Int)` coercion in Lean when the arg elaborates as Nat.
-          const slotTy = spec?.argSlot?.(recvObjTy, i);
-          if (_opts.backend === "lean" && !isArrIdxArg && slotTy?.kind === "int" && isLeanNatTerm(a)) {
+          // Array append/prepend element args (`push`, `unshift`) on an `Array Int` receiver
+          // need explicit `(e : Int)` when the element elaborates as Lean `Nat` (avoiding
+          // `HAppend (Array Nat) (Array Int)` on `unshift` without touching `Array Nat` receivers).
+          if (_opts.backend === "lean" && recvIsIntArray &&
+              (method === "push" || method === "unshift") && isLeanNatTerm(a)) {
             return asLeanInt(lowered);
           }
           return lowered;
@@ -1460,7 +1528,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           let acc = recv;
           for (let k = 0; k < args.length; k++) {
             let elemArg = args[k];
-            if (_opts.backend === "lean" && e.fn.obj.ty.elem.kind === "int" &&
+            if (_opts.backend === "lean" && recvIsIntArray &&
                 e.args[k].ty.kind !== "array" && isLeanNatTerm(e.args[k])) {
               elemArg = asLeanInt(elemArg);
             }
@@ -1517,15 +1585,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.intrinsic && e.fn.name === "__nullishToOption" && e.args.length === 1) {
         return nullishToOptionMatch(lowerExpr(e.args[0], binds));
       }
-      let callName = e.fn.name;
       let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      if (_opts.backend === "lean" && e.externRef !== undefined) {
-        const exported = _leanImportedPureFns.get(e.externRef);
-        if (exported !== undefined) {
-          prefix = "Pure.";
-          callName = exported;
-        }
-      }
       if (_inWhileCond && _opts.backend === "lean" && e.topLevelFn && _leanWhilePureMirrors.has(e.fn.name)) {
         prefix = "Pure.";
       }
@@ -1537,7 +1597,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (_opts.backend === "lean" && callArgs.length === 0 && e.fn.ty.kind === "fn" && e.fn.ty.params.length === 0) {
         callArgs.push({ kind: "var", name: "()" });
       }
-      return { kind: "app", fn: prefix + callName, args: callArgs,
+      return { kind: "app", fn: prefix + e.fn.name, args: callArgs,
         ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}),
         ...(e.intrinsic ? { intrinsic: true as const } : {}) };
     }
@@ -1762,9 +1822,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Set with initial elements: new Set([a, b]) → {a, b}
       if (e.ty.kind === "set") return { kind: "app", fn: "SetLiteral", args: e.elems.map(el => lowerExpr(el, binds)) };
       if (e.ty.kind === "tuple") return { kind: "tupleLiteral", elems: e.elems.map(el => lowerExpr(el, binds)) };
+      // Only coerce Nat elements inside a mixed `Array<int>` literal (e.g. `[-1, xs.length]`);
+      // keep all-Nat literals (`[xs.length, ys.length]`, `[n]`) as native `Array Nat`.
+      const coerceMixedNat = _opts.backend === "lean" && e.ty.kind === "array" && e.ty.elem.kind === "int" &&
+        !isAllLeanNatArrayLiteral(e);
       return { kind: "arrayLiteral", elems: e.elems.map(el => {
         const lowered = lowerExpr(el, binds);
-        if (_opts.backend === "lean" && e.ty.kind === "array" && e.ty.elem.kind === "int" && isLeanNatTerm(el)) {
+        if (coerceMixedNat && isLeanNatTerm(el)) {
           return asLeanInt(lowered);
         }
         return lowered;
@@ -3331,13 +3395,17 @@ function transformPureBody(
   typeDecls: TypeDeclInfo[],
   pureMutLocals: ReadonlySet<string> = new Set(),
   pureNatLocals: ReadonlySet<string> = new Set(),
+  pureNatArrays: ReadonlySet<string> = new Set(),
 ): Expr | null {
   const prevNatVars = _leanPureNatVars;
+  const prevNatArrs = _leanPureNatArrayVars;
   _leanPureNatVars = pureNatLocals;
+  _leanPureNatArrayVars = pureNatArrays;
   try {
   // tagMatch (from narrow's discriminant detection) is the leading stmt and consumes the rest.
   if (stmts.length > 0 && stmts[0].kind === "tagMatch") {
     const t = stmts[0];
+    if (_opts.backend === "lean" && hasMutatingCollectionCall(t.scrutinee)) return null;
     const varName = t.scrutinee.kind === "var" ? t.scrutinee.name : "?";
     const chain: Chain = { varName, typeName: t.typeName, cases: t.cases, fallthrough: t.fallthrough };
     return transformPureMatch(chain, typeDecls);
@@ -3352,6 +3420,9 @@ function transformPureBody(
             isArrayMutatorWithResult(s.value.fn.obj.ty, s.value.fn.field)) {
           return null;
         }
+        if (_opts.backend === "lean" && hasMutatingCollectionCall(s.value)) {
+          return null;
+        }
         return transformExpr(s.value);
       }
       case "let": {
@@ -3359,6 +3430,9 @@ function transformPureBody(
         // and cannot be lowered as a pure expression.
         if (s.init.kind === "call" && s.init.fn.kind === "field" &&
             isArrayMutatorWithResult(s.init.fn.obj.ty, s.init.fn.field)) {
+          return null;
+        }
+        if (_opts.backend === "lean" && hasMutatingCollectionCall(s.init)) {
           return null;
         }
         // Preserve explicit `nat` annotations (including named `nat` aliases) on
@@ -3373,17 +3447,23 @@ function transformPureBody(
         const initValue = transformExpr(s.init);
         // Track pure local variables holding freshly allocated collections eligible
         // for functional shadowing updates (never aliases to parameters or outer
-        // containers, which would mutate caller-visible state in JS). Drop outer
-        // bindings if a closure is constructed here (avoiding stale capture).
-        const nextMut = anyTExpr(s.init, x => x.kind === "lambda")
+        // containers, which would mutate caller-visible state in JS). Evict any
+        // outer binding referenced by a non-value initializer (which could alias
+        // it in a local, container, or closure).
+        const nextMut = anyTExpr(s.init, x => x.kind === "lambda", true, true)
           ? new Set<string>()
           : new Set(pureMutLocals);
-        const isFreshCollection =
+        if (!isPureValueTy(s.ty, resolveAliasTy)) {
+          evictReferencedVars(s.init, nextMut);
+        }
+        const initTy = unwrapAlias(s.ty, resolveAliasTy);
+        const isCollectionTy = initTy.kind === "array" || initTy.kind === "map" || initTy.kind === "set";
+        const isFreshCollection = isCollectionTy && (
           s.init.kind === "arrayLiteral" ||
-          s.init.kind === "record" ||
           (s.init.kind === "binop" && s.init.op === "arrayConcat") ||
           (s.init.kind === "call" && s.init.intrinsic === true && s.init.fn.kind === "var" && s.init.fn.name === "SetFromSeq") ||
-          ("freshClone" in s.init && s.init.freshClone === true);
+          ("freshClone" in s.init && s.init.freshClone === true)
+        );
         if (isFreshCollection) nextMut.add(s.name);
         else nextMut.delete(s.name);
         const nextNat = new Set(pureNatLocals);
@@ -3392,23 +3472,36 @@ function transformPureBody(
         } else {
           nextNat.delete(s.name);
         }
-        const restExpr = transformPureBody(rest, typeDecls, nextMut, nextNat);
+        const nextNatArrs = new Set(pureNatArrays);
+        if (_opts.backend === "lean" && !type && isPureNatArray(s.init)) {
+          nextNatArrs.add(s.name);
+        } else {
+          nextNatArrs.delete(s.name);
+        }
+        const restExpr = transformPureBody(rest, typeDecls, nextMut, nextNat, nextNatArrs);
         if (!restExpr) return null;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: initValue, body: restExpr };
       }
       case "if": {
+        if (_opts.backend === "lean" && hasMutatingCollectionCall(s.cond)) {
+          return null;
+        }
         // Append rest to both branches so nested ifs that fall through
         // can reach the continuation (e.g. early return inside then-branch).
         const condExpr = transformExpr(asCondition(s.cond));
-        const thenExpr = transformPureBody([...s.then, ...rest], typeDecls, pureMutLocals, pureNatLocals);
+        const thenExpr = transformPureBody([...s.then, ...rest], typeDecls, pureMutLocals, pureNatLocals, pureNatArrays);
         if (!thenExpr) return null;
         const elseStmts = s.else.length > 0 ? [...s.else, ...rest] : rest;
-        const elseExpr = transformPureBody(elseStmts, typeDecls, pureMutLocals, pureNatLocals);
+        const elseExpr = transformPureBody(elseStmts, typeDecls, pureMutLocals, pureNatLocals, pureNatArrays);
         if (!elseExpr) return null;
         return { kind: "if", cond: condExpr, then: thenExpr, else: elseExpr };
       }
-      case "switch": return transformPureSwitch(s, typeDecls);
+      case "switch": {
+        if (_opts.backend === "lean" && hasMutatingCollectionCall(s.expr)) return null;
+        return transformPureSwitch(s, typeDecls);
+      }
       case "someMatch": {
+        if (_opts.backend === "lean" && hasMutatingCollectionCall(s.scrutinee)) return null;
         const path = asTAccessPath(s.scrutinee);
         if (path) {
           const replaced = replacePathInTStmts(s.someBody, path, s.binder, s.binderTy);
@@ -3420,9 +3513,11 @@ function transformPureBody(
           someMut.delete(path.rootVar);
           const someNat = new Set(pureNatLocals);
           someNat.delete(s.binder);
-          const someExpr = transformPureBody([...replaced, ...rest], typeDecls, someMut, someNat);
+          const someNatArrs = new Set(pureNatArrays);
+          someNatArrs.delete(s.binder);
+          const someExpr = transformPureBody([...replaced, ...rest], typeDecls, someMut, someNat, someNatArrs);
           if (!someExpr) return null;
-          const noneExpr = transformPureBody([...s.noneBody, ...rest], typeDecls, pureMutLocals, pureNatLocals);
+          const noneExpr = transformPureBody([...s.noneBody, ...rest], typeDecls, pureMutLocals, pureNatLocals, pureNatArrays);
           if (!noneExpr) return null;
           const scrutinee: Expr = path.fields.length === 0 ? varE(path.rootVar) : transformExpr(s.scrutinee);
           return {
@@ -3436,17 +3531,25 @@ function transformPureBody(
         throw new Error(`someMatch pure-body scrutinee must be a pure access path, got ${s.scrutinee.kind}`);
       }
       case "expr": {
-        // Functional collection updates on a locally bound variable (`m.set(k, v)`,
-        // `m.delete(k)`, `s.add(x)`, `s.delete(x)`, `arr.push(x)`, `arr.unshift(x)`)
-        // lower to a shadowing `let` in pure Lean bodies. Restricted strictly to
-        // `pureMutLocals` (excluding `someMatch` narrowing binders and parameters).
+        // Functional collection updates on a locally bound fresh collection
+        // (`m.set(k, v)`, `m.delete(k)`, `s.add(x)`, `s.delete(x)`, `arr.push(x)`,
+        // `arr.unshift(x)`) lower to a shadowing `let` in pure Lean bodies.
+        // Reject nested mutators in arguments (e.g. `s.add(s.add(7).size)`).
         if (_opts.backend === "lean" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
             s.expr.fn.obj.kind === "var" &&
             pureMutLocals.has(s.expr.fn.obj.name) &&
             isMutatingCollectionMethod(s.expr.fn.obj.ty, s.expr.fn.field) &&
-            s.expr.fn.field !== "sort") {
+            s.expr.fn.field !== "sort" &&
+            !s.expr.args.some(hasMutatingCollectionCall)) {
           const updatedVal = transformExpr(s.expr);
-          const restExpr = transformPureBody(rest, typeDecls, pureMutLocals, pureNatLocals);
+          const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+          const nextMut = new Set(pureMutLocals);
+          for (const arg of s.expr.args) {
+            if (!isPureValueTy(arg.ty, resolveAliasTy)) {
+              evictReferencedVars(arg, nextMut);
+            }
+          }
+          const restExpr = transformPureBody(rest, typeDecls, nextMut, pureNatLocals, pureNatArrays);
           if (!restExpr) return null;
           return {
             kind: "let",
@@ -3463,6 +3566,7 @@ function transformPureBody(
   return null;
   } finally {
     _leanPureNatVars = prevNatVars;
+    _leanPureNatArrayVars = prevNatArrs;
   }
 }
 
@@ -3639,16 +3743,11 @@ export function replaceVar(e: Expr, name: string, replacement: Expr): Expr {
 // ── Top-level transform ──────────────────────────────────────
 
 /** Transform for Lean backend — same logic, Lean options. */
-export function transformModuleLean(
-  mod: TModule,
-  specImport?: string,
-  moduleBase?: string,
-  leanImports: string[] = [],
-): { typesFile: Module | null; defFile: Module } {
+export function transformModuleLean(mod: TModule, specImport?: string, moduleBase?: string): { typesFile: Module | null; defFile: Module } {
   const prev = _opts;
   _opts = LEAN_OPTIONS;
   try {
-    return transformModule(mod, specImport, moduleBase, leanImports);
+    return transformModule(mod, specImport, moduleBase);
   } finally {
     _opts = prev;
   }
@@ -3665,7 +3764,7 @@ export function transformModuleDafny(mod: TModule): { typesFile: Module | null; 
   }
 }
 
-export function transformModule(mod: TModule, specImport?: string, moduleBaseOverride?: string, leanImports: string[] = []): { typesFile: Module | null; defFile: Module } {
+export function transformModule(mod: TModule, specImport?: string, moduleBaseOverride?: string): { typesFile: Module | null; defFile: Module } {
   _forofCounters.clear();
   _liftCounter = 0;
   _callbackCounter = 0;
@@ -3679,43 +3778,17 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   _classNames = new Set(mod.classes.map(c => c.name));
   _classFields = new Map(mod.classes.map(c => [c.name, c.fields]));
   _neededKindHelpers = new Map();
-  const leanImportSet = new Set(_opts.backend === "lean" ? leanImports : []);
-  _leanImportedPureFns = new Map(
-    (mod.externs ?? [])
-      .filter(ext => !ext.impure && ext.sourceModule !== undefined && ext.sourceExport !== undefined && leanImportSet.has(ext.sourceModule))
-      .map(ext => [ext.flat, ext.sourceExport!] as const),
-  );
   _pureDefNames = new Set(mod.functions.filter(f => f.isPure).map(f => f.name));
   _leanWhilePureMirrors = new Set();
-  const typeDecls = mod.typeDecls.map(d => {
-    const td = transformTypeDecl(d);
-    if (d.sourceModule !== undefined && leanImportSet.has(d.sourceModule) &&
-        (td.kind === "inductive" || td.kind === "structure" || td.kind === "type-alias" || td.kind === "opaque-type")) {
-      if (d.sourceExport !== undefined && d.sourceExport !== d.name) {
-        throw new Error(`Renamed type import '${d.sourceExport} as ${d.name}' is not supported with //@ lean-import ${d.sourceModule}`);
-      }
-      return { ...td, leanImported: true };
-    }
-    return td;
-  });
+  const typeDecls = mod.typeDecls.map(transformTypeDecl);
 
-  // Module-level constants (skip constants already provided by a `//@ lean-import` module)
-  const constDecls: ConstDecl[] = (mod.constants ?? [])
-    .filter(c => {
-      if (_opts.backend === "lean" && c.sourceModule !== undefined && leanImportSet.has(c.sourceModule)) {
-        if (c.sourceExport !== undefined && c.sourceExport !== c.name) {
-          throw new Error(`Renamed constant import '${c.sourceExport} as ${c.name}' is not supported with //@ lean-import ${c.sourceModule}`);
-        }
-        return false;
-      }
-      return true;
-    })
-    .map(c => ({
-      kind: "const" as const,
-      name: c.name,
-      type: c.ty,
-      value: transformExpr(c.value),
-    }));
+  // Module-level constants
+  const constDecls: ConstDecl[] = (mod.constants ?? []).map(c => ({
+    kind: "const" as const,
+    name: c.name,
+    type: c.ty,
+    value: transformExpr(c.value),
+  }));
 
   // Pure function mirrors
   const pureDefs: FnDef[] = [];
@@ -3806,9 +3879,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // impure declarations become body-less methods with independent results.
   // Contracts come along in either case. A pure extern's `\result` denotes its
   // application; an impure extern keeps `\result` for the method out-parameter.
-  const externDecls: Decl[] = (mod.externs ?? [])
-    .filter(ext => !_leanImportedPureFns.has(ext.flat))
-    .map(ext => {
+  const externDecls: Decl[] = (mod.externs ?? []).map(ext => {
     _typeParams = typeParamSet(ext.typeParams);
     const fnCall: Expr = { kind: "app", fn: ext.flat, args: ext.params.map(p => ({ kind: "var" as const, name: p.name })) };
     return {
@@ -4000,7 +4071,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   const opaqueImports: Decl[] = [...referenced]
     .filter(n => !knownTypeNames.has(n) && !allTypeParams.has(n))
     .map(n => ({ kind: "opaque-type" as const, name: n }));
-  const typesImports: string[] = ["LemmaScript", ...(_opts.backend === "lean" ? leanImports.map(m => `«${m}.types»`) : [])];
+  const typesImports: string[] = ["LemmaScript"];
   let typesFile: Module | null = null;
   const pureNamespace: Decl[] = pureDefs.length > 0
     ? [{ kind: "namespace", name: "Pure", decls: pureDefs }]
@@ -4009,7 +4080,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   // by pure functions must precede `namespace Pure` in `.types.lean` (`.def.lean`
   // imports `.types.lean` and reuses them).
   const constantsInTypes = _opts.backend === "lean" && pureDefs.length > 0;
-  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0 || (_opts.backend === "lean" && leanImports.length > 0)) {
+  if (typeDecls.length > 0 || pureDefs.length > 0 || externDecls.length > 0 || opaqueImports.length > 0) {
     // Declaration order differs by backend. Dafny allows forward references, so
     // externs go first to be in scope everywhere. Lean requires definition-before-use:
     // an extern's signature may reference a declared type (e.g. `estimateTokens(m: AgentMessage)`),

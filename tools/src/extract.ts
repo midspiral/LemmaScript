@@ -312,8 +312,6 @@ function detectCrossFileExtern(
       const rtn = signatureDecl.getReturnTypeNode();
       if (rtn) typeNodesOut.push(rtn);
     }
-    const srcSF = signatureSource.getSourceFile();
-    const sourceExport = signatureSource.getParent() === srcSF ? signatureSource.getName() ?? undefined : undefined;
     return { source: signatureSource, extern: {
       qualified,
       flat,
@@ -324,8 +322,6 @@ function detectCrossFileExtern(
       requires: fnSig.requires,
       ensures: fnSig.ensures,
       impure,
-      sourceModule: leanModuleNameOf(srcSF),
-      ...(sourceExport !== undefined ? { sourceExport } : {}),
     } };
   }
 
@@ -374,27 +370,7 @@ function detectCrossFileExtern(
   const annots = collectFunctionAnnotations(externalDecl);
   const requires = annots.filter(a => a.kind === "requires").map(a => a.expr);
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
-  const extSF = externalDecl.getSourceFile();
-  const sourceModule = leanModuleNameOf(extSF);
-  const sourceExport =
-    Node.isVariableDeclaration(externalDecl) && externalDecl.getVariableStatement()?.getParent() === extSF
-      ? externalDecl.getName()
-      : Node.isFunctionDeclaration(externalDecl) && externalDecl.getParent() === extSF
-        ? externalDecl.getName() ?? undefined
-        : undefined;
-  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure, sourceModule, ...(sourceExport !== undefined ? { sourceExport } : {}) } };
-}
-
-/** Lean module base of a source file: `//@ lean-module <name>` override or basename without `.ts`. */
-function leanModuleNameOf(sf: SourceFile): string {
-  const m = sf.getFullText().match(/\/\/@ lean-module ([A-Za-z0-9_.\-]+)/);
-  if (m) return m[1];
-  return sf.getBaseNameWithoutExtension();
-}
-
-function stampSourceModule(decl: TypeDeclInfo, sf: SourceFile, currentFile: SourceFile, sourceExport?: string): TypeDeclInfo {
-  if (sf === currentFile) return decl;
-  return { ...decl, sourceModule: leanModuleNameOf(sf), sourceExport: sourceExport ?? decl.name };
+  return { source: externalDecl, extern: { qualified, flat, typeParams, params, returnType, returnTy, requires, ensures, impure } };
 }
 
 interface SpecRefs {
@@ -494,8 +470,6 @@ function registerSpecHelperExtern(name: string, decl: FunctionDeclaration, canon
     if (rtn) _externTypeNodes.push(rtn);
   }
   const impure = externIsImpure(decl, name);
-  const declSF = decl.getSourceFile();
-  const sourceExport = decl.getParent() === declSF ? decl.getName() ?? undefined : undefined;
   _externs.set(name, {
     qualified: name,
     flat: name,
@@ -506,8 +480,6 @@ function registerSpecHelperExtern(name: string, decl: FunctionDeclaration, canon
     requires: fnSig.requires,
     ensures: fnSig.ensures,
     impure,
-    sourceModule: leanModuleNameOf(declSF),
-    ...(sourceExport !== undefined ? { sourceExport } : {}),
   });
   _externOrigins.set(name, { sourceDecl: decl, canonSym, explicit: false });
 }
@@ -845,8 +817,6 @@ function extractExpr(node: Expression): RawExpr {
             tsType: constTy.elem.kind === "string" ? "string[]" : `${elem ? typeToString(elem) : "unknown"}[]`,
             type: constTy,
             value,
-            sourceModule: leanModuleNameOf(decl.getSourceFile()),
-            sourceExport: decl.getName(),
           };
           _importedArrays.set(localName, constant);
         }
@@ -1266,7 +1236,7 @@ const KEYWORDS = ["requires", "ensures", "contract", "invariant", "decreases", "
 /** The other directives (SPEC §2.1) besides options, read by keyword elsewhere.
  *  `guarded` is consumed by lemmascript-guard's manifest sweep. */
 const DIRECTIVES = ["verify", "pure", "impure", "inline-ensures", "lemma-ensures", "skip", "extern", "havoc", "autohavoc", "assert", "assume",
-  "ghost", "declare-type", "backend", "lean-module", "lean-import", "guarded"];
+  "ghost", "declare-type", "backend", "lean-module", "guarded"];
 export type AnnotKind = (typeof KEYWORDS)[number];
 /** `line` is set only for annotations in the file being extracted. */
 interface Annotation { kind: AnnotKind; expr: string; line?: number }
@@ -3716,12 +3686,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractTypeDecl(d, extra);
-              const dFile = d.getSourceFile();
-              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+              typeDecls.push(...extra);
               if (added) {
-                const origName = added.name;
-                const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
-                const emitted = stampSourceModule(named, dFile, sourceFile, origName);
+                const emitted = added.name === resolvedName ? added : { ...added, name: resolvedName };
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -3732,12 +3699,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             if (!knownTypeNames.has(resolvedName) && !declaredNames.has(resolvedName)) {
               const extra: TypeDeclInfo[] = [];
               added = extractInterface(d, extra);
-              const dFile = d.getSourceFile();
-              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
+              typeDecls.push(...extra);
               if (added) {
-                const origName = added.name;
-                const named = added.name === resolvedName ? added : { ...added, name: resolvedName };
-                const emitted = stampSourceModule(named, dFile, sourceFile, origName);
+                const emitted = added.name === resolvedName ? added : { ...added, name: resolvedName };
                 if (target) localTypeDeclSymbols.set(emitted, target);
                 typeDecls.push(emitted);
                 knownTypeNames.add(resolvedName);
@@ -4219,23 +4183,15 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
             const extra: TypeDeclInfo[] = [];
             const info = extractTypeDecl(decls[0], extra);
             if (info) {
-              const dFile = decls[0].getSourceFile();
-              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
-              const origName = info.name;
-              const named = info.name === aliasName ? info : { ...info, name: aliasName };
-              typeDecls.push(stampSourceModule(named, dFile, sourceFile, origName));
+              typeDecls.push(...extra);
+              typeDecls.push(info.name === aliasName ? info : { ...info, name: aliasName });
               knownTypes.add(aliasName);
             }
           } else if (t.getProperties().length > 0) {
             // Alias declaration not available (e.g. intersection type) — extract from properties
             const extra: TypeDeclInfo[] = [];
             const info = extractRecord(aliasName, t, locationNode, undefined, extra);
-            if (info) {
-              const dFile = decls[0]?.getSourceFile() ?? sourceFile;
-              typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
-              typeDecls.push(stampSourceModule(info, dFile, sourceFile));
-              knownTypes.add(aliasName);
-            }
+            if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(aliasName); }
           }
         }
       }
@@ -4301,15 +4257,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       if (!knownTypes.has(name)) {
         const extra: TypeDeclInfo[] = [];
         info = extractRecord(name, t, locationNode, undefined, extra) ?? undefined;
-        if (info) {
-          const dFile = canonicalSym?.getDeclarations()[0]?.getSourceFile() ?? sourceFile;
-          const origName = canonicalSym?.getName() ?? info.name;
-          typeDecls.push(...extra.map(x => stampSourceModule(x, dFile, sourceFile)));
-          const stamped = stampSourceModule(info, dFile, sourceFile, origName);
-          typeDecls.push(stamped);
-          info = stamped;
-          knownTypes.add(name);
-        }
+        if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(name); }
       }
       // Local records are already known, but their field types can still be
       // imported. Follow their modeled fields too, respecting field overrides.

@@ -121,7 +121,6 @@ export interface Inductive {
   constructors: CtorInfo[];
   deriving: string[];
   isDiscriminatedUnion?: boolean;
-  leanImported?: boolean;
 }
 
 export interface Structure {
@@ -130,7 +129,6 @@ export interface Structure {
   typeParams?: string[];
   fields: Param[];
   deriving: string[];
-  leanImported?: boolean;
 }
 
 export interface FnDef {
@@ -195,7 +193,6 @@ export interface TypeAlias {
   kind: "type-alias";
   name: string;
   target: Ty;
-  leanImported?: boolean;
 }
 
 /** Opaque abstract type: `type Name(==)` in Dafny. Synthesized for a union LS
@@ -206,7 +203,6 @@ export interface TypeAlias {
 export interface OpaqueType {
   kind: "opaque-type";
   name: string;
-  leanImported?: boolean;
 }
 
 /** Externally-declared operation. Pure externs are uninterpreted Dafny

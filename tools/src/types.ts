@@ -42,10 +42,6 @@ export interface TypeDeclInfo {
   /** Numeric const enum: integer semantics; members exist only on value bindings.
    * A type-only alias has an empty member list. */
   constEnumMembers?: { name: string; value: number }[];
-  /** Lean module base of the file this type was imported from (absent for local declarations). */
-  sourceModule?: string;
-  /** Original declaration name in `sourceModule` (detects renamed imports like `Foo as Bar`). */
-  sourceExport?: string;
 }
 
 /** Render a Ty in LemmaScript canonical syntax — backend-neutral, side-effect-free.

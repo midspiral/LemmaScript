@@ -1403,8 +1403,7 @@ export function emitLeanFile(file: Module): string {
   const orderedNonTypeDecls = nonTypeDecls.map(d =>
     d.kind === "extern" ? orderedExterns[externIdx++] : d,
   );
-  const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? [])
-    .filter(d => !("leanImported" in d && d.leanImported));
+  const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []);
   const emittedDecls = new Set<string>();
   const declLines: string[] = [];
   for (const decl of typeDecls) {

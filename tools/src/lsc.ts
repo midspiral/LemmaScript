@@ -602,10 +602,6 @@ function runFile(
   // both can be separate Lean libraries. Lean-only — Dafny is unaffected.
   const leanModuleDirective = fullText.match(/\/\/@ lean-module ([A-Za-z0-9_.\-]+)/);
   const leanModuleOverride = leanModuleDirective ? leanModuleDirective[1] : undefined;
-  // `//@ lean-import <module>` imports an already-verified Lean module's
-  // `«<module>.types»` instead of re-emitting its types or turning its pure
-  // functions into `opaque` + `axiom` stubs (Lean-only, zero-axiom cross-file).
-  const leanImports = [...new Set([...fullText.matchAll(/\/\/@ lean-import ([A-Za-z0-9_.\-]+)/g)].map(m => m[1]))];
 
   // Validate the actual dependency graph, not unrelated files in the tsconfig.
   // Library selection may differ; only the string model changes contract meaning.
@@ -749,7 +745,7 @@ function runFile(
   const leanBase = leanModuleOverride ?? base;
   const specPath = path.join(dir, `${leanBase}.spec.lean`);
   const specImport = existsSync(specPath) ? `«${leanBase}.spec»` : undefined;
-  let { typesFile, defFile } = transformModuleLean(typed, specImport, leanModuleOverride, leanImports);
+  let { typesFile, defFile } = transformModuleLean(typed, specImport, leanModuleOverride);
   if (typesFile) typesFile = peepholeModule(typesFile, "lean");
   defFile = peepholeModule(defFile, "lean");
 
