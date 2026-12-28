@@ -181,6 +181,7 @@ export type TExpr =
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
       ofVariant?: string;                   // which union variant the field is read from, when narrowing determined it
+      intrinsicField?: "size" | "length" | "collectionSize";
       freshClone?: true }
   | { kind: "record"; spread: TExpr | null; fields: { name: string; value: TExpr }[]; ty: Ty;
       ofVariant?: string;

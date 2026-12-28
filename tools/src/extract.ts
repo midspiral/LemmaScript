@@ -858,7 +858,27 @@ function extractExpr(node: Expression): RawExpr {
     if (obj.kind === "optChain") {
       return { ...obj, chain: [...obj.chain, { kind: "field", name: field }] };
     }
-    return { kind: "field", obj, field };
+    // Intrinsic field evidence for uninstantiated generic receivers (`id(xs).length`,
+    // `first(rows).tags.length`): only stamped when TS proves the receiver is
+    // unambiguously a built-in array/string/map/set.
+    let intrinsicField: "size" | "length" | "collectionSize" | undefined;
+    if (field === "length" || field === "size") {
+      const objT = node.getExpression().getType();
+      if (field === "length") {
+        if (!objT.isTuple() && isBuiltinArrayType(objT)) intrinsicField = "size";
+        else if (objT.isString() || objT.isStringLiteral() ||
+            (objT.isUnion() && objT.getUnionTypes().length > 0 && objT.getUnionTypes().every(t => t.isString() || t.isStringLiteral()))) {
+          intrinsicField = "length";
+        }
+      } else {
+        const sym = unwrapAliasSymbol(objT.getSymbol());
+        if (sym && isDefaultLibSymbol(sym) &&
+            (sym.getName() === "Map" || sym.getName() === "Set" || sym.getName() === "ReadonlyMap" || sym.getName() === "ReadonlySet")) {
+          intrinsicField = "collectionSize";
+        }
+      }
+    }
+    return { kind: "field", obj, field, ...(intrinsicField ? { intrinsicField } : {}) };
   }
 
   // Element access: arr[i] or arr?.[i]
@@ -1713,7 +1733,10 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   if (isDefaultLibCollectionSymbol(type.getSymbol())) {
     throw new Error(`Collection type alias '${name}' cannot preserve declared type arguments`);
   }
-  if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
+  if (type.isObject() || type.isIntersection()) {
+    const rec = extractRecord(name, type, decl, undefined, extraDecls);
+    return rec && tpField ? { ...rec, typeParams: tpField } : rec;
+  }
   // Primitive type alias: type TaskId = number → alias.
   // Skip self-referential fallback when a cross-file unmodelable alias (e.g.
   // `type Thing<T> = T | number`) is imported under a different local alias:
@@ -1726,7 +1749,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   }
   const tsType = typeToString(type);
   if (tsType !== name) {
-    return { name, kind: "alias", aliasOf: tsType, aliasOfTy: extractTy(type, undefined, ctx) };
+    return { name, typeParams: tpField, kind: "alias", aliasOf: tsType, aliasOfTy: extractTy(type, undefined, ctx) };
   }
   return null;
 }
@@ -1751,7 +1774,9 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
       if (override) overrides.set(member.getName(), override);
     }
   }
-  return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  const rec = extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  const typeParams = decl.getTypeParameters().map(tp => tp.getName());
+  return rec && typeParams.length > 0 ? { ...rec, typeParams } : rec;
 }
 
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {

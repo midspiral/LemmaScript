@@ -828,11 +828,8 @@ function emitExpr(e: Expr): string {
 
     case "field": {
       const obj = emitExpr(e.obj);
-      // `size`/`length`/`keys` are collection intrinsics unless the transform
-      // proved this is a declared record, union, or class field (then project it).
-      if (!e.datatypeField && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
-      if (!e.datatypeField && e.field === "keys") return `${obj}.Keys`;
-      if (e.field === "toNat") return obj;
+      if (e.intrinsic && (e.field === "size" || e.field === "length" || e.field === "collectionSize")) return `|${obj}|`;
+      if (e.intrinsic && e.field === "keys") return `${obj}.Keys`;
       if (e.ctor && e.fromUnion) {
         const renamed = _ctorFieldRenames.get(`${e.fromUnion}.${e.ctor}.${e.field}`);
         if (renamed) return `${obj}.${escapeName(renamed)}`;

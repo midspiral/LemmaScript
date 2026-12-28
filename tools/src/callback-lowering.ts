@@ -48,7 +48,7 @@ export function lowerIndexedCallback(
     if (method !== "map" && method !== "some") {
       const valid: Expr = { kind: "binop", op: "∧",
         left: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: index },
-        right: { kind: "binop", op: "<", left: index, right: { kind: "field", obj: source, field: "size" } } };
+        right: { kind: "binop", op: "<", left: index, right: { kind: "field", obj: source, field: "size", intrinsic: true } } };
       value = { kind: "if", cond: valid, then: value,
         else: shape === "reduce" ? variable(accName) : { kind: "bool", value: false } };
     }
@@ -57,7 +57,7 @@ export function lowerIndexedCallback(
   const adapted: Expr = { kind: "lambda", body, typedParams: true, params: shape === "reduce"
     ? [{ name: accName, type: callback.params[0].type }, { name: indexName, type: INT }]
     : [{ name: indexName, type: INT }] };
-  const positions: Expr = { kind: "arrayRange", length: { kind: "field", obj: source, field: "size" } };
+  const positions: Expr = { kind: "arrayRange", length: { kind: "field", obj: source, field: "size", intrinsic: true } };
   let result: Expr = { kind: "methodCall", obj: positions, objTy: INDICES,
     method, args: [adapted, ...args.slice(1)], monadic };
 

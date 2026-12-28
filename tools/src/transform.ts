@@ -231,19 +231,9 @@ function asLeanInt(e: Expr): Expr {
 }
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
-function isRecordType(ty: Ty): boolean {
-  return declOfTy(_typeDecls, unwrapAlias(ty, resolveAliasInModule))?.kind === "record";
-}
-function isClassType(ty: Ty): boolean {
-  const resolved = unwrapAlias(ty, resolveAliasInModule);
-  return resolved.kind === "user" && _classNames.has(tyBaseName(resolved.name));
-}
 function classFieldsOfTy(ty: Ty): readonly { name: string; ty: Ty }[] | undefined {
   const resolved = unwrapAlias(ty, resolveAliasInModule);
   return resolved.kind === "user" ? _classFields.get(tyBaseName(resolved.name)) : undefined;
-}
-function isDeclaredFieldOwner(ty: Ty): boolean {
-  return isRecordType(ty) || isClassType(ty);
 }
 
 /** Truthiness test for a *lowered* value of source type `ty`, used by `||`
@@ -259,7 +249,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
     case "int": case "nat":
       return { kind: "binop", op: "≠", left: value, right: { kind: "num", value: 0 } };
     case "string":
-      return { kind: "binop", op: ">", left: { kind: "field", obj: value, field: "length" }, right: { kind: "num", value: 0 } };
+      return { kind: "binop", op: ">", left: { kind: "field", obj: value, field: "length", intrinsic: true }, right: { kind: "num", value: 0 } };
     case "bool":
       return value;
     default:
@@ -540,7 +530,7 @@ function lowerValueOr(e: TExpr & { kind: "binop" }, binds: Stmt[] | null): Expr 
     const fallback = lowerArm(right, binds);
     const ref = binds && fallback.binds.length ? bindScrutinee(value, left.ty, binds) : value;
     const cond: Expr = left.ty.kind === "user"
-      ? { kind: "binop", op: ">", left: { kind: "field", obj: ref, field: "size" }, right: { kind: "num", value: 0 } }
+      ? { kind: "binop", op: ">", left: { kind: "field", obj: ref, field: "size", intrinsic: true }, right: { kind: "num", value: 0 } }
       : valueTruthyCond(ref, left.ty)!;
     return lowerIf(cond, pureArm(present(ref)), fallback, ty, binds);
   }
@@ -1164,22 +1154,33 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       };
     }
 
-    case "field":
-      if (e.field === "length" && isArray(e.obj.ty))
-        return { kind: "field", obj: transformExpr(e.obj), field: "size" };
-      if (e.field === "length" && e.obj.ty.kind === "string")
-        return { kind: "field", obj: transformExpr(e.obj), field: "length" };
-      if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"))
-        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize" };
+    case "field": {
+      const objTy = unwrapAlias(e.obj.ty, resolveAliasInModule);
+      if (e.field === "length" && isArray(objTy))
+        return { kind: "field", obj: transformExpr(e.obj), field: "size", intrinsic: true };
+      if (e.field === "length" && objTy.kind === "string")
+        return { kind: "field", obj: transformExpr(e.obj), field: "length", intrinsic: true };
+      if (e.field === "size" && (objTy.kind === "map" || objTy.kind === "set"))
+        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize", intrinsic: true };
+      if (_inSpec && e.field === "keys" && objTy.kind === "map")
+        return { kind: "field", obj: transformExpr(e.obj), field: "keys", intrinsic: true };
+      if (e.field === "toNat" && (isIntegral(objTy) || (_inSpec && objTy.kind === "unknown")))
+        return { kind: "toNat", expr: transformExpr(e.obj) };
+      if (e.intrinsicField &&
+          (objTy.kind === "unknown" || (objTy.kind === "user" && !declOfTy(_typeDecls, objTy) && !_classNames.has(tyBaseName(objTy.name)))))
+        return { kind: "field", obj: transformExpr(e.obj), field: e.intrinsicField, intrinsic: true };
+      if (_inSpec && objTy.kind === "unknown" &&
+          (e.field === "length" || e.field === "size" || e.field === "keys"))
+        return { kind: "field", obj: transformExpr(e.obj), field: e.field, intrinsic: true };
       // Boolean discriminant bare access: `result.ok` where Result has variants
       // {ok: true, ...} | {ok: false, ...}. String discriminants are always used via
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
       // as bare truthiness checks. Emit as the Dafny discriminator predicate for the
       // 'true' variant: result.ok → result.true_?
-      if (e.isDiscriminant && e.obj.ty.kind === "user") {
-        const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
+      if (e.isDiscriminant && objTy.kind === "user") {
+        const decl = unionDeclOfTy(_typeDecls, objTy);
         if (decl?.variants?.some(v => v.name === "true")) {
-          return { kind: "field", obj: transformExpr(e.obj), field: "true_?" };
+          return { kind: "field", obj: transformExpr(e.obj), field: "true_?", intrinsic: true };
         }
         // Surviving string-discriminant read (`x.kind` used as a value —
         // compared against another union's tag, passed as an argument, …):
@@ -1195,8 +1196,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // is a data field of one of its variants. Dafny reads the destructor
       // directly; Lean has no field projection on a multi-ctor inductive, so tag
       // the node with the union's base name and let the Lean emitter `match`.
-      if (e.obj.ty.kind === "user") {
-        const baseName = tyBaseName(e.obj.ty.name);
+      if (objTy.kind === "user") {
+        const baseName = tyBaseName(objTy.name);
         const decl = declOfKind(_typeDecls, baseName, "discriminated-union");
         const owners = decl?.variants?.filter(v => v.fields.some(f => f.name === e.field)) ?? [];
         if (owners.length > 0) {
@@ -1216,10 +1217,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             );
           }
           const ctor = e.ofVariant;
-          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
+          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isDeclaredFieldOwner(e.obj.ty) };
+      return { kind: "field", obj: transformExpr(e.obj), field: e.field };
+    }
 
     case "index": {
       if (e.obj.ty.kind === "string") {
@@ -1545,7 +1547,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                 if (vf.type?.kind === "nullish") {
                   return { kind: "constructor" as const, name: "nullishUndefined", type: "Nullish", args: [] };
                 }
-                return { kind: "var" as const, name: "None" };
+                return { kind: "var" as const, name: "undefined" };
               });
             }
           }
@@ -1607,7 +1609,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                 field: vf.name,
                 fromUnion: baseName,
                 ctor: sourceVariant?.name,
-                datatypeField: true,
               };
             });
           }
@@ -2060,7 +2061,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   if (method !== "pop" && method !== "shift") return null;
   const obj = e.fn.obj;
   const arrExpr = lowerExpr(obj, null);
-  const arrLen: Expr = { kind: "field", obj: arrExpr, field: "size" };
+  const arrLen: Expr = { kind: "field", obj: arrExpr, field: "size", intrinsic: true };
   const isNonEmpty: Expr = { kind: "binop", op: ">", left: arrLen, right: { kind: "num", value: 0 } };
   const index: Expr = method === "pop"
     ? { kind: "binop", op: "-", left: arrLen, right: { kind: "num", value: 1 } }
@@ -2183,7 +2184,7 @@ function eliminateReturnInLoops(
       const retVar = freshName(`_loopRet${suffix}`);
       const retVal = freshName(`_loopRet${suffix}_val`);
       const retRef: Expr = { kind: "var", name: retVar };
-      const retIsSome: Expr = { kind: "field", obj: retRef, field: "isSome" };
+      const retIsSome: Expr = { kind: "field", obj: retRef, field: "isSome", intrinsic: true };
       const retUnwrap: Expr = { kind: "checkedUnwrap", expr: retRef };
       const resultInvariants: Expr[] = ensuresExprs.map(e => ({
         kind: "implies",
@@ -2435,7 +2436,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         const keyTy = s.nameTypes[0] ?? s.iterable.ty.key ?? { kind: "unknown" as const };
         const keysSeqName = freshName(`_${headName}_keys${suffix}`);
         result.push({ kind: "let", name: keysSeqName, type: { kind: "array", elem: keyTy }, mutable: false,
-          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys" }], intrinsic: true } });
+          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys", intrinsic: true }], intrinsic: true } });
         seq = { kind: "var", name: keysSeqName };
         const letKey: Stmt = { kind: "let", name: headName, type: keyTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } };
         if (s.names.length >= 2) {
@@ -2471,7 +2472,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
       }
 
-      const arrSize: Expr = { kind: "field", obj: seq, field: "size" };
+      const arrSize: Expr = { kind: "field", obj: seq, field: "size", intrinsic: true };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
       const bodyStmts = insertIncrementBeforeContinue(
@@ -2706,7 +2707,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           const elemTy = arrTy.kind === "array" ? arrTy.elem : { kind: "unknown" as const };
           const idxName = freshName(`_${param}_idx`);
           const idx: Expr = { kind: "var", name: idxName };
-          const arrSize: Expr = { kind: "field", obj: arrIR, field: "size" };
+          const arrSize: Expr = { kind: "field", obj: arrIR, field: "size", intrinsic: true };
           const keyIR = transformExpr(keyExpr);
           const valIR = transformExpr(valExpr);
           const mapSet: Expr = { kind: "methodCall", obj: { kind: "var", name: s.name }, objTy: s.ty, method: "set", args: [keyIR, valIR], monadic: false };
@@ -3167,7 +3168,7 @@ function enumFieldSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[
     ? objDecl.fields?.find(f => f.name === s.discriminant)?.type
     : classFieldsOfTy(s.expr.ty)?.find(f => f.name === s.discriminant)?.ty;
   return {
-    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant, datatypeField: isDeclaredFieldOwner(s.expr.ty) },
+    scrutinee: { kind: "field", obj: lowerExpr(s.expr, binds), field: s.discriminant },
     fieldTy,
   };
 }
