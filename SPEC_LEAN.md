@@ -70,7 +70,7 @@ A file-level directive overrides the base for the **Lean backend only**:
 //@ lean-module compaction-cli
 ```
 
-`lsc gen --backend=lean` then emits `compaction-cli.types.lean` / `compaction-cli.def.lean` (with `import «compaction-cli.types»`), and looks for `compaction-cli.spec.lean` / `compaction-cli.proof.lean`. Wire it into `lakefile.lean` with matching roots (`` `«compaction-cli.types» ``, `` `«compaction-cli.def» ``, `` `«compaction-cli.proof» ``). The Dafny artifacts (`foo.dfy`, `foo.dfy.gen`) keep the file basename.
+`lsc gen --backend=lean` then emits `compaction-cli.types.lean` / `compaction-cli.def.lean` (with `import «compaction-cli.types»`, wrapped in `namespace LS.«compaction-cli»`), and looks for `compaction-cli.spec.lean` / `compaction-cli.proof.lean`. Wire it into `lakefile.lean` with matching roots (`` `«compaction-cli.types» ``, `` `«compaction-cli.def» ``, `` `«compaction-cli.proof» ``). The Dafny artifacts (`foo.dfy`, `foo.dfy.gen`) keep the file basename.
 
 ---
 
