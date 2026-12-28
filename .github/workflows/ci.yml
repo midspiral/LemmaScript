@@ -37,6 +37,16 @@ jobs:
             node .github/scripts/loc-report.mjs --github-check | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Case-study staging branches
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGING_CHECK_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: .github/scripts/staging-branches.sh "$PR_BRANCH" --github-check | tee -a "$GITHUB_STEP_SUMMARY"
+
   # The former single `tools` job, split so its four slow parts run in
   # parallel: fixture checks (here), unit tests, and the two drift checks.
   tools:
