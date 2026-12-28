@@ -1277,10 +1277,10 @@ function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | nu
   let axBody = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
   // When `hasMatch` uses an explicit `grind_pattern => d.name params`, a single
   // top-level `∀` would become an uninstantiated theorem parameter of the axiom.
-  // Conjoining `True` keeps the `∀` inside the axiom's conclusion so `grind_pattern`
-  // binds strictly `d.params` and discharges the quantified fact once `d.name` appears.
+  // Wrapping in `_root_.id` keeps the `∀` out of the pattern telescope while
+  // staying definitionally equal to the original type for direct application.
   if (hasMatch && d.ensures.length === 1 && hasTopLevelForall(d.ensures[0])) {
-    axBody = `${axBody} ∧ ${intrinsic("True", "_root_.True")}`;
+    axBody = `_root_.id ${axBody}`;
   }
   for (let i = d.requires.length - 1; i >= 0; i--) {
     const req = d.requires[i];

@@ -1499,7 +1499,7 @@ export function useHyp(): number { return hypParam(3); }
   const leLean = transformModuleLean(leMod);
   resetLeanModule();
   const leTypes = emitLeanFile(leLean.typesFile!);
-  assert.match(leTypes, /axiom quantMatch_spec \(xs : Array Int\) \(limit : Option Int\) : \(∀ i : Nat, i < xs\.size → \(match limit with \| \.some _limit_val => quantMatch xs limit ≥ xs\[i\]! \+ _limit_val \| \.none => true\)\) ∧ True\ngrind_pattern quantMatch_spec => quantMatch xs limit/, leTypes);
+  assert.match(leTypes, /axiom quantMatch_spec \(xs : Array Int\) \(limit : Option Int\) : _root_\.id \(∀ i : Nat, i < xs\.size → \(match limit with \| \.some _limit_val => quantMatch xs limit ≥ xs\[i\]! \+ _limit_val \| \.none => true\)\)\ngrind_pattern quantMatch_spec => quantMatch xs limit/, leTypes);
   assert.match(leTypes, /axiom hypParam_spec \(_h0 : Option Int\) : ∀ \(_h0' : \(\(match _h0 with \| \.some _ => true \| \.none => false\)\) = true\), \(\(\(_h0\)\.get \(by grind\)\) ≥ 1\) → \(hypParam _h0 ≥ 1\)\ngrind_pattern hypParam_spec => hypParam _h0/, leTypes);
 
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -1511,6 +1511,7 @@ export function useHyp(): number { return hypParam(3); }
       writeFileSync(p2File, [
         leTypes.replace(/import LemmaScript\n/g, ""),
         "example (xs : Array Int) (h : xs.size > 0) : Pure.useQuant xs ≥ xs[0]! + 5 := by unfold Pure.useQuant; grind",
+        "example (xs : Array Int) (h : 0 < xs.size) : quantMatch xs (some 5) ≥ xs[0]! + 5 := quantMatch_spec xs (some 5) 0 h",
         "example : Pure.useHyp ≥ 1 := by unfold Pure.useHyp; grind",
       ].join("\n"));
       const p2Res = spawnSync("lean", [p2File], { encoding: "utf8", timeout: 60_000 });
