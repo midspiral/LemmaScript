@@ -892,7 +892,26 @@ function extractExpr(node: Expression): RawExpr {
     if (obj.kind === "optChain") {
       return { ...obj, chain: [...obj.chain, { kind: "field", name: field }] };
     }
-    return { kind: "field", obj, field };
+    // Intrinsic field evidence for uninstantiated generic receivers (`id(xs).length`):
+    // only stamped when TS proves the receiver is unambiguously a built-in array/string/map/set.
+    let intrinsicField: "size" | "length" | "collectionSize" | undefined;
+    if (field === "length" || field === "size") {
+      const objT = node.getExpression().getType();
+      if (field === "length") {
+        if (!objT.isTuple() && isBuiltinArrayType(objT)) intrinsicField = "size";
+        else if (objT.isString() || objT.isStringLiteral() ||
+            (objT.isUnion() && objT.getUnionTypes().length > 0 && objT.getUnionTypes().every(t => t.isString() || t.isStringLiteral()))) {
+          intrinsicField = "length";
+        }
+      } else {
+        const sym = unwrapAliasSymbol(objT.getSymbol());
+        if (sym && isDefaultLibSymbol(sym) &&
+            (sym.getName() === "Map" || sym.getName() === "Set" || sym.getName() === "ReadonlyMap" || sym.getName() === "ReadonlySet")) {
+          intrinsicField = "collectionSize";
+        }
+      }
+    }
+    return { kind: "field", obj, field, ...(intrinsicField ? { intrinsicField } : {}) };
   }
 
   // Element access: arr[i] or arr?.[i]
@@ -943,13 +962,18 @@ function extractExpr(node: Expression): RawExpr {
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
     }
-    const rawTypeArgs = !node.hasQuestionDotToken() ? node.getTypeArguments() : [];
-    const typeArgs = rawTypeArgs.length > 0
-      ? rawTypeArgs.map(ta => {
-          try { return extractTy(ta.getType(), ta, currentTypeCtx()); }
-          catch { return { kind: "unknown" } as Ty; }
-        })
-      : undefined;
+    let intrinsicNumeric: true | undefined;
+    if (!externName && !node.hasQuestionDotToken() && Node.isIdentifier(callee) &&
+        (callee.getText() === "Number" || callee.getText() === "BigInt") && node.getArguments().length === 1) {
+      const argNode = node.getArguments()[0];
+      if (!Node.isSpreadElement(argNode)) {
+        const argT = (argNode as Expression).getType();
+        if (argT.isBigInt() || argT.isBigIntLiteral() ||
+            (callee.getText() === "Number" && (argT.isNumber() || argT.isNumberLiteral()))) {
+          intrinsicNumeric = true;
+        }
+      }
+    }
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
     if (node.hasQuestionDotToken()) {
@@ -958,7 +982,7 @@ function extractExpr(node: Expression): RawExpr {
     if (fn.kind === "optChain") {
       return { ...fn, chain: [...fn.chain, { kind: "call", args }] };
     }
-    return { kind: "call", fn, args, ...(typeArgs ? { typeArgs } : {}) };
+    return { kind: "call", fn, args, ...(intrinsicNumeric ? { intrinsicNumeric } : {}) };
   }
 
   // Binary expression: a + b, a === b, etc.
@@ -4443,15 +4467,31 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Stamp lexical intrinsic shadowing per extern (in its own defining file) and
   // for this module so imported contracts are never captured by caller shadows
   // and unselected/skipped same-file declarations still shadow globals. Fail
-  // closed if an imported contract invokes a provider-shadowed helper whose
-  // name collides with a distinct declaration in the caller module.
+  // closed if a lifted extern or imported contract's shadowed intrinsic collides
+  // with a distinct caller declaration or another (including transitive) extern.
   const shadowedIntrinsics = computeShadowedIntrinsics(sourceFile, checker);
   const callerShadowedSet = new Set(shadowedIntrinsics);
+  const externFlatOrigin = new Map<string, ExternOrigin>();
+  for (const [qualified, ext] of _externs.entries()) {
+    const origin = _externOrigins.get(qualified);
+    if (origin) externFlatOrigin.set(ext.flat, origin);
+  }
+  const seenExternIntrinsicSyms = new Map<string, { sym: ts.Symbol | undefined; file: string }>();
   for (const [qualified, ext] of _externs.entries()) {
     const origin = _externOrigins.get(qualified);
     if (!origin) continue;
     ext.shadowedIntrinsics = computeShadowedIntrinsics(origin.sourceDecl, checker);
-    if (origin.explicit || ext.shadowedIntrinsics.length === 0) continue;
+    if (origin.explicit) continue;
+    const extFile = origin.sourceDecl.getSourceFile().getBaseName();
+    if (callerShadowedSet.has(ext.flat)) {
+      const callSym = resolveValueSym(ext.flat, sourceFile)?.compilerSymbol;
+      if (!origin.canonSym || !callSym || origin.canonSym !== callSym) {
+        throw new Error(
+          `Imported extern '${ext.flat}' from ${extFile} collides with a different '${ext.flat}' in ${sourceFile.getBaseName()}`,
+        );
+      }
+    }
+    if (ext.shadowedIntrinsics.length === 0) continue;
     const extShadowed = new Set(ext.shadowedIntrinsics);
     const bound = new Set(ext.params.map(p => p.name));
     const provScope = origin.sourceDecl.getParent() ?? origin.sourceDecl.getSourceFile();
@@ -4459,14 +4499,29 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       const refs = collectSpecRefs(clause, bound, true);
       if (!refs) continue;
       for (const name of refs.bareCalls) {
-        if (!extShadowed.has(name) || !callerShadowedSet.has(name)) continue;
-        const provSym = resolveValueSym(name, provScope);
-        const callSym = resolveValueSym(name, sourceFile);
-        if (!provSym || !callSym || provSym.compilerSymbol !== callSym.compilerSymbol) {
+        if (!extShadowed.has(name)) continue;
+        const provSym = resolveValueSym(name, provScope)?.compilerSymbol;
+        if (callerShadowedSet.has(name)) {
+          const callSym = resolveValueSym(name, sourceFile)?.compilerSymbol;
+          if (!provSym || !callSym || provSym !== callSym) {
+            throw new Error(
+              `Imported extern '${qualified}' contract references '${name}' from ${extFile}, which collides with a different '${name}' in ${sourceFile.getBaseName()}`,
+            );
+          }
+        }
+        const flatOrigin = externFlatOrigin.get(name);
+        if (flatOrigin && (!provSym || !flatOrigin.canonSym || provSym !== flatOrigin.canonSym)) {
           throw new Error(
-            `Imported extern '${qualified}' contract references '${name}' from ${origin.sourceDecl.getSourceFile().getBaseName()}, which collides with a different '${name}' in ${sourceFile.getBaseName()}`,
+            `Imported extern '${qualified}' contract references '${name}' from ${extFile}, which collides with a different '${name}' from ${flatOrigin.sourceDecl.getSourceFile().getBaseName()}`,
           );
         }
+        const prev = seenExternIntrinsicSyms.get(name);
+        if (prev && (!provSym || prev.sym !== provSym)) {
+          throw new Error(
+            `Imported extern '${qualified}' contract references '${name}' from ${extFile}, which collides with a different '${name}' from ${prev.file}`,
+          );
+        }
+        seenExternIntrinsicSyms.set(name, { sym: provSym, file: extFile });
       }
     }
   }

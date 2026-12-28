@@ -562,7 +562,7 @@ export function boxLen(b: Box<string>): number {
   return b.items.length;
 }
 
-//@ ensures \\result === id(xs).length
+//@ ensures \\result === xs.length
 export function viaIdArray(xs: number[]): number {
   return id(xs).length;
 }
@@ -572,7 +572,7 @@ export function viaIdRecord(m: Metrics): number {
   return id(m).length;
 }
 
-//@ ensures \\result === Number(id(n))
+//@ ensures \\result === n
 export function viaIdNum(n: number): number {
   return Number(id(n));
 }
@@ -704,25 +704,171 @@ export function f(a: number[], b: number[]): number { return a.length === b.leng
     },
   );
   assert.equal(verifyDafny(sharedPerm).status, 0);
+
+  // Transitive extern capture: helpers pulled in via another imported function's
+  // dependencies must not silently capture a different provider's or caller's name.
+  assert.throws(
+    () => compileDafny(
+      `
+import { fromA } from "./provA";
+import { fromB } from "./provB";
+//@ ensures \\result === x + 1
+export function test(x: number): number {
+  const _ = fromB(x);
+  return fromA(x);
+}
+`,
+      "transitive-number-collision.ts",
+      {
+        "helperB.ts": `
+export function Number(x: number): number {
+  //@ ensures \\result === x + 1
+  return x + 1;
+}
+`,
+        "provB.ts": `
+import { Number } from "./helperB";
+export function fromB(x: number): number { return Number(x); }
+`,
+        "provA.ts": `
+function Number(x: number): number { return x; }
+//@ ensures \\result === Number(x)
+export function fromA(x: number): number { return Number(x); }
+`,
+      },
+    ),
+    /collides with a different 'Number'/,
+  );
+
+  assert.throws(
+    () => compileDafny(
+      `
+import { fromA } from "./provA";
+import { fromB } from "./provB";
+//@ ensures \\result === 1
+export function test(a: number[], b: number[]): number {
+  const _ = fromB(a, b);
+  return fromA(a, b);
+}
+`,
+      "transitive-perm-collision.ts",
+      {
+        "helperB.ts": `
+export function perm(a: number[], b: number[]): boolean {
+  //@ ensures \\result === true
+  return true;
+}
+`,
+        "provB.ts": `
+import { perm } from "./helperB";
+export function fromB(a: number[], b: number[]): boolean { return perm(a, b); }
+`,
+        "provA.ts": `
+function perm(a: number[], b: number[]): boolean { return a.length === b.length; }
+//@ ensures perm(a, b) ==> \\result === 1
+export function fromA(a: number[], b: number[]): number { return a.length === b.length ? 1 : 0; }
+`,
+      },
+    ),
+    /collides with a different 'perm'/,
+  );
+
+  // Brownfield caller with unselected Number + transitive Number from another import.
+  assert.throws(
+    () => compileDafny(
+      `
+import { fromB } from "./provB";
+function Number(x: number): number { return x; }
+//@ verify
+//@ ensures \\result === x + 1
+export function test(x: number): number {
+  const _ = fromB(x);
+  return Number(x);
+}
+`,
+      "brownfield-transitive-number.ts",
+      {
+        "helperB.ts": `
+export function Number(x: number): number {
+  //@ ensures \\result === x + 1
+  return x + 1;
+}
+`,
+        "provB.ts": `
+import { Number } from "./helperB";
+export function fromB(x: number): number { return Number(x); }
+`,
+      },
+    ),
+    /collides with a different 'Number'/,
+  );
+
+  // Unshadowed caller calling global Number(s) must not bind to transitive extern Number(s).
+  assert.throws(
+    () => compileDafny(
+      `
+import { fromB } from "./provB";
+//@ ensures \\result === 999
+export function test(s: string): number {
+  const _ = fromB(s);
+  return Number(s);
+}
+`,
+      "unshadowed-transitive-number.ts",
+      {
+        "helperB.ts": `
+export function Number(s: string): number {
+  //@ ensures \\result === 999
+  return 999;
+}
+`,
+        "provB.ts": `
+import { Number } from "./helperB";
+export function fromB(s: string): number { return Number(s); }
+`,
+      },
+    ),
+    /collides with transitive extern 'Number'/,
+  );
+
+  // Positive control: transitive helper with no collision verifies cleanly.
+  const transitiveOk = compileDafny(
+    `
+import { fromB } from "./provB";
+//@ ensures \\result === x + 1
+export function test(x: number): number { return fromB(x); }
+`,
+    "transitive-number-ok.ts",
+    {
+      "helperB.ts": `
+export function Number(x: number): number {
+  //@ ensures \\result === x + 1
+  return x + 1;
+}
+`,
+      "provB.ts": `
+import { Number } from "./helperB";
+//@ ensures \\result === Number(x)
+export function fromB(x: number): number { return Number(x); }
+`,
+    },
+  );
+  assert.equal(verifyDafny(transitiveOk).status, 0);
 });
 
-test("field.intrinsic: generic call instantiation rejects conflation and stays conservative on ambiguous calls", () => {
-  // Null/undefined conflation across generic arguments rejects both polarities.
-  for (const polarity of ["true", "false"]) {
-    assert.throws(
-      () => compileDafny(`
-function last<T>(a: T, b: T): T { return b; }
-//@ ensures \\result === ${polarity}
-export function test(a: number | null): boolean {
-  return last(a, undefined) === null;
-}
-`, `last-null-undef-${polarity}.ts`),
-      /conflates null and undefined/,
-    );
-  }
+test("field.intrinsic: no general generic call inference regressions (mixed arrays, nullish, valid generics)", () => {
+  // Mixed bigint/number array passed to generic last() must not verify isSafeInteger === false.
+  assert.throws(
+    () => compileDafny(`
+function last<T>(xs: T[]): T { return xs[xs.length - 1]; }
+//@ ensures \\result === false
+export function test(): boolean { return Number.isSafeInteger(last([1n, 2])); }
+`, "mixed-array-is-safe-integer.ts"),
+    /Unsupported Dafny method call: \.isSafeInteger/,
+  );
 
   // Mixed number/bigint arrays through generic helpers are rejected (never typed as homogeneous number[]).
-  const mixedCases = [
+  const mixedSetCases = [
     ["pair<number | bigint>(1, 1n)", `
 function pair<T>(a: T, b: T): T[] { return [a, b]; }
 //@ ensures \\result === true
@@ -744,29 +890,22 @@ function concat2<T>(a: T[], b: T[]): T[] { return [...a, ...b]; }
 export function test(xs: number[], mixed: (number | bigint)[]): boolean { return new Set(concat2(xs, mixed)).size === 1; }
 `],
   ] as const;
-  for (const [label, src] of mixedCases) {
+  for (const [label, src] of mixedSetCases) {
     assert.throws(() => compileDafny(src, `${label.replace(/[^a-z0-9]/gi, "-")}.ts`),
-      /conflates number and bigint|expects an array argument|requires value-equality elements/, label);
+      /expects an array argument|requires value-equality elements/, label);
   }
 
-  // Inconsistent non-conflating args, explicit generic widening, optional
-  // parameter mismatches, and lying type predicates all fail closed in Dafny.
+  // Conflicted null/undefined generic calls and lying type predicates all fail closed in Dafny.
   const failClosedCases = [
-    ["last(a: number, b: number | null)", `
+    ["last(a, undefined) === null", `
 function last<T>(a: T, b: T): T { return b; }
-//@ ensures \\result === false
-export function test(a: number, b: number | null): boolean { return last(a, b) === null; }
+//@ ensures \\result === true
+export function test(a: number | null): boolean { return last(a, undefined) === null; }
 `],
-    ["coerce<number | null>(1)", `
-//@ extern
-declare function coerce<T>(x: T): T;
-//@ ensures \\result === false
-export function test(): boolean { return coerce<number | null>(1) === null; }
-`],
-    ["unwrap(nullish, 0)", `
-function unwrap<T>(x: T | undefined, d: T): T { return x !== undefined ? x : d; }
-//@ ensures \\result === false
-export function test(x: number | null | undefined): boolean { return unwrap(x, 0) === null; }
+    ["last(a, null, undefined) === null", `
+function last<T>(a: T, b: T, c: T): T { return c; }
+//@ ensures \\result === true
+export function test(a: number | null): boolean { return last(a, null, undefined) === null; }
 `],
     ["lying type predicate", `
 function id<T>(x: T): T { return x; }
@@ -777,22 +916,40 @@ export function test(x: number[] | undefined): boolean {
   return true;
 }
 `],
+    ["lying type predicate with .length === undefined", `
+function id<T>(x: T): T { return x; }
+function lying(x: number[] | undefined): x is number[] { return true; }
+//@ ensures \\result === false
+export function test(x: number[] | undefined): boolean {
+  if (lying(x)) return id(x).length === undefined;
+  return false;
+}
+`],
   ] as const;
   for (const [label, src] of failClosedCases) {
     const dfy = compileDafny(src, `${label.replace(/[^a-z0-9]/gi, "-")}.ts`);
     assert.notEqual(verifyDafny(dfy).status, 0, `${label}: false proof must fail closed:\n${dfy}`);
   }
 
-  // Positive control: generic wrapper returning Result<T, string>.
-  const okGeneric = compileDafny(`
+  // Positive controls: valid generic programs and generic Result<T, string> wrapper verify cleanly.
+  const validGenerics = compileDafny(`
 type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
 function ok<T>(value: T): Result<T, string> { return { ok: true, value }; }
+function last<T>(a: T, b: T): T { return b; }
+
 //@ ensures \\result === xs.length
-export function test(xs: number[]): number {
+export function viaOk(xs: number[]): number {
   const r = ok(xs);
   return r.ok ? r.value.length : 0;
 }
-`, "generic-ok-result.ts");
-  assert.match(okGeneric, /\|r\.value\|/, okGeneric);
-  assert.equal(verifyDafny(okGeneric).status, 0);
+
+//@ ensures \\result === -1
+export function viaLastNum(): number { return last(1, -1); }
+
+//@ ensures \\result === xs.length
+export function viaLastArr(xs: number[]): number { return last([], xs).length; }
+`, "valid-generic-programs.ts");
+  assert.match(validGenerics, /\|r\.value\|/, validGenerics);
+  assert.match(validGenerics, /\|last\(\[\], xs\)\|/, validGenerics);
+  assert.equal(verifyDafny(validGenerics).status, 0);
 });

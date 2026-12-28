@@ -87,10 +87,11 @@ export type RawExpr =
   | { kind: "unop"; op: string; expr: RawExpr }
   /** `nonMutating`: a synthesized `.delete()` / `.set()` that copies its receiver (object rest / spread).
    *  `intrinsic`: compiler-synthesized call (e.g. `Math.max(...xs)` → `MaxOfSeq`).
-   *  `typeArgs`: explicit generic type arguments written at the call site (`f<T>(x)`). */
-  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; nonMutating?: true; intrinsic?: true; typeArgs?: Ty[] }
+   *  `intrinsicNumeric`: TS checker proved the single argument to bare `Number`/`BigInt` is unambiguously numeric. */
+  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; nonMutating?: true; intrinsic?: true; intrinsicNumeric?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
-  | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
+  /** `intrinsicField`: TS checker proved the receiver of `.length`/`.size` is unambiguously a built-in array/string/map/set. */
+  | { kind: "field"; obj: RawExpr; field: string; freshClone?: true; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }
   | { kind: "recordMerge"; base: RawExpr; override: RawExpr }   // { ...base, ...override } — field-wise merge; resolve expands to a record using the result type's fields
   | { kind: "arrayLiteral"; elems: RawExpr[] }

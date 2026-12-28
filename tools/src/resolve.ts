@@ -8,7 +8,7 @@
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import { forEachRawExprChild, forEachRawStmtChild, walkRawStmts } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
-import { forEachTyChild, isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
+import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
@@ -89,7 +89,6 @@ function quantified(env: Env | null, name: string, ty: Ty): Env {
 
 interface ExternSignature {
   flat: string;
-  typeParams: string[];
   params: Ty[];
   returnTy: Ty;
   impure: boolean;
@@ -103,7 +102,6 @@ interface Ctx {
   allowResult: boolean;
   returnTy: Ty;
   pureFns: Set<string>;  // names of pure functions in this module
-  fnTypeParams: Map<string, string[]>;  // function/extern name → generic type parameters
   fnParams: Map<string, Ty[]>;  // function name → parameter types
   fnReturns: Map<string, Ty>;  // function name → return type
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
@@ -448,7 +446,7 @@ function splitTypeArgs(raw: string): string[] {
   return out;
 }
 
-function substTy(ty: Ty, subst: ReadonlyMap<string, { ty: Ty; raw: string | null }>): Ty {
+function substTy(ty: Ty, subst: ReadonlyMap<string, { ty: Ty; raw: string }>): Ty {
   if (ty.kind === "user") {
     const hit = subst.get(ty.name);
     if (hit) return hit.ty;
@@ -456,7 +454,7 @@ function substTy(ty: Ty, subst: ReadonlyMap<string, { ty: Ty; raw: string | null
     if (lt > 0 && ty.name.endsWith(">")) {
       const subRaw = (s: string): string => {
         const h = subst.get(s);
-        if (h) return h.raw ?? s;
+        if (h) return h.raw;
         const i = s.indexOf("<");
         return i > 0 && s.endsWith(">")
           ? `${s.slice(0, i)}<${splitTypeArgs(s.slice(i + 1, -1)).map(subRaw).join(", ")}>` : s;
@@ -479,122 +477,11 @@ function instantiateGenericTy(fieldTy: Ty, ownerName: string, typeParams: readon
   if (lt <= 0 || !ownerName.endsWith(">")) return fieldTy;
   const rawArgs = splitTypeArgs(ownerName.slice(lt + 1, -1));
   if (rawArgs.length !== typeParams!.length) return fieldTy;
-  const subst = new Map<string, { ty: Ty; raw: string | null }>();
+  const subst = new Map<string, { ty: Ty; raw: string }>();
   for (let i = 0; i < rawArgs.length; i++) {
     try { subst.set(typeParams![i].replace(/\(.*\)$/, ""), { ty: expandAlias(parseSpecType(rawArgs[i]), typeDecls), raw: rawArgs[i] }); } catch { /* ignore */ }
   }
   return subst.size > 0 ? substTy(fieldTy, subst) : fieldTy;
-}
-
-const PRIM_TYPE_ARG: Partial<Record<Ty["kind"], string>> = { bool: "boolean", real: "real", void: "undefined", null: "null" };
-function tyToTypeArg(ty: Ty): string | null {
-  if (PRIM_TYPE_ARG[ty.kind]) return PRIM_TYPE_ARG[ty.kind]!;
-  if (ty.kind === "nat" || ty.kind === "int") return ty.big ? "bigint" : ty.kind === "nat" ? "nat" : "number";
-  if (ty.kind === "string") return ty.values ? null : "string";
-  if (ty.kind === "user") return ty.name;
-  if (ty.kind === "array" || ty.kind === "set") {
-    const e = tyToTypeArg(ty.elem);
-    return !e ? null : ty.kind === "set" ? `Set<${e}>` : `Array<${e}>`;
-  }
-  if (ty.kind === "map") { const k = tyToTypeArg(ty.key), v = tyToTypeArg(ty.value); return k && v ? `Map<${k}, ${v}>` : null; }
-  if (ty.kind === "optional") { const i = ty.fromNullish ? null : tyToTypeArg(ty.inner); return i ? `${i} | ${optAbsent(ty)}` : null; }
-  if (ty.kind === "nullish") { const i = tyToTypeArg(ty.inner); return i ? `${i} | null | undefined` : null; }
-  if (ty.kind === "tuple") { const es = ty.elems.map(tyToTypeArg); return es.every(Boolean) ? `[${es.join(", ")}]` : null; }
-  return null;
-}
-
-const TP_CONFLICT = Symbol("conflict");
-
-function markTypeParamsConflicted(ty: Ty, tps: ReadonlySet<string>, out: Map<string, Ty | typeof TP_CONFLICT>): void {
-  if (ty.kind === "user") {
-    if (tps.has(ty.name)) { out.set(ty.name, TP_CONFLICT); return; }
-    const lt = ty.name.indexOf("<");
-    if (lt > 0 && ty.name.endsWith(">")) {
-      for (const a of splitTypeArgs(ty.name.slice(lt + 1, -1))) {
-        try { markTypeParamsConflicted(parseSpecType(a), tps, out); } catch { if (tps.has(a)) out.set(a, TP_CONFLICT); }
-      }
-    }
-    return;
-  }
-  forEachTyChild(ty, c => markTypeParamsConflicted(c, tps, out));
-}
-
-function assertNoGenericConflation(tp: string, a: Ty, b: Ty, typeDecls: TypeDeclInfo[]): void {
-  const msg = conflationFromClasses(a, classifyConflation(a, typeDecls), b, classifyConflation(b, typeDecls));
-  if (msg) throw new Error(`Cannot instantiate generic type parameter '${tp}': ${msg}`);
-}
-
-/** Conservative exact-match matching of formal parameters against arguments.
- *  Requires `tyEqual` agreement across every occurrence of a type parameter;
- *  conflations throw, and any other mismatch conflicts `param`'s type params. */
-function unifyTypeParamsStrict(
-  param: Ty, arg: Ty, tps: ReadonlySet<string>, typeDecls: TypeDeclInfo[], out: Map<string, Ty | typeof TP_CONFLICT>,
-): void {
-  if (param.kind === "user" && tps.has(param.name)) {
-    const prev = out.get(param.name);
-    if (arg.kind === "unknown") { out.set(param.name, TP_CONFLICT); return; }
-    if (prev === undefined) { out.set(param.name, arg); return; }
-    if (prev !== TP_CONFLICT && !tyEqual(prev, arg)) {
-      assertNoGenericConflation(param.name, prev, arg, typeDecls);
-      out.set(param.name, TP_CONFLICT);
-    }
-    return;
-  }
-  if (param.kind === "user" && arg.kind === "user" && tyBaseName(param.name) === tyBaseName(arg.name)) {
-    const pLt = param.name.indexOf("<"), aLt = arg.name.indexOf("<");
-    if (pLt > 0 && param.name.endsWith(">") && aLt > 0 && arg.name.endsWith(">")) {
-      const pArgs = splitTypeArgs(param.name.slice(pLt + 1, -1)), aArgs = splitTypeArgs(arg.name.slice(aLt + 1, -1));
-      if (pArgs.length === aArgs.length) {
-        for (let i = 0; i < pArgs.length; i++) {
-          let pTy: Ty, aTy: Ty;
-          try { pTy = parseSpecType(pArgs[i]); aTy = expandAlias(parseSpecType(aArgs[i]), typeDecls); }
-          catch { try { markTypeParamsConflicted(parseSpecType(pArgs[i]), tps, out); } catch { if (tps.has(pArgs[i])) out.set(pArgs[i], TP_CONFLICT); } continue; }
-          unifyTypeParamsStrict(pTy, aTy, tps, typeDecls, out);
-        }
-        return;
-      }
-    }
-  } else if ((param.kind === "array" || param.kind === "set") && arg.kind === param.kind) {
-    unifyTypeParamsStrict(param.elem, arg.elem, tps, typeDecls, out); return;
-  } else if (param.kind === "map" && arg.kind === "map") {
-    unifyTypeParamsStrict(param.key, arg.key, tps, typeDecls, out);
-    unifyTypeParamsStrict(param.value, arg.value, tps, typeDecls, out); return;
-  } else if ((param.kind === "nullish" && arg.kind === "nullish") ||
-             (param.kind === "optional" && arg.kind === "optional" &&
-              optAbsent(param) === optAbsent(arg) && !!param.fromNullish === !!arg.fromNullish)) {
-    unifyTypeParamsStrict(param.inner, arg.inner, tps, typeDecls, out); return;
-  } else if (param.kind === "tuple" && arg.kind === "tuple" && param.elems.length === arg.elems.length) {
-    param.elems.forEach((p, i) => unifyTypeParamsStrict(p, arg.elems[i], tps, typeDecls, out)); return;
-  }
-  markTypeParamsConflicted(param, tps, out);
-}
-
-function instantiateCallReturnTy(
-  returnTy: Ty, typeParams: readonly string[] | undefined, paramTypes: readonly Ty[] | null,
-  args: readonly TExpr[], explicitTypeArgs: readonly Ty[] | undefined, typeDecls: TypeDeclInfo[],
-): Ty {
-  if (!typeParams?.length) return returnTy;
-  const tpNames = typeParams.map(tp => tp.replace(/\(.*\)$/, ""));
-  const tps = new Set(tpNames);
-  const rawSubst = new Map<string, Ty | typeof TP_CONFLICT>();
-  if (paramTypes && args.length === paramTypes.length) {
-    for (let i = 0; i < paramTypes.length; i++) {
-      unifyTypeParamsStrict(paramTypes[i], expandAlias(args[i].ty, typeDecls), tps, typeDecls, rawSubst);
-    }
-  }
-  const subst = new Map<string, { ty: Ty; raw: string | null }>();
-  if (explicitTypeArgs) {
-    if (explicitTypeArgs.length !== tpNames.length) return returnTy;
-    for (let i = 0; i < tpNames.length; i++) {
-      const expanded = expandAlias(explicitTypeArgs[i], typeDecls);
-      const inferred = rawSubst.get(tpNames[i]);
-      if (inferred && inferred !== TP_CONFLICT) assertNoGenericConflation(tpNames[i], inferred, expanded, typeDecls);
-      if (expanded.kind !== "unknown") subst.set(tpNames[i], { ty: expanded, raw: tyToTypeArg(expanded) });
-    }
-  } else if (paramTypes && args.length === paramTypes.length) {
-    for (const [k, v] of rawSubst) if (v !== TP_CONFLICT) subst.set(k, { ty: v, raw: tyToTypeArg(v) });
-  }
-  return subst.size > 0 ? expandAlias(substTy(returnTy, subst), typeDecls) : returnTy;
 }
 
 /** Expand alias-kind typeDecls when the alias target is structural (array,
@@ -1768,12 +1655,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const argTy = primitiveValueType(expandAlias(arg.ty, ctx.typeDecls), ctx.typeDecls);
         const resTy: Ty | null = argTy.kind === "int" || argTy.kind === "nat"
           ? (e.fn.name === "BigInt" ? { kind: "int", big: true } : { kind: "int" })
-          : e.fn.name === "Number" && argTy.kind === "real" ? { kind: "real" } : null;
+          : e.fn.name === "Number" && argTy.kind === "real" ? { kind: "real" }
+          : e.intrinsicNumeric && argTy.kind === "user" && !findDecl(ctx, tyBaseName(argTy.name)) ? arg.ty : null;
         if (resTy) {
           return {
             kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } },
             args: [arg], ty: resTy, callKind: ctx.inSpec ? "pure" : "method", intrinsic: true,
           };
+        }
+        if (ctx.externs.has(e.fn.name)) {
+          throw new Error(`Unsupported ${e.fn.name}(...) call (collides with transitive extern '${e.fn.name}')`);
         }
       }
       // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
@@ -1794,8 +1685,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           const args = projectStructuralCallArgs(e.args.map(a => resolveExpr(a, ctx)), ext.params, ctx);
           const fn: TExpr = { kind: "var", name: ext.flat, ty: { kind: "unknown" } };
           return {
-            kind: "call", fn, args,
-            ty: instantiateCallReturnTy(ext.returnTy, ext.typeParams, ext.params, args, e.typeArgs, ctx.typeDecls),
+            kind: "call", fn, args, ty: ext.returnTy,
             callKind: ext.impure ? "method" : "pure",
             paramTys: ext.params,
           };
@@ -1845,13 +1735,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       let ty = inferMethodReturnTy(fn, args, ctx);
-      // For same-file function calls, use the known return type; for generic
-      // calls, conservatively instantiate only on explicit type args or exact
-      // parameter agreement.
+      // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && !binding(ctx.env, fn.name) && ctx.fnReturns.has(fn.name)) {
-        ty = instantiateCallReturnTy(
-          ctx.fnReturns.get(fn.name)!, ctx.fnTypeParams.get(fn.name), paramTypes, args, e.typeArgs, ctx.typeDecls,
-        );
+        ty = ctx.fnReturns.get(fn.name)!;
       }
       // Call through a function-typed value: its fn type carries the result
       if (ty.kind === "unknown" && fn.ty.kind === "fn") ty = fn.ty.result;
@@ -1973,7 +1859,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         isDiscriminant = lookup.isDiscriminant;
       }
 
-      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant };
+      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant,
+        ...(e.intrinsicField ? { intrinsicField: e.intrinsicField } : {}) };
     }
 
     case "nullish": {
@@ -3083,7 +2970,6 @@ function computePureFns(functions: RawFunction[], externDecls: import("./rawir.j
 
 function resolveFunction(
   fn: RawFunction, typeDecls: TypeDeclInfo[], pureFns: Set<string>,
-  fnTypeParams: Map<string, string[]> = new Map(),
   fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(),
   externs: Map<string, ExternSignature> = new Map(),
   moduleConstants: Map<string, Ty> = new Map(),
@@ -3102,7 +2988,7 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnTypeParams, fnParams, fnReturns, externs, shadowedIntrinsics, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, shadowedIntrinsics, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3134,7 +3020,7 @@ function resolveFunction(
   };
 }
 
-function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnTypeParams: Map<string, string[]> = new Map(), fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map(), shadowedIntrinsics: ReadonlySet<string> = new Set()): import("./typedir.js").TClass {
+function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map(), shadowedIntrinsics: ReadonlySet<string> = new Set()): import("./typedir.js").TClass {
   const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
@@ -3142,7 +3028,7 @@ function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInf
   const allTypeDecls = [...typeDecls, thisDecl];
 
   const methods = cls.methods.map(fn =>
-    resolveFunction(fn, allTypeDecls, pureFns, fnTypeParams, fnParams, fnReturns, externs, moduleConstants, shadowedIntrinsics, {
+    resolveFunction(fn, allTypeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, shadowedIntrinsics, {
       thisBinding: { name: "this", ty: thisType },
       forcePure: false,  // class methods are never pure (they access this)
     })
@@ -3178,12 +3064,10 @@ export function resolveModule(raw: RawModule): TModule {
   precomputeFieldTypes(raw.typeDecls);
   const pureFns = computePureFns(raw.functions, raw.externs ?? []);
   // Pre-compute function parameter and return types
-  const fnTypeParams = new Map<string, string[]>();
   const fnParams = new Map<string, Ty[]>();
   const fnReturns = new Map<string, Ty>();
   for (const fn of raw.functions) {
     const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-    if (fn.typeParams.length > 0) fnTypeParams.set(fn.name, fn.typeParams);
     fnParams.set(fn.name, fn.params.map(p => expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), raw.typeDecls)));
     fnReturns.set(fn.name, expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), raw.typeDecls));
   }
@@ -3204,11 +3088,10 @@ export function resolveModule(raw: RawModule): TModule {
     externDeclaredSigs.set(ext.qualified, { params: declaredParams, returnTy: declaredReturnTy });
     const params = declaredParams.map(ty => expandAlias(ty, raw.typeDecls));
     const returnTy = expandAlias(declaredReturnTy, raw.typeDecls);
-    externs.set(ext.qualified, { flat: ext.flat, typeParams: ext.typeParams, params, returnTy, impure: ext.impure });
+    externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) {
       fnReturns.set(ext.qualified, returnTy);
       if (!fnParams.has(ext.qualified)) fnParams.set(ext.qualified, params);
-      if (ext.typeParams.length > 0 && !fnTypeParams.has(ext.qualified)) fnTypeParams.set(ext.qualified, ext.typeParams);
     }
   }
   const moduleShadowed = new Set<string>(raw.shadowedIntrinsics ?? [...fnReturns.keys(), ...externs.keys()]);
@@ -3222,7 +3105,7 @@ export function resolveModule(raw: RawModule): TModule {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
     const extShadowed = new Set<string>(ext.shadowedIntrinsics ?? moduleShadowed);
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnTypeParams, fnParams, fnReturns, externs, shadowedIntrinsics: extShadowed, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, shadowedIntrinsics: extShadowed, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
     const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
     const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
       try {
@@ -3244,7 +3127,7 @@ export function resolveModule(raw: RawModule): TModule {
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
-  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnTypeParams, fnParams, fnReturns, externs, shadowedIntrinsics: moduleShadowed, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, shadowedIntrinsics: moduleShadowed, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);
@@ -3265,7 +3148,7 @@ export function resolveModule(raw: RawModule): TModule {
     typeDecls: raw.typeDecls,
     externs: tExterns,
     constants,
-    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnTypeParams, fnParams, fnReturns, externs, moduleConstants, moduleShadowed)),
-    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnTypeParams, fnParams, fnReturns, externs, moduleConstants, moduleShadowed)),
+    functions: raw.functions.map(fn => resolveFunction(fn, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, moduleShadowed)),
+    classes: (raw.classes ?? []).map(cls => resolveClass(cls, raw.typeDecls, pureFns, fnParams, fnReturns, externs, moduleConstants, moduleShadowed)),
   };
 }

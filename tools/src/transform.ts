@@ -14,7 +14,7 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
-import { coversAllVariants, declOf, declOfDotted, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
+import { coversAllVariants, declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -1082,7 +1082,6 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
-              (k !== "user" || declOfDotted(_typeDecls, tyBaseName(other.ty.name)) !== undefined || _classNames.has(tyBaseName(other.ty.name))) &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
             lowerExpr(other, binds);
             return { kind: "bool", value: e.op === "!==" || e.op === "!=" };
@@ -1168,6 +1167,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         return { kind: "field", obj: transformExpr(e.obj), field: "keys", intrinsic: true };
       if (e.field === "toNat" && (isIntegral(objTy) || (_inSpec && objTy.kind === "unknown")))
         return { kind: "toNat", expr: transformExpr(e.obj) };
+      if (e.intrinsicField && objTy.kind === "user" && !declOfTy(_typeDecls, objTy) && !_classNames.has(tyBaseName(objTy.name)))
+        return { kind: "field", obj: transformExpr(e.obj), field: e.intrinsicField, intrinsic: true };
       if (_inSpec && objTy.kind === "unknown" &&
           (e.field === "length" || e.field === "size" || e.field === "keys"))
         return { kind: "field", obj: transformExpr(e.obj), field: e.field, intrinsic: true };
