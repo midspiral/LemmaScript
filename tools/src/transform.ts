@@ -837,7 +837,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
     const name = freshName(`_t${_liftCounter++}`);
     const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
-    binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
+    binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args,
+      ...(e.intrinsic ? { intrinsic: true as const } : {}) } });
     return { kind: "var", name };
   }
 

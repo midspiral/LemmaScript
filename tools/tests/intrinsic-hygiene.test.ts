@@ -298,3 +298,42 @@ export function parse(s: string): number {
 `, "number-str.ts");
   assert.match(strDfy, /\bNumber\(s\)/, strDfy);
 });
+
+test("#525: lifted method-style intrinsics preserve intrinsic flag (Math.max spread & Number in loops)", () => {
+  const src = `
+export function maxScore(scores: number[]): number {
+  //@ requires scores.length > 0
+  //@ ensures forall(i: nat, i < scores.length ==> scores[i] <= \\result)
+  const hi = Math.max(...scores);
+  let k = 0;
+  while (k < scores.length) {
+    //@ invariant 0 <= k && k <= scores.length
+    k = k + 1;
+  }
+  return hi;
+}
+
+export function maxScoreWithFloor(scores: number[]): number {
+  const hi = Math.max(...scores, 0);
+  let k = 0;
+  while (k < scores.length) {
+    //@ invariant 0 <= k && k <= scores.length
+    k = k + 1;
+  }
+  return hi;
+}
+
+export function numericRecordKeys(m: Record<number, number>): number[] {
+  const out: number[] = [];
+  for (const [k, v] of Object.entries(m)) {
+    if (v > 0) out.push(Number(k));
+  }
+  return out;
+}
+`;
+  const dfy = compileDafny(src, "lifted-intrinsics.ts");
+  assert.match(dfy, /function MaxOfSeq\(/, dfy);
+  assert.doesNotMatch(dfy, /\bNumber\(/, dfy);
+  const res = verifyDafny(dfy);
+  assert.equal(res.status, 0, res.output);
+});
