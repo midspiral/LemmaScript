@@ -668,7 +668,7 @@ function wrapCheckedUnwrapValue(expr: Expr, storageTy: Ty): Expr {
   if (storageTy.kind === "nullish") {
     return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [expr] };
   }
-  return { kind: "app", fn: "Some", args: [expr] };
+  return { kind: "app", fn: "Some", args: [expr], intrinsic: true };
 }
 
 /** Lean needs `let mut` for any local that is later reassigned. A const local
@@ -769,7 +769,7 @@ function lowerMinMaxSequence(e: TExpr, real: boolean, binds: Stmt[] | null): Exp
   }
   const value = lowerExpr(e, binds);
   if (_opts.backend === "lean" && e.ty.kind === "array" && isNat(e.ty.elem)) {
-    return { kind: "app", fn: "Array.map", args: [{ kind: "var", name: "Int.ofNat" }, value] };
+    return { kind: "app", fn: "Array.map", args: [{ kind: "var", name: "Int.ofNat" }, value], intrinsic: true };
   }
   return real && e.ty.kind === "array" && isIntegral(e.ty.elem)
     ? { kind: "app", fn: "SeqIntToReal", args: [value] } : value;
@@ -794,7 +794,7 @@ function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null)
   ) {
     if (binds) {
       binds.push({ kind: "assert", expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: lowered } });
-      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered], intrinsic: true };
     }
     return { kind: "checkedToNat", expr: lowered };
   }
@@ -831,7 +831,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     const name = binds ? freshName(`_t${_liftCounter++}`) : null;
     const value: Expr = { kind: "app",
       fn: e.fn.name === "MaxOfSeq" ? "LemmaScript.maxOfArray" : "LemmaScript.minOfArray",
-      args: [lowerMinMaxSequence(e.args[0], e.ty.kind === "real", binds)] };
+      args: [lowerMinMaxSequence(e.args[0], e.ty.kind === "real", binds)], intrinsic: true };
     if (binds && name) {
       binds.push({ kind: "let-bind", name, value });
       return { kind: "var", name };
@@ -1106,19 +1106,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           // Lean `toString` handles any Int; Dafny needs IntToString for signed
           // ints (NatToString is nat-only).
           const fn = _opts.backend !== "dafny" ? "ToString" : o.ty.kind === "nat" ? "NatToString" : "IntToString";
-          return { kind: "app", fn, args: [lowerExpr(o, binds)] };
+          return { kind: "app", fn, args: [lowerExpr(o, binds)], intrinsic: true };
         };
         return { kind: "binop", op: "arrayConcat", left: strify(e.left), right: strify(e.right) };
       }
       // JS `%` is truncated (sign of the dividend); a signed `int` differs from the
       // Euclidean `%` of Dafny/Lean, so route it through JSRem (Lean: `Int.tmod`).
       if (e.op === "%" && e.left.ty.kind === "int") {
-        return { kind: "app", fn: "JSRem", args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)] };
+        return { kind: "app", fn: "JSRem", args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)], intrinsic: true };
       }
       // JS bigint `/` truncates toward zero (`-3n / 2n === -1n`); it differs from the
       // floored `/` of Dafny/Lean, so route it through JSTruncDiv (Lean: `Int.tdiv`).
       if (e.op === "/" && e.ty.kind === "int") {
-        return { kind: "app", fn: "JSTruncDiv", args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)] };
+        return { kind: "app", fn: "JSTruncDiv", args: [lowerExpr(e.left, binds), lowerExpr(e.right, binds)], intrinsic: true };
       }
       // JS string ordering is lexicographic vs Dafny's seq prefix order, so route
       // through JSStringLt. Dafny-only: Lean's native `<` is already lexicographic.
@@ -1323,8 +1323,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           // Unary min/max is identity. Fold positional arguments through the
           // binary helpers so scalar bounds need no sequence/index proofs.
           return minMax
-            ? args.slice(1).reduce<Expr>((acc, arg) => ({ kind: "app", fn: helper, args: [acc, arg] }), args[0])
-            : { kind: "app", fn: helper, args };
+            ? args.slice(1).reduce<Expr>((acc, arg) => ({ kind: "app", fn: helper, args: [acc, arg], intrinsic: true }), args[0])
+            : { kind: "app", fn: helper, args, intrinsic: true };
         }
       }
       // Math.ceil(x): CeilReal on real args, identity on int
@@ -1357,7 +1357,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             (arg.right.kind === "bigint" && BigInt(arg.right.value) > 0n);
           return nonnegDivisor
             ? { kind: "binop", op: "/", left: l, right: r }
-            : { kind: "app", fn: "Int.fdiv", args: [l, r] };
+            : { kind: "app", fn: "Int.fdiv", args: [l, r], intrinsic: true };
         }
         if (arg.ty.kind === "real")
           return { kind: "app", fn: "FloorReal", args: [lowerExpr(arg, binds)] };
@@ -1381,7 +1381,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           throw new Error(`${name} does not accept a bigint argument (JavaScript throws TypeError)`);
         if (e.fn.field === "trunc" && arg.kind === "binop" && arg.op === "/" &&
             isIntegral(arg.left.ty) && isIntegral(arg.right.ty)) {
-          return { kind: "app", fn: "JSTruncDiv", args: [lowerExpr(arg.left, binds), lowerExpr(arg.right, binds)] };
+          return { kind: "app", fn: "JSTruncDiv", args: [lowerExpr(arg.left, binds), lowerExpr(arg.right, binds)], intrinsic: true };
         }
         if (isIntegral(arg.ty)) return lowerExpr(arg, binds);
         if (_opts.backend !== "dafny")
@@ -1466,13 +1466,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.fn.kind !== "var")
         throw new Error(`Unsupported call expression: ${e.fn.kind}`);
       // Synthetic Nullish<T> constructors and widening/narrowing helpers (#304).
-      if (e.fn.name === "NullishValue" && e.args.length === 1) {
+      if (e.intrinsic && e.fn.name === "NullishValue" && e.args.length === 1) {
         return { kind: "constructor", name: "nullishValue", type: "Nullish", args: [lowerExpr(e.args[0], binds)] };
       }
-      if ((e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
+      if (e.intrinsic && (e.fn.name === "__optUndefToNullish" || e.fn.name === "__optNullToNullish") && e.args.length === 1) {
         return optionToNullishMatch(lowerExpr(e.args[0], binds), e.fn.name === "__optNullToNullish" ? "null" : "undefined");
       }
-      if (e.fn.name === "__nullishToOption" && e.args.length === 1) {
+      if (e.intrinsic && e.fn.name === "__nullishToOption" && e.args.length === 1) {
         return nullishToOptionMatch(lowerExpr(e.args[0], binds));
       }
       let prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
@@ -1488,7 +1488,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         callArgs.push({ kind: "var", name: "()" });
       }
       return { kind: "app", fn: prefix + e.fn.name, args: callArgs,
-        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}) };
+        ...(e.ctorOf ? { ctorOf: e.ctorOf } : {}),
+        ...(e.intrinsic ? { intrinsic: true as const } : {}) };
     }
 
     case "record": {
@@ -1500,7 +1501,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         if (declaredTy?.kind === "optional") {
           const isUndef = rawVal.kind === "var" && (rawVal.name === "undefined" || rawVal.name === "null");
           if (rawVal.ty.kind !== "optional" && !isUndef) {
-            value = { kind: "app", fn: "Some", args: [value] };
+            value = { kind: "app", fn: "Some", args: [value], intrinsic: true };
           }
         } else if (declaredTy?.kind === "nullish") {
           value = wrapNullishBranch(value, rawVal);
@@ -1640,7 +1641,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
                   if (vf.type?.kind === "optional") {
                     const isUndef = rawVal.kind === "var" && (rawVal.name === "undefined" || rawVal.name === "null");
                     if (rawVal.ty.kind !== "optional" && !isUndef) {
-                      val = { kind: "app", fn: "Some", args: [val] };
+                      val = { kind: "app", fn: "Some", args: [val], intrinsic: true };
                     }
                   } else if (vf.type?.kind === "nullish") {
                     val = wrapNullishBranch(val, rawVal);
@@ -2067,7 +2068,7 @@ function lowerArrayPopOrShift(e: TExpr, usage: "value" | "discard"): { method: "
   const elemValue: Expr = { kind: "index", arr: arrExpr, idx: index };
   const isOptResult = e.ty.kind === "optional" || e.ty.kind === "nullish";
   const result: Expr = isOptResult
-    ? { kind: "if", cond: isNonEmpty, then: { kind: "app", fn: "Some", args: [elemValue] }, else: { kind: "var", name: "undefined" } }
+    ? { kind: "if", cond: isNonEmpty, then: { kind: "app", fn: "Some", args: [elemValue], intrinsic: true }, else: { kind: "var", name: "undefined" } }
     : elemValue;
   const truncated: Expr = { kind: "methodCall", obj: arrExpr, objTy: obj.ty, method: "slice",
     args: method === "pop" ? [{ kind: "num", value: 0 }, index] : [{ kind: "num", value: 1 }], monadic: false };
@@ -2140,7 +2141,7 @@ function replaceReturnsWithBreak(stmts: Stmt[], retVar: string): Stmt[] {
   return stmts.flatMap((s): Stmt[] => {
     if (s.kind === "return") {
       return [
-        { kind: "assign", target: retVar, value: { kind: "app", fn: "Some", args: [s.value] } },
+        { kind: "assign", target: retVar, value: { kind: "app", fn: "Some", args: [s.value], intrinsic: true } },
         { kind: "break" },
       ];
     }
@@ -2194,7 +2195,7 @@ function eliminateReturnInLoops(
         name: retVar,
         type: { kind: "optional", inner: retTy },
         mutable: true,
-        value: { kind: "app", fn: "None", args: [] },
+        value: { kind: "app", fn: "None", args: [], intrinsic: true },
       });
       // Guard each postcondition invariant with `_loopRet.isSome → P[_loopRet.get / \result]`:
       // it holds vacuously while `_loopRet = none`, and Velvet checks `P[e / \result]`
@@ -2434,7 +2435,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         const keyTy = s.nameTypes[0] ?? s.iterable.ty.key ?? { kind: "unknown" as const };
         const keysSeqName = freshName(`_${headName}_keys${suffix}`);
         result.push({ kind: "let", name: keysSeqName, type: { kind: "array", elem: keyTy }, mutable: false,
-          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys" }] } });
+          value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys" }], intrinsic: true } });
         seq = { kind: "var", name: keysSeqName };
         const letKey: Stmt = { kind: "let", name: headName, type: keyTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } };
         if (s.names.length >= 2) {
@@ -2462,7 +2463,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
           const seqName = freshName(`_${headName}_seq${suffix}`);
           const elemTy: Ty = headTy.kind !== "unknown" ? headTy : { kind: "string" };
           result.push({ kind: "let", name: seqName, type: { kind: "array", elem: elemTy }, mutable: false,
-            value: { kind: "app", fn: "SetToSeq", args: [iterExpr] } });
+            value: { kind: "app", fn: "SetToSeq", args: [iterExpr], intrinsic: true } });
           seq = { kind: "var", name: seqName };
         } else {
           seq = iterExpr;
@@ -2579,7 +2580,7 @@ function transformDecreasesExpr(e: TExpr): Expr {
     if (natExpr) return natExpr;
     const lowered = inSpec(() => transformExpr(e));
     if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
-      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered], intrinsic: true };
     }
     return lowered;
   }
@@ -2832,7 +2833,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         ? findActiveUnwrapFrame(s.target, [], _writeBackFrames)
         : null;
       if (activeUnwrap) {
-        if (s.value.kind === "call" && s.value.fn.kind === "var" &&
+        if (s.value.kind === "call" && s.value.intrinsic && s.value.fn.kind === "var" &&
             s.value.fn.name === "Some" && s.value.args.length === 1) {
           const { binds, expr } = liftMethodCalls(s.value.args[0]!);
           return [

@@ -302,7 +302,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       }
       const fn = rewriteExpr(e.fn, scope, mod);
       const args = e.args.map(a => rewriteExpr(a, scope, mod));
-      if (fn.kind === "var" && args.length === 1 && args[0].kind === "checkedUnwrap") {
+      if (e.intrinsic && fn.kind === "var" && args.length === 1 && args[0].kind === "checkedUnwrap") {
         const inner = args[0].expr;
         // Re-wrapping a same-storage checkedUnwrap (`Some(x.value)` for Option<T>,
         // `Nullish.Value(x.value)` for Nullish<T>) is a no-op; emit `x` directly.
