@@ -271,8 +271,12 @@ export function aliasInMap(): number {
     /function by method is not supported for Lean backend/,
   );
 
-  // Nested collection mutators in arguments, returns, initializers, conditions, or lambdas must fail closed.
+  // Discarding an updated copy must never rebind the original local.
+  // Nested mutators in arguments, returns, initializers, conditions, or lambdas must also fail closed.
   for (const [name, body] of [
+    ["discard_array.ts", `const xs: number[] = []; [...xs].push(1); return xs.length;`],
+    ["discard_set.ts", `const s = new Set<number>(); new Set(s).add(1); return s.size;`],
+    ["discard_map.ts", `const m = new Map<number, number>(); new Map(m).set(1, 1); return m.size;`],
     ["nested_arg.ts", `const s = new Set<number>(); s.add(s.add(7).size); return s.size;`],
     ["nested_ret.ts", `const s = new Set<number>(); return s.add(7).size;`],
     ["nested_let.ts", `const s = new Set<number>(); const n = s.add(7).size; return n + s.size;`],

@@ -3122,8 +3122,6 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
     }
 
     case "if": {
-      const thenStmts = transformStmts(s.then, typeDecls);
-      const elseStmts = transformStmts(s.else, typeDecls);
       // On Lean, lowering `if (A && B) { T } else { E }` with a monadic `B` via
       // `let mut _branch := A; if _branch then _branch := B; if _branch then T`
       // loses the dependent guard `A` inside `T` and `B`, breaking `checkedUnwrap` /
@@ -3131,6 +3129,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (_opts.backend === "lean" && s.cond.kind === "binop" && s.cond.op === "&&") {
         const leftArm = liftMethodCalls(asCondition(s.cond.left));
         const rightArm = liftMethodCalls(asCondition(s.cond.right));
+        const thenStmts = transformStmts(s.then, typeDecls);
+        const elseStmts = transformStmts(s.else, typeDecls);
         if (rightArm.binds.length === 0) {
           return [
             ...leftArm.binds,
@@ -3179,7 +3179,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       }
       // Lift from condition only (Lean rule: don't lift from branches).
       const { binds, expr: cond } = liftMethodCalls(asCondition(s.cond));
-      return [...binds, { kind: "if", cond, then: thenStmts, else: elseStmts }];
+      return [...binds, { kind: "if", cond, then: transformStmts(s.then, typeDecls), else: transformStmts(s.else, typeDecls) }];
     }
 
     case "while": {
@@ -3563,6 +3563,7 @@ function transformPureBody(
         // Reject nested mutators in arguments (e.g. `s.add(s.add(7).size)`).
         if (_opts.backend === "lean" && s.expr.kind === "call" && s.expr.fn.kind === "field" &&
             s.expr.fn.obj.kind === "var" &&
+            !s.expr.fn.obj.freshClone && // A discarded copy must never update the source binding.
             pureMutLocals.has(s.expr.fn.obj.name) &&
             isMutatingCollectionMethod(s.expr.fn.obj.ty, s.expr.fn.field) &&
             s.expr.fn.field !== "sort" &&
