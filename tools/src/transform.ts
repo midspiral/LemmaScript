@@ -275,12 +275,18 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
   }
 }
 
+// Pure locals can retain Lean's Nat even when the TS type is number.
+// Use the same test for bindings and array elements, including aliases.
+function isLeanNatElement(e: TExpr): boolean {
+  if (e.kind === "var" && _leanPureNatVars.has(e.name)) return true;
+  if (e.kind === "binop" && (e.op === "+" || e.op === "*") && e.ty.kind === "int") {
+    return isLeanNatElement(e.left) && isLeanNatElement(e.right);
+  }
+  return isNat(e.ty) || isGuaranteedLeanNat(e);
+}
+
 function isLeanNatTerm(e: TExpr): boolean {
-  return e.kind !== "num" && (
-    isNat(e.ty) ||
-    isGuaranteedLeanNat(e) ||
-    (e.kind === "var" && _leanPureNatVars.has(e.name))
-  );
+  return e.kind !== "num" && isLeanNatElement(e);
 }
 
 /** True when `e` is a non-empty array literal whose elements are all Lean `Nat`
@@ -288,22 +294,42 @@ function isLeanNatTerm(e: TExpr): boolean {
  *  so Lean elaborates it as `Array Nat` unless coerced into an `Array Int` context. */
 function isAllLeanNatArrayLiteral(e: TExpr): boolean {
   return e.kind === "arrayLiteral" && e.elems.length > 0 &&
-    e.elems.every(el => isNat(el.ty) || isGuaranteedLeanNat(el) || (el.kind === "var" && _leanPureNatVars.has(el.name)));
+    e.elems.every(isLeanNatElement);
 }
 
 function isPureNatArray(e: TExpr): boolean {
   if (isAllLeanNatArrayLiteral(e)) return true;
+  if (e.kind === "call" && e.builtinId === "array.slice" && e.fn.kind === "field") return isPureNatArray(e.fn.obj);
   if (e.kind === "var" && _leanPureNatArrayVars.has(e.name)) return true;
   if (e.kind === "binop" && e.op === "arrayConcat") return isPureNatArray(e.left) && isPureNatArray(e.right);
   return false;
 }
 
+/** True when `e` is an unowned temporary Map/Set copy (`new Map(m)`, `new Set(s)`,
+ *  `new Map()`, `new Set()`, or a `.set`/`.add` chain on one) with no other owner. */
+function isUnownedFreshCollection(e: TExpr): boolean {
+  if ("freshClone" in e && e.freshClone) return true;
+  if (e.kind === "arrayLiteral" && (e.ty.kind === "map" || e.ty.kind === "set")) return true;
+  if (e.kind === "call" && e.intrinsic === true && e.fn.kind === "var" && e.fn.name === "SetFromSeq") return true;
+  if (e.kind === "call" && e.fn.kind === "field" &&
+      ((e.fn.obj.ty.kind === "map" && e.fn.field === "set") || (e.fn.obj.ty.kind === "set" && e.fn.field === "add"))) {
+    return isUnownedFreshCollection(e.fn.obj);
+  }
+  return false;
+}
+
 function hasMutatingCollectionCall(e: TExpr): boolean {
-  return anyTExpr(e, x =>
-    x.kind === "call" && !x.nonMutating && x.fn.kind === "field" &&
-    (isMutatingCollectionMethod(x.fn.obj.ty, x.fn.field) || isArrayMutatorWithResult(x.fn.obj.ty, x.fn.field)),
-    true, true,
-  );
+  return anyTExpr(e, x => {
+    if (x.kind !== "call" || x.nonMutating || x.fn.kind !== "field") return false;
+    const { obj, field } = x.fn;
+    // Map.set and Set.add return the updated collection; when applied to an
+    // unowned temporary copy (e.g. `new Map(m).set(k, v)`), no write-back is needed.
+    if (isUnownedFreshCollection(obj) &&
+        ((obj.ty.kind === "map" && field === "set") || (obj.ty.kind === "set" && field === "add"))) {
+      return false;
+    }
+    return isMutatingCollectionMethod(obj.ty, field) || isArrayMutatorWithResult(obj.ty, field);
+  }, true, true);
 }
 
 /** True for JS immutable value types (numbers, booleans, strings, and optionals
@@ -3467,7 +3493,7 @@ function transformPureBody(
         if (isFreshCollection) nextMut.add(s.name);
         else nextMut.delete(s.name);
         const nextNat = new Set(pureNatLocals);
-        if (_opts.backend === "lean" && !type && s.init.kind !== "num" && isGuaranteedLeanNat(s.init)) {
+        if (_opts.backend === "lean" && !type && isLeanNatTerm(s.init)) {
           nextNat.add(s.name);
         } else {
           nextNat.delete(s.name);

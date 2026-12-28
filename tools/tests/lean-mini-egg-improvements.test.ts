@@ -344,3 +344,47 @@ ${nestedBody}
   assert.equal(tIndices.length, 14, nestedOut.def);
   assert.ok(Math.max(...tIndices) < 20, `expected linear _t allocation, got max=${Math.max(...tIndices)}`);
 });
+
+test("Lean keeps pure mirrors for record spreads and direct updates on temporary copies", () => {
+  const { types } = compileLean(`
+export function withCount(m: Record<string, number>): Record<string, number> {
+  return { ...m, count: 1 };
+}
+export function wrap(m: Record<string, number>): Record<string, number> {
+  return withCount(m);
+}
+//@ pure
+export function put(m: Map<string, number>, k: string, v: number): Map<string, number> {
+  return new Map(m).set(k, v);
+}
+export function withItem(s: Set<number>, n: number): Set<number> {
+  return new Set(s).add(n);
+}
+export function putTwo(m: Map<string, number>, a: string, b: string): Map<string, number> {
+  return new Map(m).set(a, 1).set(b, 2);
+}
+`, "functional_updates.ts");
+  assert.match(types, /def withCount /, types);
+  assert.match(types, /def wrap /, types);
+  assert.match(types, /def put /, types);
+  assert.match(types, /def withItem /, types);
+  assert.match(types, /def putTwo /, types);
+});
+
+test("Lean retains Nat through local arithmetic and copies of length arrays", () => {
+  const { types } = compileLean(`
+export function offsets(xs: number[], ys: number[]): number[] {
+  const n = xs.length;
+  const bounds = [n, n + 1];
+  return ys.slice(bounds[0], bounds[1]);
+}
+export function copyPush(xs: number[], ys: number[]): number {
+  const lengths = [xs.length];
+  const prev = lengths.slice();
+  const next = [...prev, ys.length];
+  return next.length;
+}
+`, "nat_arrays.ts");
+  assert.match(types, /let bounds := #\[n, n \+ 1\]/, types);
+  assert.match(types, /let next := prev \+\+ #\[ys\.size\]/, types);
+});

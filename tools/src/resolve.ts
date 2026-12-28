@@ -1957,6 +1957,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             ty: mapTy,
             callKind: "unknown",
             builtinId: "map.set",
+            nonMutating: true,
           };
         }
         return acc;
