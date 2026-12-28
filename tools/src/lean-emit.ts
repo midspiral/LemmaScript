@@ -327,13 +327,24 @@ function matchDiscriminator(e: Expr): CtorInfo | undefined {
 }
 
 function isNonCoercibleBoolAtom(e: Expr): boolean {
-  return e.kind === "match" || matchDiscriminator(e) !== undefined;
+  if (e.kind === "match" || matchDiscriminator(e) !== undefined) return true;
+  if (e.kind === "field" && Boolean(e.fromUnion)) return true;
+  if (e.kind === "if") return isNonCoercibleBoolAtom(e.then) || isNonCoercibleBoolAtom(e.else);
+  if (e.kind === "let") return isNonCoercibleBoolAtom(e.body);
+  return false;
 }
 
-// A ∧/∨/¬ connective with a non-coercible operand — the specific node that would
-// fail to elaborate if emitted in Prop form.
+function hasPropBranch(e: Expr): boolean {
+  if (e.kind === "match") return e.arms.some(a => isPropValued(a.body) || hasPropBranch(a.body));
+  if (e.kind === "if") return isPropValued(e.then) || isPropValued(e.else) || hasPropBranch(e.then) || hasPropBranch(e.else);
+  if (e.kind === "let") return isPropValued(e.body) || hasPropBranch(e.body);
+  return false;
+}
+
+// A ∧/∨/¬/↔ connective with a non-coercible operand — the specific node that
+// would fail to elaborate if emitted in Prop form.
 function connectiveHasNonCoercibleOperand(e: Expr): boolean {
-  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨")) return isNonCoercibleBoolAtom(e.left) || isNonCoercibleBoolAtom(e.right);
+  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨" || e.op === "↔")) return isNonCoercibleBoolAtom(e.left) || isNonCoercibleBoolAtom(e.right);
   if (e.kind === "unop" && e.op === "¬") return isNonCoercibleBoolAtom(e.expr);
   return false;
 }
@@ -451,11 +462,17 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
 }
 
 /** Switch to Bool connectives for an `if` condition that puts a `match` or
- *  discriminator under ∧/∨/¬ (Lean cannot synthesize `Decidable` through a Prop match). */
+ *  discriminator under ∧/∨/¬/↔ (Lean cannot synthesize `Decidable` through a
+ *  Prop match), and ascribe `: Bool` when a bare `match`/`if`/`let` mixes
+ *  non-coercible Bool and Prop branches. */
 function emitIfCond(cond: Expr): string {
   const prev = _boolCtx;
-  if (!_boolCtx && anyExpr(cond, connectiveHasNonCoercibleOperand)) _boolCtx = true;
-  try { return emitExpr(cond); } finally { _boolCtx = prev; }
+  const needsBoolAscribe = isNonCoercibleBoolAtom(cond) && hasPropBranch(cond);
+  if (!_boolCtx && (needsBoolAscribe || anyExpr(cond, connectiveHasNonCoercibleOperand))) _boolCtx = true;
+  try {
+    const emitted = emitExpr(cond);
+    return needsBoolAscribe ? `(${emitted} : ${intrinsic("Bool", "_root_.Bool")})` : emitted;
+  } finally { _boolCtx = prev; }
 }
 
 function emitExpr(e: Expr, parentPrec?: number): string {
@@ -599,13 +616,14 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const op = e.op === "arrayConcat" ? "++"
         : _boolCtx && e.op === "∧" ? "&&"
         : _boolCtx && e.op === "∨" ? "||"
+        : _boolCtx && e.op === "↔" ? "=="
         : e.op;
       // In Lean 4, `&&`, `||`, `∧`, and `∨` are non-dependent, so
       // `checkedUnwrap` (`(x).get (by grind)`) in the right operand has no
       // hypothesis in context. Emit dependent `if _h : ...` when the RHS contains
       // a `checkedUnwrap` so Lean puts the presence guard in scope for `grind`.
       if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, needsDepProof)) {
-        const l = emitExpr(e.left);
+        const l = emitIfCond(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
         const h = freshDepHyp();
@@ -618,8 +636,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       }
       // Comparisons and ↔ do not chain in Lean. In particular, a Boolean
       // postcondition `res = (s = t)` must keep its inner equality grouped.
-      const childPrec = ["↔", "=", "≠", "<", "≤", ">", "≥"].includes(e.op)
-        ? prec(e.op) + 1 : prec(e.op);
+      // When `↔` lowers to `==` in Bool context, `==` binds tighter than `&&`/`||`.
+      const childPrec = _boolCtx && e.op === "↔" ? prec("=") + 1
+        : ["↔", "=", "≠", "<", "≤", ">", "≥"].includes(e.op) ? prec(e.op) + 1
+        : prec(e.op);
       // `-`, `/`, `%` are left-associative and non-associative, so an equal-
       // precedence right operand must be parenthesized: `a - (b - c)` would
       // otherwise emit as `a - b - c`, i.e. `(a - b) - c`.
@@ -848,7 +868,7 @@ function isPropValued(e: Expr): boolean {
   switch (e.kind) {
     case "binop":
       if (matchDiscriminator(e)) return false;
-      return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨"].includes(e.op);
+      return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨", "↔"].includes(e.op);
     case "unop":
       return e.op === "¬";
     case "implies":
@@ -875,7 +895,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
         anyExprInStmts(rest, needsDepProof)) {
-      const c = emitExpr(s.cond);
+      const c = emitIfCond(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
       const h = freshDepHyp();
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
@@ -947,11 +967,11 @@ function emitStmt(s: Stmt, indent: number): string {
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
         ? (() => {
-          const c = emitExpr(s.cond);
+          const c = emitIfCond(s.cond);
           const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
           return `${freshDepHyp()} : ${condProp}`;
         })()
-        : emitExpr(s.cond);
+        : emitIfCond(s.cond);
       let out = `${pad}if ${condText} then\n${emitBlock(s.then, indent + 1)}`;
       if (s.else.length > 0) {
         if (!hasCU && s.else.length === 1 && s.else[0].kind === "if") {

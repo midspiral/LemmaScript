@@ -68,5 +68,6 @@ lean_lib Examples where
     `«whileConditionCalls.types», `«whileConditionCalls.def», `«whileConditionCalls.proof»,
     `«optChainElse.types», `«optChainElse.def», `«optChainElse.proof»,
     `«optionalPush.types», `«optionalPush.def», `«optionalPush.proof»,
-    `«switchNoDefault.types», `«switchNoDefault.def», `«switchNoDefault.proof»
+    `«switchNoDefault.types», `«switchNoDefault.def», `«switchNoDefault.proof»,
+    `«compoundNarrowing.types», `«compoundNarrowing.def», `«compoundNarrowing.proof»
   ]
