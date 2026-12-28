@@ -19,7 +19,7 @@ runs:
     # up-to-date checks.
     - name: Cache Dafny
       id: cache-dafny
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ${{ runner.temp }}/dafny
         key: dafny-${{ runner.os }}-${{ inputs.dafny-version }}
