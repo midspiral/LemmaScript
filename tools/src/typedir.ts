@@ -8,6 +8,7 @@
 // Type-only: erased at runtime, so the builtins ↔ typedir reference cycle
 // never materializes.
 import type { BuiltinId } from "./builtins.js";
+import { freshNameWhere, isUserName } from "./names.js";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -527,15 +528,160 @@ export function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
     collected.length === path.fields.length && collected.every((f, i) => f === path.fields[i]);
 }
 
-/** Replace every read of `path` with `var(binder, binderTy)`. */
+/** Collect every variable and binder name appearing in `e` (including nested
+ *  quantifiers, lambdas, `someMatch` binders, and statement locals). */
+export function collectTExprNames(e: TExpr, into = new Set<string>()): Set<string> {
+  if (e.kind === "var") into.add(e.name);
+  else if (e.kind === "forall" || e.kind === "exists") into.add(e.var);
+  else if (e.kind === "someMatch") into.add(e.binder);
+  else if (e.kind === "lambda") e.params.forEach(p => into.add(p.name));
+  forEachTExprChild(e, c => collectTExprNames(c, into), s => collectTStmtNames(s, into));
+  return into;
+}
+
+export function collectTStmtNames(s: TStmt, into = new Set<string>()): Set<string> {
+  if (s.kind === "let" || s.kind === "ghostLet") into.add(s.name);
+  else if (s.kind === "assign" || s.kind === "ghostAssign") into.add(s.target);
+  else if (s.kind === "forof") { s.names.forEach(n => into.add(n)); into.add(s.idx); }
+  else if (s.kind === "someMatch") into.add(s.binder);
+  forEachTStmtChild(s, e => collectTExprNames(e, into), c => collectTStmtNames(c, into), true);
+  return into;
+}
+
+function freshTBinder(hint: string, avoid: ReadonlySet<string>): string {
+  return freshNameWhere(hint, n => isUserName(n) || avoid.has(n));
+}
+
+function substFreeTExpr(
+  expr: TExpr,
+  rootVar: string,
+  avoidBinder: string | null,
+  onMatch: (e: TExpr) => TExpr | null,
+  renameTarget?: { from: string; to: string },
+): TExpr {
+  const hit = onMatch(expr);
+  if (hit) return hit;
+  const subE = (c: TExpr) => substFreeTExpr(c, rootVar, avoidBinder, onMatch, renameTarget);
+  const subS = (ss: TStmt[]) => substFreeTStmts(ss, rootVar, avoidBinder, onMatch, renameTarget);
+  const renameE = (c: TExpr, from: string, to: string) =>
+    substFreeTExpr(c, from, null, x => x.kind === "var" && x.name === from ? { ...x, name: to } : null, { from, to });
+  const renameS = (ss: TStmt[], from: string, to: string) =>
+    substFreeTStmts(ss, from, null, x => x.kind === "var" && x.name === from ? { ...x, name: to } : null, { from, to });
+
+  if (expr.kind === "forall" || expr.kind === "exists") {
+    if (expr.var === rootVar) return expr;
+    if (avoidBinder && expr.var === avoidBinder) {
+      const taken = collectTExprNames(expr.body, new Set([rootVar, avoidBinder]));
+      const fresh = freshTBinder(expr.var, taken);
+      return { ...expr, var: fresh, body: subE(renameE(expr.body, expr.var, fresh)) };
+    }
+    return { ...expr, body: subE(expr.body) };
+  }
+  if (expr.kind === "someMatch") {
+    const scrutinee = subE(expr.scrutinee);
+    const noneBody = subE(expr.noneBody);
+    if (expr.binder === rootVar) return { ...expr, scrutinee, noneBody };
+    if (avoidBinder && expr.binder === avoidBinder) {
+      const taken = collectTExprNames(expr.someBody, new Set([rootVar, avoidBinder]));
+      const fresh = freshTBinder(expr.binder, taken);
+      return { ...expr, scrutinee, binder: fresh, someBody: subE(renameE(expr.someBody, expr.binder, fresh)), noneBody };
+    }
+    return { ...expr, scrutinee, someBody: subE(expr.someBody), noneBody };
+  }
+  if (expr.kind === "lambda") {
+    let shadowed = false;
+    let body = expr.body;
+    const params = expr.params.map(p => ({ ...p }));
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i];
+      if (!shadowed && p.defaultValue) p.defaultValue = subE(p.defaultValue);
+      if (p.name === rootVar) { shadowed = true; break; }
+      if (avoidBinder && p.name === avoidBinder) {
+        const taken = new Set([rootVar, avoidBinder, ...params.map(q => q.name)]);
+        body.forEach(s => collectTStmtNames(s, taken));
+        const fresh = freshTBinder(p.name, taken);
+        for (let j = i + 1; j < params.length; j++) {
+          if (params[j].defaultValue) params[j].defaultValue = renameE(params[j].defaultValue!, p.name, fresh);
+          if (params[j].name === p.name) break;
+        }
+        body = renameS(body, p.name, fresh);
+        p.name = fresh;
+      }
+    }
+    return { ...expr, params, body: shadowed ? body : subS(body) };
+  }
+  return mapTExprChildren(expr, subE, subS);
+}
+
+function substFreeTStmts(
+  stmts: TStmt[],
+  rootVar: string,
+  avoidBinder: string | null,
+  onMatch: (e: TExpr) => TExpr | null,
+  renameTarget?: { from: string; to: string },
+): TStmt[] {
+  const subE = (c: TExpr) => substFreeTExpr(c, rootVar, avoidBinder, onMatch, renameTarget);
+  const subS = (ss: TStmt[]) => substFreeTStmts(ss, rootVar, avoidBinder, onMatch, renameTarget);
+  const renameS = (ss: TStmt[], from: string, to: string) =>
+    substFreeTStmts(ss, from, null, x => x.kind === "var" && x.name === from ? { ...x, name: to } : null, { from, to });
+
+  const out: TStmt[] = [];
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (s.kind === "let" || s.kind === "ghostLet") {
+      const init = subE(s.init);
+      if (s.name === rootVar) { out.push({ ...s, init }, ...stmts.slice(i + 1)); break; }
+      const rest = stmts.slice(i + 1);
+      if (avoidBinder && s.name === avoidBinder) {
+        const taken = new Set([rootVar, avoidBinder]);
+        rest.forEach(t => collectTStmtNames(t, taken));
+        const fresh = freshTBinder(s.name, taken);
+        out.push({ ...s, name: fresh, init }, ...subS(renameS(rest, s.name, fresh)));
+        break;
+      }
+      out.push({ ...s, init });
+      continue;
+    }
+    if ((s.kind === "assign" || s.kind === "ghostAssign") && renameTarget) {
+      out.push({ ...s, target: s.target === renameTarget.from ? renameTarget.to : s.target, value: subE(s.value) });
+      continue;
+    }
+    if (s.kind === "forof") {
+      const iterable = subE(s.iterable);
+      if (s.names.includes(rootVar) || s.idx === rootVar) { out.push({ ...s, iterable }); continue; }
+      out.push({ ...s, iterable, invariants: s.invariants.map(subE), doneWith: s.doneWith ? subE(s.doneWith) : null, body: subS(s.body) });
+      continue;
+    }
+    if (s.kind === "someMatch") {
+      const scrutinee = subE(s.scrutinee);
+      const noneBody = subS(s.noneBody);
+      if (s.binder === rootVar) { out.push({ ...s, scrutinee, noneBody }); continue; }
+      if (avoidBinder && s.binder === avoidBinder) {
+        const taken = new Set([rootVar, avoidBinder]);
+        s.someBody.forEach(t => collectTStmtNames(t, taken));
+        const fresh = freshTBinder(s.binder, taken);
+        out.push({ ...s, scrutinee, binder: fresh, someBody: subS(renameS(s.someBody, s.binder, fresh)), noneBody });
+        continue;
+      }
+      out.push({ ...s, scrutinee, someBody: subS(s.someBody), noneBody });
+      continue;
+    }
+    out.push(mapTStmtChildren(s, subE, subS));
+  }
+  return out;
+}
+
+/** Replace every free read of `path` with `var(binder, binderTy)`, stopping
+ *  when a nested binder shadows `path.rootVar` and α-renaming any binder
+ *  colliding with `binder` to prevent capture. */
 export function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
-  return mapTExpr(expr, e =>
+  return substFreeTExpr(expr, path.rootVar, binder, e =>
     matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
 }
 
 export function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
-  return stmts.map(s => mapTStmt(s, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
+  return substFreeTStmts(stmts, path.rootVar, binder, e =>
+    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
 }
 
 export function anyTStmt(

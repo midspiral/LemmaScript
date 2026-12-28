@@ -1425,3 +1425,117 @@ export function tagOpt<T>(x?: T): number {
     }
   }
 });
+
+test("lifted extern narrowing avoids quantifier capture (P1) and compiles forall-match and _h0 param axioms on Lean (P2)", () => {
+  // P1 #1: shadowing `forall(x: Key, ...)` under `x.val !== undefined ==> ...`
+  // must NOT rewrite `x.val` inside the quantifier to `_x_val`.
+  const shadowForallDep = `
+export interface Box { val?: number }
+export interface Key { val: number }
+//@ ensures x.val !== undefined ==> !forall(x: Key, x.val === 1)
+export function shadowForall(x: Box): number { return 0; }
+`;
+  const shadowForallCaller = `
+import { shadowForall, type Box, type Key } from "./dep";
+//@ ensures \\result === 5
+export function bad(k: Key): number {
+  const b: Box = { val: 1 };
+  return shadowForall(b) + k.val - k.val;
+}
+`;
+  const sfMod = narrowModule(resolve(shadowForallCaller, { "dep.ts": shadowForallDep }, true));
+  const sfDfyPair = transformModuleDafny(sfMod);
+  const sfDfy = emitDafnyFile({
+    ...sfDfyPair.defFile,
+    decls: [...(sfDfyPair.typesFile?.decls ?? []), ...sfDfyPair.defFile.decls],
+  });
+  assert.match(sfDfy, /forall x: Key :: \(x\.val == 1\)/, sfDfy);
+  assert.notEqual(verifyDafnyText(sfDfy).status, 0, `false proof via shadowed forall must fail:\n${sfDfy}`);
+
+  // P1 #2: generated `_x_val` match binder must NOT capture `exists(_x_val: number, ...)`.
+  const captureExistsDep = `
+//@ ensures x !== undefined ==> exists(_x_val: number, _x_val === x + 1)
+export function captureExists(x?: number): number { return 0; }
+`;
+  const captureExistsCaller = `
+import { captureExists } from "./dep";
+//@ ensures \\result === 5
+export function bad(): number {
+  return captureExists(1);
+}
+`;
+  const ceMod = narrowModule(resolve(captureExistsCaller, { "dep.ts": captureExistsDep }, true));
+  const ceDfyPair = transformModuleDafny(ceMod);
+  const ceDfy = emitDafnyFile({
+    ...ceDfyPair.defFile,
+    decls: [...(ceDfyPair.typesFile?.decls ?? []), ...ceDfyPair.defFile.decls],
+  });
+  assert.match(ceDfy, /case Some\(i_x_val'\) => exists i_x_val: int :: \(i_x_val == \(i_x_val' \+ 1\)\)/, ceDfy);
+  assert.notEqual(verifyDafnyText(ceDfy).status, 0, `false proof via captured exists must fail:\n${ceDfy}`);
+
+  // P2 #1 & #2: top-level forall containing a narrowed match AND parameter named `_h0`.
+  const leanEdgeDep = `
+export function quantMatch(xs: number[], limit?: number): number {
+  //@ ensures forall(i: nat, i < xs.length ==> limit !== undefined ==> \\result >= xs[i] + limit)
+  return 0;
+}
+
+export function hypParam(_h0?: number): number {
+  //@ requires _h0 !== undefined
+  //@ requires _h0 >= 1
+  //@ ensures \\result >= 1
+  return _h0 ?? 1;
+}
+`;
+  const leanEdgeCaller = `
+import { quantMatch, hypParam } from "./dep";
+//@ requires xs.length > 0
+//@ ensures \\result >= xs[0] + 5
+export function useQuant(xs: number[]): number { return quantMatch(xs, 5); }
+//@ ensures \\result >= 1
+export function useHyp(): number { return hypParam(3); }
+`;
+  const leMod = narrowModule(resolve(leanEdgeCaller, { "dep.ts": leanEdgeDep }, true));
+  const leLean = transformModuleLean(leMod);
+  resetLeanModule();
+  const leTypes = emitLeanFile(leLean.typesFile!);
+  assert.match(leTypes, /axiom quantMatch_spec \(xs : Array Int\) \(limit : Option Int\) : \(∀ i : Nat, i < xs\.size → \(match limit with \| \.some _limit_val => quantMatch xs limit ≥ xs\[i\]! \+ _limit_val \| \.none => true\)\) ∧ True\ngrind_pattern quantMatch_spec => quantMatch xs limit/, leTypes);
+  assert.match(leTypes, /axiom hypParam_spec \(_h0 : Option Int\) : ∀ \(_h0' : \(\(match _h0 with \| \.some _ => true \| \.none => false\)\) = true\), \(\(\(_h0\)\.get \(by grind\)\) ≥ 1\) → \(hypParam _h0 ≥ 1\)\ngrind_pattern hypParam_spec => hypParam _h0/, leTypes);
+
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-extern-lean-596-"));
+    try {
+      // Lean P2 checks compile and discharge automatically under grind.
+      const p2File = join(dir, "CheckP2.lean");
+      writeFileSync(p2File, [
+        leTypes.replace(/import LemmaScript\n/g, ""),
+        "example (xs : Array Int) (h : xs.size > 0) : Pure.useQuant xs ≥ xs[0]! + 5 := by unfold Pure.useQuant; grind",
+        "example : Pure.useHyp ≥ 1 := by unfold Pure.useHyp; grind",
+      ].join("\n"));
+      const p2Res = spawnSync("lean", [p2File], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(p2Res.status, 0, p2Res.stdout + p2Res.stderr);
+
+      // Lean P1 checks: both axioms compile cleanly AND fail to prove `bad = 5`.
+      for (const [label, m, goal] of [
+        ["shadowForall", sfMod, "example (k : Key) : Pure.bad k = 5 := by unfold Pure.bad; grind"],
+        ["captureExists", ceMod, "example : Pure.bad = 5 := by unfold Pure.bad; grind"],
+      ] as const) {
+        const leanPair = transformModuleLean(m);
+        resetLeanModule();
+        const t = emitLeanFile(leanPair.typesFile!).replace(/import LemmaScript\n/g, "");
+        const f = join(dir, `Check_${label}.lean`);
+        writeFileSync(f, `${t}\n${goal}\n`);
+        const r = spawnSync("lean", [f], { encoding: "utf8", timeout: 60_000 });
+        assert.notEqual(r.status, 0, `${label}: false proof must fail in Lean:\n${t}`);
+        // Confirm the axiom itself compiles (only the false `example` fails).
+        const okFile = join(dir, `Ok_${label}.lean`);
+        writeFileSync(okFile, t);
+        const okRes = spawnSync("lean", [okFile], { encoding: "utf8", timeout: 60_000 });
+        assert.equal(okRes.status, 0, `${label}: axiom itself must typecheck in Lean:\n${okRes.stdout + okRes.stderr}\n${t}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

@@ -259,6 +259,13 @@ let _needsUnknown = false;
 let _unknownEmitted = false;  // across files in one run — the def file imports the types file
 let _depIfCounter = 0;
 
+/** Allocate a dependent proof binder (`_h0`, `_h1`, ...) avoiding both module
+ *  source names and every binder/parameter in the file (including imported
+ *  extern parameters that may not appear in the importing source). */
+function freshDepHyp(): string {
+  return freshNameWhere(`_h${_depIfCounter++}`, n => isUserName(n) || _fileBinders.has(n));
+}
+
 // Bool-vs-Prop context. Lean keeps `Bool` and `Prop` distinct; the IR uses the
 // Prop connectives (∧/∨/¬) uniformly. In a computational position the connectives
 // may need to be the Bool ones (&&/||/!). They are only *required* when a connective
@@ -601,7 +608,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const l = emitExpr(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
+        const h = freshDepHyp();
         const tVal = _boolCtx ? "true" : intrinsic("True", "_root_.True");
         const fVal = _boolCtx ? "false" : intrinsic("False", "_root_.False");
         const rExpr = _boolCtx && isPropValued(e.right) ? `${intrinsic("decide", "_root_.Decidable.decide")} (${r})` : r;
@@ -639,7 +646,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         if (tailHasCU(i)) {
           const pStr = emitExpr(p);
           const pProp = isPropValued(p) ? pStr : `(${pStr}) = true`;
-          const h = freshName(`_h${_depIfCounter++}`);
+          const h = freshDepHyp();
           acc = `∀ (${h} : ${pProp}), ${acc}`;
         } else {
           acc = `${wrapOperand(p, prec("→"))} → ${acc}`;
@@ -799,7 +806,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (hasCU) {
         const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
+        const h = freshDepHyp();
         const t = emitExpr(e.then);
         const f = emitExpr(e.else);
         const tExpr = _boolCtx && isPropValued(e.then) ? `${intrinsic("decide", "_root_.Decidable.decide")} (${t})` : t;
@@ -870,7 +877,7 @@ function emitStmts(stmts: Stmt[], indent: number): string {
         anyExprInStmts(rest, needsDepProof)) {
       const c = emitExpr(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-      const h = freshName(`_h${_depIfCounter++}`);
+      const h = freshDepHyp();
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
       return out.join("\n");
     }
@@ -942,7 +949,7 @@ function emitStmt(s: Stmt, indent: number): string {
         ? (() => {
           const c = emitExpr(s.cond);
           const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-          return `${freshName(`_h${_depIfCounter++}`)} : ${condProp}`;
+          return `${freshDepHyp()} : ${condProp}`;
         })()
         : emitExpr(s.cond);
       let out = `${pad}if ${condText} then\n${emitBlock(s.then, indent + 1)}`;
@@ -1263,37 +1270,36 @@ function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | nu
   // the following ` ∧ …` conjuncts into its body. When any later premise or
   // conclusion contains `checkedUnwrap`, bind earlier premises dependently via
   // `∀ (_hN : p), ...` so Lean puts them in local proof context for `grind`.
+  const hasMatch =
+    d.requires.some(e => anyExpr(e, x => x.kind === "match")) ||
+    d.ensures.some(e => anyExpr(e, x => x.kind === "match"));
   const conclHasCU = d.ensures.some(e => anyExpr(e, needsDepProof));
   let axBody = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
+  // When `hasMatch` uses an explicit `grind_pattern => d.name params`, a single
+  // top-level `∀` would become an uninstantiated theorem parameter of the axiom.
+  // Conjoining `True` keeps the `∀` inside the axiom's conclusion so `grind_pattern`
+  // binds strictly `d.params` and discharges the quantified fact once `d.name` appears.
+  if (hasMatch && d.ensures.length === 1 && hasTopLevelForall(d.ensures[0])) {
+    axBody = `${axBody} ∧ ${intrinsic("True", "_root_.True")}`;
+  }
   for (let i = d.requires.length - 1; i >= 0; i--) {
     const req = d.requires[i];
     const tailHasCU = conclHasCU || d.requires.slice(i + 1).some(r => anyExpr(r, needsDepProof));
     if (tailHasCU) {
       const pStr = emitExpr(req);
       const pProp = isPropValued(req) ? pStr : `(${pStr}) = true`;
-      const h = freshName(`_h${_depIfCounter++}`);
+      const h = freshDepHyp();
       axBody = `∀ (${h} : ${pProp}), ${axBody}`;
     } else {
       axBody = `(${emitExpr(req)}) → ${axBody}`;
     }
   }
-  // When narrowing introduces an outer `match` (e.g., optional param narrowing),
-  // Lean's default `@[grind]` pattern finder cannot see parameters buried
-  // inside match arms (failing on multi-param externs or picking a match_1
-  // pattern). Register an explicit `grind_pattern` on the extern call instead.
-  const hasMatch =
-    d.requires.some(e => anyExpr(e, x => x.kind === "match")) ||
-    d.ensures.some(e => anyExpr(e, x => x.kind === "match"));
-  const needsMatchPattern =
-    hasMatch &&
-    !(d.ensures.length === 1 && hasTopLevelForall(d.ensures[0])) &&
-    d.ensures.some(e => anyExpr(e, x => x.kind === "app" && x.fn === d.name));
   // A preceding declaration (e.g. `opaque T`, `def T`, `structure T`) can
   // shadow an auto-implicit type parameter; bind type parameters explicitly
   // when deferring, colliding, or referenced in an explicit `grind_pattern`.
-  const tp = bindTypeParams || needsMatchPattern ? externTypeParams(d) : "";
+  const tp = bindTypeParams || hasMatch ? externTypeParams(d) : "";
   const axName = escapeName(`${d.name}_spec`);
-  if (needsMatchPattern) {
+  if (hasMatch) {
     const fnHead = d.typeParams.length > 0 ? `@${escapeName(d.name)}` : escapeName(d.name);
     const patArgs = [
       ...d.typeParams.map(escapeName),
@@ -1314,7 +1320,7 @@ function emitPureExpr(e: Expr, indent: number): string {
       if (hasCU) {
         const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
+        const h = freshDepHyp();
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
       return `${pad}if ${emitIfCond(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;

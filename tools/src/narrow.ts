@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -706,7 +706,11 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   // Do not reserve a body's names because of a contract's \result (or another
   // function's paths). Keep the shared counter's traversal order unchanged.
   const typeParams = new Set(fn.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
-  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
+  const specUsed = new Set<string>();
+  for (const r of fn.requires) collectTExprNames(r, specUsed);
+  for (const e of fn.ensures) collectTExprNames(e, specUsed);
+  if (fn.decreases) collectTExprNames(fn.decreases, specUsed);
+  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames, binders: { names: new Map(), used: specUsed } };
   const bodyCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc, typeParams, classNames: ctx.classNames };
   return {
     ...fn,
@@ -719,12 +723,15 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
 
 function narrowExtern(ext: NonNullable<TModule["externs"]>[number], ctx: CondCtx): NonNullable<TModule["externs"]>[number] {
   const typeParams = new Set(ext.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
+  const used = new Set(ext.params.map(p => p.name));
+  for (const r of ext.requires) collectTExprNames(r, used);
+  for (const e of ext.ensures) collectTExprNames(e, used);
   const specCtx: CondCtx = {
     decls: ctx.decls,
     oc: ctx.oc,
     typeParams,
     classNames: ctx.classNames,
-    binders: { names: new Map(), used: new Set(ext.params.map(p => p.name)) },
+    binders: { names: new Map(), used },
   };
   return {
     ...ext,
