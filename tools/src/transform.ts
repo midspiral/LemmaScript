@@ -2833,7 +2833,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         ? findActiveUnwrapFrame(s.target, [], _writeBackFrames)
         : null;
       if (activeUnwrap) {
-        if (s.value.kind === "call" && s.value.fn.kind === "var" &&
+        if (s.value.kind === "call" && s.value.intrinsic && s.value.fn.kind === "var" &&
             s.value.fn.name === "Some" && s.value.args.length === 1) {
           const { binds, expr } = liftMethodCalls(s.value.args[0]!);
           return [

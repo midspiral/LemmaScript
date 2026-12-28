@@ -444,3 +444,45 @@ export function check(opt: number | undefined): number {
   assert.match(def, /else _root_\.False/, def);
   assert.match(def, /then _root_\.True else/, def);
 });
+
+test("checked-reads does not erase user function calls named Some on narrowed optionals", () => {
+  const { types } = compileLean(`
+//@ pure
+export function Some(n: number): number | undefined {
+  return n + 1;
+}
+
+//@ pure
+export function go(x: number | undefined): boolean {
+  return x !== undefined && Some(x) === Some(1);
+}
+`, "checked-reads-user-some.ts");
+
+  // Both calls must invoke user `Some`, never erasing `Some(x)` to `x`
+  assert.match(types, /Some \(\(x\)\.get \(by grind\)\) = Some 1/, types);
+});
+
+test("non-deferred generic extern axiom binds type parameters explicitly when a top-level decl shares the name", () => {
+  const { types } = compileLean(`
+//@ extern
+//@ pure
+//@ ensures \\result === p(x)
+declare function T(x: number): number;
+
+//@ extern
+//@ pure
+//@ ensures \\result >= 0
+declare function weight<T>(x: T): number;
+
+//@ pure
+export function p(x: number): number {
+  return x + 1;
+}
+
+export function useAll(x: number): number {
+  return T(x) + weight<number>(x);
+}
+`, "generic-extern-axiom-capture.ts");
+
+  assert.match(types, /@\[grind\] axiom weight_spec \{T : Type\} \(x : T\) :/, types);
+});

@@ -1247,7 +1247,7 @@ function emitExternOpaque(d: LeanExternDecl): string {
   return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
 }
 
-function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
+function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | null {
   if (d.requires.length === 0 && d.ensures.length === 0) return null;
   const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
   // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
@@ -1260,10 +1260,10 @@ function emitExternAxiom(d: LeanExternDecl, deferred = false): string | null {
   const hyps = d.requires.map(e => `(${emitExpr(e)})`);
   const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
   const axBody = [...hyps, concl].join(" → ");
-  // A value declared between the opaque and its axiom (e.g. `def T`) can
+  // A preceding declaration (e.g. `opaque T`, `def T`, `structure T`) can
   // shadow an auto-implicit type parameter; bind type parameters explicitly
-  // when deferring the axiom.
-  const tp = deferred ? externTypeParams(d) : "";
+  // when deferring or when a preceding declaration shares a type-param name.
+  const tp = bindTypeParams ? externTypeParams(d) : "";
   return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
@@ -1363,8 +1363,12 @@ export function emitLeanFile(file: Module): string {
     d.kind === "extern" ? orderedExterns[externIdx++] : d,
   );
   const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []);
+  const emittedDecls = new Set<string>();
   const declLines: string[] = [];
-  for (const decl of typeDecls) declLines.push("", emitDecl(decl));
+  for (const decl of typeDecls) {
+    emittedDecls.add(decl.name);
+    declLines.push("", emitDecl(decl));
+  }
   // Externs whose spec references `Pure.*` emit only their `opaque` signature
   // before `namespace Pure` and defer their `_spec` axiom until after `end Pure`,
   // accommodating bidirectional pure↔extern dependencies with zero churn for
@@ -1372,10 +1376,18 @@ export function emitLeanFile(file: Module): string {
   const deferredExterns: LeanExternDecl[] = [];
   for (let i = 0; i < orderedNonTypeDecls.length; i++) {
     const decl = orderedNonTypeDecls[i];
-    if (i < pureNsIdx && decl.kind === "extern" && externSpecRefsPure(decl)) {
-      declLines.push("", emitExternOpaque(decl));
-      deferredExterns.push(decl);
+    if (decl.kind === "extern") {
+      emittedDecls.add(decl.name);
+      if (i < pureNsIdx && externSpecRefsPure(decl)) {
+        declLines.push("", emitExternOpaque(decl));
+        deferredExterns.push(decl);
+      } else {
+        const sig = emitExternOpaque(decl);
+        const axiom = emitExternAxiom(decl, decl.typeParams.some(t => emittedDecls.has(t)));
+        declLines.push("", axiom ? `${sig}\n${axiom}` : sig);
+      }
     } else {
+      emittedDecls.add(decl.name);
       declLines.push("", emitDecl(decl));
     }
     if (i === pureNsIdx) {
