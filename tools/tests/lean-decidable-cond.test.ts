@@ -207,6 +207,15 @@ export function nonEmptyShadow(a: string | undefined, b: string | undefined): bo
 `, "decide-shadow.ts");
   assert.match(shadowed.def, /method nonEmptyShadow[\s\S]*?ensures ensures_1: \(res ↔ \(if _h0 : \(match a with \| \.some _a_val => _a_val\.length > 0 \| \.none => false\) && \(match b with \| \.some _ => true \| \.none => false\) then/, shadowed.def);
 
+  // When a parameter is named `Bool`, emitIfCond's `: Bool` ascription qualifies `_root_.Bool`.
+  const boolShadowed = compileLean(`
+//@ pure
+export function pick(a: number | undefined, x: number | undefined, Bool: boolean): number {
+  return (a !== undefined ? !(x === undefined) : Bool) ? 1 : 0;
+}
+`, "bool-shadow.ts");
+  assert.match(boolShadowed.types, /: _root_\.Bool\)/, boolShadowed.types);
+
   // When Lean is available, typecheck and prove all emitted definitions and contracts directly.
   const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (leanProbe.status === 0) {
@@ -258,6 +267,11 @@ end Nullish
       );
       const shadowRes = spawnSync("lean", [shadowFile], { encoding: "utf8", timeout: 60_000 });
       assert.equal(shadowRes.status, 0, shadowRes.stdout + shadowRes.stderr);
+
+      const boolShadowFile = join(dir, "Check560BoolShadow.lean");
+      writeFileSync(boolShadowFile, boolShadowed.types.replace(/import LemmaScript\n/g, ""));
+      const boolShadowRes = spawnSync("lean", [boolShadowFile], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(boolShadowRes.status, 0, boolShadowRes.stdout + boolShadowRes.stderr);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -464,7 +464,7 @@ function emitIfCond(cond: Expr): string {
   if (!_boolCtx && (needsBoolAscribe || anyExpr(cond, connectiveHasNonCoercibleOperand))) _boolCtx = true;
   try {
     const emitted = emitExpr(cond);
-    return needsBoolAscribe ? `(${emitted} : Bool)` : emitted;
+    return needsBoolAscribe ? `(${emitted} : ${intrinsic("Bool", "_root_.Bool")})` : emitted;
   } finally { _boolCtx = prev; }
 }
 
