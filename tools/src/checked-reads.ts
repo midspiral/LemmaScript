@@ -15,7 +15,7 @@
  */
 
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
-import { mapTExprChildren, mapTStmtChildren } from "./typedir.js";
+import { mapTExprChildren, mapTStmtChildren, optAbsent } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { builtinSpec } from "./builtins.js";
 import { declOfDotted, tyBaseName } from "./typedecls.js";
@@ -429,6 +429,42 @@ function rewriteFunction(fn: TFunction, className: string | null, globals: Map<s
   };
 }
 
+function expandStorageAlias(ty: Ty, mod: TModule, seen = new Set<string>()): Ty {
+  if (ty.kind === "user" && !seen.has(ty.name)) {
+    const decl = declOfDotted(mod.typeDecls, ty.name);
+    if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
+      return expandStorageAlias(decl.aliasOfTy, mod, new Set([...seen, ty.name]));
+    }
+    return ty;
+  }
+  if (ty.kind === "optional") {
+    const inner = expandStorageAlias(ty.inner, mod, seen);
+    if (inner.kind === "nullish") return inner;
+    if (inner.kind === "optional" && optAbsent(ty) !== optAbsent(inner)) return { kind: "nullish", inner: inner.inner };
+    return { ...ty, inner: inner.kind === "optional" ? inner.inner : inner };
+  }
+  if (ty.kind === "nullish") {
+    const inner = expandStorageAlias(ty.inner, mod, seen);
+    return { kind: "nullish", inner: inner.kind === "optional" || inner.kind === "nullish" ? inner.inner : inner };
+  }
+  return ty;
+}
+
+function rewriteExtern(ext: NonNullable<TModule["externs"]>[number], mod: TModule): NonNullable<TModule["externs"]>[number] {
+  const types = new Map<string, Ty>();
+  for (const p of ext.params) types.set(p.name, expandStorageAlias(p.ty, mod));
+  const scope: Scope = { types };
+  const postTypes = new Map(types);
+  postTypes.set("\\result", expandStorageAlias(ext.returnTy, mod));
+  const postScope: Scope = { types: postTypes };
+
+  return {
+    ...ext,
+    requires: ext.requires.map(r => rewriteExpr(r, scope, mod)),
+    ensures: ext.ensures.map(e => rewriteExpr(e, postScope, mod)),
+  };
+}
+
 /** Reconcile any narrowed-but-not-someMatch-bound optional reads by inserting
  *  explicit `checkedUnwrap` nodes. */
 export function insertCheckedUnwraps(mod: TModule): TModule {
@@ -446,5 +482,6 @@ export function insertCheckedUnwraps(mod: TModule): TModule {
       ...cls,
       methods: cls.methods.map(m => rewriteFunction(m, cls.name, globals, mod)),
     })),
+    ...(mod.externs !== undefined ? { externs: mod.externs.map(ext => rewriteExtern(ext, mod)) } : {}),
   };
 }

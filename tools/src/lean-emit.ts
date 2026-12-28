@@ -1247,8 +1247,12 @@ function emitExternOpaque(d: LeanExternDecl): string {
   return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
 }
 
+function hasTopLevelForall(e: Expr): boolean {
+  return e.kind === "forall" || (e.kind === "implies" && hasTopLevelForall(e.conclusion));
+}
+
 function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | null {
-  if (d.requires.length === 0 && d.ensures.length === 0) return null;
+  if (d.ensures.length === 0) return null;
   const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
   // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
   // `\result` was already replaced by the call expression in the transform, so
@@ -1256,15 +1260,49 @@ function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | nu
   // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
   // the proof automation can use it, matching the ghost-function convention.
   // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
-  // the following ` ∧ …` conjuncts into its body.
-  const hyps = d.requires.map(e => `(${emitExpr(e)})`);
-  const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
-  const axBody = [...hyps, concl].join(" → ");
+  // the following ` ∧ …` conjuncts into its body. When any later premise or
+  // conclusion contains `checkedUnwrap`, bind earlier premises dependently via
+  // `∀ (_hN : p), ...` so Lean puts them in local proof context for `grind`.
+  const conclHasCU = d.ensures.some(e => anyExpr(e, needsDepProof));
+  let axBody = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
+  for (let i = d.requires.length - 1; i >= 0; i--) {
+    const req = d.requires[i];
+    const tailHasCU = conclHasCU || d.requires.slice(i + 1).some(r => anyExpr(r, needsDepProof));
+    if (tailHasCU) {
+      const pStr = emitExpr(req);
+      const pProp = isPropValued(req) ? pStr : `(${pStr}) = true`;
+      const h = freshName(`_h${_depIfCounter++}`);
+      axBody = `∀ (${h} : ${pProp}), ${axBody}`;
+    } else {
+      axBody = `(${emitExpr(req)}) → ${axBody}`;
+    }
+  }
+  // When narrowing introduces an outer `match` (e.g., optional param narrowing),
+  // Lean's default `@[grind]` pattern finder cannot see parameters buried
+  // inside match arms (failing on multi-param externs or picking a match_1
+  // pattern). Register an explicit `grind_pattern` on the extern call instead.
+  const hasMatch =
+    d.requires.some(e => anyExpr(e, x => x.kind === "match")) ||
+    d.ensures.some(e => anyExpr(e, x => x.kind === "match"));
+  const needsMatchPattern =
+    hasMatch &&
+    !(d.ensures.length === 1 && hasTopLevelForall(d.ensures[0])) &&
+    d.ensures.some(e => anyExpr(e, x => x.kind === "app" && x.fn === d.name));
   // A preceding declaration (e.g. `opaque T`, `def T`, `structure T`) can
   // shadow an auto-implicit type parameter; bind type parameters explicitly
-  // when deferring or when a preceding declaration shares a type-param name.
-  const tp = bindTypeParams ? externTypeParams(d) : "";
-  return `@[grind] axiom ${escapeName(`${d.name}_spec`)}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
+  // when deferring, colliding, or referenced in an explicit `grind_pattern`.
+  const tp = bindTypeParams || needsMatchPattern ? externTypeParams(d) : "";
+  const axName = escapeName(`${d.name}_spec`);
+  if (needsMatchPattern) {
+    const fnHead = d.typeParams.length > 0 ? `@${escapeName(d.name)}` : escapeName(d.name);
+    const patArgs = [
+      ...d.typeParams.map(escapeName),
+      ...d.params.map(p => escapeName(p.name)),
+    ];
+    const pat = patArgs.length > 0 ? `${fnHead} ${patArgs.join(" ")}` : fnHead;
+    return `axiom ${axName}${tp}${params ? ` ${params}` : ""} : ${axBody}\ngrind_pattern ${axName} => ${pat}`;
+  }
+  return `@[grind] axiom ${axName}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
 /** Emit a pure expression with indented if/match blocks. */

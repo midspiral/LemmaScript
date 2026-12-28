@@ -1227,3 +1227,201 @@ export function measureQuantified<T>(x: T): number {
     );
   }
 });
+
+test("lifted extern contracts narrow optional/nullish params, results, and requires on Lean and Dafny (#579)", () => {
+  const dep = `
+export function clamp(limit?: number): number {
+  //@ ensures limit === undefined ==> \\result === 10
+  //@ ensures limit !== undefined && limit >= 1 ==> \\result === limit
+  return limit === undefined ? 10 : limit;
+}
+
+export function clamp2(limit: number | undefined, max: number): number {
+  //@ ensures limit === undefined ==> \\result === max
+  //@ ensures limit !== undefined && limit <= max ==> \\result === limit
+  return limit !== undefined && limit <= max ? limit : max;
+}
+
+export function clampNullish(limit: number | null | undefined): number {
+  //@ ensures limit !== null && limit !== undefined && limit >= 1 ==> \\result === limit
+  return limit ?? 10;
+}
+
+export function fallback(limit?: number): number {
+  //@ ensures \\result === (limit !== undefined ? limit : 10)
+  return limit ?? 10;
+}
+
+export function findPos(x: number): number | undefined {
+  //@ ensures \\result !== undefined ==> \\result >= 1
+  return x > 0 ? x : undefined;
+}
+
+export function reqSeq(limit?: number): number {
+  //@ requires limit !== undefined
+  //@ requires limit >= 1
+  //@ ensures \\result >= 1
+  return limit ?? 1;
+}
+
+export function reqConj(limit?: number): number {
+  //@ requires limit !== undefined && limit >= 1
+  //@ ensures \\result >= 1
+  return limit ?? 1;
+}
+
+export function reqOnly(limit?: number): number {
+  //@ requires limit !== undefined
+  return limit ?? 0;
+}
+
+export function collide(limit?: number, _limit_val?: number): number {
+  //@ ensures limit !== undefined ==> \\result === limit
+  return limit === undefined ? 0 : limit;
+}
+
+export function quantCapture(x: number, xs: number[]): number {
+  //@ ensures forall(x: nat, x < xs.length ==> \\result >= xs[x])
+  return 0;
+}
+
+export function optMap(m: Map<string, number>, k: string): number {
+  //@ requires k in m
+  //@ ensures \\result === m[k]
+  return m.get(k) ?? 0;
+}
+`;
+  const caller = `
+import { clamp, clamp2, clampNullish, fallback, findPos, reqSeq, reqConj, reqOnly, collide, quantCapture, optMap } from "./dep";
+
+//@ ensures \\result === 5
+export function spotGiven(): number { return clamp(5); }
+
+//@ ensures \\result === 10
+export function spotUndef(): number { return clamp(undefined); }
+
+//@ ensures \\result === 5
+export function spotClamp2(): number { return clamp2(5, 10); }
+
+//@ ensures \\result === 7
+export function spotNullish(x: number | null | undefined): number {
+  if (x === null || x === undefined || x < 1) return 7;
+  return clampNullish(x) - x + 7;
+}
+
+//@ ensures \\result === 10
+export function spotFallback(): number { return fallback(undefined); }
+
+//@ ensures \\result >= 0
+export function spotFindPos(x: number): number {
+  const r = findPos(x);
+  return r === undefined ? 0 : r;
+}
+
+//@ ensures \\result >= 1
+export function spotReqSeq(): number { return reqSeq(3); }
+
+//@ ensures \\result >= 1
+export function spotReqConj(): number { return reqConj(3); }
+
+export function spotReqOnly(): number { return reqOnly(1); }
+
+//@ ensures \\result === 4
+export function spotCollide(): number { return collide(4, 9); }
+
+//@ requires xs.length > 0
+//@ ensures \\result >= xs[0]
+export function spotQuant(xs: number[]): number { return quantCapture(2, xs); }
+
+//@ requires k in m
+//@ ensures \\result === m[k]
+export function spotMap(m: Map<string, number>, k: string): number { return optMap(m, k); }
+`;
+
+  const mod = narrowModule(resolve(caller, { "dep.ts": dep }, true));
+
+  // Dafny: compiles and verifies cleanly.
+  const dafnyPair = transformModuleDafny(mod);
+  const dafny = emitDafnyFile({
+    ...dafnyPair.defFile,
+    decls: [...(dafnyPair.typesFile?.decls ?? []), ...dafnyPair.defFile.decls],
+  });
+  assert.match(dafny, /match limit \{ case Some\(i_limit_val\) => \(\(i_limit_val >= 1\) ==> \(clamp\(limit\) == i_limit_val\)\) case None => true \}/, dafny);
+  assert.match(dafny, /forall x': nat :: \(\(x' < \|xs\|\) ==> \(quantCapture\(x, xs\) >= xs\[x'\]\)\)/, dafny);
+  const dafnyRes = verifyDafnyText(dafny);
+  assert.equal(dafnyRes.status, 0, dafnyRes.output);
+
+  // Lean: narrows optional params/results, uses dependent ∀ for checkedUnwrap requires,
+  // emits grind_pattern for match-narrowed axioms, avoids _limit_val and quantifier capture,
+  // and omits broken empty-conclusion axiom for requires-only externs.
+  const leanPair = transformModuleLean(mod);
+  assert.ok(leanPair.typesFile, "expected Lean typesFile");
+  resetLeanModule();
+  const types = emitLeanFile(leanPair.typesFile);
+  assert.match(types, /axiom clamp_spec \(limit : Option Int\) : \(\(match limit with \| \.some _ => false \| \.none => true\) → clamp limit = 10\) ∧ \(\(match limit with \| \.some _limit_val => _limit_val ≥ 1 → clamp limit = _limit_val \| \.none => true\)\)\ngrind_pattern clamp_spec => clamp limit/, types);
+  assert.match(types, /axiom clamp2_spec \(limit : Option Int\) \(max : Int\) :[\s\S]*?\ngrind_pattern clamp2_spec => clamp2 limit max/, types);
+  assert.match(types, /axiom findPos_spec \(x : Int\) : \(\(match findPos x with \| \.some _result_val => _result_val ≥ 1 \| \.none => true\)\)\ngrind_pattern findPos_spec => findPos x/, types);
+  assert.match(types, /axiom reqSeq_spec \(limit : Option Int\) : ∀ \(_h\d+ : \(\(match limit with \| \.some _ => true \| \.none => false\)\) = true\), \(\(\(limit\)\.get \(by grind\)\) ≥ 1\) → \(reqSeq limit ≥ 1\)\ngrind_pattern reqSeq_spec => reqSeq limit/, types);
+  assert.match(types, /axiom collide_spec \(limit : Option Int\) \(_limit_val : Option Int\) : \(\(match limit with \| \.some _limit_val' => collide limit _limit_val = _limit_val' \| \.none => true\)\)\ngrind_pattern collide_spec => collide limit _limit_val/, types);
+  assert.match(types, /∀ x' : Nat, x' < xs\.size → quantCapture x xs ≥ xs\[x'\]!/, types);
+  assert.doesNotMatch(types, /reqOnly_spec/, types);
+
+  // Deferred generic optional extern with shadowing const T.
+  const deferredMod = narrowModule(resolve(`
+export const T = 1;
+//@ pure
+export function base(): number { return 1; }
+//@ extern
+export function tagOpt<T>(x?: T): number {
+  //@ ensures x !== undefined ==> \\result === base()
+  return 0;
+}
+`, {}, true));
+  const deferredLean = transformModuleLean(deferredMod);
+  resetLeanModule();
+  const deferredTypes = emitLeanFile(deferredLean.typesFile!);
+  assert.match(deferredTypes, /axiom tagOpt_spec \{T : Type\} \(x : Option T\) : \(\(match x with \| \.some _x_val => tagOpt x = Pure\.base \| \.none => true\)\)\ngrind_pattern tagOpt_spec => @tagOpt T x/, deferredTypes);
+  assert.ok(deferredTypes.indexOf("axiom tagOpt_spec") > deferredTypes.indexOf("end Pure"), deferredTypes);
+
+  // When Lean is available, typecheck and prove all lifted axioms directly.
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-extern-lean-579-"));
+    try {
+      const nullishSrc = readFileSync(fileURLToPath(new URL("../../LemmaScript/Nullish.lean", import.meta.url)), "utf8");
+      const stripped = types
+        .replace(/import LemmaScript\n/g, "")
+        .replace(/import LemmaScript\.Nullish\n/g, "");
+      const checkLean = [
+        "import Std.Data.HashMap",
+        nullishSrc,
+        stripped,
+        "example : Pure.spotGiven = 5 := by unfold Pure.spotGiven; grind",
+        "example : Pure.spotUndef = 10 := by unfold Pure.spotUndef; grind",
+        "example : Pure.spotClamp2 = 5 := by unfold Pure.spotClamp2; grind",
+        "example (x : Nullish Int) : Pure.spotNullish x = 7 := by unfold Pure.spotNullish; grind",
+        "example : Pure.spotFallback = 10 := by unfold Pure.spotFallback; grind",
+        "example (x : Int) : Pure.spotFindPos x ≥ 0 := by unfold Pure.spotFindPos; grind",
+        "example : Pure.spotReqSeq ≥ 1 := by unfold Pure.spotReqSeq; grind",
+        "example : Pure.spotReqConj ≥ 1 := by unfold Pure.spotReqConj; grind",
+        "example : Pure.spotCollide = 4 := by unfold Pure.spotCollide; grind",
+        "example (xs : Array Int) (h : xs.size > 0) : Pure.spotQuant xs ≥ xs[0]! := by unfold Pure.spotQuant; have := quantCapture_spec 2 xs 0; grind",
+        "example (m : Std.HashMap String Int) (k : String) (h : m.contains k = true) : Pure.spotMap m k = m.get! k := by unfold Pure.spotMap; grind",
+      ].join("\n");
+      const checkFile = join(dir, "Check579.lean");
+      writeFileSync(checkFile, checkLean);
+      const res = spawnSync("lean", [checkFile], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+
+      const deferredCheck = join(dir, "CheckDeferred579.lean");
+      writeFileSync(deferredCheck, [
+        deferredTypes.replace(/import LemmaScript\n/g, ""),
+        'example : tagOpt (some "hi") = 1 := by grind [Pure.base]',
+      ].join("\n"));
+      const defRes = spawnSync("lean", [deferredCheck], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(defRes.status, 0, defRes.stdout + defRes.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

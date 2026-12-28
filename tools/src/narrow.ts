@@ -717,20 +717,41 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   };
 }
 
+function narrowExtern(ext: NonNullable<TModule["externs"]>[number], ctx: CondCtx): NonNullable<TModule["externs"]>[number] {
+  const typeParams = new Set(ext.typeParams.map(tp => tp.replace(/\(.*\)$/, "")));
+  const specCtx: CondCtx = {
+    decls: ctx.decls,
+    oc: ctx.oc,
+    typeParams,
+    classNames: ctx.classNames,
+    binders: { names: new Map(), used: new Set(ext.params.map(p => p.name)) },
+  };
+  return {
+    ...ext,
+    requires: ext.requires.map(e => walkExpr(e, specCtx, true)),
+    ensures: ext.ensures.map(e => walkExpr(e, specCtx, true)),
+  };
+}
+
 export function narrowModule(mod: TModule): TModule {
   const ctx: CondCtx = {
     decls: mod.typeDecls,
     oc: { n: 0 },
     classNames: new Set(mod.classes.map(c => c.name)),
   };
+  const constants = mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) }));
+  const functions = mod.functions.map(fn => narrowFunction(fn, ctx));
+  const classes = mod.classes.map(cls => ({
+    ...cls,
+    methods: cls.methods.map(m => narrowFunction(m, ctx)),
+  }));
+  const externs = mod.externs?.map(ext => narrowExtern(ext, ctx));
   const narrowed: TModule = {
     ...mod,
-    constants: mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) })),
-    functions: mod.functions.map(fn => narrowFunction(fn, ctx)),
-    classes: mod.classes.map(cls => ({
-      ...cls,
-      methods: cls.methods.map(m => narrowFunction(m, ctx)),
-    })),
+    constants,
+    functions,
+    classes,
+    ...(externs !== undefined ? { externs } : {}),
   };
   return insertCheckedUnwraps(narrowed);
 }

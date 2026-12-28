@@ -3030,13 +3030,27 @@ export function resolveModule(raw: RawModule): TModule {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
     const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
-    const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
-    const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
+    let reqCtx = baseCtx;
+    const requires = ext.requires.map(s => {
       try {
-        return resolveSpec(s, ctx);
+        const resolved = resolveSpec(s, reqCtx);
+        reqCtx = withFlow(reqCtx, assume(reqCtx.flow, resolved, true, flowCtxOf(reqCtx)));
+        return resolved;
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
-        throw new Error(`extern ${ext.qualified}: //@ ${kind} ${s}: ${reason}`);
+        throw new Error(`extern ${ext.qualified}: //@ requires ${s}: ${reason}`);
+      }
+    });
+    const ensuresCtx: Ctx = withFlow(
+      { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true },
+      addInAtoms(baseCtx.flow, requires.flatMap(extractInAtoms)),
+    );
+    const ensures = ext.ensures.map(s => {
+      try {
+        return resolveSpec(s, ensuresCtx);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        throw new Error(`extern ${ext.qualified}: //@ ensures ${s}: ${reason}`);
       }
     });
     return {
@@ -3045,8 +3059,8 @@ export function resolveModule(raw: RawModule): TModule {
       typeParams: ext.typeParams,
       params: ext.params.map((p, i) => ({ name: p.name, ty: declared.params[i] })),
       returnTy: declared.returnTy,
-      requires: resolveClauses("requires", baseCtx),
-      ensures: resolveClauses("ensures", ensuresCtx),
+      requires,
+      ensures,
       impure: ext.impure,
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
