@@ -14,7 +14,7 @@ import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { lowerIndexedCallback } from "./callback-lowering.js";
 import { excludesUndefined, isFalsyCapableTy } from "./condition-facts.js";
-import { coversAllVariants, declOf, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
+import { coversAllVariants, declOf, declOfDotted, declOfKind, declOfTy, unionDeclOfTy, tyBaseName, remainingVariant, isAlwaysTruthyTy } from "./typedecls.js";
 import {
   buildNestedFieldExpr,
   collectAssignedIrTargets,
@@ -1082,6 +1082,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
+              (k !== "user" || declOfDotted(_typeDecls, tyBaseName(other.ty.name)) !== undefined || _classNames.has(tyBaseName(other.ty.name))) &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
             lowerExpr(other, binds);
             return { kind: "bool", value: e.op === "!==" || e.op === "!=" };

@@ -624,3 +624,175 @@ export function hasRecordKey(r: Record<string, number>, k: string): boolean {
   const res = verifyDafny(dfy);
   assert.equal(res.status, 0, res.output);
 });
+
+test("#525: distinct user-defined Number and perm across modules fail closed, while shared imports verify", () => {
+  assert.throws(
+    () => compileDafny(
+      `
+import { f } from "./provider";
+function Number(x: number): number { return x + 1; }
+//@ ensures \\result === x + 1
+export function test(x: number): number { return f(x); }
+`,
+      "distinct-number.ts",
+      {
+        "provider.ts": `
+function Number(x: number): number { return x; }
+//@ ensures \\result === Number(x)
+export function f(x: number): number { return Number(x); }
+`,
+      },
+    ),
+    /collides with a different 'Number'/,
+  );
+
+  assert.throws(
+    () => compileDafny(
+      `
+import { f } from "./provider";
+function perm(a: number[], b: number[]): boolean { return true; }
+//@ ensures \\result === 1
+export function test(a: number[], b: number[]): number { return f(a, b); }
+`,
+      "distinct-perm.ts",
+      {
+        "provider.ts": `
+function perm(a: number[], b: number[]): boolean { return a.length === b.length; }
+//@ ensures perm(a, b) ==> \\result === 1
+export function f(a: number[], b: number[]): number { return a.length === b.length ? 1 : 0; }
+`,
+      },
+    ),
+    /collides with a different 'perm'/,
+  );
+
+  // Positive controls: sharing the same imported declaration across modules succeeds.
+  const sharedNumber = compileDafny(
+    `
+import { f, Number } from "./provider";
+//@ ensures \\result === Number(x)
+export function test(x: number): number { return f(x); }
+`,
+    "shared-number.ts",
+    {
+      "provider.ts": `
+export function Number(x: number): number { return x + 2; }
+//@ ensures \\result === Number(x)
+export function f(x: number): number { return Number(x); }
+`,
+    },
+  );
+  assert.equal(verifyDafny(sharedNumber).status, 0);
+
+  const sharedPerm = compileDafny(
+    `
+import { f, perm } from "./provider";
+//@ requires perm(a, b)
+//@ ensures \\result === 1
+export function test(a: number[], b: number[]): number {
+  const _ = perm(a, b);
+  return f(a, b);
+}
+`,
+    "shared-perm.ts",
+    {
+      "provider.ts": `
+export function perm(a: number[], b: number[]): boolean { return a.length === b.length; }
+//@ ensures perm(a, b) ==> \\result === 1
+export function f(a: number[], b: number[]): number { return a.length === b.length ? 1 : 0; }
+`,
+    },
+  );
+  assert.equal(verifyDafny(sharedPerm).status, 0);
+});
+
+test("field.intrinsic: generic call instantiation rejects conflation and stays conservative on ambiguous calls", () => {
+  // Null/undefined conflation across generic arguments rejects both polarities.
+  for (const polarity of ["true", "false"]) {
+    assert.throws(
+      () => compileDafny(`
+function last<T>(a: T, b: T): T { return b; }
+//@ ensures \\result === ${polarity}
+export function test(a: number | null): boolean {
+  return last(a, undefined) === null;
+}
+`, `last-null-undef-${polarity}.ts`),
+      /conflates null and undefined/,
+    );
+  }
+
+  // Mixed number/bigint arrays through generic helpers are rejected (never typed as homogeneous number[]).
+  const mixedCases = [
+    ["pair<number | bigint>(1, 1n)", `
+function pair<T>(a: T, b: T): T[] { return [a, b]; }
+//@ ensures \\result === true
+export function test(): boolean { return new Set(pair<number | bigint>(1, 1n)).size === 1; }
+`],
+    ["pair(1, x: number | bigint)", `
+function pair<T>(a: T, b: T): T[] { return [a, b]; }
+//@ ensures \\result === true
+export function test(x: number | bigint): boolean { return new Set(pair(1, x)).size === 1; }
+`],
+    ["last(xs, mixed)", `
+function last<T>(a: T, b: T): T { return b; }
+//@ ensures \\result === true
+export function test(xs: number[], mixed: (number | bigint)[]): boolean { return new Set(last(xs, mixed)).size === 1; }
+`],
+    ["concat2(xs, mixed)", `
+function concat2<T>(a: T[], b: T[]): T[] { return [...a, ...b]; }
+//@ ensures \\result === true
+export function test(xs: number[], mixed: (number | bigint)[]): boolean { return new Set(concat2(xs, mixed)).size === 1; }
+`],
+  ] as const;
+  for (const [label, src] of mixedCases) {
+    assert.throws(() => compileDafny(src, `${label.replace(/[^a-z0-9]/gi, "-")}.ts`),
+      /conflates number and bigint|expects an array argument|requires value-equality elements/, label);
+  }
+
+  // Inconsistent non-conflating args, explicit generic widening, optional
+  // parameter mismatches, and lying type predicates all fail closed in Dafny.
+  const failClosedCases = [
+    ["last(a: number, b: number | null)", `
+function last<T>(a: T, b: T): T { return b; }
+//@ ensures \\result === false
+export function test(a: number, b: number | null): boolean { return last(a, b) === null; }
+`],
+    ["coerce<number | null>(1)", `
+//@ extern
+declare function coerce<T>(x: T): T;
+//@ ensures \\result === false
+export function test(): boolean { return coerce<number | null>(1) === null; }
+`],
+    ["unwrap(nullish, 0)", `
+function unwrap<T>(x: T | undefined, d: T): T { return x !== undefined ? x : d; }
+//@ ensures \\result === false
+export function test(x: number | null | undefined): boolean { return unwrap(x, 0) === null; }
+`],
+    ["lying type predicate", `
+function id<T>(x: T): T { return x; }
+function lying(x: number[] | undefined): x is number[] { return true; }
+//@ ensures \\result === true
+export function test(x: number[] | undefined): boolean {
+  if (lying(x)) return !!id(x);
+  return true;
+}
+`],
+  ] as const;
+  for (const [label, src] of failClosedCases) {
+    const dfy = compileDafny(src, `${label.replace(/[^a-z0-9]/gi, "-")}.ts`);
+    assert.notEqual(verifyDafny(dfy).status, 0, `${label}: false proof must fail closed:\n${dfy}`);
+  }
+
+  // Positive control: generic wrapper returning Result<T, string>.
+  const okGeneric = compileDafny(`
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+function ok<T>(value: T): Result<T, string> { return { ok: true, value }; }
+//@ ensures \\result === xs.length
+export function test(xs: number[]): number {
+  const r = ok(xs);
+  return r.ok ? r.value.length : 0;
+}
+`, "generic-ok-result.ts");
+  assert.match(okGeneric, /\|r\.value\|/, okGeneric);
+  assert.equal(verifyDafny(okGeneric).status, 0);
+});

@@ -429,7 +429,7 @@ function collectUserTypeNames(ty: Ty | undefined, out: Set<string>): void {
   else forEachTyChild(ty, c => collectUserTypeNames(c, out));
 }
 
-function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecRefs | null {
+function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>, includeSpecBuiltins = false): SpecRefs | null {
   let ast: RawExpr;
   try {
     ast = parseExpr(spec);
@@ -445,7 +445,7 @@ function collectSpecRefs(spec: string, initialBound: ReadonlySet<string>): SpecR
       return;
     }
     if (e.kind === "call" && e.fn.kind === "var") {
-      if (!bound.has(e.fn.name) && SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length) {
+      if (!bound.has(e.fn.name) && (includeSpecBuiltins || SPEC_BUILTIN_CALL_ARITIES.get(e.fn.name) !== e.args.length)) {
         refs.bareCalls.add(e.fn.name);
       }
       e.args.forEach(a => walk(a, bound));
@@ -943,6 +943,13 @@ function extractExpr(node: Expression): RawExpr {
         (Node.isPropertyAccessExpression(callee) || Node.isIdentifier(callee))) {
       externName = registerExternIfCrossFile(node, callee, _currentSourceFile);
     }
+    const rawTypeArgs = !node.hasQuestionDotToken() ? node.getTypeArguments() : [];
+    const typeArgs = rawTypeArgs.length > 0
+      ? rawTypeArgs.map(ta => {
+          try { return extractTy(ta.getType(), ta, currentTypeCtx()); }
+          catch { return { kind: "unknown" } as Ty; }
+        })
+      : undefined;
     const fn: RawExpr = externName ? { kind: "var", name: externName } : extractExpr(callee);
     const args = node.getArguments().map(a => extractExpr(a as Expression));
     if (node.hasQuestionDotToken()) {
@@ -951,7 +958,7 @@ function extractExpr(node: Expression): RawExpr {
     if (fn.kind === "optChain") {
       return { ...fn, chain: [...fn.chain, { kind: "call", args }] };
     }
-    return { kind: "call", fn, args };
+    return { kind: "call", fn, args, ...(typeArgs ? { typeArgs } : {}) };
   }
 
   // Binary expression: a + b, a === b, etc.
@@ -4435,12 +4442,34 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
 
   // Stamp lexical intrinsic shadowing per extern (in its own defining file) and
   // for this module so imported contracts are never captured by caller shadows
-  // and unselected/skipped same-file declarations still shadow globals.
+  // and unselected/skipped same-file declarations still shadow globals. Fail
+  // closed if an imported contract invokes a provider-shadowed helper whose
+  // name collides with a distinct declaration in the caller module.
+  const shadowedIntrinsics = computeShadowedIntrinsics(sourceFile, checker);
+  const callerShadowedSet = new Set(shadowedIntrinsics);
   for (const [qualified, ext] of _externs.entries()) {
     const origin = _externOrigins.get(qualified);
-    if (origin) ext.shadowedIntrinsics = computeShadowedIntrinsics(origin.sourceDecl, checker);
+    if (!origin) continue;
+    ext.shadowedIntrinsics = computeShadowedIntrinsics(origin.sourceDecl, checker);
+    if (origin.explicit || ext.shadowedIntrinsics.length === 0) continue;
+    const extShadowed = new Set(ext.shadowedIntrinsics);
+    const bound = new Set(ext.params.map(p => p.name));
+    const provScope = origin.sourceDecl.getParent() ?? origin.sourceDecl.getSourceFile();
+    for (const clause of [...ext.requires, ...ext.ensures]) {
+      const refs = collectSpecRefs(clause, bound, true);
+      if (!refs) continue;
+      for (const name of refs.bareCalls) {
+        if (!extShadowed.has(name) || !callerShadowedSet.has(name)) continue;
+        const provSym = resolveValueSym(name, provScope);
+        const callSym = resolveValueSym(name, sourceFile);
+        if (!provSym || !callSym || provSym.compilerSymbol !== callSym.compilerSymbol) {
+          throw new Error(
+            `Imported extern '${qualified}' contract references '${name}' from ${origin.sourceDecl.getSourceFile().getBaseName()}, which collides with a different '${name}' in ${sourceFile.getBaseName()}`,
+          );
+        }
+      }
+    }
   }
-  const shadowedIntrinsics = computeShadowedIntrinsics(sourceFile, checker);
 
   // Clear the synth-union accumulator so typeToString reverts to plain
   // union stringification outside of an extractModule call.

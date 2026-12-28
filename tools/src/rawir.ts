@@ -86,8 +86,9 @@ export type RawExpr =
   | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
   /** `nonMutating`: a synthesized `.delete()` / `.set()` that copies its receiver (object rest / spread).
-   *  `intrinsic`: compiler-synthesized call (e.g. `Math.max(...xs)` → `MaxOfSeq`). */
-  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; nonMutating?: true; intrinsic?: true }
+   *  `intrinsic`: compiler-synthesized call (e.g. `Math.max(...xs)` → `MaxOfSeq`).
+   *  `typeArgs`: explicit generic type arguments written at the call site (`f<T>(x)`). */
+  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; nonMutating?: true; intrinsic?: true; typeArgs?: Ty[] }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
   | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
   | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedTsType?: string; assertedType?: Ty }
