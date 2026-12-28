@@ -124,17 +124,25 @@ export interface RunsReport {
   dropped: Unfixed[];
 }
 
+/** Whether `member` is an lsc-generated helper in a run (`helpers` when recorded, else the full preamble list). */
+function isGeneratedHelper(member: string, helpers?: readonly string[]): boolean {
+  return Array.isArray(helpers) ? helpers.includes(member) : DAFNY_HELPER_NAMES.has(member);
+}
+
 /**
  * A member missing from a partial run (filtered, or one Dafny never reached)
- * was not checked; missing from a complete run, it is gone.
+ * was not checked; missing from a complete run, it is gone. Built-in helpers
+ * emitted by lsc for that run are ignored so they neither start nor resolve
+ * streaks for a user member of the same name.
  */
 function verdict(run: VerifyRecord, member: string): Verdict {
+  if (isGeneratedHelper(member, run.helpers)) return run.partial ? "unchecked" : "gone";
   if (run.failed.includes(member)) return "fail";
   if (run.passed.includes(member)) return "pass";
   return run.partial ? "unchecked" : "gone";
 }
 
-/** Every member's failure streaks, file by file, in log order. */
+/** Every user member's failure streaks, file by file, in log order. */
 export function memberResults(records: VerifyRecord[]): MemberResult[] {
   const byFile = new Map<string, VerifyRecord[]>();
   for (const r of records) {
@@ -169,10 +177,11 @@ export function memberResults(records: VerifyRecord[]): MemberResult[] {
 /**
  * The TypeScript function a Dafny member verifies: `foo_ensures` belongs to
  * `foo`, and any other member is its own function. Null for lsc's generated
- * helpers, which are not the user's code.
+ * helpers, which are not the user's code. When `helpers` is omitted (legacy
+ * logs), falls back to the full `DAFNY_HELPER_NAMES` set.
  */
-export function functionOf(member: string): string | null {
-  if (DAFNY_HELPER_NAMES.has(member)) return null;
+export function functionOf(member: string, helpers?: readonly string[]): string | null {
+  if (isGeneratedHelper(member, helpers)) return null;
   return member.endsWith(ENSURES_LEMMA_SUFFIX) ? member.slice(0, -ENSURES_LEMMA_SUFFIX.length) : member;
 }
 
@@ -214,7 +223,7 @@ function mergeSpan(fn: string, span: MemberResult[], last: MemberResult): Functi
 export function groupByFunction(results: MemberResult[]): FunctionResult[] {
   const byFunction = new Map<string, { fn: string; results: MemberResult[] }>();
   for (const r of results) {
-    const fn = functionOf(r.member);
+    const fn = functionOf(r.member, r.failedRun.helpers);
     if (fn === null) continue;
     const key = `${r.file}\0${fn}`;
     const group = byFunction.get(key);

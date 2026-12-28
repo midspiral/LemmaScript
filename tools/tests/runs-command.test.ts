@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -206,7 +206,15 @@ test("functionOf maps the ensures lemma the Dafny emitter generates back to its 
     body: { kind: "binop", op: "+", left: { kind: "var", name: "n" }, right: { kind: "var", name: "n" } },
   }] };
   const lemmas = [...emitDafnyFile(double, "double.ts").matchAll(/^lemma (\w+)/gm)].map(m => m[1]);
-  assert.deepEqual(lemmas.map(functionOf), ["double"]);
+  assert.deepEqual(lemmas.map(m => functionOf(m)), ["double"]);
+});
+
+test("functionOf uses recorded helpers when given, keeping user functions matching DAFNY_HELPER_NAMES (#523)", () => {
+  assert.equal(functionOf("MaxOfSeq"), null);
+  assert.equal(functionOf("MaxOfSeq", []), "MaxOfSeq");
+  assert.equal(functionOf("MaxOfSeq", ["JSFloorDiv"]), "MaxOfSeq");
+  assert.equal(functionOf("MaxOfSeq", ["MaxOfSeq", "MaxOfSeqConcat"]), null);
+  assert.equal(functionOf("MaxOfSeq_ensures", []), "MaxOfSeq");
 });
 
 test("a function and its ensures lemma fixed by the same run are one catch from the earliest failure", () => {
@@ -248,6 +256,38 @@ test("a function fixed in the run that drops its ensures lemma is caught", () =>
 test("generated helpers are left out of catches", () => {
   const records = log({ failed: ["JSFloorDiv", "f"] }, { passed: ["JSFloorDiv", "f"] });
   assert.deepEqual(functionSummary(groupByFunction(memberResults(records))), ["a.ts f caught [f] r1→r2"]);
+});
+
+test("#523: user function matching DAFNY_HELPER_NAMES is tracked when not emitted as a helper", () => {
+  const records = log(
+    { failed: ["MaxOfSeq"], helpers: [] },
+    { passed: ["MaxOfSeq"], helpers: [], tsHash: "cccccccccccc" },
+  );
+  assert.deepEqual(functionSummary(groupByFunction(memberResults(records))), ["a.ts MaxOfSeq caught [MaxOfSeq] r1→r2"]);
+});
+
+test("#523: deleting a failing user MaxOfSeq and adopting built-in Math.max drops rather than catches it", () => {
+  const records = log(
+    { failed: ["MaxOfSeq"], helpers: [] },
+    { passed: ["MaxOfSeq", "other"], helpers: ["MaxOfSeq", "MaxOfSeqConcat"] },
+  );
+  assert.deepEqual(functionSummary(groupByFunction(memberResults(records))), ["a.ts MaxOfSeq dropped [MaxOfSeq] r1→r2"]);
+});
+
+test("#523: a generated helper failure does not start or taint a later user function of the same name", () => {
+  const records = log(
+    { failed: ["MaxOfSeq"], helpers: ["MaxOfSeq", "MaxOfSeqConcat"] },
+    { failed: ["MaxOfSeq"], helpers: [] },
+  );
+  assert.deepEqual(functionSummary(groupByFunction(memberResults(records))), ["a.ts MaxOfSeq open [MaxOfSeq] r2"]);
+});
+
+test("#523: switching a colliding user function between inline-ensures and lemma mode stays one streak", () => {
+  const records = log(
+    { failed: ["MaxOfSeq"], helpers: [] },
+    { passed: ["MaxOfSeq"], failed: ["MaxOfSeq_ensures"], helpers: [] },
+  );
+  assert.deepEqual(functionSummary(groupByFunction(memberResults(records))), ["a.ts MaxOfSeq open [MaxOfSeq,MaxOfSeq_ensures] r1"]);
 });
 
 test("open and dropped failures are grouped by file and function", () => {
@@ -552,4 +592,68 @@ test("--json is still an unknown flag for other commands", () =>
     const result = lsc(dir, ["check", "--json", "a.ts"], { LSC_RUN_LOG: "false" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Unknown flag: --json/);
+  }));
+
+test("#523 end-to-end: lsc runs reports failed and fixed inline-ensures on user function matching DAFNY_HELPER_NAMES", () =>
+  withLogDir(dir => {
+    writeFileSync(join(dir, "lemmascript.json"), "{}\n");
+    const file = join(dir, "max.ts");
+    writeFileSync(file, [
+      "//@ backend dafny",
+      "export function MaxOfSeq(xs: number[]): number {",
+      "  //@ inline-ensures",
+      "  //@ ensures false",
+      "  return xs.length;",
+      "}",
+      "",
+    ].join("\n"));
+
+    const failCheck = lsc(dir, ["check", "--backend=dafny", "max.ts"]);
+    assert.equal(failCheck.status, 1, `${failCheck.stdout}\n${failCheck.stderr}`);
+
+    const openRuns = lsc(dir, ["runs", "--json"]);
+    assert.equal(openRuns.status, 0, openRuns.stderr);
+    const openReport = JSON.parse(openRuns.stdout);
+    assert.equal(openReport.counts.open, 1);
+    assert.deepEqual(openReport.open.map((o: { function: string }) => o.function), ["MaxOfSeq"]);
+
+    writeFileSync(file, [
+      "//@ backend dafny",
+      "export function MaxOfSeq(xs: number[]): number {",
+      "  //@ inline-ensures",
+      "  //@ ensures \\result === xs.length",
+      "  return xs.length;",
+      "}",
+      "",
+    ].join("\n"));
+
+    const passRegen = lsc(dir, ["regen", "--backend=dafny", "max.ts"]);
+    assert.equal(passRegen.status, 0, `${passRegen.stdout}\n${passRegen.stderr}`);
+
+    const caughtRuns = lsc(dir, ["runs", "--json"]);
+    assert.equal(caughtRuns.status, 0, caughtRuns.stderr);
+    const caughtReport = JSON.parse(caughtRuns.stdout);
+    assert.equal(caughtReport.counts.open, 0);
+    assert.equal(caughtReport.counts.catches, 1);
+    assert.equal(caughtReport.counts.sourceFix, 1);
+    assert.equal(caughtReport.catches[0].function, "MaxOfSeq");
+    assert.equal(caughtReport.catches[0].evidence.hint, "spec");
+
+    // A file that actually uses built-in Math.max(...xs) records its emitted helpers.
+    const builtinFile = join(dir, "spread.ts");
+    writeFileSync(builtinFile, [
+      "//@ backend dafny",
+      "//@ requires xs.length > 0",
+      "//@ ensures \\result >= xs[0]",
+      "export function top(xs: number[]): number {",
+      "  return Math.max(...xs);",
+      "}",
+      "",
+    ].join("\n"));
+    const builtinCheck = lsc(dir, ["check", "--backend=dafny", "spread.ts"]);
+    assert.equal(builtinCheck.status, 0, `${builtinCheck.stdout}\n${builtinCheck.stderr}`);
+    const logLines = readFileSync(join(dir, ".lemmascript", "runs.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    const spreadRec = logLines.find(r => r.file === "spread.ts");
+    assert.deepEqual(spreadRec.helpers, ["MathMax", "MaxOfSeq", "MaxOfSeqConcat"]);
   }));

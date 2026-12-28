@@ -23,6 +23,7 @@ import {
   activePreambleKeys,
   emitDafnyFile,
   emittedAxioms,
+  emittedHelperNames,
   emittedNameMap,
   emittedUnprobedAxioms,
 } from "./dafny-emit.js";
@@ -507,6 +508,7 @@ function prepareDafnyModule(
   const artifactDir = resolveDafnyArtifactDir(absPath, configFile, options);
   const resolvedPreambles = resolveDafnyPreambles(configFile, artifactDir, options);
   const text = emitDafnyFile(merged, path.basename(filePath), options, resolvedPreambles);
+  const emittedHelpers = [...emittedHelperNames()].sort();
 
   // Check only the `include` targets actively used by this module before writing any artifacts.
   const activeIncludePaths: string[] = [];
@@ -533,6 +535,7 @@ function prepareDafnyModule(
     dfyPath: path.join(artifactDir, `${base}.dfy`),
     basePath: path.join(artifactDir, `${base}.dfy.base`),
     text,
+    emittedHelpers,
     preambleIncludes: readDafnyPreambleIncludes(activeIncludePaths),
   };
 }
@@ -695,7 +698,7 @@ function runFile(
 
   // ── Dafny backend ─────────────────────────────────────────
   if (backend === "dafny") {
-    const { artifactDir, genPath, dfyPath, basePath, text, preambleIncludes } = prepareDafnyModule(
+    const { artifactDir, genPath, dfyPath, basePath, text, emittedHelpers, preambleIncludes } = prepareDafnyModule(
       typed, absPath, filePath, configFile, options,
     );
 
@@ -710,7 +713,7 @@ function runFile(
     const log = logCmd && runLogOn
       ? new RunLog({
         logDir: resolveLogDir(absPath, configFile), cmd: logCmd, sourcePath: absPath,
-        proofFiles: loggedProofFiles, extraFlags, lscVersion: safely(lscVersion),
+        proofFiles: loggedProofFiles, helpers: emittedHelpers, extraFlags, lscVersion: safely(lscVersion),
       })
       : undefined;
 

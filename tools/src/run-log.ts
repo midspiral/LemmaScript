@@ -40,6 +40,8 @@ export interface VerifyRecord {
   partial: boolean;
   failed: string[];
   passed: string[];
+  /** Built-in Dafny preamble helper names emitted for this run (omitted on older v1 records). */
+  helpers?: string[];
   tsHash: string | null;
   /** The main Dafny companion, registered proof files, and active preamble includes. */
   dfyHash: string | null;
@@ -51,6 +53,7 @@ export interface RunLogInit {
   cmd: "check" | "regen";
   sourcePath: string;
   proofFiles?: readonly string[];
+  helpers?: readonly string[];
   extraFlags?: string;
   lscVersion: string | null;
 }
@@ -109,6 +112,7 @@ function isVerifyRecord(r: any): r is VerifyRecord {
     && typeof r.id === "string" && typeof r.file === "string"
     && typeof r.ts === "string" && !Number.isNaN(Date.parse(r.ts))
     && typeof r.partial === "boolean" && names(r.failed) && names(r.passed)
+    && (r.helpers === undefined || names(r.helpers))
     && hash(r.tsHash) && hash(r.dfyHash);
 }
 
@@ -212,6 +216,7 @@ export class RunLog {
           partial: results === null || isPartialRun(this.init.extraFlags),
           failed: results?.failed ?? [],
           passed: results?.passed ?? [],
+          ...(this.init.helpers !== undefined ? { helpers: [...new Set(this.init.helpers)].sort() } : {}),
           tsHash: this.tsHash,
           dfyHash: safely(() => this.proofHash(outcome.dfyPath)),
           lsc: this.init.lscVersion,
