@@ -1718,7 +1718,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "arrayLiteral", elems: e.elems.map(el => {
         const lowered = lowerExpr(el, binds);
         if (_opts.backend === "lean" && e.ty.kind === "array" && e.ty.elem.kind === "int" &&
-            (isNat(el.ty) || isGuaranteedLeanNat(el))) {
+            el.kind !== "num" && (isNat(el.ty) || isGuaranteedLeanNat(el))) {
           return asLeanInt(lowered);
         }
         return lowered;
@@ -3302,7 +3302,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
         const type = _opts.backend === "lean" && (
           containsNat(s.ty, resolveAliasTy) ||
-          (s.ty.kind === "int" && isGuaranteedLeanNat(s.init))
+          (s.ty.kind === "int" && s.init.kind !== "num" && isGuaranteedLeanNat(s.init))
         ) ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
@@ -3465,6 +3465,7 @@ function transformTypeDecl(d: TypeDeclInfo): Decl {
         fields: v.fields.map(f => ({ name: f.name, type: f.type! })),
       })),
       deriving: ["Repr", "Inhabited", "DecidableEq"],
+      isDiscriminatedUnion: true,
     };
   } else if (d.kind === "alias") {
     return {

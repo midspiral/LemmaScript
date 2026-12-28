@@ -30,11 +30,11 @@ def anyOdd (n : Int) : Bool :=
   (single n).any (fun n_2 => Int.tmod n_2 2 = 1)
 
 def underscoreVsMangled (i_x : Int) : Int :=
-  let _x : Int := 1
+  let _x := 1
   i_x
 
 def keywordVsMangled («match» : Int) : Int :=
-  let match_ : Int := 2
+  let match_ := 2
   «match»
 
 def passThrough (res : Int) : Int :=

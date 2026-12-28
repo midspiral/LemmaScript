@@ -311,8 +311,7 @@ function matchDiscriminator(e: Expr): CtorInfo | undefined {
   const decl = baseType ? _unionDecls.get(baseType) : undefined;
   if (!decl) return;
   const ctor = decl.constructors.find(c => c.name === rhs.name);
-  const hasPayloadVariant = decl.constructors.some(c => c.fields.length > 0);
-  if (ctor && (hasPayloadVariant || !decl.deriving.includes("DecidableEq") || _noDecEqTypes.has(decl.name))) return ctor;
+  if (ctor && (ctor.fields.length > 0 || decl.isDiscriminatedUnion || !decl.deriving.includes("DecidableEq") || _noDecEqTypes.has(decl.name))) return ctor;
 }
 
 function isNonCoercibleBoolAtom(e: Expr): boolean {
