@@ -9,7 +9,7 @@ prove_correct hasMatch by
   velvet_vcgen [hasMatch] with finish
 
 prove_correct unionBoolField by
-  velvet_vcgen [unionBoolField] with (tactic => simp [Pure.unionBoolField])
+  velvet_vcgen [unionBoolField] with (expose_names; tactic => cases m <;> simp [Pure.unionBoolField])
 
 prove_correct allowed by
   velvet_vcgen [allowed] with (tactic => simp only [Pure.allowed]; grind)
