@@ -9,64 +9,75 @@ set_option velvet.semantics.termination "total"
 method boolCond (b : Bool) returns (res : Int)
   ensures ensures_1: (b → res = 1 : Prop)
   ensures ensures_2: (¬(b) → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.boolCond b : Prop)
   do
     return Pure.boolCond b
 
 method numCond (n : Int) returns (res : Int)
   ensures ensures_1: (n ≠ 0 → res = 1 : Prop)
   ensures ensures_2: (n = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.numCond n : Prop)
   do
     return Pure.numCond n
 
 method numNot (n : Int) returns (res : Int)
   ensures ensures_1: (n = 0 → res = 1 : Prop)
   ensures ensures_2: (n ≠ 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.numNot n : Prop)
   do
     return Pure.numNot n
 
 method numTernary (n : Int) returns (res : Int)
   ensures ensures_1: (n ≠ 0 → res = 1 : Prop)
   ensures ensures_2: (n = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.numTernary n : Prop)
   do
     return Pure.numTernary n
 
 method strCond (s : String) returns (res : Int)
   ensures ensures_1: (s.length > 0 → res = 1 : Prop)
   ensures ensures_2: (s.length = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.strCond s : Prop)
   do
     return Pure.strCond s
 
 method strNot (s : String) returns (res : Int)
   ensures ensures_1: (s.length = 0 → res = 1 : Prop)
   ensures ensures_2: (s.length > 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.strNot s : Prop)
   do
     return Pure.strNot s
 
 method arrCond (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = 1 : Prop)
+  ensures ensures_pure: (res = Pure.arrCond xs : Prop)
   do
     return Pure.arrCond xs
 
 method arrNot (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.arrNot xs : Prop)
   do
     return Pure.arrNot xs
 
 method andMixed (i : Int) (carry : Int) returns (res : Int)
   ensures ensures_1: (i ≥ 0 → carry ≠ 0 → res = 1 : Prop)
   ensures ensures_2: (i < 0 ∨ carry = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.andMixed i carry : Prop)
   do
     return Pure.andMixed i carry
 
 method orMixed (s : String) (n : Int) returns (res : Int)
   ensures ensures_1: (s.length > 0 ∨ n ≠ 0 → res = 1 : Prop)
   ensures ensures_2: (s.length = 0 → n = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.orMixed s n : Prop)
   do
     return Pure.orMixed s n
 
 method andOrNested (a : Int) (b : String) (c : Array Int) returns (res : Int)
   ensures ensures_1: (a ≠ 0 ∨ b.length > 0 → res = 1 : Prop)
   ensures ensures_2: (a = 0 → b.length = 0 → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.andOrNested a b c : Prop)
   do
     return Pure.andOrNested a b c
 
@@ -91,6 +102,7 @@ method optNumCond (o : Option Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = 0 : Prop)
   ensures ensures_2: ((match o with | .some _value => _value == 0 | .none => false) → res = 0 : Prop)
   ensures ensures_3: ((match o with | .some _o_val => _o_val ≠ 0 → res = 1 | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.optNumCond o : Prop)
   do
     return Pure.optNumCond o
 
@@ -98,6 +110,7 @@ method optNumNot (o : Option Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = 1 : Prop)
   ensures ensures_2: ((match o with | .some _value => _value == 0 | .none => false) → res = 1 : Prop)
   ensures ensures_3: ((match o with | .some _o_val => _o_val ≠ 0 → res = 0 | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.optNumNot o : Prop)
   do
     return Pure.optNumNot o
 
@@ -105,11 +118,13 @@ method optStrCond (o : Option String) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = 0 : Prop)
   ensures ensures_2: ((match o with | .some _value => _value == "" | .none => false) → res = 0 : Prop)
   ensures ensures_3: ((match o with | .some _o_val => _o_val ≠ "" → res = 1 | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.optStrCond o : Prop)
   do
     return Pure.optStrCond o
 
 method optPresent (o : Option Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _o_val => res = 1 | .none => true) : Prop)
   ensures ensures_2: ((match o with | .some _ => false | .none => true) → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.optPresent o : Prop)
   do
     return Pure.optPresent o

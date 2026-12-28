@@ -7,6 +7,7 @@ import «whileConditionCalls.types»
 set_option velvet.semantics.termination "total"
 
 method small (k : Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.small k : Prop)
   do
     return Pure.small k
 

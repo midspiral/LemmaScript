@@ -7,6 +7,7 @@ import «discriminantTrailing.types»
 set_option velvet.semantics.termination "total"
 
 method classify (s : Shape) returns (res : String)
+  ensures ensures_pure: (res = Pure.classify s : Prop)
   do
     return Pure.classify s
 

@@ -9,6 +9,7 @@ set_option velvet.semantics.termination "total"
 method evalPartial (e : Expr) returns (res : Int)
   ensures ensures_1: ((match e with | .lit _e_val => res = _e_val | _ => true) : Prop)
   ensures ensures_2: ((match e with | .add _e_a _e_b => res = _e_a + _e_b | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.evalPartial e : Prop)
   do
     return Pure.evalPartial e
 
@@ -16,24 +17,28 @@ method evalSwitch (e : Expr) returns (res : Int)
   ensures ensures_1: ((match e with | .lit _e_val => res = _e_val | _ => true) : Prop)
   ensures ensures_2: ((match e with | .add _e_a _e_b => res = _e_a + _e_b | _ => true) : Prop)
   ensures ensures_3: ((match e with | .neg _e_inner => res = (0 : Int) - (_e_inner : Int) | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.evalSwitch e : Prop)
   do
     return Pure.evalSwitch e
 
 method isHighPriority (p : Priority) returns (res : Bool)
   ensures ensures_1: (p = Priority.high → res = true : Prop)
   ensures ensures_2: (p ≠ Priority.high → res = false : Prop)
+  ensures ensures_pure: (res = Pure.isHighPriority p : Prop)
   do
     return Pure.isHighPriority p
 
 method defaultConfig  returns (res : Config)
   ensures ensures_1: (res.threshold = 0 : Prop)
   ensures ensures_2: (res.enabled = true : Prop)
+  ensures ensures_pure: (res = Pure.defaultConfig : Prop)
   do
     return Pure.defaultConfig
 
 method withThreshold (c : Config) (t : Nat) returns (res : Config)
   ensures ensures_1: (res.threshold = t : Prop)
   ensures ensures_2: (res.enabled = c.enabled : Prop)
+  ensures ensures_pure: (res = Pure.withThreshold c t : Prop)
   do
     return Pure.withThreshold c t
 
@@ -42,97 +47,117 @@ method clampTernary (x : Int) (lo : Int) (hi : Int) returns (res : Int)
   ensures ensures_1: (res ≥ lo : Prop)
   ensures ensures_2: (res ≤ hi : Prop)
   ensures ensures_3: (res = (if x < lo then lo else if x > hi then hi else x) : Prop)
+  ensures ensures_pure: (res = Pure.clampTernary x lo hi : Prop)
   do
     return Pure.clampTernary x lo hi
 
 method demoteOnFail (p : Priority) (ok : Bool) returns (res : Priority)
+  ensures ensures_pure: (res = Pure.demoteOnFail p ok : Prop)
   do
     return Pure.demoteOnFail p ok
 
 method makeHighItem (v : Int) returns (res : PriorityItem)
+  ensures ensures_pure: (res = Pure.makeHighItem v : Prop)
   do
     return Pure.makeHighItem v
 
 method midpoint (lo : Int) (hi : Int) returns (res : Int)
   ensures ensures_1: (res = (lo + hi) / 2 : Prop)
+  ensures ensures_pure: (res = Pure.midpoint lo hi : Prop)
   do
     return Pure.midpoint lo hi
 
 method exactBigIntLiteral  returns (res : Int)
   ensures ensures_1: (res = 9007199254740993 : Prop)
   ensures ensures_2: (res ≠ 9007199254740992 : Prop)
+  ensures ensures_pure: (res = Pure.exactBigIntLiteral : Prop)
   do
     return Pure.exactBigIntLiteral
 
 method exactNegativeBigIntLiteral  returns (res : Int)
   ensures ensures_1: (res = -9007199254740993 : Prop)
   ensures ensures_2: (res ≠ -9007199254740992 : Prop)
+  ensures ensures_pure: (res = Pure.exactNegativeBigIntLiteral : Prop)
   do
     return Pure.exactNegativeBigIntLiteral
 
 method wrapOne (x : Int) returns (res : Array Int)
   ensures ensures_1: (res.size = 1 : Prop)
+  ensures ensures_pure: (res = Pure.wrapOne x : Prop)
   do
     return Pure.wrapOne x
 
 method threeElems (a : Int) (b : Int) (c : Int) returns (res : Array Int)
   ensures ensures_1: (res.size = 3 : Prop)
+  ensures ensures_pure: (res = Pure.threeElems a b c : Prop)
   do
     return Pure.threeElems a b c
 
 method append (arr : Array Int) (x : Int) returns (res : Array Int)
+  ensures ensures_pure: (res = Pure.append arr x : Prop)
   do
     return Pure.append arr x
 
 method doubleAll (arr : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size = arr.size : Prop)
+  ensures ensures_pure: (res = Pure.doubleAll arr : Prop)
   do
     return Pure.doubleAll arr
 
 method keepPositive (arr : Array Int) returns (res : Array Int)
+  ensures ensures_pure: (res = Pure.keepPositive arr : Prop)
   do
     return Pure.keepPositive arr
 
 method allBelow (arr : Array Int) (cap : Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.allBelow arr cap : Prop)
   do
     return Pure.allBelow arr cap
 
 method anyNegative (arr : Array Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.anyNegative arr : Prop)
   do
     return Pure.anyNegative arr
 
 method negate (x : Int) returns (res : Int)
   ensures ensures_1: (res = (0 : Int) - (x : Int) : Prop)
+  ensures ensures_pure: (res = Pure.negate x : Prop)
   do
     return Pure.negate x
 
 method negateAll (arr : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size = arr.size : Prop)
+  ensures ensures_pure: (res = Pure.negateAll arr : Prop)
   do
     return Pure.negateAll arr
 
 method hasValue (arr : Array Int) (v : Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.hasValue arr v : Prop)
   do
     return Pure.hasValue arr v
 
 method replaceAt (arr : Array Int) (i : Nat) (v : Int) returns (res : Array Int)
   requires require_1: (i < arr.size : Prop)
+  ensures ensures_pure: (res = Pure.replaceAt arr i v : Prop)
   do
     return Pure.replaceAt arr i v
 
 method replaceAtInt (arr : Array Int) (i : Int) (v : Int) returns (res : Array Int)
   requires require_1: (i ≥ 0 : Prop)
   requires require_2: (i < arr.size : Prop)
+  ensures ensures_pure: (res = Pure.replaceAtInt arr i v : Prop)
   do
     return Pure.replaceAtInt arr i v
 
 method findSubstr (s : String) (sub : String) returns (res : Int)
+  ensures ensures_pure: (res = Pure.findSubstr s sub : Prop)
   do
     return Pure.findSubstr s sub
 
 method getSlice (s : String) (start : Nat) («end» : Nat) returns (res : String)
   requires require_1: (start ≤ «end» : Prop)
   requires require_2: («end» ≤ s.length : Prop)
+  ensures ensures_pure: (res = Pure.getSlice s start «end» : Prop)
   do
     return Pure.getSlice s start «end»
 
@@ -218,12 +243,14 @@ method clampedMidpoint (a : Int) (b : Int) returns (res : Int)
 method deepAccess (t : Tree) returns (res : Int)
   ensures ensures_1: ((match t.middle with | .some _t_middle_val => (match _t_middle_val.leaf with | .some _t_middle_leaf_val => res = _t_middle_leaf_val.value | .none => true) | .none => true) : Prop)
   ensures ensures_2: ((match t.middle with | .some _ => false | .none => true) → res = 0 : Prop)
+  ensures ensures_pure: (res = Pure.deepAccess t : Prop)
   do
     return Pure.deepAccess t
 
 method ocField (o : Option Outer) returns (res : Option Inner)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match o with | .some _o_val => res = _o_val.inner | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.ocField o : Prop)
   do
     return Pure.ocField o
 
@@ -231,54 +258,63 @@ method ocChain (o : Option Outer) returns (res : Option Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match o with | .some _o_val => (match _o_val.inner with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) | .none => true) : Prop)
   ensures ensures_3: ((match o with | .some _o_val => (match _o_val.inner with | .some _o_inner_val => (match res with | .some _value => _value == _o_inner_val.val | .none => false) | .none => true) | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.ocChain o : Prop)
   do
     return Pure.ocChain o
 
 method ocMethodCall (s : Option (Std.HashSet String)) (k : String) returns (res : Option Bool)
   ensures ensures_1: ((match s with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match s with | .some _s_val => (match res with | .some _value => _value == _s_val.contains k | .none => false) | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.ocMethodCall s k : Prop)
   do
     return Pure.ocMethodCall s k
 
 method ocIndex (m : Option (Std.HashMap String String)) (k : String) returns (res : Option String)
   ensures ensures_1: ((match m with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match m with | .some _m_val => res = _m_val.get? k | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.ocIndex m k : Prop)
   do
     return Pure.ocIndex m k
 
 method nullishVar (o : Option Inner) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = fallback : Prop)
   ensures ensures_2: ((match o with | .some _o_val => res = _o_val.val | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.nullishVar o fallback : Prop)
   do
     return Pure.nullishVar o fallback
 
 method nullishMapGet (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
+  ensures ensures_pure: (res = Pure.nullishMapGet m k fallback : Prop)
   do
     return Pure.nullishMapGet m k fallback
 
 method inCheckRecordGet (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
+  ensures ensures_pure: (res = Pure.inCheckRecordGet m k fallback : Prop)
   do
     return Pure.inCheckRecordGet m k fallback
 
 method requiresInMap (m : Std.HashMap String Int) (k : String) returns (res : Int)
   requires require_1: (m.contains k : Prop)
   ensures ensures_1: (res = m.get! k : Prop)
+  ensures ensures_pure: (res = Pure.requiresInMap m k : Prop)
   do
     return Pure.requiresInMap m k
 
 method ifInMapBlock (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (m.contains k → res = m.get! k : Prop)
   ensures ensures_2: (¬(m.contains k) → res = fallback : Prop)
+  ensures ensures_pure: (res = Pure.ifInMapBlock m k fallback : Prop)
   do
     return Pure.ifInMapBlock m k fallback
 
 method ifNotInMapEarlyReturn (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
+  ensures ensures_pure: (res = Pure.ifNotInMapEarlyReturn m k fallback : Prop)
   do
     return Pure.ifNotInMapEarlyReturn m k fallback
 
@@ -310,18 +346,21 @@ method whileInvariantInMap (m : Std.HashMap String Int) (k : String) (reps : Nat
 method negVar (o : Option Inner) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = fallback : Prop)
   ensures ensures_2: ((match o with | .some _o_val => res = _o_val.val | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.negVar o fallback : Prop)
   do
     return Pure.negVar o fallback
 
 method negField (o : Outer) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match o.inner with | .some _ => false | .none => true) → res = fallback : Prop)
   ensures ensures_2: ((match o.inner with | .some _o_inner_val => res = _o_inner_val.val | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.negField o fallback : Prop)
   do
     return Pure.negField o fallback
 
 method truthyVar (o : Option Inner) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _o_val => res = _o_val.val | .none => true) : Prop)
   ensures ensures_2: ((match o with | .some _ => false | .none => true) → res = fallback : Prop)
+  ensures ensures_pure: (res = Pure.truthyVar o fallback : Prop)
   do
     return Pure.truthyVar o fallback
 
@@ -329,33 +368,39 @@ method nestedAndTernary (o : Option Outer) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match o with | .some _ => false | .none => true) → res = fallback : Prop)
   ensures ensures_2: ((match o with | .some _o_val => (match _o_val.inner with | .some _ => false | .none => true) → res = fallback | .none => true) : Prop)
   ensures ensures_3: ((match o with | .some _o_val => (match _o_val.inner with | .some _o_inner_val => res = _o_inner_val.val | .none => true) | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.nestedAndTernary o fallback : Prop)
   do
     return Pure.nestedAndTernary o fallback
 
 method area (s : Shape) returns (res : Int)
   ensures ensures_1: ((match s with | .circle _s_radius => res = _s_radius * _s_radius | _ => true) : Prop)
   ensures ensures_2: ((match s with | .square _s_side => res = _s_side * _s_side | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.area s : Prop)
   do
     return Pure.area s
 
 method describeIfCircle (s : Shape) (fallback : Int) returns (res : Int)
   ensures ensures_1: ((match s with | .circle _s_radius => res = _s_radius * _s_radius | _ => true) : Prop)
   ensures ensures_2: ((match s with | .square _s_side => res = fallback | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.describeIfCircle s fallback : Prop)
   do
     return Pure.describeIfCircle s fallback
 
 method ternarySpecOpt (o : Option Inner) (fallback : Int) returns (res : Int)
   ensures ensures_1: (res = (match o with | .some _o_val => _o_val.val | .none => fallback) : Prop)
+  ensures ensures_pure: (res = Pure.ternarySpecOpt o fallback : Prop)
   do
     return Pure.ternarySpecOpt o fallback
 
 method projectedCodePure (error : RpcErrorView) returns (res : Int)
   ensures ensures_1: (res = error.code : Prop)
+  ensures ensures_pure: (res = Pure.projectedCodePure error : Prop)
   do
     return Pure.projectedCodePure error
 
 method dispatchProjectedPure (outcome : ProjectedOutcome) returns (res : Int)
   ensures ensures_1: ((match outcome with | .«rpc-error» _outcome_code _outcome_message _outcome_data => res = _outcome_code | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.dispatchProjectedPure outcome : Prop)
   do
     return Pure.dispatchProjectedPure outcome
 

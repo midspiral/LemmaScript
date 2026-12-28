@@ -14,7 +14,7 @@ inductive Expr where
   | lit (val : Int) : Expr
   | add (a : Int) (b : Int) : Expr
   | neg (inner : Int) : Expr
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 structure Config where
   threshold : Nat
@@ -50,7 +50,7 @@ deriving Repr, Inhabited, DecidableEq
 inductive Shape where
   | circle (radius : Int) : Shape
   | square (side : Int) : Shape
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 structure RpcErrorView where
   code : Int
@@ -61,7 +61,7 @@ deriving Repr, Inhabited, DecidableEq
 inductive ProjectedOutcome where
   | «rpc-error» (code : Int) (message : String) (data : Option String) : ProjectedOutcome
   | done : ProjectedOutcome
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

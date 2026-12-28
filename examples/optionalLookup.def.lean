@@ -10,5 +10,6 @@ method optionalLookup (enabled : Bool) (values : Std.HashMap String Int) (key : 
   ensures ensures_1: (¬(enabled) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: (enabled → ¬(values.contains key) → (match res with | .some _value => _value == 0 | .none => false) : Prop)
   ensures ensures_3: (enabled → values.contains key → (match res with | .some _value => _value == values.get! key | .none => false) : Prop)
+  ensures ensures_pure: (res = Pure.optionalLookup enabled values key : Prop)
   do
     return Pure.optionalLookup enabled values key

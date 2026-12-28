@@ -160,14 +160,17 @@ type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
 const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
 
 // Types that transitively reference an `opaque` type or function field can't
-// derive `Repr` or `DecidableEq` (neither provides them). `Inhabited` still
-// derives (via the empty array / first constructor / `fun _ => default`), so
-// only those two are dropped. "Unknown" (the `any`/`unknown` carrier) and
-// "__Fn" (function-typed fields) are tainted by construction.
+// derive `Repr` or `DecidableEq` (neither provides them). `Std.HashMap` and
+// `Std.HashSet` lack `DecidableEq` (and nested-recursive inductives like
+// `Array Self` inside `inductive Self` cannot use Lean's built-in `deriving
+// DecidableEq`). `Inhabited` still derives, so only unsupported classes are
+// dropped.
 const _opaqueNames = new Set<string>(["Unknown", "__Fn"]);
+const _noDecEqSeeds = new Set<string>(["__HashColl"]);
 const _typeRefs = new Map<string, Set<string>>();
 const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
+const _noDecEqTypes = new Set<string>();
 const _topDecls = new Set<string>();
 let _fileBinders = new Set<string>();
 
@@ -210,13 +213,21 @@ function collectUserRefs(ty: Ty, into: Set<string>): void {
   if (ty.kind === "user") into.add(ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name);
   else if (ty.kind === "unknown") into.add("Unknown");
   else if (ty.kind === "fn") { into.add("__Fn"); forEachTyChild(ty, c => collectUserRefs(c, into)); }
+  else if (ty.kind === "map" || ty.kind === "set") { into.add("__HashColl"); forEachTyChild(ty, c => collectUserRefs(c, into)); }
   else forEachTyChild(ty, c => collectUserRefs(c, into));
 }
 
+function tyBaseName(ty: Ty): string | null {
+  if (ty.kind !== "user") return null;
+  return ty.name.includes("<") ? ty.name.slice(0, ty.name.indexOf("<")) : ty.name;
+}
+
 function registerInductives(decls: Decl[]): void {
+  const newInductives: Extract<Decl, { kind: "inductive" }>[] = [];
   for (const d of decls) {
     if (d.kind === "inductive") {
       _unionDecls.set(d.name, d);
+      newInductives.push(d);
       const refs = new Set<string>();
       for (const c of d.constructors) for (const f of c.fields) collectUserRefs(f.type, refs);
       _typeRefs.set(d.name, refs);
@@ -233,23 +244,44 @@ function registerInductives(decls: Decl[]): void {
       _opaqueNames.add(d.name);
     }
   }
-  // Fixpoint: a type is tainted if it references an opaque or already-tainted type.
+  // Detect nested-recursive inductives (e.g. `Array Self` or `Option Self` in a
+  // constructor field): Lean's built-in `deriving DecidableEq` handles direct
+  // self-recursion (`left : Expr`) but fails on nested recursion.
+  for (const d of newInductives) {
+    for (const c of d.constructors) {
+      for (const f of c.fields) {
+        if (tyBaseName(f.type) === d.name) continue;
+        const fieldRefs = new Set<string>();
+        collectUserRefs(f.type, fieldRefs);
+        if (fieldRefs.has(d.name)) {
+          _noDecEqTypes.add(d.name);
+        }
+      }
+    }
+  }
+  // Fixpoint: propagate Repr/DecidableEq taint (opaque/fn) and DecidableEq-only
+  // taint (HashMap/HashSet/nested recursion).
   let changed = true;
   while (changed) {
     changed = false;
     for (const [name, refs] of _typeRefs) {
-      if (_taintedTypes.has(name)) continue;
-      if ([...refs].some(r => _opaqueNames.has(r) || _taintedTypes.has(r))) {
+      if (!_taintedTypes.has(name) && [...refs].some(r => _opaqueNames.has(r) || _taintedTypes.has(r))) {
         _taintedTypes.add(name);
+        _noDecEqTypes.add(name);
+        changed = true;
+      }
+      if (!_noDecEqTypes.has(name) && [...refs].some(r => _opaqueNames.has(r) || _noDecEqSeeds.has(r) || _noDecEqTypes.has(r))) {
+        _noDecEqTypes.add(name);
         changed = true;
       }
     }
   }
 }
 
-/** Deriving clause, dropping `Repr`/`DecidableEq` for opaque-tainted types. */
+/** Deriving clause, dropping `Repr`/`DecidableEq` when unsupported by a field type. */
 function emitDeriving(name: string, deriving: string[]): string {
-  const der = _taintedTypes.has(name) ? deriving.filter(x => x !== "Repr" && x !== "DecidableEq") : deriving;
+  let der = _taintedTypes.has(name) ? deriving.filter(x => x !== "Repr" && x !== "DecidableEq") : deriving;
+  if (_noDecEqTypes.has(name)) der = der.filter(x => x !== "DecidableEq");
   return der.length > 0 ? `\nderiving ${der.join(", ")}` : "";
 }
 
@@ -323,7 +355,7 @@ function matchDiscriminator(e: Expr): CtorInfo | undefined {
   const decl = baseType ? _unionDecls.get(baseType) : undefined;
   if (!decl) return;
   const ctor = decl.constructors.find(c => c.name === rhs.name);
-  if (ctor && (ctor.fields.length > 0 || !decl.deriving.includes("DecidableEq") || _taintedTypes.has(decl.name))) return ctor;
+  if (ctor && (ctor.fields.length > 0 || decl.isDiscriminatedUnion || !decl.deriving.includes("DecidableEq") || _noDecEqTypes.has(decl.name))) return ctor;
 }
 
 function isNonCoercibleBoolAtom(e: Expr): boolean {
@@ -1225,6 +1257,13 @@ function emitDecl(d: Decl): string {
       const lines = [`method ${escapeName(d.name)} ${params} returns (${_resultName} : ${tyToLean(d.returnType)})`];
       d.requires.forEach((r, i) => lines.push(`  requires require_${i + 1}: (${emitExpr(r)} : Prop)`));
       d.ensures.forEach((e, i) => lines.push(`  ensures ensures_${i + 1}: (${emitExpr(e)} : Prop)`));
+      // Pure wrapper methods (`return Pure.<fn> args`) automatically expose their
+      // definitional equality `res = Pure.<fn> args` to Velvet callers without
+      // shifting existing `ensures_1..N` names.
+      if (d.body.length === 1 && d.body[0].kind === "return" &&
+          d.body[0].value.kind === "app" && d.body[0].value.fn === `Pure.${d.name}`) {
+        lines.push(`  ensures ensures_pure: (${_resultName} = ${emitExpr(d.body[0].value)} : Prop)`);
+      }
       lines.push("  do");
       _boolCtx = true;
       lines.push(emitStmts(d.body, 2));
@@ -1371,9 +1410,11 @@ export function resetLeanModule(): void {
   _unionDecls.clear();
   _opaqueNames.clear();
   _opaqueNames.add("Unknown");
+  _opaqueNames.add("__Fn");
   _typeRefs.clear();
   _typeAliases.clear();
   _taintedTypes.clear();
+  _noDecEqTypes.clear();
   _topDecls.clear();
   _fileBinders = new Set();
   _needsJSString = false;

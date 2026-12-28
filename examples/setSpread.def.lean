@@ -8,6 +8,7 @@ set_option velvet.semantics.termination "total"
 
 method distinct (xs : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size ≤ xs.size : Prop)
+  ensures ensures_pure: (res = Pure.distinct xs : Prop)
   do
     return Pure.distinct xs
 
@@ -15,5 +16,6 @@ method distinctSample  returns (res : Array Int)
   ensures ensures_1: (res.size = 2 : Prop)
   ensures ensures_2: (res[0]! = 2 : Prop)
   ensures ensures_3: (res[1]! = 1 : Prop)
+  ensures ensures_pure: (res = Pure.distinctSample : Prop)
   do
     return Pure.distinctSample

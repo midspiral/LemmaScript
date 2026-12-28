@@ -176,7 +176,9 @@ export type TExpr =
       topLevelFn?: true;
       /** True for compiler-synthesized intrinsic calls (`Some`, `Perm`, `SetFromSeq`, etc.). */
       intrinsic?: true;
-      freshClone?: true }
+      freshClone?: true;
+      /** True for synthesized `.delete()` / `.set()` calls that copy their receiver (object rest / spread). */
+      nonMutating?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access

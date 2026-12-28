@@ -11,12 +11,14 @@ method classifyNullish (value : Nullish Int) returns (res : Int)
   ensures ensures_1: ((value).isNull → res = 1 : Prop)
   ensures ensures_2: ((value).isUndefined → res = 2 : Prop)
   ensures ensures_3: (∀ (_h0 : ((value).isValue) = true), res = ((value).get (by grind)) + 10 : Prop)
+  ensures ensures_pure: (res = Pure.classifyNullish value : Prop)
   do
     return Pure.classifyNullish value
 
 method defaultNullish (value : Nullish Int) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬((value).isValue) → res = fallback : Prop)
   ensures ensures_2: (∀ (_h1 : ((value).isValue) = true), res = ((value).get (by grind)) : Prop)
+  ensures ensures_pure: (res = Pure.defaultNullish value fallback : Prop)
   do
     return Pure.defaultNullish value fallback
 
@@ -25,6 +27,7 @@ method widenNullish (value : Option Int) (fallback : Option Int) (useValue : Boo
   ensures ensures_2: ((match value with | .some _value_val => useValue → (match res with | .value _value => _value == _value_val | .null => false | .undefined => false) | .none => true) : Prop)
   ensures ensures_3: (¬(useValue) → (match fallback with | .some _ => false | .none => true) → (res).isUndefined : Prop)
   ensures ensures_4: ((match fallback with | .some _fallback_val => ¬(useValue) → (match res with | .value _value => _value == _fallback_val | .null => false | .undefined => false) | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.widenNullish value fallback useValue : Prop)
   do
     return Pure.widenNullish value fallback useValue
 

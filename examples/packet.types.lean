@@ -8,7 +8,7 @@ inductive Packet where
   | ack (seq : Int) : Packet
   | data (seq : Int) (len : Int) : Packet
   | fin : Packet
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

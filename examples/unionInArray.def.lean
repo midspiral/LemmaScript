@@ -7,17 +7,21 @@ import «unionInArray.types»
 set_option velvet.semantics.termination "total"
 
 method area (s : Shape) returns (res : Int)
+  ensures ensures_pure: (res = Pure.area s : Prop)
   do
     return Pure.area s
 
 method shapes  returns (res : Array Shape)
+  ensures ensures_pure: (res = Pure.shapes : Prop)
   do
     return Pure.shapes
 
 method oneRect  returns (res : Array Shape)
+  ensures ensures_pure: (res = Pure.oneRect : Prop)
   do
     return Pure.oneRect
 
 method total  returns (res : Int)
+  ensures ensures_pure: (res = Pure.total : Prop)
   do
     return Pure.total

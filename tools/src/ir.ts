@@ -120,6 +120,7 @@ export interface Inductive {
   typeParams?: string[];
   constructors: CtorInfo[];
   deriving: string[];
+  isDiscriminatedUnion?: boolean;
 }
 
 export interface Structure {

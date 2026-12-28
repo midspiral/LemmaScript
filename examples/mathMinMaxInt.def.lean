@@ -8,6 +8,7 @@ set_option velvet.semantics.termination "total"
 
 method singleValue (x : Int) returns (res : Int)
   ensures ensures_1: (res = x : Prop)
+  ensures ensures_pure: (res = Pure.singleValue x : Prop)
   do
     return Pure.singleValue x
 
@@ -16,6 +17,7 @@ method highestInteger (a : Int) (b : Int) (c : Int) returns (res : Int)
   ensures ensures_2: (res ≥ b : Prop)
   ensures ensures_3: (res ≥ c : Prop)
   ensures ensures_4: (res = a ∨ res = b ∨ res = c : Prop)
+  ensures ensures_pure: (res = Pure.highestInteger a b c : Prop)
   do
     return Pure.highestInteger a b c
 
@@ -24,6 +26,7 @@ method lowestNatural (a : Nat) (b : Nat) (c : Nat) returns (res : Nat)
   ensures ensures_2: (res ≤ b : Prop)
   ensures ensures_3: (res ≤ c : Prop)
   ensures ensures_4: (res = a ∨ res = b ∨ res = c : Prop)
+  ensures ensures_pure: (res = Pure.lowestNatural a b c : Prop)
   do
     return Pure.lowestNatural a b c
 
@@ -31,6 +34,7 @@ method lowestMixed (a : Nat) (b : Int) returns (res : Int)
   ensures ensures_1: (res ≤ a : Prop)
   ensures ensures_2: (res ≤ b : Prop)
   ensures ensures_3: (res = a ∨ res = b : Prop)
+  ensures ensures_pure: (res = Pure.lowestMixed a b : Prop)
   do
     return Pure.lowestMixed a b
 

@@ -1379,9 +1379,12 @@ function resolveCoercedElems(rawElems: RawExpr[], elemTy: Ty | null, ctx: Ctx): 
 
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
   const expr = resolveExprInner(e, ctx);
-  const out = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
+  let out: TExpr = { ...expr, ty: primitiveValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call" || out.kind === "seqDistinct")) {
-    return { ...out, freshClone: true };
+    out = { ...out, freshClone: true };
+  }
+  if (e.kind === "call" && e.nonMutating && out.kind === "call") {
+    out = { ...out, nonMutating: true };
   }
   return out;
 }
@@ -1970,6 +1973,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             ty: mapTy,
             callKind: "unknown",
             builtinId: "map.set",
+            nonMutating: true,
           };
         }
         return acc;

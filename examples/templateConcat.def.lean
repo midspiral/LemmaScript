@@ -7,10 +7,12 @@ import «templateConcat.types»
 set_option velvet.semantics.termination "total"
 
 method noSep (a : Int) (b : Int) returns (res : String)
+  ensures ensures_pure: (res = Pure.noSep a b : Prop)
   do
     return Pure.noSep a b
 
 method bracketed (a : Int) (b : Int) returns (res : Int)
   ensures ensures_1: (res ≥ 4 : Prop)
+  ensures ensures_pure: (res = Pure.bracketed a b : Prop)
   do
     return Pure.bracketed a b

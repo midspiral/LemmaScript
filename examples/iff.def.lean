@@ -9,6 +9,7 @@ set_option velvet.semantics.termination "total"
 method isEven (x : Int) returns (res : Bool)
   requires require_1: (x ≥ 0 : Prop)
   ensures ensures_1: (res ↔ Int.tmod x 2 = 0 : Prop)
+  ensures ensures_pure: (res = Pure.isEven x : Prop)
   do
     return Pure.isEven x
 
@@ -16,5 +17,6 @@ method sameParity (x : Int) (y : Int) returns (res : Bool)
   requires require_1: (x ≥ 0 : Prop)
   requires require_2: (y ≥ 0 : Prop)
   ensures ensures_1: (res ↔ (Int.tmod x 2 = 0 ↔ Int.tmod y 2 = 0) : Prop)
+  ensures ensures_pure: (res = Pure.sameParity x y : Prop)
   do
     return Pure.sameParity x y

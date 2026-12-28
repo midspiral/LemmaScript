@@ -8,13 +8,16 @@ set_option velvet.semantics.termination "total"
 
 method depthOf (k : CallKind) returns (res : Int)
   ensures ensures_1: (res ≥ 0 : Prop)
+  ensures ensures_pure: (res = Pure.depthOf k : Prop)
   do
     return Pure.depthOf k
 
 method specPure (depth : Int) returns (res : CallKind)
+  ensures ensures_pure: (res = Pure.specPure depth : Prop)
   do
     return Pure.specPure depth
 
 method plain  returns (res : CallKind)
+  ensures ensures_pure: (res = Pure.plain : Prop)
   do
     return Pure.plain

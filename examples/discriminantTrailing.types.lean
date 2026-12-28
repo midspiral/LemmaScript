@@ -7,7 +7,7 @@ inductive Shape where
   | circle : Shape
   | square : Shape
   | triangle : Shape
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

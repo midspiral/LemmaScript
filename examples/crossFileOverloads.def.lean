@@ -8,10 +8,12 @@ set_option velvet.semantics.termination "total"
 
 method useOverloads (n : Int) returns (res : Int)
   ensures ensures_1: (res = n + 3 : Prop)
+  ensures ensures_pure: (res = Pure.useOverloads n : Prop)
   do
     return Pure.useOverloads n
 
 method preserveId (item : Item) returns (res : Int)
   ensures ensures_1: (res = item.id : Prop)
+  ensures ensures_pure: (res = Pure.preserveId item : Prop)
   do
     return Pure.preserveId item

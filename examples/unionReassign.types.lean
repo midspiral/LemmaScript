@@ -6,27 +6,27 @@ import LemmaScript
 inductive Shape where
   | a (n : Int) : Shape
   | b (n : Int) : Shape
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive Pair where
   | a (x : Int) (y : Int) : Pair
   | b (z : Int) : Pair
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive Bag where
   | empty : Bag
   | list (items : Array Int) : Bag
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive Colliding where
   | a (value : Int) : Colliding
   | b (value : String) : Colliding
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive MixedOpt where
   | a (value : Int) : MixedOpt
   | b (value : Option Int) : MixedOpt
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

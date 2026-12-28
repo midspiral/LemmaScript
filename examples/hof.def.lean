@@ -8,23 +8,28 @@ set_option velvet.semantics.termination "total"
 
 method doubleAll (arr : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size = arr.size : Prop)
+  ensures ensures_pure: (res = Pure.doubleAll arr : Prop)
   do
     return Pure.doubleAll arr
 
 method positives (arr : Array Int) returns (res : Array Int)
+  ensures ensures_pure: (res = Pure.positives arr : Prop)
   do
     return Pure.positives arr
 
 method allPositive (arr : Array Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.allPositive arr : Prop)
   do
     return Pure.allPositive arr
 
 method hasNegative (arr : Array Int) returns (res : Bool)
+  ensures ensures_pure: (res = Pure.hasNegative arr : Prop)
   do
     return Pure.hasNegative arr
 
 method visibleElementsForQuote (comparisonElements : QuoteElements) (quoteId : String) returns (res : Array QuoteElement)
   ensures ensures_1: (res.size ≤ (comparisonElements.Elements).size : Prop)
   ensures ensures_2: (∀ e : QuoteElement, res.contains e → e.QuoteId = quoteId ∧ (match e.ConditionallyHidden with | .some _value => ¬(_value) | .none => true) : Prop)
+  ensures ensures_pure: (res = Pure.visibleElementsForQuote comparisonElements quoteId : Prop)
   do
     return Pure.visibleElementsForQuote comparisonElements quoteId

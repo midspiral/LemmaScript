@@ -23,14 +23,17 @@ method readSecond (keys : ArrayOf_a_b_Or_number_2) (fields : KeyFields) returns 
     return 0
 
 method secondKeys  returns (res : ArrayOf_a_b_Or_number_2)
+  ensures ensures_pure: (res = Pure.secondKeys : Prop)
   do
     return Pure.secondKeys
 
 method countSecond (keys : ArrayOf_a_b_Or_number_2) returns (res : Int)
+  ensures ensures_pure: (res = Pure.countSecond keys : Prop)
   do
     return Pure.countSecond keys
 
 method useKeys  returns (res : Int)
   ensures ensures_1: (res = 2 : Prop)
+  ensures ensures_pure: (res = Pure.useKeys : Prop)
   do
     return Pure.useKeys

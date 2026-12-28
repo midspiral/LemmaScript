@@ -8,15 +8,18 @@ set_option velvet.semantics.termination "total"
 
 method isEmpty (shape : Shape) returns (res : Bool)
   ensures ensures_1: (res = (match shape with | .empty => true | _ => false) : Prop)
+  ensures ensures_pure: (res = Pure.isEmpty shape : Prop)
   do
     return Pure.isEmpty shape
 
 method isCircle (shape : Shape) returns (res : Bool)
   ensures ensures_1: (res = (match shape with | .empty => false | _ => true) : Prop)
+  ensures ensures_pure: (res = Pure.isCircle shape : Prop)
   do
     return Pure.isCircle shape
 
 method enabledEmpty (shape : Shape) (enabled : Bool) returns (res : Bool)
   ensures ensures_1: (res = ((match shape with | .empty => true | _ => false) ∧ enabled) : Prop)
+  ensures ensures_pure: (res = Pure.enabledEmpty shape enabled : Prop)
   do
     return Pure.enabledEmpty shape enabled

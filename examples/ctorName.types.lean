@@ -6,7 +6,7 @@ import LemmaScript
 inductive CallKind where
   | «spec-pure» (depth : Int) : CallKind
   | plain : CallKind
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 namespace Pure
 

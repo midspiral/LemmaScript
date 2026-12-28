@@ -6,12 +6,12 @@ import LemmaScript
 inductive ClashVerdict where
   | ok : ClashVerdict
   | error (error : String) : ClashVerdict
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 inductive HyphenVerdict where
   | ok : HyphenVerdict
   | «rpc-error» (code : Int) : HyphenVerdict
-deriving Repr, Inhabited
+deriving Repr, Inhabited, DecidableEq
 
 structure _Box where
   x : Int

@@ -5,6 +5,7 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Algebra.BigOperators.Intervals
 import Mathlib.Algebra.Ring.Int.Defs
 import LemmaScript.ArrayM
+import LemmaScript.HashMap
 import LemmaScript.HashSet
 import LemmaScript.Range
 import LemmaScript.MinMax

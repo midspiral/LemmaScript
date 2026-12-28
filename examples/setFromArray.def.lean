@@ -7,10 +7,12 @@ import «setFromArray.types»
 set_option velvet.semantics.termination "total"
 
 method dedupSize (arr : Array Int) returns (res : Int)
+  ensures ensures_pure: (res = Pure.dedupSize arr : Prop)
   do
     return Pure.dedupSize arr
 
 method member (arr : Array Int) (x : Int) returns (res : Bool)
   ensures ensures_1: (res ↔ (∃ i : Nat, i < arr.size ∧ arr[i]! = x) : Prop)
+  ensures ensures_pure: (res = Pure.member arr x : Prop)
   do
     return Pure.member arr x
