@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_OPTIONS, OPTION_SPECS, validateOptions } from "../src/config.ts";
-import { dafnyCheckDiff, dafnyVerifyArgs } from "../src/dafny-commands.ts";
+import { dafnyCheckDiff, dafnyVerify, dafnyVerifyArgs } from "../src/dafny-commands.ts";
+import { RunLog, readRecords } from "../src/run-log.ts";
 
 function fixture(gen: string, proof: string, check: (g: string, p: string, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "lsc-git-review-"));
@@ -241,3 +244,37 @@ test("time limit and extra flags keep their positions before the char-mode pin",
     ["verify", "--verification-time-limit", "30", "--isolate-assertions", "--unicode-char:true"],
   );
 });
+
+for (const { name, error, pattern } of [
+  {
+    name: "spawn error code (EPERM)",
+    error: Object.assign(new Error("spawnSync dafny EPERM"), { code: "EPERM" }),
+    pattern: /could not run `dafny` \(EPERM\)/,
+  },
+  {
+    name: "terminating signal (SIGKILL)",
+    error: Object.assign(new Error("killed"), { signal: "SIGKILL" }),
+    pattern: /could not run `dafny` \(signal SIGKILL\)/,
+  },
+]) {
+  test(`dafnyVerify reports ${name} and discards the run log instead of recording resolve`, (t) => {
+    fixture("method M() {}\n", "method M() {}\n", (_gen, proof, dir) => {
+      const source = join(dir, "file.ts");
+      writeFileSync(source, "export const x = 1;\n");
+      const log = new RunLog({ logDir: dir, cmd: "check", sourcePath: source, lscVersion: "0" });
+      const errors: string[] = [];
+      t.mock.method(childProcess, "execFileSync", () => { throw error; });
+      t.mock.method(console, "log", () => {});
+      t.mock.method(console, "error", (msg: string) => { errors.push(msg); });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(dafnyVerify(proof, dir, undefined, undefined, log), false);
+        assert.match(errors.join("\n"), pattern);
+        assert.deepEqual(readRecords(dir), []);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+}

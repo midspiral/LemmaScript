@@ -286,14 +286,17 @@ export const bound = (f: PresentFact): TExpr =>
  *  whose root an earlier check unwraps, so the left subtree must be searched
  *  before the right operand. Keep the remaining conjuncts in their original
  *  relative order. */
-export function extractConjunct<C>(cond: TExpr, parse: (e: TExpr) => C | null): { check: C; restCond: TExpr } | null {
+export function extractConjunct<C>(
+  cond: TExpr, parse: (e: TExpr) => C | null, leftmostOnly = false,
+): { check: C; restCond: TExpr } | null {
   if (cond.kind !== "binop" || cond.op !== "&&") return null;
   const left = parse(cond.left);
   if (left) return { check: left, restCond: cond.right };
   if (cond.left.kind === "binop" && cond.left.op === "&&") {
-    const inner = extractConjunct(cond.left, parse);
+    const inner = extractConjunct(cond.left, parse, leftmostOnly);
     if (inner) return { check: inner.check, restCond: { ...cond, left: inner.restCond } as TExpr };
   }
+  if (leftmostOnly) return null;
   const right = parse(cond.right);
   if (right) return { check: right, restCond: cond.left };
   if (cond.right.kind === "binop" && cond.right.op === "&&") {
@@ -305,11 +308,11 @@ export function extractConjunct<C>(cond: TExpr, parse: (e: TExpr) => C | null): 
 
 /** The first positive presence fact in source order, plus the residual.
  *  It becomes the outermost match, keeping later path checks in its arm. */
-export function leadingPresent(cond: TExpr): { check: PresentFact; restCond: TExpr } | null {
+export function leadingPresent(cond: TExpr, leftmostOnly = false): { check: PresentFact; restCond: TExpr } | null {
   return extractConjunct(cond, e => {
     const f = optionalPresentFact(e);
     return f && !f.negated ? f : null;
-  });
+  }, leftmostOnly);
 }
 
 // ── `||`-chain analysis (De Morgan): None-detectors ─────────
@@ -391,7 +394,8 @@ type OptChain = Extract<TExpr, { kind: "optChain" }>;
 /** Apply an optional chain's steps (field / index / call) to a base expr. */
 export function applyChain(body: TExpr, chain: OptChain["chain"]): TExpr {
   for (const step of chain) {
-    if (step.kind === "field") body = { kind: "field", obj: body, field: step.name, ty: step.ty };
+    if (step.kind === "field") body = { kind: "field", obj: body, field: step.name, ty: step.ty,
+      ...(step.intrinsicField ? { intrinsicField: step.intrinsicField } : {}) };
     else if (step.kind === "index") body = { kind: "index", obj: body, idx: step.idx, ty: step.ty };
     else body = { kind: "call", fn: body, args: step.args, ty: step.ty, callKind: step.callKind,
       ...(step.builtinId ? { builtinId: step.builtinId } : {}) };
@@ -551,19 +555,20 @@ export function variantFact(cond: TExpr, ctx: CondCtx): VariantFact | null {
 }
 
 /** Detect `x.kind !== "variant"` (negative discriminant check) or
- *  `!Array.isArray(x)` (synth array-union, narrows to NonArrayBranch). */
+ *  `!Array.isArray(x)` (synth array-union). Returns the variant guaranteed
+ *  when `cond` is false (e.g., after an early-return guard). */
 export function negVariantFact(cond: TExpr, ctx: CondCtx): VariantFact | null {
   if (cond.kind === "binop" && cond.op === "!==" && cond.right.kind === "str" &&
       cond.left.kind === "field" && cond.left.isDiscriminant &&
       cond.left.obj.kind === "var" && cond.left.obj.ty.kind === "user") {
     return { scrutinee: cond.left.obj, typeName: cond.left.obj.ty.name, variant: cond.right.value };
   }
-  // Pattern: !Array.isArray(x) — narrows x to the NonArrayBranch variant.
+  // Pattern: !Array.isArray(x) — false means Array.isArray(x), i.e. ArrayBranch.
   // Same var-scrutinee restriction as variantFact.
   if (cond.kind === "unop" && cond.op === "!") {
     const arrCheck = isArrayFact(cond.expr, ctx);
     if (arrCheck && arrCheck.scrutinee.kind === "var") {
-      return { scrutinee: arrCheck.scrutinee, typeName: arrCheck.typeName, variant: "NonArrayBranch" };
+      return { scrutinee: arrCheck.scrutinee, typeName: arrCheck.typeName, variant: "ArrayBranch" };
     }
   }
   return null;
@@ -586,8 +591,8 @@ export function presentMatchStmts(f: PresentFact, some: TStmt[], none: TStmt[], 
 }
 
 /** Reify a presence fact in expression position; same falsy gate. */
-export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx): TExpr {
-  f = bindPresentFact(f, ctx);
+export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx, preBound?: true): TExpr {
+  if (!preBound) f = bindPresentFact(f, ctx);
   return {
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
@@ -595,5 +600,6 @@ export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: T
     someBody: canBeFalsy(f, ctx) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
     noneBody: none,
     ty,
+    ...(preBound ? { preBound } : {}),
   };
 }

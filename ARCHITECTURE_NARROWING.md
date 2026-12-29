@@ -4,7 +4,9 @@ How LemmaScript translates TypeScript's flow-sensitive `T | undefined`
 narrowing into Dafny and Lean (which require single-typed bindings).
 
 For the implementation surface (file roles, rule tables, pipeline diagrams),
-see [TOOLS.md](TOOLS.md). This doc focuses on the design choices.
+see [TOOLS.md](TOOLS.md). For the flow-fact semilattice, mutation tiers, and
+loop-spec invariants inside `resolve`, see [DESIGN_FLOW.md](DESIGN_FLOW.md).
+This doc focuses on the design choices across the pipeline split.
 
 ---
 
@@ -32,19 +34,48 @@ The current design splits the problem along a clean boundary.
 
 ## The Split
 
-**Resolve owns type narrowing.** When the type checker walks `if (e !== undefined) use(e)`, the body's `use(e)` needs to typecheck with `e` of the
-unwrapped type. Following TS semantics, resolve only narrows simple shapes:
+**Resolve owns type narrowing** (via [flow-facts.ts](tools/src/flow-facts.ts)).
+When the type checker walks `if (e !== undefined) use(e)`, the body's
+`use(e)` needs to typecheck with `e` of the unwrapped type. Lexical `Env`
+stores only declared storage types; active flow narrowings live in a
+separate `FlowState` with three components:
 
-- **`env`** for simple variables. `if (x !== undefined)` extends the
-  type environment with `x: T` for the then-branch.
-- **`narrowedPaths`** for any pure access path (`obj.field`, `a.b.c.d`,
-  any depth), plus pure indexed paths (`rs[0].version`, `xs[i]`,
-  `m[k].version`, `t[0]`) in **spec contexts** (`inSpec`). Each entry pairs
-  a path with the unwrapped type. Field and (in specs) index resolvers
-  compute the path of each access and look it up. `&&` chains accumulate
-  narrowings (and `k in m` map-membership atoms) so each premise is in scope
-  for later ones, matching TS narrowing through `&&`. The same applies
-  through `==>` and split top-level conjunctions in spec contexts.
+- **`vars`** for simple variables. `if (x !== undefined)` records `x: T`
+  here; deleting the entry widens `x` back to its declared type in `Env`.
+- **`paths`** for pure access paths (`obj.field`, `a.b.c.d`, any depth),
+  plus pure indexed paths (`rs[0].version`, `xs[i]`, `m[k].version`,
+  `t[0]`) in **spec contexts** (`inSpec`). Each entry records the narrowed
+  type (and variant, for tagged or synthesized array-unions).
+- **`indices`** for map-membership facts (`k in m` on pure paths),
+  learned from `if (k in m)`, `&&` chains, `//@ assert k in m`, and loop
+  invariants (`while` and `for...of`).
+
+Every fact kind moves through four pure operations in `flow-facts.ts`:
+
+- **`assume(cond, truth)`** adds facts established by a condition (`&&`
+  chains when true; `||` chains when false via De Morgan).
+- **`invalidate(stmts)`** drops variable, path, and `k in m` facts that
+  assignments, ghost assignments, or mutating collection calls (`delete`,
+  `clear`, `push`, `pop`, `shift`, `unshift`, `splice`, `set`, `add`, and
+  order-changing `sort` for element paths, driven by `BUILTINS`) may
+  falsify (run after each statement and on loop entry; outer
+  loop-invariant `k in m` facts are restored after loops without a direct
+  `break`).
+- **`join(a, b)` / `joinAll(exits)`** merges branch exits for both
+  `if`/`else` (treating a missing `else` as the false branch) and `switch`
+  (covering exhaustive cases or an explicit/implicit `default`). If all
+  branches exit (`return`, `throw`, `break`, `continue`), the enclosing
+  block exits too; if one survives, its facts carry forward; otherwise,
+  facts that agree across all reachable branches survive and conflicting
+  ones are dropped.
+- **`leaveScope(names)`** drops facts about bindings leaving scope (block
+  locals, loop variables, lambda and quantifier binders).
+
+This single join handles early returns (on either branch, including nested
+`if`s and terminating `switch`es), definite assignment
+(`if (v === undefined) v = 6;`, `if (!Array.isArray(x)) x = [x];`),
+multi-branch assignments across `if`/`else` and `switch`, and optional
+field initialization without separate special cases.
 
 Complex expressions (call results, and index ops in executable code) are
 **not** narrowed — bind first (`const v = m.get(k); if (v !== undefined) use(v)`).
@@ -59,17 +90,17 @@ lexical environment to bind callback parameters.
 **Narrow owns structural narrowing.** A separate pass between resolve and
 transform takes typed IR and rewrites optional-narrowing patterns into a
 single IR primitive: `someMatch`. Each TS pattern (`if !== undefined`,
-ternary, `&&`, `||`, early return, truthiness, let-with-impure-guard,
-optional chain `?.`) is detected by a focused rule and rewritten
+ternary, `&&`, `||`, early return, truthiness, `??`, optional chain `?.`) is detected by a focused rule and rewritten
 compositionally. The rules are positional drivers: *what* each condition
 establishes lives in `condition-facts.ts`, shared with resolve so a check is
 taught once. See [TOOLS.md#narrow-rules](TOOLS.md#narrow-rules) for the full
 list.
 
-**Transform owns lowering.** It receives typed IR with `someMatch` nodes
-and lowers them to backend-IR `match Some/None`, performing a light
-substitution for var/simple-field scrutinees (see the table below). It
-has no optional-detection logic of its own.
+**Transform owns lowering.** It chooses the backend patterns from the
+scrutinee's storage type and substitutes the binder for simple paths.
+Each arm keeps its own lifted statements. When either arm needs statements,
+Dafny assigns the result in each arm and Lean returns it from a typed
+local `do` block.
 
 ---
 
@@ -87,8 +118,9 @@ The single IR node that all narrowing rewrites produce:
     ty: Ty }
 ```
 
-Both expression and statement variants exist. They lower uniformly:
-`match scrutinee { Some(binder) => someBody, None => noneBody }`.
+A `someMatch` on `Option<T>` selects `Some` or `None`. The expression form
+also accepts `Nullish<T>`. Its `Value` arm binds the payload and the two
+sentinels share the absent arm.
 
 For pure access path scrutinees (var or any depth of `obj.f.g.h`), the
 body keeps its original references — transform substitutes the entire
@@ -96,9 +128,8 @@ path with the binder at lowering time via `replacePathInTExpr` /
 `replacePathInTStmts`. The substitution walks the typed IR looking for
 TExprs whose access-path shape matches the scrutinee exactly.
 
-For complex scrutinees (only produced by the `optChain` rewrite — see
-below), narrow constructs the someBody to reference the binder directly,
-so transform skips substitution and lowers naively.
+For complex scrutinees, narrow constructs the present arm with the fresh
+binder directly, so transform skips path substitution.
 
 ---
 
@@ -114,7 +145,7 @@ isolation than they did when scattered across resolve and transform:
   rewrites optional-narrowing shapes.
 - **The `someMatch` primitive** is the contract between layers. Resolve
   produces conditionals (no someMatch); transform consumes someMatch
-  (lowers to match Some/None). Narrow sits in between, doing the conversion.
+  (chooses the storage patterns). Narrow sits in between, doing the conversion.
 
 Note: each new TS pattern still touches all three layers (resolve to type
 narrowed accesses, narrow to rewrite the shape, transform to substitute the
@@ -159,13 +190,14 @@ someMatch obj { Some(_oc{N}_val) => apply(chain, _oc{N}_val), None => undefined 
 `x ?? y` (nullish coalescing) gets its own `nullish` IR node that narrow
 rewrites to `someMatch x { Some(_v) => _v, None => y }`.
 
-For both, the someBody references the binder directly (not the original
-`obj`/`left`), so transform skips substitution. These are the only cases
-where `someMatch` carries a complex scrutinee (call result, etc.).
+Nullable `x || y` uses the same fallback after filtering falsy payloads
+out of `x`. For example, `Some(0)` selects `y` under `||` and returns zero
+under `??`. For always-truthy payloads such as arrays, the filter disappears.
 
-The pattern `if (e !== undefined) use(e)` with a complex `e` is *not*
-narrowed — per TS semantics, the user must bind: `const v = e; if (v !== undefined) use(v)`. Only `?.` and `??` get special treatment, and only
-because extract emits single-evaluation IR nodes for them.
+All three operations can bind the result of a call. In `x?.includes(x ?? "")`,
+resolve knows `x` is present while it checks the argument. A separate
+`if (f() !== undefined) use(f())` still calls `f` twice. Bind that result
+to a local to narrow it.
 
 ---
 
@@ -214,7 +246,14 @@ constructor-preserving `match` updates).
 - **Compound discriminants** (`x.kind === "a" || x.kind === "b" ==> use(x.shared)`).
   TS narrows to the variants that share the field; we don't.
 - **Complex-expression narrowing.** `if (m.get(k) !== undefined) use(m.get(k))` is rejected (TS-faithful). Users must bind first.
-- **Re-widening on mutation.** Within a function, `resolve.ts` tracks each variable's declared `storageTy` separately from its narrowed flow type and restores `storageTy` (dropping affected `narrowedPaths`) after mutating `assign`, `if`, `while`, `forof`, and `switch` statements. Cross-function mutation re-widening is not modeled.
+- **Re-widening on mutation.** Within a function, `flow-facts.ts` keeps
+  active narrowings separate from lexical `Env` storage types: `invalidate`
+  drops mutated variable, path, and `k in m` facts on assignments, ghost
+  assignments, mutating collection calls (`delete`, `clear`, `push`, `pop`,
+  `splice`, `set`, `add`, `sort`), and loops, while `if`/`else` and
+  `switch` widen only where branches disagree. Outer loop-invariant `k in m`
+  facts are restored after loops that cannot `break`. Cross-function
+  mutation is not modeled.
 - **Map.get ceremony elimination.** That's the peephole's job, not narrow's.
   Once narrowing lowers to `match m.get(k) { ... }`, peephole collapses
   the shape into `if k in m { ... m[k] ... }`.

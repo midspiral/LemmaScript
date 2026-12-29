@@ -6,7 +6,7 @@
  */
 
 import path from "path";
-import { Project, Node, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
+import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import type { Ty } from "./typedir.js";
 import { forEachTyChild, tyEqual } from "./typedir.js";
@@ -186,14 +186,43 @@ function detectCrossFileExtern(
   if (isAssertionSignature(sig)) {
     throw new Error(`Imported assertion function '${callee.getText()}' is not supported`);
   }
-  // Includes global declarations selected by TypeScript without an import edge.
-  _validateDependency(externalDecl.getSourceFile());
+  // Replacing a receiver by an extern name must preserve its evaluation.
+  const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
+    || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
+      && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
+      && isStaticCallee(n.getExpression()));
+  if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
+    if (overloaded) {
+      throw new Error(`Imported overload '${callee.getText()}' requires a static, non-optional callee`);
+    }
+    return null;
+  }
+  // Skip interface/type-literal member signatures (they belong to record values,
+  // not static cross-file functions) and any dotted call rooted at a parameter
+  // or local variable (whose behavior depends on that value, not a global).
+  if (Node.isPropertySignature(externalDecl) || Node.isMethodSignature(externalDecl)) {
+    return null;
+  }
   let qualified: string;
   if (Node.isPropertyAccessExpression(callee)) {
-    qualified = `${callee.getExpression().getText()}.${callee.getName()}`;
+    const parts: string[] = [callee.getName()];
+    let cur: Expression = callee.getExpression();
+    while (Node.isPropertyAccessExpression(cur)) {
+      parts.unshift(cur.getName());
+      cur = cur.getExpression();
+    }
+    const rootDecls = cur.getSymbol()?.getDeclarations() ?? [];
+    if (rootDecls.some(d => Node.isParameterDeclaration(d) || Node.isBindingElement(d) ||
+        (Node.isVariableDeclaration(d) && !Node.isSourceFile(d.getVariableStatement()?.getParent())))) {
+      return null;
+    }
+    parts.unshift(cur.getText());
+    qualified = parts.join(".");
   } else {
     qualified = callee.getText();
   }
+  // Includes global declarations selected by TypeScript without an import edge.
+  _validateDependency(externalDecl.getSourceFile());
   // An explicit caller-side extern remains authoritative.
   const explicit = _externs.get(qualified);
   if (explicit) return { extern: explicit, source: externalDecl };
@@ -201,14 +230,6 @@ function detectCrossFileExtern(
   let signatureSource = externalDecl;
   let callSignature: ImportedCallSignature | undefined;
   if (overloaded) {
-    // Replacing a receiver by an extern name must preserve its evaluation.
-    const isStaticCallee = (n: Node): boolean => Node.isIdentifier(n)
-      || (Node.isPropertyAccessExpression(n) && !n.hasQuestionDotToken()
-        && !n.getSymbol()?.getDeclarations().some(Node.isGetAccessorDeclaration)
-        && isStaticCallee(n.getExpression()));
-    if (!isStaticCallee(callee) || call.hasQuestionDotToken()) {
-      throw new Error(`Imported overload '${qualified}' requires a static, non-optional callee`);
-    }
     // TypeScript returns a recovery signature even when overload resolution
     // fails. Do not turn that signature into a trusted extern.
     const callSource = call.getSourceFile();
@@ -981,13 +1002,48 @@ function extractExpr(node: Expression): RawExpr {
   if (Node.isPropertyAccessExpression(node)) {
     const obj = extractExpr(node.getExpression());
     const field = node.getName();
+    // Intrinsic field evidence for uninstantiated generic or optional-chain
+    // receivers (`id(xs).length`, `first(rows).tags.length`, `get?.().length`):
+    // only stamped when TS proves the receiver is unambiguously a built-in
+    // array/homogeneous-tuple/string/map/set.
+    let intrinsicField: "size" | "length" | "collectionSize" | undefined;
+    if (field === "length" || field === "size") {
+      const objT = node.getExpression().getType();
+      const checkT = node.hasQuestionDotToken() || obj.kind === "optChain"
+        ? objT.getNonNullableType() : objT;
+      if (field === "length") {
+        if (checkT.isTuple()) {
+          if (!checkT.getAliasSymbol() && !isVariadicOrRestTuple(checkT)) {
+            const pureCtx: ExtractTypeCtx = { ...currentTypeCtx(), synthArrayUnions: null, onSymbolName: undefined };
+            try {
+              const elems = checkT.getTupleElements().map(t => extractTy(t, undefined, pureCtx));
+              if (elems.length === 0 || elems.every(t => tyEqual(t, elems[0]))) intrinsicField = "size";
+            } catch { /* unsupported element type */ }
+          }
+        } else if (isBuiltinArrayType(checkT)) {
+          intrinsicField = "size";
+        } else if (checkT.isString() || checkT.isStringLiteral() ||
+            (checkT.isUnion() && !checkT.getAliasSymbol() && checkT.getUnionTypes().length > 0 &&
+              checkT.getUnionTypes().every(t => t.isString() || t.isStringLiteral()))) {
+          intrinsicField = "length";
+        }
+      } else {
+        const sym = unwrapAliasSymbol(checkT.getSymbol());
+        if (sym && isDefaultLibSymbol(sym) &&
+            (sym.getName() === "Map" || sym.getName() === "Set" || sym.getName() === "ReadonlyMap" || sym.getName() === "ReadonlySet")) {
+          intrinsicField = "collectionSize";
+        }
+      }
+    }
+    const step: { kind: "field"; name: string; intrinsicField?: "size" | "length" | "collectionSize" } =
+      { kind: "field", name: field, ...(intrinsicField ? { intrinsicField } : {}) };
     if (node.hasQuestionDotToken()) {
-      return { kind: "optChain", obj, chain: [{ kind: "field", name: field }] };
+      return { kind: "optChain", obj, chain: [step] };
     }
     if (obj.kind === "optChain") {
-      return { ...obj, chain: [...obj.chain, { kind: "field", name: field }] };
+      return { ...obj, chain: [...obj.chain, step] };
     }
-    return { kind: "field", obj, field };
+    return { kind: "field", obj, field, ...(intrinsicField ? { intrinsicField } : {}) };
   }
 
   // Element access: arr[i] or arr?.[i]
@@ -1199,7 +1255,7 @@ function extractExpr(node: Expression): RawExpr {
       return { kind: "lambda", params, body: loweredBody, returnTy };
     }
     if (Node.isBlock(body)) {
-      return { kind: "lambda", params, body: [...destructureBindings, ...extractStmts(body.getStatements())], returnTy };
+      return { kind: "lambda", params, body: [...destructureBindings, ...extractBody(body)], returnTy };
     }
     throw new Error(`Unsupported arrow function body: ${node.getText().slice(0, 80)}`);
   }
@@ -1422,59 +1478,74 @@ function checkAnnotationsRead(sourceFile: SourceFile): void {
   if (mode === "off") return;
   const fileName = path.relative(process.cwd(), sourceFile.getFilePath());
   const errors: string[] = [];
-  for (const { comment, index } of fileCommentLines(sourceFile.getFullText())) {
+  for (const { text: lineText, comment, index, afterCode } of fileCommentLines(sourceFile.getFullText())) {
     const text = comment.trim();
     if (!text.startsWith("//@") || text.startsWith("//@ts-")) continue;
     const line = index + 1;
     const keyword = text.match(/^\/\/@ (\S+)(?: |$)/)?.[1];
+    const skipped = _skippedSpans.some(([from, to]) => from <= line && line <= to);
+    const trackedDirective = keyword === "assert" || keyword === "assume" || keyword === "ghost";
+    const isValidSpecDirective =
+      text.startsWith("//@ assert ") || text.startsWith("//@ assume ")
+      || /^\/\/@ ghost \s*(?:let\s+\w+(?:\s*:\s*[^=]+?)?|\w+)\s*=\s*.+$/.test(text);
+    const isKnownDirective = DIRECTIVES.includes(keyword ?? "") || isOptionDirective(lineText);
     const read = parseAnnotation(text)
-      ? _readLines.has(line) || _skippedSpans.some(([from, to]) => from <= line && line <= to)
-      : DIRECTIVES.includes(keyword ?? "") || isOptionDirective(text);
+      ? _readLines.has(line) || skipped
+      : trackedDirective
+        ? _readLines.has(line) || (skipped && isValidSpecDirective)
+        : isKnownDirective && !afterCode;
     if (!read) errors.push(`${fileName}:${line}: lsc does not read this annotation: ${text}`);
   }
   if (mode === "warn") for (const error of errors) console.error(`warning: ${error}`);
   else if (errors.length > 0) throw new Error(errors.join("\n"));
 }
 
-function collectAnnotations(node: Node, body?: Node[]): Annotation[] {
-  const own = parseAnnotations(node);
-  if (body && body.length > 0) return [...own, ...parseAnnotations(body[0])];
-  return own;
+type StmtContainer = Block | CaseClause | DefaultClause;
+
+/** First statement of a body, or its closing `}` when empty (carrying comments inside). */
+function bodyAnchor(bodyNode: Node): Node | undefined {
+  if (!Node.isBlock(bodyNode)) return bodyNode;
+  return bodyNode.getStatements()[0] ?? bodyNode.getFirstChildByKind(SyntaxKind.CloseBraceToken);
 }
 
-// A loop's `//@ invariant`/`decreases`/`done_with` annotations live as leading
-// comments of its first body statement — never on the loop node itself. (The
-// loop node's own leading comments belong to whatever precedes it; when the
-// loop is the first statement of an *enclosing* loop, those comments are the
-// enclosing loop's invariants, which must not leak in.) So collect from the
-// body alone, unlike `collectAnnotations`, which also reads the node (needed for
-// functions, whose specs may precede the declaration).
-function collectLoopAnnotations(body: Node[]): Annotation[] {
-  return body.length > 0 ? parseAnnotations(body[0]).map(a =>
+function collectAnnotations(node: Node, body?: Node): Annotation[] {
+  const own = parseAnnotations(node);
+  const anchor = body && bodyAnchor(body);
+  return anchor ? [...own, ...parseAnnotations(anchor)] : own;
+}
+
+// A loop's `//@ invariant`/`decreases`/`done_with` annotations live inside its
+// body — never on the loop node itself. (The loop node's own leading comments
+// belong to whatever precedes it; when the loop is the first statement of an
+// *enclosing* loop, those comments are the enclosing loop's invariants, which
+// must not leak in.) So collect from the body alone, unlike
+// `collectAnnotations`, which also reads the node (needed for functions, whose
+// specs may precede the declaration).
+function collectLoopAnnotations(bodyNode: Node): Annotation[] {
+  const anchor = bodyAnchor(bodyNode);
+  return anchor ? parseAnnotations(anchor).map(a =>
     ["invariant", "decreases", "done_with"].includes(a.kind)
-      ? { ...a, expr: _lexicalNames?.spec(a.expr, body[0]) ?? a.expr } : a) : [];
+      ? { ...a, expr: _lexicalNames?.spec(a.expr, anchor) ?? a.expr } : a) : [];
 }
 
 /** All `//@ ` annotations for a function-like node, regardless of whether its
- *  body is a block (annotations on the first statement) or an expression-body
+ *  body is a block (annotations inside the body) or an expression-body
  *  arrow (annotations only on the declaration). Used both for in-file function
  *  extraction and for pulling specs off cross-file externs. */
 function collectFunctionAnnotations(fn: Node): Annotation[] {
   const body = (fn as any).getBody?.();
-  if (body && Node.isBlock(body)) {
-    return collectAnnotations(fn, body.getStatements() as Node[]);
-  }
-  return collectAnnotations(fn);
+  return collectAnnotations(fn, body && Node.isBlock(body) ? body : undefined);
 }
 
 /** Check for a bare function annotation such as `//@ pure` or `//@ impure`.
- *  Function annotations may precede the declaration or its first statement. */
-function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): boolean {
+ *  Function annotations may precede the declaration or sit at the top of its body. */
+function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node): boolean {
   if (!body) {
     const fnBody = (node as any).getBody?.();
-    if (fnBody && Node.isBlock(fnBody)) body = fnBody.getStatements() as Node[];
+    if (fnBody && Node.isBlock(fnBody)) body = fnBody;
   }
-  const nodes = body && body.length > 0 ? [node, body[0]] : [node];
+  const anchor = body && bodyAnchor(body);
+  const nodes = anchor ? [node, anchor] : [node];
   // A function's or method's directives apply to its overload group as well as its body.
   if (Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node)) nodes.push(...node.getOverloads());
   for (const n of nodes) {
@@ -1486,7 +1557,7 @@ function hasBareFunctionAnnotation(node: Node, keyword: string, body?: Node[]): 
 }
 
 /** Check for bare `//@ pure` annotation (no expression). */
-function hasPureAnnotation(node: Node, body?: Node[]): boolean {
+function hasPureAnnotation(node: Node, body?: Node): boolean {
   return hasBareFunctionAnnotation(node, "pure", body);
 }
 
@@ -1716,7 +1787,9 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
             if (propDecl && (propDecl as any).hasQuestionToken?.()) {
               fieldTy = wrapNullability(fieldTy, false, true);
             }
-            fields.push({ name: prop.getName(), type: fieldTy });
+            const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+              ? { isMethod: true as const } : {};
+            fields.push({ name: prop.getName(), type: fieldTy, ...isMethod });
           }
           return { name: tag, fields };
         });
@@ -1741,8 +1814,11 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const fields: FieldInfo[] = [];
           for (const prop of type.getProperties()) {
             if (prop.getName() === disc) continue;
+            const propDecl = prop.getDeclarations()[0];
+            const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+              ? { isMethod: true as const } : {};
             const propType = prop.getTypeAtLocation(decl);
-            fields.push({ name: prop.getName(), type: extractTy(propType, undefined, ctx) });
+            fields.push({ name: prop.getName(), type: extractTy(propType, undefined, ctx), ...isMethod });
           }
           return { name, typeParams: tpField, kind: "discriminated-union", discriminant: disc, variants: [{ name: tag, fields }] };
         }
@@ -1856,8 +1932,10 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
   for (const prop of props) {
     const propDecl = prop.getDeclarations()[0];
     const optionalKey = propDecl && (propDecl as any).hasQuestionToken?.() ? { optionalKey: true } : {};
+    const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
+      ? { isMethod: true as const } : {};
     const override = overrides?.get(prop.getName());
-    if (override) { fields.push({ name: prop.getName(), type: parseSpecType(override), ...optionalKey }); continue; }
+    if (override) { fields.push({ name: prop.getName(), type: parseSpecType(override), ...optionalKey, ...isMethod }); continue; }
 
     const propType = prop.getTypeAtLocation(locationNode);
     let fieldTy = extractTy(propType, undefined, ctx);
@@ -1896,7 +1974,7 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
       }
     }
 
-    fields.push({ name: prop.getName(), type: fieldTy, ...optionalKey });
+    fields.push({ name: prop.getName(), type: fieldTy, ...optionalKey, ...isMethod });
   }
   return { name, kind: "record", fields };
 }
@@ -2001,12 +2079,23 @@ function parseSpecComments(ranges: ReturnType<Node["getLeadingCommentRanges"]>, 
   return ranges.flatMap(range => parseSpecComment(range.getText().trim(), line, location, range.getPos()));
 }
 
+function markSpecLineRead(location: Node, pos: number): void {
+  const line = currentFileLine(location, pos);
+  if (line !== undefined) _readLines.add(line);
+}
+
 function parseSpecComment(text: string, line: number, location: Node, pos: number): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
   if (!text.startsWith(PREFIX)) return [];
   const content = text.slice(PREFIX.length);
   const spec = (expr: string) => _lexicalNames?.spec(expr, location, pos) ?? expr;
-  if (content.startsWith("assert ")) return [{ kind: "assert", expr: spec(content.slice(7).trim()), line }];
-  if (content.startsWith("assume ")) return [{ kind: "assert", expr: spec(content.slice(7).trim()), line, assumed: true }];
+  if (content.startsWith("assert ")) {
+    markSpecLineRead(location, pos);
+    return [{ kind: "assert", expr: spec(content.slice(7).trim()), line }];
+  }
+  if (content.startsWith("assume ")) {
+    markSpecLineRead(location, pos);
+    return [{ kind: "assert", expr: spec(content.slice(7).trim()), line, assumed: true }];
+  }
   if (!content.startsWith("ghost ")) return [];
   const ghostBody = content.slice(6).trim();
   const letMatch = ghostBody.match(/^let\s+(\w+)(?:\s*:\s*([^=]+?))?\s*=\s*(.+)$/);
@@ -2014,12 +2103,68 @@ function parseSpecComment(text: string, line: number, location: Node, pos: numbe
     const init = spec(letMatch[3].trim());
     const name = _lexicalNames?.ghost(letMatch[1], location, pos) ?? letMatch[1];
     const typeText = letMatch[2]?.trim();
+    markSpecLineRead(location, pos);
     return [{ kind: "ghostLet", name, type: typeText ? parseSpecType(typeText) : null, init, line }];
   }
   const assignMatch = ghostBody.match(/^(\w+)\s*=\s*(.+)$/);
-  return assignMatch ? [{ kind: "ghostAssign",
-    target: _lexicalNames?.specName(assignMatch[1], location, pos) ?? assignMatch[1],
-    value: spec(assignMatch[2].trim()), line }] : [];
+  if (!assignMatch) return [];
+  const rawTarget = assignMatch[1];
+  const target = _lexicalNames ? _lexicalNames.ghostTarget(rawTarget, location, pos) : rawTarget;
+  if (!target) {
+    throw new Error(`//@ ghost assignment target '${rawTarget}' at line ${line} is not a visible ghost variable`);
+  }
+  markSpecLineRead(location, pos);
+  return [{ kind: "ghostAssign", target, value: spec(assignMatch[2].trim()), line }];
+}
+
+function containerOpenToken(container: StmtContainer): Node | undefined {
+  return Node.isBlock(container)
+    ? container.getFirstChildByKind(SyntaxKind.OpenBraceToken)
+    : container.getFirstChildByKind(SyntaxKind.ColonToken);
+}
+
+function containerEndPos(container: StmtContainer): number {
+  if (Node.isBlock(container)) {
+    return container.getFirstChildByKindOrThrow(SyntaxKind.CloseBraceToken).getStart();
+  }
+  const next = container.getNextSibling();
+  return next ? next.getStart() : container.getParentOrThrow().getFirstChildByKindOrThrow(SyntaxKind.CloseBraceToken).getStart();
+}
+
+/** Parse TypeScript native comment ranges bounded to `endPos` so empty `/**\/`
+ *  comments cannot make ts-morph's synthetic trivia scanner leak past a block
+ *  or switch-clause boundary. */
+function parseBoundedComments(
+  ranges: readonly ts.CommentRange[] | undefined,
+  location: Node,
+  endPos: number,
+): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
+  if (!ranges) return [];
+  const sf = location.getSourceFile();
+  const text = sf.getFullText();
+  const out: (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] = [];
+  for (const r of ranges) {
+    if (r.end > endPos) continue;
+    const line = sf.getLineAndColumnAtPos(r.pos).line;
+    out.push(...parseSpecComment(text.slice(r.pos, r.end).trim(), line, location, r.pos));
+  }
+  return out;
+}
+
+/** True when `s` closes with a `}` block (including `switch` and `else if`
+ *  chains ending in a block). A trailing comment after that `}` belongs to
+ *  the outermost statement closing there, not inside an inner branch. */
+function endsWithBlock(s: Node): boolean {
+  if (Node.isBlock(s) || Node.isSwitchStatement(s)) return true;
+  if (Node.isWhileStatement(s) || Node.isForStatement(s)
+      || Node.isForOfStatement(s) || Node.isForInStatement(s)) {
+    return endsWithBlock(s.getStatement());
+  }
+  if (Node.isIfStatement(s)) {
+    const tail = s.getElseStatement() ?? s.getThenStatement();
+    return endsWithBlock(tail);
+  }
+  return false;
 }
 
 /** Splice `update` before each `continue` in the same loop scope. Recurses
@@ -2048,13 +2193,32 @@ function insertUpdateBeforeContinue(stmts: RawStmt[], update: RawStmt): RawStmt[
   return out;
 }
 
-function extractStmts(stmts: Node[]): RawStmt[] {
-  return _lexicalNames ? _lexicalNames.withScope(() => extractScopedStmts(stmts)) : extractScopedStmts(stmts);
+function extractBody(node: Node): RawStmt[] {
+  if (Node.isBlock(node) || Node.isCaseClause(node) || Node.isDefaultClause(node)) {
+    return extractStmts(node.getStatements(), node);
+  }
+  // A braceless body/branch that ends with `}` (e.g. `else if (...) { ... }`)
+  // shares its closing `}` with the enclosing statement, which owns any
+  // trailing directive on that line.
+  return extractStmts([node], undefined, !endsWithBlock(node));
 }
 
-function extractScopedStmts(stmts: Node[]): RawStmt[] {
+function extractStmts(stmts: Node[], container?: StmtContainer, allowEndTrailing = true): RawStmt[] {
+  return _lexicalNames
+    ? _lexicalNames.withScope(() => extractScopedStmts(stmts, container, allowEndTrailing))
+    : extractScopedStmts(stmts, container, allowEndTrailing);
+}
+
+function extractScopedStmts(stmts: Node[], container?: StmtContainer, allowEndTrailing = true): RawStmt[] {
   const result: RawStmt[] = [];
-  for (const s of stmts) {
+  const openToken = container ? containerOpenToken(container) : undefined;
+  const endPos = container ? containerEndPos(container) : Infinity;
+  const text = container?.getSourceFile().getFullText();
+  if (openToken && text !== undefined) {
+    result.push(...parseBoundedComments(ts.getTrailingCommentRanges(text, openToken.getEnd()), openToken, endPos));
+  }
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i]!;
     const line = s.getStartLineNumber();
 
     // Ghost annotations from leading comments → inject before this statement
@@ -2067,6 +2231,38 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       continue;
     }
 
+    extractStmt(s, line, result);
+
+    // Same-line trailing directives after a non-terminating statement (e.g.
+    // `t = 1; //@ assert t === 1`). Terminators (`return`/`break`/`continue`/
+    // `throw`) leave trailing directives unread so `unread-annotations` flags
+    // them instead of emitting unreachable dead code; braceless compound
+    // statements defer to their innermost leaf child so directives run once.
+    const isTerminator = Node.isReturnStatement(s) || Node.isBreakStatement(s)
+      || Node.isContinueStatement(s) || Node.isThrowStatement(s);
+    const isBracelessCompound = (Node.isIfStatement(s) || Node.isWhileStatement(s)
+      || Node.isForStatement(s) || Node.isForOfStatement(s) || Node.isForInStatement(s))
+      && !endsWithBlock(s);
+    if (!isTerminator && !isBracelessCompound && (allowEndTrailing || i < stmts.length - 1)) {
+      const stmtText = text ?? s.getSourceFile().getFullText();
+      result.push(...parseBoundedComments(ts.getTrailingCommentRanges(stmtText, s.getEnd()), s, endPos));
+    }
+  }
+  // Ghost/assert/assume comments after the last statement, or in an empty block/clause.
+  if (container && text !== undefined) {
+    if (stmts.length > 0) {
+      const last = stmts[stmts.length - 1];
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, last.getEnd()), openToken ?? last, endPos));
+    } else if (openToken) {
+      result.push(...parseBoundedComments(
+        ts.getLeadingCommentRanges(text, openToken.getEnd()), openToken, endPos));
+    }
+  }
+  return result;
+}
+
+function extractStmt(s: Node, line: number, result: RawStmt[]): void {
     if (Node.isVariableStatement(s)) {
       const havoc = havocDirective(s);
       const havocType = havoc?.type ?? null;   // //@ havoc : Type
@@ -2203,7 +2399,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
                       value = { kind: "var", name: restName };
                     }
                     value = { kind: "call",
-                      fn: { kind: "field", obj: value, field: "delete" }, args: [key] };
+                      fn: { kind: "field", obj: value, field: "delete" }, args: [key], nonMutating: true };
                   }
                 } else {
                   let key: RawExpr;
@@ -2329,43 +2525,48 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
           line,
         });
       }
-      continue;
+      return;
     }
 
     if (Node.isWhileStatement(s)) {
       const bodyNode = s.getStatement();
-      // A braceless body (`while (c) stmt`) is a single statement, not a Block;
-      // wrap it so it isn't dropped (mirrors the for / for-of / if handlers).
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "while",
         cond: extractExpr(s.getExpression()),
         invariants: annotExprs(annots, "invariant"),
         decreases: firstAnnotExpr(annots, "decreases"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isForOfStatement(s)) {
       const init = s.getInitializer();
       const names: string[] = [];
+      const rawNames: string[] = [];
       if (Node.isVariableDeclarationList(init)) {
         const decl = init.getDeclarations()[0];
         const nameNode = decl?.getNameNode();
         if (nameNode && Node.isArrayBindingPattern(nameNode)) {
           for (const elem of nameNode.getElements()) {
-            if (Node.isOmittedExpression(elem)) names.push("_");
-            else if (Node.isBindingElement(elem)) names.push(sourceName(elem.getNameNode()));
+            if (Node.isOmittedExpression(elem)) {
+              names.push("_");
+              rawNames.push("_");
+            } else if (Node.isBindingElement(elem)) {
+              names.push(sourceName(elem.getNameNode()));
+              rawNames.push(elem.getNameNode().getText());
+            }
           }
         } else {
           names.push(decl ? sourceName(decl.getNameNode()) : "_");
+          rawNames.push(decl ? decl.getNameNode().getText() : "_");
         }
       } else {
         names.push("_");
+        rawNames.push("_");
       }
       // Unwrap Object.entries(expr) / Object.values(expr) to bare map iteration
       let iterableExpr = s.getExpression();
@@ -2379,24 +2580,27 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
             // Object.values with single name → prepend "_" so it looks like [_, v] destructuring
             if (method === "values" && names.length === 1) {
               names.unshift("_");
+              rawNames.unshift("_");
             }
           }
         }
       }
 
+      const iterable = extractExpr(iterableExpr);
+      const idx = _lexicalNames?.forOfCounter(s, names[0], rawNames[0]);
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names,
-        iterable: extractExpr(iterableExpr),
+        ...(idx ? { idx } : {}),
+        iterable,
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     // C-style for(init; cond; update) — desugar to:
@@ -2412,8 +2616,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       const cond = s.getCondition();
       const incrementor = s.getIncrementor();
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
 
       if (!init || !Node.isVariableDeclarationList(init))
         throw new Error(`for(...) at line ${line}: only variable-declaration init supported`);
@@ -2433,7 +2636,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         });
       }
 
-      let extractedBody = extractStmts(bodyStmts);
+      let extractedBody = extractBody(bodyNode);
       if (incrementor) {
         const incLine = incrementor.getStartLineNumber();
         const asStmt = desugarStmtExpr(incrementor, incLine);
@@ -2463,30 +2666,36 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         body: extractedBody,
         line,
       });
-      continue;
+      return;
     }
 
     // for...in: for (const k in obj) → treat as forof with single key name
     if (Node.isForInStatement(s)) {
       const init = s.getInitializer();
       let name = "_";
+      let rawName = "_";
       if (Node.isVariableDeclarationList(init)) {
         const decl = init.getDeclarations()[0];
-        name = decl ? sourceName(decl.getNameNode()) : "_";
+        if (decl) {
+          name = sourceName(decl.getNameNode());
+          rawName = decl.getNameNode().getText();
+        }
       }
+      const iterable = extractExpr(s.getExpression());
+      const idx = _lexicalNames?.forOfCounter(s, name, rawName);
       const bodyNode = s.getStatement();
-      const bodyStmts = Node.isBlock(bodyNode) ? bodyNode.getStatements() : [bodyNode];
-      const annots = collectLoopAnnotations(bodyStmts);
+      const annots = collectLoopAnnotations(bodyNode);
       result.push({
         kind: "forof",
         names: [name],
-        iterable: extractExpr(s.getExpression()),
+        ...(idx ? { idx } : {}),
+        iterable,
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body: extractStmts(bodyStmts),
+        body: extractBody(bodyNode),
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isIfStatement(s)) {
@@ -2495,13 +2704,11 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       result.push({
         kind: "if",
         cond: extractExpr(s.getExpression()),
-        then: Node.isBlock(thenNode) ? extractStmts(thenNode.getStatements()) : extractStmts([thenNode]),
-        else: elseNode
-          ? Node.isBlock(elseNode) ? extractStmts(elseNode.getStatements()) : extractStmts([elseNode])
-          : [],
+        then: extractBody(thenNode),
+        else: elseNode ? extractBody(elseNode) : [],
         line,
       });
-      continue;
+      return;
     }
 
     if (Node.isSwitchStatement(s)) {
@@ -2601,7 +2808,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         return [head, ...eliminateSwitchBreaks(tail, cont, exitFlag, ensureFlag)];
       };
       const clauseInfos = s.getClauses().map(clause => {
-        const stmts = extractStmts(clause.getStatements());
+        const stmts = extractBody(clause);
         let label: string | null = null;
         if (Node.isCaseClause(clause)) {
           const labelExpr = extractExpr(clause.getExpression());
@@ -2646,7 +2853,7 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         else cases.push({ label: c.label, body: fallThroughBody(i) });
       }
       result.push({ kind: "switch", expr: switchExpr, discriminant, cases, defaultBody, line });
-      continue;
+      return;
     }
 
     if (Node.isReturnStatement(s)) {
@@ -2662,17 +2869,17 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
       const value = withHavocKey(havocDirective(s)?.key ?? null, () =>
         expr ? extractExpr(expr) : { kind: "var" as const, name: "undefined" });
       result.push({ kind: "return", value, line });
-      continue;
+      return;
     }
 
     if (Node.isBreakStatement(s)) {
       result.push({ kind: "break", line });
-      continue;
+      return;
     }
 
     if (Node.isContinueStatement(s)) {
       result.push({ kind: "continue", line });
-      continue;
+      return;
     }
 
     if (Node.isExpressionStatement(s)) {
@@ -2690,35 +2897,25 @@ function extractScopedStmts(stmts: Node[]): RawStmt[] {
         const leftT = left.getType();
         const havocTy = parsedHavoc ?? extractTy(leftT, undefined, currentTypeCtx({ eraseGenerics: true }));
         result.push({ kind: "assign", target, value: { kind: "havoc", type: havocTy }, line });
-        continue;
+        return;
       }
       const asAssign = desugarStmtExpr(expr, line);
       result.push(asAssign ?? { kind: "expr", expr: extractExpr(expr), line });
-      continue;
+      return;
     }
 
     if (Node.isThrowStatement(s)) {
       result.push({ kind: "throw", line });
-      continue;
+      return;
     }
 
     // Block statement: { ... } — flatten into parent
     if (Node.isBlock(s)) {
-      result.push(...extractStmts(s.getStatements()));
-      continue;
+      result.push(...extractBody(s));
+      return;
     }
 
     throw new Error(`Unsupported statement at line ${line}: ${s.getText().slice(0, 80)}`);
-  }
-  // Ghost comments after the last statement (before closing brace) appear as sibling trivia nodes
-  if (stmts.length > 0) {
-    const last = stmts[stmts.length - 1];
-    const line = last.getStartLineNumber();
-    for (const sib of last.getNextSiblings()) {
-      result.push(...parseSpecComment(sib.getText().trim(), line, sib, sib.getStart()));
-    }
-  }
-  return result;
 }
 
 // ── Function extraction ──────────────────────────────────────
@@ -2951,7 +3148,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
   // Expression-body arrow: wrap in implicit return
   const extractedBody: RawStmt[] = !Node.isBlock(body)
     ? [{ kind: "return", value: extractExpr(body as Expression), line: body.getStartLineNumber() }]
-    : extractStmts(body.getStatements());
+    : extractBody(body);
 
   return {
     name: (fn as any).getName?.() ?? "<anonymous>",
@@ -2980,7 +3177,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     ensures: sig.ensures,
     contract: sig.contract,
     decreases: sig.decreases,
-    pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
+    pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body : undefined),
     autohavoc: false,  // set in extractModule (file-level directive or per-function)
     typeAnnotations: sig.typeAnnotations,
     body: extractedBody,

@@ -1062,3 +1062,500 @@ export function run(): boolean {
     assert.equal(res.status, 0, res.output);
   }
 });
+
+test("Lean defers extern spec axioms that reference Pure.* until after namespace Pure (#572)", () => {
+  const emitLeanTypesAndCombined = (source: string) => {
+    const mod = narrowModule(resolve(source, {}, true));
+    const { typesFile, defFile } = transformModuleLean(mod);
+    assert.ok(typesFile, "expected a Lean typesFile");
+    resetLeanModule();
+    const types = emitLeanFile(typesFile);
+    resetLeanModule();
+    const combined = emitLeanFile({
+      ...defFile,
+      decls: [...typesFile.decls, ...defFile.decls],
+    });
+    return { types, combined };
+  };
+
+  // 1. Exact #572 case + bidirectional pure↔extern dependencies + independent extern:
+  //    - `independent` does not reference `Pure.*` → stays paired ahead of `namespace Pure`.
+  //    - `rawLen` and `parse` emit `opaque` ahead of `namespace Pure` so Pure defs can call them.
+  //    - `parse_spec` references `Pure.cents` → deferred after `end Pure` (and before Velvet methods).
+  {
+    const { types, combined } = emitLeanTypesAndCombined(`
+//@ extern
+//@ ensures \\result >= 0
+export function independent(n: number): number {
+  return 0;
+}
+
+//@ extern
+export function rawLen(s: string): number {
+  return 0;
+}
+
+//@ pure
+export function cents(s: string): number {
+  return s === "1" ? 100 : rawLen(s) - 1;
+}
+
+//@ extern
+export function parse(s: string): number {
+  //@ ensures \\result === cents(s)
+  return 0;
+}
+
+//@ pure
+export function doubleParsed(s: string): number {
+  return parse(s) + parse(s);
+}
+
+//@ ensures \\result === 100
+export function spot(): number {
+  return parse("1");
+}
+`);
+    const indepPair = types.indexOf("opaque independent (n : Int) : Int\n@[grind] axiom independent_spec");
+    const rawLenOpaque = types.indexOf("opaque rawLen (s : String) : Int");
+    const parseOpaque = types.indexOf("opaque parse (s : String) : Int");
+    const nsStart = types.indexOf("namespace Pure");
+    const nsEnd = types.indexOf("end Pure");
+    const parseSpec = types.indexOf("@[grind] axiom parse_spec (s : String) : (parse s = Pure.cents s)");
+
+    assert.ok(indepPair >= 0, `independent extern should stay paired:\n${types}`);
+    assert.ok(rawLenOpaque >= 0 && parseOpaque >= 0, `opaque externs missing:\n${types}`);
+    assert.ok(nsStart >= 0 && nsEnd > nsStart, `namespace Pure missing:\n${types}`);
+    assert.ok(
+      indepPair < nsStart && rawLenOpaque < nsStart && parseOpaque < nsStart,
+      `opaque externs and independent axioms must precede namespace Pure:\n${types}`,
+    );
+    assert.ok(parseSpec > nsEnd, `parse_spec must follow end Pure:\n${types}`);
+
+    const combinedEndPure = combined.indexOf("end Pure");
+    const combinedParseSpec = combined.indexOf("@[grind] axiom parse_spec");
+    const combinedMethod = combined.indexOf("method ");
+    assert.ok(
+      combinedEndPure >= 0 && combinedParseSpec > combinedEndPure && combinedMethod > combinedParseSpec,
+      `deferred axioms must sit between end Pure and methods:\n${combined}`,
+    );
+  }
+
+  // 2. Extern `//@ requires` referencing a same-file `//@ pure` predicate,
+  //    HOF callback (`arr.every(isOk)`), and `forall` calling a `//@ pure` function.
+  {
+    const { types } = emitLeanTypesAndCombined(`
+//@ pure
+export function isValid(s: string): boolean {
+  return s.length > 0;
+}
+
+//@ pure
+export function isOk(n: number): boolean {
+  return n >= 0;
+}
+
+//@ extern
+export function parseValid(s: string): number {
+  //@ requires isValid(s)
+  //@ ensures \\result >= 0
+  return 0;
+}
+
+//@ extern
+export function loadAll(): number[] {
+  //@ ensures \\result.every(isOk)
+  return [];
+}
+
+//@ extern
+export function loadAllQuantified(): number[] {
+  //@ ensures forall(i: nat, i < \\result.length ==> isOk(\\result[i]))
+  return [];
+}
+`);
+    const nsStart = types.indexOf("namespace Pure");
+    const nsEnd = types.indexOf("end Pure");
+    for (const name of ["parseValid", "loadAll", "loadAllQuantified"]) {
+      const opaquePos = types.indexOf(`opaque ${name}`);
+      const specPos = types.indexOf(`@[grind] axiom ${name}_spec`);
+      assert.ok(
+        opaquePos >= 0 && opaquePos < nsStart && specPos > nsEnd,
+        `${name}: opaque must precede namespace Pure and axiom must follow end Pure:\n${types}`,
+      );
+    }
+  }
+
+  // 3. Deferred generic extern axioms bind `{T : Type}` explicitly so a module
+  //    constant `const T` cannot capture them, and non-Pure externs with a
+  //    quantified `T` are not unnecessarily deferred.
+  {
+    const { types } = emitLeanTypesAndCombined(`
+export const T = 1;
+
+//@ pure
+export function zero(): number {
+  return 0;
+}
+
+//@ extern
+export function measureDeferred<T>(x: T): number {
+  //@ ensures \\result === zero()
+  return 0;
+}
+
+//@ extern
+export function measureQuantified<T>(x: T): number {
+  //@ ensures \\result >= 0 && forall(T: number, T === T)
+  return 0;
+}
+`);
+    const constT = types.indexOf("def T : Int := 1");
+    const nsEnd = types.indexOf("end Pure");
+    const deferredSpec = types.indexOf("@[grind] axiom measureDeferred_spec {T : Type} (x : T)");
+    const quantifiedPair = types.indexOf(
+      "opaque measureQuantified {T : Type} (x : T) : Int\n@[grind] axiom measureQuantified_spec (x : T)",
+    );
+    assert.ok(constT >= 0 && nsEnd > constT, `unexpected layout:\n${types}`);
+    assert.ok(
+      deferredSpec > nsEnd,
+      `deferred generic axiom must follow end Pure with explicit {T : Type}:\n${types}`,
+    );
+    assert.ok(
+      quantifiedPair >= 0 && quantifiedPair < constT,
+      `non-Pure extern with quantified T must stay inline:\n${types}`,
+    );
+  }
+});
+
+test("lifted extern contracts narrow optional/nullish params, results, and requires on Lean and Dafny (#579)", () => {
+  const dep = `
+export function clamp(limit?: number): number {
+  //@ ensures limit === undefined ==> \\result === 10
+  //@ ensures limit !== undefined && limit >= 1 ==> \\result === limit
+  return limit === undefined ? 10 : limit;
+}
+
+export function clamp2(limit: number | undefined, max: number): number {
+  //@ ensures limit === undefined ==> \\result === max
+  //@ ensures limit !== undefined && limit <= max ==> \\result === limit
+  return limit !== undefined && limit <= max ? limit : max;
+}
+
+export function clampNullish(limit: number | null | undefined): number {
+  //@ ensures limit !== null && limit !== undefined && limit >= 1 ==> \\result === limit
+  return limit ?? 10;
+}
+
+export function fallback(limit?: number): number {
+  //@ ensures \\result === (limit !== undefined ? limit : 10)
+  return limit ?? 10;
+}
+
+export function findPos(x: number): number | undefined {
+  //@ ensures \\result !== undefined ==> \\result >= 1
+  return x > 0 ? x : undefined;
+}
+
+export function reqSeq(limit?: number): number {
+  //@ requires limit !== undefined
+  //@ requires limit >= 1
+  //@ ensures \\result >= 1
+  return limit ?? 1;
+}
+
+export function reqConj(limit?: number): number {
+  //@ requires limit !== undefined && limit >= 1
+  //@ ensures \\result >= 1
+  return limit ?? 1;
+}
+
+export function reqOnly(limit?: number): number {
+  //@ requires limit !== undefined
+  return limit ?? 0;
+}
+
+export function collide(limit?: number, _limit_val?: number): number {
+  //@ ensures limit !== undefined ==> \\result === limit
+  return limit === undefined ? 0 : limit;
+}
+
+export function quantCapture(x: number, xs: number[]): number {
+  //@ ensures forall(x: nat, x < xs.length ==> \\result >= xs[x])
+  return 0;
+}
+
+export function optMap(m: Map<string, number>, k: string): number {
+  //@ requires k in m
+  //@ ensures \\result === m[k]
+  return m.get(k) ?? 0;
+}
+`;
+  const caller = `
+import { clamp, clamp2, clampNullish, fallback, findPos, reqSeq, reqConj, reqOnly, collide, quantCapture, optMap } from "./dep";
+
+//@ ensures \\result === 5
+export function spotGiven(): number { return clamp(5); }
+
+//@ ensures \\result === 10
+export function spotUndef(): number { return clamp(undefined); }
+
+//@ ensures \\result === 5
+export function spotClamp2(): number { return clamp2(5, 10); }
+
+//@ ensures \\result === 7
+export function spotNullish(x: number | null | undefined): number {
+  if (x === null || x === undefined || x < 1) return 7;
+  return clampNullish(x) - x + 7;
+}
+
+//@ ensures \\result === 10
+export function spotFallback(): number { return fallback(undefined); }
+
+//@ ensures \\result >= 0
+export function spotFindPos(x: number): number {
+  const r = findPos(x);
+  return r === undefined ? 0 : r;
+}
+
+//@ ensures \\result >= 1
+export function spotReqSeq(): number { return reqSeq(3); }
+
+//@ ensures \\result >= 1
+export function spotReqConj(): number { return reqConj(3); }
+
+export function spotReqOnly(): number { return reqOnly(1); }
+
+//@ ensures \\result === 4
+export function spotCollide(): number { return collide(4, 9); }
+
+//@ requires xs.length > 0
+//@ ensures \\result >= xs[0]
+export function spotQuant(xs: number[]): number { return quantCapture(2, xs); }
+
+//@ requires k in m
+//@ ensures \\result === m[k]
+export function spotMap(m: Map<string, number>, k: string): number { return optMap(m, k); }
+`;
+
+  const mod = narrowModule(resolve(caller, { "dep.ts": dep }, true));
+
+  // Dafny: compiles and verifies cleanly.
+  const dafnyPair = transformModuleDafny(mod);
+  const dafny = emitDafnyFile({
+    ...dafnyPair.defFile,
+    decls: [...(dafnyPair.typesFile?.decls ?? []), ...dafnyPair.defFile.decls],
+  });
+  assert.match(dafny, /match limit \{ case Some\(i_limit_val\) => \(\(i_limit_val >= 1\) ==> \(clamp\(limit\) == i_limit_val\)\) case None => true \}/, dafny);
+  assert.match(dafny, /forall x': nat :: \(\(x' < \|xs\|\) ==> \(quantCapture\(x, xs\) >= xs\[x'\]\)\)/, dafny);
+  const dafnyRes = verifyDafnyText(dafny);
+  assert.equal(dafnyRes.status, 0, dafnyRes.output);
+
+  // Lean: narrows optional params/results, uses dependent ∀ for checkedUnwrap requires,
+  // emits grind_pattern for match-narrowed axioms, avoids _limit_val and quantifier capture,
+  // and omits broken empty-conclusion axiom for requires-only externs.
+  const leanPair = transformModuleLean(mod);
+  assert.ok(leanPair.typesFile, "expected Lean typesFile");
+  resetLeanModule();
+  const types = emitLeanFile(leanPair.typesFile);
+  assert.match(types, /axiom clamp_spec \(limit : Option Int\) : \(\(match limit with \| \.some _ => false \| \.none => true\) → clamp limit = 10\) ∧ \(\(match limit with \| \.some _limit_val => _limit_val ≥ 1 → clamp limit = _limit_val \| \.none => true\)\)\ngrind_pattern clamp_spec => clamp limit/, types);
+  assert.match(types, /axiom clamp2_spec \(limit : Option Int\) \(max : Int\) :[\s\S]*?\ngrind_pattern clamp2_spec => clamp2 limit max/, types);
+  assert.match(types, /axiom findPos_spec \(x : Int\) : \(\(match findPos x with \| \.some _result_val => _result_val ≥ 1 \| \.none => true\)\)\ngrind_pattern findPos_spec => findPos x/, types);
+  assert.match(types, /axiom reqSeq_spec \(limit : Option Int\) : ∀ \(_h\d+ : \(\(match limit with \| \.some _ => true \| \.none => false\)\) = true\), \(\(\(limit\)\.get \(by grind\)\) ≥ 1\) → \(reqSeq limit ≥ 1\)\ngrind_pattern reqSeq_spec => reqSeq limit/, types);
+  assert.match(types, /axiom collide_spec \(limit : Option Int\) \(_limit_val : Option Int\) : \(\(match limit with \| \.some _limit_val' => collide limit _limit_val = _limit_val' \| \.none => true\)\)\ngrind_pattern collide_spec => collide limit _limit_val/, types);
+  assert.match(types, /∀ x' : Nat, x' < xs\.size → quantCapture x xs ≥ xs\[x'\]!/, types);
+  assert.doesNotMatch(types, /reqOnly_spec/, types);
+
+  // Deferred generic optional extern with shadowing const T.
+  const deferredMod = narrowModule(resolve(`
+export const T = 1;
+//@ pure
+export function base(): number { return 1; }
+//@ extern
+export function tagOpt<T>(x?: T): number {
+  //@ ensures x !== undefined ==> \\result === base()
+  return 0;
+}
+`, {}, true));
+  const deferredLean = transformModuleLean(deferredMod);
+  resetLeanModule();
+  const deferredTypes = emitLeanFile(deferredLean.typesFile!);
+  assert.match(deferredTypes, /axiom tagOpt_spec \{T : Type\} \(x : Option T\) : \(\(match x with \| \.some _x_val => tagOpt x = Pure\.base \| \.none => true\)\)\ngrind_pattern tagOpt_spec => @tagOpt T x/, deferredTypes);
+  assert.ok(deferredTypes.indexOf("axiom tagOpt_spec") > deferredTypes.indexOf("end Pure"), deferredTypes);
+
+  // When Lean is available, typecheck and prove all lifted axioms directly.
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-extern-lean-579-"));
+    try {
+      const nullishSrc = readFileSync(fileURLToPath(new URL("../../LemmaScript/Nullish.lean", import.meta.url)), "utf8");
+      const stripped = types
+        .replace(/import LemmaScript\n/g, "")
+        .replace(/import LemmaScript\.Nullish\n/g, "");
+      const checkLean = [
+        "import Std.Data.HashMap",
+        nullishSrc,
+        stripped,
+        "example : Pure.spotGiven = 5 := by unfold Pure.spotGiven; grind",
+        "example : Pure.spotUndef = 10 := by unfold Pure.spotUndef; grind",
+        "example : Pure.spotClamp2 = 5 := by unfold Pure.spotClamp2; grind",
+        "example (x : Nullish Int) : Pure.spotNullish x = 7 := by unfold Pure.spotNullish; grind",
+        "example : Pure.spotFallback = 10 := by unfold Pure.spotFallback; grind",
+        "example (x : Int) : Pure.spotFindPos x ≥ 0 := by unfold Pure.spotFindPos; grind",
+        "example : Pure.spotReqSeq ≥ 1 := by unfold Pure.spotReqSeq; grind",
+        "example : Pure.spotReqConj ≥ 1 := by unfold Pure.spotReqConj; grind",
+        "example : Pure.spotCollide = 4 := by unfold Pure.spotCollide; grind",
+        "example (xs : Array Int) (h : xs.size > 0) : Pure.spotQuant xs ≥ xs[0]! := by unfold Pure.spotQuant; have := quantCapture_spec 2 xs 0; grind",
+        "example (m : Std.HashMap String Int) (k : String) (h : m.contains k = true) : Pure.spotMap m k = m.get! k := by unfold Pure.spotMap; grind",
+      ].join("\n");
+      const checkFile = join(dir, "Check579.lean");
+      writeFileSync(checkFile, checkLean);
+      const res = spawnSync("lean", [checkFile], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+
+      const deferredCheck = join(dir, "CheckDeferred579.lean");
+      writeFileSync(deferredCheck, [
+        deferredTypes.replace(/import LemmaScript\n/g, ""),
+        'example : tagOpt (some "hi") = 1 := by grind [Pure.base]',
+      ].join("\n"));
+      const defRes = spawnSync("lean", [deferredCheck], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(defRes.status, 0, defRes.stdout + defRes.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("lifted extern narrowing avoids quantifier capture (P1) and compiles forall-match and _h0 param axioms on Lean (P2)", () => {
+  // P1 #1: shadowing `forall(x: Key, ...)` under `x.val !== undefined ==> ...`
+  // must NOT rewrite `x.val` inside the quantifier to `_x_val`.
+  const shadowForallDep = `
+export interface Box { val?: number }
+export interface Key { val: number }
+//@ ensures x.val !== undefined ==> !forall(x: Key, x.val === 1)
+export function shadowForall(x: Box): number { return 0; }
+`;
+  const shadowForallCaller = `
+import { shadowForall, type Box, type Key } from "./dep";
+//@ ensures \\result === 5
+export function bad(k: Key): number {
+  const b: Box = { val: 1 };
+  return shadowForall(b) + k.val - k.val;
+}
+`;
+  const sfMod = narrowModule(resolve(shadowForallCaller, { "dep.ts": shadowForallDep }, true));
+  const sfDfyPair = transformModuleDafny(sfMod);
+  const sfDfy = emitDafnyFile({
+    ...sfDfyPair.defFile,
+    decls: [...(sfDfyPair.typesFile?.decls ?? []), ...sfDfyPair.defFile.decls],
+  });
+  assert.match(sfDfy, /forall x': Key :: \(x'\.val == 1\)/, sfDfy);
+  assert.notEqual(verifyDafnyText(sfDfy).status, 0, `false proof via shadowed forall must fail:\n${sfDfy}`);
+
+  // P1 #2: generated `_x_val` match binder must NOT capture `exists(_x_val: number, ...)`.
+  const captureExistsDep = `
+//@ ensures x !== undefined ==> exists(_x_val: number, _x_val === x + 1)
+export function captureExists(x?: number): number { return 0; }
+`;
+  const captureExistsCaller = `
+import { captureExists } from "./dep";
+//@ ensures \\result === 5
+export function bad(): number {
+  return captureExists(1);
+}
+`;
+  const ceMod = narrowModule(resolve(captureExistsCaller, { "dep.ts": captureExistsDep }, true));
+  const ceDfyPair = transformModuleDafny(ceMod);
+  const ceDfy = emitDafnyFile({
+    ...ceDfyPair.defFile,
+    decls: [...(ceDfyPair.typesFile?.decls ?? []), ...ceDfyPair.defFile.decls],
+  });
+  assert.match(ceDfy, /case Some\(i_x_val'\) => exists i_x_val: int :: \(i_x_val == \(i_x_val' \+ 1\)\)/, ceDfy);
+  assert.notEqual(verifyDafnyText(ceDfy).status, 0, `false proof via captured exists must fail:\n${ceDfy}`);
+
+  // Function-body quantified assertion: `_x_val` inside `//@ assert` under a
+  // narrowed `if (x !== undefined)` must not be captured by the match binder.
+  const bodyCaptureSrc = `
+export function badBody(x?: number): number {
+  if (x !== undefined) {
+    //@ assert !exists(_x_val: number, _x_val === x + 1)
+  }
+  return 0;
+}
+`;
+  const bcMod = narrowModule(resolve(bodyCaptureSrc, {}, true));
+  const bcDfyPair = transformModuleDafny(bcMod);
+  const bcDfy = emitDafnyFile({
+    ...bcDfyPair.defFile,
+    decls: [...(bcDfyPair.typesFile?.decls ?? []), ...bcDfyPair.defFile.decls],
+  });
+  assert.match(bcDfy, /case Some\(i_x_val'\) =>[\s\S]*assert !\(exists i_x_val: int :: \(i_x_val == \(i_x_val' \+ 1\)\)\)/, bcDfy);
+  assert.notEqual(verifyDafnyText(bcDfy).status, 0, `false proof via body quantified assertion capture must fail:\n${bcDfy}`);
+
+  // P2 #1 & #2: top-level forall containing a narrowed match AND parameter named `_h0`.
+  const leanEdgeDep = `
+export function quantMatch(xs: number[], limit?: number): number {
+  //@ ensures forall(i: nat, i < xs.length ==> limit !== undefined ==> \\result >= xs[i] + limit)
+  return 0;
+}
+
+export function hypParam(_h0?: number): number {
+  //@ requires _h0 !== undefined
+  //@ requires _h0 >= 1
+  //@ ensures \\result >= 1
+  return _h0 ?? 1;
+}
+`;
+  const leanEdgeCaller = `
+import { quantMatch, hypParam } from "./dep";
+//@ requires xs.length > 0
+//@ ensures \\result >= xs[0] + 5
+export function useQuant(xs: number[]): number { return quantMatch(xs, 5); }
+//@ ensures \\result >= 1
+export function useHyp(): number { return hypParam(3); }
+`;
+  const leMod = narrowModule(resolve(leanEdgeCaller, { "dep.ts": leanEdgeDep }, true));
+  const leLean = transformModuleLean(leMod);
+  resetLeanModule();
+  const leTypes = emitLeanFile(leLean.typesFile!);
+  assert.match(leTypes, /axiom quantMatch_spec \(xs : Array Int\) \(limit : Option Int\) : _root_\.id \(∀ i : Nat, i < xs\.size → \(match limit with \| \.some _limit_val => quantMatch xs limit ≥ xs\[i\]! \+ _limit_val \| \.none => true\)\)\ngrind_pattern quantMatch_spec => quantMatch xs limit/, leTypes);
+  assert.match(leTypes, /axiom hypParam_spec \(_h0 : Option Int\) : ∀ \(_h0' : \(\(match _h0 with \| \.some _ => true \| \.none => false\)\) = true\), \(\(\(_h0\)\.get \(by grind\)\) ≥ 1\) → \(hypParam _h0 ≥ 1\)\ngrind_pattern hypParam_spec => hypParam _h0/, leTypes);
+
+  const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-extern-lean-596-"));
+    try {
+      // Lean P2 checks compile and discharge automatically under grind.
+      const p2File = join(dir, "CheckP2.lean");
+      writeFileSync(p2File, [
+        leTypes.replace(/import LemmaScript\n/g, ""),
+        "example (xs : Array Int) (h : xs.size > 0) : Pure.useQuant xs ≥ xs[0]! + 5 := by unfold Pure.useQuant; grind",
+        "example (xs : Array Int) (h : 0 < xs.size) : quantMatch xs (some 5) ≥ xs[0]! + 5 := quantMatch_spec xs (some 5) 0 h",
+        "example : Pure.useHyp ≥ 1 := by unfold Pure.useHyp; grind",
+      ].join("\n"));
+      const p2Res = spawnSync("lean", [p2File], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(p2Res.status, 0, p2Res.stdout + p2Res.stderr);
+
+      // Lean P1 checks: both axioms compile cleanly AND fail to prove `bad = 5`.
+      for (const [label, m, goal] of [
+        ["shadowForall", sfMod, "example (k : Key) : Pure.bad k = 5 := by unfold Pure.bad; grind"],
+        ["captureExists", ceMod, "example : Pure.bad = 5 := by unfold Pure.bad; grind"],
+      ] as const) {
+        const leanPair = transformModuleLean(m);
+        resetLeanModule();
+        const t = emitLeanFile(leanPair.typesFile!).replace(/import LemmaScript\n/g, "");
+        const f = join(dir, `Check_${label}.lean`);
+        writeFileSync(f, `${t}\n${goal}\n`);
+        const r = spawnSync("lean", [f], { encoding: "utf8", timeout: 60_000 });
+        assert.notEqual(r.status, 0, `${label}: false proof must fail in Lean:\n${t}`);
+        // Confirm the axiom itself compiles (only the false `example` fails).
+        const okFile = join(dir, `Ok_${label}.lean`);
+        writeFileSync(okFile, t);
+        const okRes = spawnSync("lean", [okFile], { encoding: "utf8", timeout: 60_000 });
+        assert.equal(okRes.status, 0, `${label}: axiom itself must typecheck in Lean:\n${okRes.stdout + okRes.stderr}\n${t}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

@@ -241,7 +241,7 @@ test("non-Place mutating collection call fails closed with clear diagnostic (#49
     });
     assert.equal(out.ok, false);
     assert.equal(out.oracle, "rejected");
-    assert.match(out.detail, /not a writable Place rooted at a variable/);
+    assert.match(out.detail, /Cannot mutate `getArr\(\.\.\.\)\.push\(\.\.\.\)` in place: receiver must be a variable or field path/);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

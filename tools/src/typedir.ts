@@ -154,7 +154,7 @@ export type CallKind = "pure" | "method" | "spec-pure" | "unknown"
  *  matched the registry at resolve time. Downstream passes read
  *  classification off the stamp instead of re-recognizing by spelling. */
 export type TChainStep =
-  | { kind: "field"; name: string; ty: Ty }
+  | { kind: "field"; name: string; ty: Ty; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
   | { kind: "index"; idx: TExpr; ty: Ty };
 
@@ -170,6 +170,9 @@ export type TExpr =
   | { kind: "unop"; op: string; expr: TExpr; ty: Ty }
   | { kind: "call"; fn: TExpr; args: TExpr[]; ty: Ty; callKind: CallKind;
       builtinId?: BuiltinId;
+      /** True when calling a function-typed record/interface property field
+       *  (not a builtin method or class/interface method declaration). */
+      fnField?: true;
       /** Owning datatype of a compiler-inserted constructor application. */
       ctorOf?: string;
       /** Resolved parameter types for a named callee. Kept so nominal
@@ -178,11 +181,14 @@ export type TExpr =
       /** True when the callee resolves directly to an unshadowed same-file
        *  top-level function declaration (not a local/param callback or extern). */
       topLevelFn?: true;
+      /** True for compiler-synthesized intrinsic calls (`Some`, `Perm`, `SetFromSeq`, etc.). */
+      intrinsic?: true;
       freshClone?: true }
   | { kind: "index"; obj: TExpr; idx: TExpr; ty: Ty; freshClone?: true; narrowedMapKey?: true }
   | { kind: "field"; obj: TExpr; field: string; ty: Ty;
       isDiscriminant?: boolean;             // true if this is a discriminant field access
       ofVariant?: string;                   // which union variant the field is read from, when narrowing determined it
+      intrinsicField?: "size" | "length" | "collectionSize";
       freshClone?: true }
   | { kind: "record"; spread: TExpr | null; fields: { name: string; value: TExpr }[]; ty: Ty;
       ofVariant?: string;
@@ -197,7 +203,7 @@ export type TExpr =
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }
   | { kind: "nullish"; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
-      someBody: TExpr; noneBody: TExpr; ty: Ty }
+      someBody: TExpr; noneBody: TExpr; ty: Ty; preBound?: true }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;
       cases: { variant: string; body: TExpr }[];
       fallthrough: TExpr | null; ty: Ty }
@@ -494,13 +500,69 @@ export function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
   return mapTStmtChildren(s, x => mapTExpr(x, f), ss => ss.map(t => mapTStmt(t, f)));
 }
 
-export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false): boolean {
+export function anyTExpr(e: TExpr, pred: (x: TExpr) => boolean, enterQuantifiers = false, enterLambdas = false): boolean {
   if (pred(e)) return true;
-  if (e.kind === "lambda") return false;
+  if (e.kind === "lambda") return enterLambdas && anyTStmt(e.body, () => false, x => anyTExpr(x, pred, enterQuantifiers, true), true);
   if ((e.kind === "forall" || e.kind === "exists") && !enterQuantifiers) return false;
   let hit = false;
-  forEachTExprChild(e, c => { if (!hit && anyTExpr(c, pred, enterQuantifiers)) hit = true; });
+  forEachTExprChild(e, c => { if (!hit && anyTExpr(c, pred, enterQuantifiers, enterLambdas)) hit = true; });
   return hit;
+}
+
+/** A pure access path — chain of field accesses rooted at a var. */
+export interface AccessPath { rootVar: string; fields: string[] }
+
+export function asTAccessPath(e: TExpr): AccessPath | null {
+  if (e.kind === "var") return { rootVar: e.name, fields: [] };
+  if (e.kind === "checkedUnwrap") return asTAccessPath(e.expr);
+  if (e.kind === "field") {
+    const inner = asTAccessPath(e.obj);
+    return inner ? { rootVar: inner.rootVar, fields: [...inner.fields, e.field] } : null;
+  }
+  return null;
+}
+
+/** Does TExpr `e` match the given access path exactly? */
+export function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
+  const collected: string[] = [];
+  let cur = e;
+  while (cur.kind === "field" || cur.kind === "checkedUnwrap") {
+    if (cur.kind === "field") { collected.unshift(cur.field); cur = cur.obj; }
+    else { cur = cur.expr; }
+  }
+  return cur.kind === "var" && cur.name === path.rootVar &&
+    collected.length === path.fields.length && collected.every((f, i) => f === path.fields[i]);
+}
+
+/** Collect every variable and binder name appearing in `e` (including nested
+ *  quantifiers, lambdas, `someMatch` binders, and statement locals). */
+export function collectTExprNames(e: TExpr, into = new Set<string>()): Set<string> {
+  if (e.kind === "var") into.add(e.name);
+  else if (e.kind === "forall" || e.kind === "exists") into.add(e.var);
+  else if (e.kind === "someMatch") into.add(e.binder);
+  else if (e.kind === "lambda") e.params.forEach(p => into.add(p.name));
+  forEachTExprChild(e, c => collectTExprNames(c, into), s => collectTStmtNames(s, into));
+  return into;
+}
+
+export function collectTStmtNames(s: TStmt, into = new Set<string>()): Set<string> {
+  if (s.kind === "let" || s.kind === "ghostLet") into.add(s.name);
+  else if (s.kind === "assign" || s.kind === "ghostAssign") into.add(s.target);
+  else if (s.kind === "forof") { s.names.forEach(n => into.add(n)); into.add(s.idx); }
+  else if (s.kind === "someMatch") into.add(s.binder);
+  forEachTStmtChild(s, e => collectTExprNames(e, into), c => collectTStmtNames(c, into), true);
+  return into;
+}
+
+/** Replace every read of `path` with `var(binder, binderTy)`. */
+export function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
+  return mapTExpr(expr, e =>
+    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
+}
+
+export function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
+  return stmts.map(s => mapTStmt(s, e =>
+    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
 }
 
 export function anyTStmt(

@@ -90,6 +90,8 @@ Both backends share the same TypeScript source, `//@ ` annotations, and pipeline
 
 See [DESIGN_LEXICAL.md](DESIGN_LEXICAL.md) for how source bindings survive
 block flattening and continuation lowering,
+[DESIGN_FLOW.md](DESIGN_FLOW.md) for flow-sensitive narrowing facts and
+invalidation invariants inside resolve,
 [ARCHITECTURE_NARROWING.md](ARCHITECTURE_NARROWING.md) for the
 design choices in the resolve/narrow/transform split, and
 [TOOLS.md](TOOLS.md) for the implementation surface.

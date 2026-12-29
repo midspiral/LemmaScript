@@ -123,7 +123,9 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | `SeqFilterSome` | filterMap pattern (§3.7) | Drop `None`s and unwrap to `seq<T>` |
 | `SeqFlatten` | `arr.flat()` | Flatten one level |
 | `SeqJoin` | `arr.join(sep)` | Join into a string |
-| `SafeSlice` | `arr.slice(lo, hi)` with effective `safe-slice: true` | Bounds-clamping slice |
+| `SafeSlice` | `arr.slice(lo[, hi])` / `s.slice(lo[, hi])` with effective `safe-slice: true` | Bounds-clamping slice |
+| `SeqAt` | `arr.at(i)` | Total relative indexing (`Some` in bounds, negative counts from end, `None` out of range) |
+| `SeqSplice` / `SeqSpliceRemoved` | `arr.splice(start[, deleteCount[, ...items]])` | Clamped in-place splice update and removed slice |
 | `Perm` | `perm(a, b)` (spec-only) | `predicate Perm<T(==)>(a, b) { multiset(a) == multiset(b) }` |
 
 **String:**
@@ -131,19 +133,22 @@ The Dafny emitter auto-injects helper functions when needed. Each is emitted at 
 | Helper | When | Purpose |
 |--------|------|---------|
 | `StringIndexOf` | `s.indexOf(sub)`, `s.indexOf(sub, from)`, `s.includes(sub)` | Recursive string search (also provides `StringIndexOfFrom`) |
+| `StringReplace` / `StringSubst` / `StringReplaceLiteral` | `s.replace(search, rep)` | First-occurrence string replacement (`StringSubst` models JS `$$`, `$&`, `` $` ``, `$'`; `$`-free literal replacements use `StringReplaceLiteral`) |
 | `StringSearchPosition` | Explicit positions in `indexOf`, `includes`, `startsWith`, `endsWith` | Clamp integer positions to the string length |
 | `StringStartsWithAt` / `StringEndsWithAt` | Explicit positions in `startsWith` / `endsWith`, respectively | Test a prefix or suffix at the clamped position |
 | `StringSplit` | `s.split(d)` | Axiomatic split (`1 <= \|res\| <= \|s\| + 1`) |
 | `StringTrim` | `s.trim()` / `s.trimEnd()` / `s.trimStart()` | Trim (also provides `StringTrimRight` / `StringTrimLeft`); strips the full ECMAScript whitespace set via `IsJSWhitespace`, not just `' '` |
 | `StringToLower` / `StringToUpper` | `s.toLowerCase()` / `s.toUpperCase()` | Axiomatic case conversion: equals `AsciiToLower(s)` / `AsciiToUpper(s)` when `StringIsAscii(s)`, otherwise unconstrained |
+| `StringAt` | `s.at(i)` | Total relative single-character lookup (`Some([s[idx]])` in bounds, negative counts from end, `None` out of range) |
+| `StringCharAt` | `s.charAt(i)` | Total single-character lookup (`[s[i]]` in bounds, `""` out of bounds) |
 
 **String semantics.** Set `string-semantics` in `lemmascript.json` or a file's
 `//@ option` directive (SPEC.md §7.6). Proofs depend on the selected model:
 
 | Setting | Meaning |
 |---|---|
-| `"unicode-scalar"` (default) | Strings are Unicode scalar sequences. `.length`, indexing, `slice`, `charCodeAt`, and `indexOf` can differ from JavaScript for characters such as emoji. Unpaired surrogates are unsupported. |
-| `"javascript-utf16"` | Strings are UTF-16 code-unit sequences. `.length`, indexing, `slice`, and `charCodeAt` use JavaScript code-unit positions and values; indexing and slicing retain the fragment's bounds obligations. Requires `"dafny-library": "local"`. |
+| `"unicode-scalar"` (default) | Strings are Unicode scalar sequences. `.length`, indexing, `at`, `slice`, `charAt`, `charCodeAt`, and `indexOf` can differ from JavaScript for characters such as emoji. Unpaired surrogates are unsupported. |
+| `"javascript-utf16"` | Strings are UTF-16 code-unit sequences. `.length`, indexing, `at`, `slice`, `charAt`, and `charCodeAt` use JavaScript code-unit positions and values; indexing and slicing retain the fragment's bounds obligations. Requires `"dafny-library": "local"`. |
 
 In both profiles, case conversion is specified only for ASCII input. `String.fromCharCode` requires
 a Unicode scalar in the default profile, or `0 <= n < 0x10000` in UTF-16 mode.

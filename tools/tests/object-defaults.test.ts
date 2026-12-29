@@ -10,22 +10,13 @@ import { extractModule } from "../src/extract.ts";
 import { resolveModule } from "../src/resolve.ts";
 import { narrowModule } from "../src/narrow.ts";
 import { transformModuleDafny, transformModuleLean } from "../src/transform.ts";
-import type { Stmt } from "../src/ir.ts";
+import { calls } from "./branch-calls.ts";
 
 const cli = fileURLToPath(new URL("../dist/lsc.js", import.meta.url));
 
 function source(text: string) {
   const project = new Project({ compilerOptions: { strict: true, types: [], skipLibCheck: true } });
   return project.createSourceFile("object-defaults.ts", text);
-}
-
-function calls(stmts: Stmt[], depth = 0): [string, number][] {
-  return stmts.flatMap(s => {
-    if (s.kind === "let-bind" && s.value.kind === "app") return [[s.value.fn, depth] as [string, number]];
-    if (s.kind === "match") return s.arms.flatMap(a => calls(a.body, depth + 1));
-    if (s.kind === "if") return [...calls(s.then, depth + 1), ...calls(s.else, depth + 1)];
-    return [];
-  });
 }
 
 for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", transformModuleLean]] as const) {

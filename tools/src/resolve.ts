@@ -13,18 +13,45 @@ import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
-import { freshName } from "./names.js";
+import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, remainingVariant } from "./typedecls.js";
-import { presentFact, pureIndexKey, variantFact, isArrayFact, typeofStringFact, excludesUndefined } from "./condition-facts.js";
+import {
+  EMPTY_FLOW,
+  type FlowState,
+  type FlowExit,
+  type FlowCtx,
+  type InvalidateOpts,
+  assume,
+  assumePresent,
+  invalidate,
+  join,
+  joinAll,
+  leaveScope,
+  lookupVarFlow,
+  lookupPathTy,
+  lookupPathVariant,
+  hasNarrowedIndex,
+  refineVar,
+  addPath,
+  addInAtoms,
+  assumeVariant,
+  extractInAtoms,
+  asTExprAccessPath,
+  extendAccessPathField,
+  extendAccessPathIndex,
+  findSynthArrayUnion,
+  hasDirectBreak,
+  rawCalleeName,
+  rawCalleeRoot,
+} from "./flow-facts.js";
 
 // ── Environment ──────────────────────────────────────────────
 
 interface Env {
   name: string;
+  /** Declared storage type (flow-sensitive refinements live in `FlowState`). */
   ty: Ty;
-  /** Original declared storage type before flow narrowing (preserved across `refine`). */
-  storageTy?: Ty;
   parent: Env | null;
   /** Callback bindings are lexical, so a nested declaration shadows them in
    *  exactly the same way as ordinary parameters. */
@@ -40,116 +67,34 @@ function binding(env: Env | null, name: string): Env | undefined {
   return env.name === name ? env : binding(env.parent, name);
 }
 
+/** Declared storage type of `name` in lexical `env`. */
 function lookup(env: Env | null, name: string): Ty | undefined {
   if (!env) return undefined;
   return env.name === name ? env.ty : lookup(env.parent, name);
 }
 
-function storageLookup(env: Env | null, name: string): Ty | undefined {
-  const entry = binding(env, name);
-  return entry ? (entry.storageTy ?? entry.ty) : undefined;
+function extend(env: Env | null, name: string, ty: Ty): Env {
+  return { name, ty, parent: env };
 }
 
-function extend(env: Env | null, name: string, ty: Ty): Env {
-  return { name, ty, storageTy: ty, parent: env };
+function envContains(env: Env | null, name: string): boolean {
+  for (let cur = env; cur; cur = cur.parent) {
+    if (cur.name === name || cur.emittedName === name) return true;
+  }
+  return false;
 }
+
 /** A quantified variable that reuses the name of a binding in scope is emitted
  *  under a fresh name, so no later pass confuses it with that binding. */
 function quantified(env: Env | null, name: string, ty: Ty): Env {
   const frame = extend(env, name, ty);
-  if (binding(env, name)) frame.emittedName = freshName(name);
+  if (envContains(env, name)) {
+    frame.emittedName = freshNameWhere(name, n => isUserName(n) || envContains(env, n));
+  }
   return frame;
-}
-/** Shadow a binding with a narrowed type, keeping its callback state.
- *  Dropping that state would let the body reference a renamed parameter by its
- *  source name, which can silently bind an outer variable. The spread is exact
- *  because refine always follows a read of the same variable, and that read is
- *  what sets `emittedName`; the `argumentPack`/`value` getters are evaluated
- *  once, but they belong to rest and beyond-arity frames, whose types (`unknown`,
- *  `void`) are never narrowed. */
-function refine(env: Env | null, name: string, ty: Ty): Env {
-  let entry = binding(env, name);
-  if (!entry) for (let e = env; e; e = e.parent) {
-    if (e.emittedName === name) { entry = e; break; }
-  }
-  return { ...entry, name: entry?.name ?? name, ty, storageTy: entry?.storageTy ?? entry?.ty ?? ty, parent: env };
-}
-// ── Access paths ─────────────────────────────────────────────
-
-/** One step of a pure access path: a field projection or a pure subscript. */
-type PathStep =
-  | { kind: "field"; name: string }
-  | { kind: "index"; key: string; vars: string[] };
-
-/** Pure access path — a chain of field accesses (and optionally pure index
- *  subscripts, when `allowIndex` is true) rooted at a variable.
- *  E.g. `a.b.c` → `{ rootVar: "a", steps: [field("b"), field("c")] }`.
- *  `rs[i].version` → `{ rootVar: "rs", steps: [index(i), field("version")] }`. */
-interface AccessPath {
-  rootVar: string;
-  steps: PathStep[];
-}
-
-function accessPathVars(p: AccessPath): Set<string> {
-  const vars = new Set<string>([p.rootVar]);
-  for (const s of p.steps) {
-    if (s.kind === "index") {
-      for (const v of s.vars) vars.add(v);
-    }
-  }
-  return vars;
-}
-
-function extendAccessPathField(base: AccessPath | null, name: string): AccessPath | null {
-  return base ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "field", name }] } : null;
-}
-
-function extendAccessPathIndex(base: AccessPath | null, idx: TExpr): AccessPath | null {
-  if (!base) return null;
-  const k = pureIndexKey(idx);
-  return k ? { rootVar: base.rootVar, steps: [...base.steps, { kind: "index", key: JSON.stringify(k.key), vars: k.vars }] } : null;
-}
-
-function accessPathsEqual(a: AccessPath, b: AccessPath): boolean {
-  if (a.rootVar !== b.rootVar || a.steps.length !== b.steps.length) return false;
-  return a.steps.every((s, i) => {
-    const t = b.steps[i]!;
-    if (s.kind !== t.kind) return false;
-    return s.kind === "field"
-      ? s.name === (t as Extract<PathStep, { kind: "field" }>).name
-      : s.key === (t as Extract<PathStep, { kind: "index" }>).key;
-  });
-}
-
-function dropShadowedNarrowedPaths(paths: NarrowedPath[], names: Iterable<string>): NarrowedPath[] {
-  const shadowed = new Set(names);
-  if (shadowed.size === 0 || paths.length === 0) return paths;
-  return paths.filter(np => {
-    for (const v of accessPathVars(np.path)) {
-      if (shadowed.has(v)) return false;
-    }
-    return true;
-  });
 }
 
 // ── Context ──────────────────────────────────────────────────
-
-interface NarrowedPath {
-  path: AccessPath;
-  narrowedTy: Ty;
-  variant?: string;   // union variant the path is narrowed to (discriminant check)
-}
-
-/** A `k in m` atom known to hold in the current scope. Both sides are pure
- *  access paths (var or field chain) so we can compare by path equality.
- *  Produced by scanning function requires, enclosing `if (k in m)` branches,
- *  `//@ assert k in m` statements, and while-loop invariants. Consumed in
- *  the `index` case of `resolveExprInner` to return `obj.ty.value` (non-optional)
- *  instead of `Option<V>` when the access is provably safe. */
-interface NarrowedIndex {
-  obj: AccessPath;
-  idx: AccessPath;
-}
 
 interface ExternSignature {
   flat: string;
@@ -171,13 +116,49 @@ interface Ctx {
   externs: Map<string, ExternSignature>;  // qualified name → declared signature (from `//@ extern`)
   inSpec: boolean;
   inLambda: boolean;
-  narrowedPaths: NarrowedPath[];  // pure access path narrowing for conditional then-branches
-  narrowedIndices: NarrowedIndex[];  // `k in m` atoms known-true in this scope
+  flow: FlowState;  // flow-sensitive narrowings (vars, access paths, k in m indices)
   forofCounts: Map<string, number>;  // per-function for-of loops seen, by head name
 }
 
 function withEnv(ctx: Ctx, env: Env | null): Ctx {
   return { ...ctx, env };
+}
+
+function withFlow(ctx: Ctx, flow: FlowState): Ctx {
+  return flow === ctx.flow ? ctx : { ...ctx, flow };
+}
+
+function canonicalVarName(env: Env | null, name: string): string {
+  if (binding(env, name)) return name;
+  for (let e = env; e; e = e.parent) {
+    if (e.emittedName === name) return e.name;
+  }
+  return name;
+}
+
+function flowCtxOf(ctx: Ctx): FlowCtx {
+  return {
+    typeDecls: ctx.typeDecls,
+    typeParams: ctx.typeParams,
+    inSpec: ctx.inSpec,
+    canonicalVar: name => canonicalVarName(ctx.env, name),
+  };
+}
+
+function invalidateOptsOf(env: Env | null, typeDecls: TypeDeclInfo[]): InvalidateOpts {
+  return {
+    isDiscriminantWrite: (root, field) => {
+      const storage = lookup(env, root);
+      if (storage?.kind !== "user") return false;
+      const udecl = declOfKind(typeDecls, storage.name, "discriminated-union");
+      return udecl?.discriminant === field;
+    },
+  };
+}
+
+/** Flow-narrowed type of variable `name`, falling back to its declared `Env` type. */
+function lookupFlow(ctx: Ctx, name: string): Ty | undefined {
+  return lookupVarFlow(ctx.flow, name) ?? lookup(ctx.env, name);
 }
 
 // ── TS type → Ty ─────────────────────────────────────────────
@@ -237,14 +218,69 @@ function resolveRawType(ty: Ty, overrides: Map<string, string>, varName?: string
   return ty;
 }
 
+function joinIntNat(a: Ty, b: Ty): Ty | null {
+  if ((a.kind === "int" || a.kind === "nat") &&
+      (b.kind === "int" || b.kind === "nat")) {
+    if (isBigInt(a) !== isBigInt(b)) {
+      throw new Error("cannot mix number and bigint in a single expression (conflates number and bigint)");
+    }
+    return { ...a, kind: a.kind === "int" || b.kind === "int" ? "int" : "nat" };
+  }
+  return null;
+}
+
+function isNullableTy(ty: Ty): ty is Extract<Ty, { kind: "optional" | "nullish" }> {
+  return ty.kind === "optional" || ty.kind === "nullish";
+}
+
+/** True when two non-sentinel fallback payloads can share a single backend type
+ *  (prevents stamping heterogeneous `arr || flag` / `s ?? flag` with `left.ty.inner`). */
+function compatibleFallback(aRaw: Ty, bRaw: Ty, decls: TypeDeclInfo[]): boolean {
+  const a = expandAlias(aRaw, decls), b = expandAlias(isNullableTy(bRaw) ? bRaw.inner : bRaw, decls);
+  if (a.kind === "unknown" || b.kind === "unknown") return true;
+  if (a.kind === b.kind) return a.kind !== "user" || a.name === (b as { kind: "user"; name: string }).name;
+  const isNum = (t: Ty) => t.kind === "int" || t.kind === "nat" || t.kind === "real";
+  if (isNum(a) && isNum(b)) return true;
+  const userFits = (u: Ty, o: Ty): boolean => {
+    const d = u.kind === "user" ? declOfDotted(decls, u.name) : undefined;
+    if (d?.kind === "string-union") return o.kind === "string";
+    return d?.kind === "discriminated-union" && d.discriminant === "__isArray__" &&
+      !!d.variants?.some(v => v.fields[0]?.type && compatibleFallback(v.fields[0].type, o, decls));
+  };
+  return userFits(a, b) || userFits(b, a);
+}
+
+/** Propagate an `int` widening through value-forwarding fallback expressions
+ *  (`?:`, `??`, `||`) so nested branch temps do not stay typed as `nat` / `Option<nat>`. */
+function widenNatToInt(e: TExpr, targetPayload: Ty): TExpr {
+  const payload = isNullableTy(e.ty) ? e.ty.inner : e.ty;
+  if (targetPayload.kind !== "int" || payload.kind !== "nat") return e;
+  const ty = isNullableTy(e.ty) ? { ...e.ty, inner: targetPayload } : targetPayload;
+  if (e.kind === "conditional") return { ...e, then: widenNatToInt(e.then, targetPayload), else: widenNatToInt(e.else, targetPayload), ty };
+  if (e.kind === "nullish" || (e.kind === "binop" && e.op === "||")) return { ...e, left: widenNatToInt(e.left, targetPayload), right: widenNatToInt(e.right, targetPayload), ty };
+  return e;
+}
+
+/** Join a fallback expression's numeric type with `leftTy` (widening `nat` to
+ *  `int` across plain or nullable RHS types and nested fallbacks) while
+ *  rejecting mixed `number`/`bigint` and heterogeneous non-compatible types. */
+function joinFallbackNumeric(
+  leftTy: Ty, right: TExpr, fallbackTy: Ty, typeDecls?: TypeDeclInfo[],
+): { ty: Ty; right: TExpr } {
+  const inner = joinIntNat(leftTy, isNullableTy(right.ty) ? right.ty.inner : right.ty);
+  const ty = inner
+    ? (isNullableTy(right.ty) ? { ...right.ty, inner } : inner)
+    : (typeDecls && !compatibleFallback(leftTy, right.ty, typeDecls) ? { kind: "unknown" as const } : fallbackTy);
+  const payload = isNullableTy(ty) ? ty.inner : ty;
+  return { ty, right: widenNatToInt(right, payload) };
+}
+
 /** Infer a conditional's result type after its branches have been resolved or
  *  contextually coerced. `void` is `undefined`, `null` is `null`; mixing both
  *  sentinels yields `nullish<T>` so `null !== undefined` is preserved (#304). */
 function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
-  if ((thenTy.kind === "int" || thenTy.kind === "nat") &&
-      (elseTy.kind === "int" || elseTy.kind === "nat")) {
-    return { ...thenTy, kind: thenTy.kind === "int" || elseTy.kind === "int" ? "int" : "nat" };
-  }
+  const joinedNum = joinIntNat(thenTy, elseTy);
+  if (joinedNum) return joinedNum;
   const hasNull = (t: Ty) => t.kind === "null" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "null");
   const hasUndef = (t: Ty) => t.kind === "void" || t.kind === "nullish" || (t.kind === "optional" && optAbsent(t) === "undefined");
   const payloadOf = (t: Ty): Ty | null =>
@@ -255,7 +291,7 @@ function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
   if (bothNull || bothUndef) {
     const p1 = payloadOf(thenTy);
     const p2 = payloadOf(elseTy);
-    const inner = p1 ?? p2;
+    const inner = p1 && p2 ? (joinIntNat(p1, p2) ?? p1) : (p1 ?? p2);
     if (inner) {
       if (bothNull && bothUndef) return { kind: "nullish", inner };
       if (bothNull) return { kind: "optional", inner, absent: "null" };
@@ -281,6 +317,7 @@ function coerceStr(expr: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr 
   if (expr.kind === "conditional") {
     const then_ = coerceStr(expr.then, payloadTy, typeDecls);
     const else_ = coerceStr(expr.else, payloadTy, typeDecls);
+    if (then_ === expr.then && else_ === expr.else) return expr;
     return { ...expr, then: then_, else: else_, ty: conditionalResultTy(then_.ty, else_.ty) };
   }
   return expr;
@@ -292,7 +329,7 @@ function coerceStr(expr: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr 
 function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
   return {
     kind: "call", fn: { kind: "var", name: "Some", ty: optionalTy },
-    args: [value], ty: optionalTy, callKind: "pure",
+    args: [value], ty: optionalTy, callKind: "pure", intrinsic: true,
   };
 }
 
@@ -300,15 +337,8 @@ function wrapSome(value: TExpr, optionalTy: Ty): TExpr {
 function wrapNullishValue(value: TExpr, nullishTy: Ty): TExpr {
   return {
     kind: "call", fn: { kind: "var", name: "NullishValue", ty: nullishTy },
-    args: [value], ty: nullishTy, callKind: "pure",
+    args: [value], ty: nullishTy, callKind: "pure", intrinsic: true,
   };
-}
-
-/** Find the synth array-union TypeDecl named `name` (discriminant `__isArray__`). */
-function findSynthArrayUnion(name: string, typeDecls: TypeDeclInfo[]): TypeDeclInfo | null {
-  const decl = declOf(typeDecls, name);
-  if (decl?.kind === "discriminated-union" && decl.discriminant === "__isArray__") return decl;
-  return null;
 }
 
 /** Coerce `value` to `targetTy` at an assignment-position. Contextually types
@@ -367,6 +397,7 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         args: [value],
         ty: targetTy,
         callKind: "pure",
+        intrinsic: true,
       };
     }
     return wrapNullishValue(value, targetTy);
@@ -380,6 +411,7 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         args: [value],
         ty: targetTy,
         callKind: "pure",
+        intrinsic: true,
       };
     }
     if (value.ty.kind !== "optional") {
@@ -405,163 +437,8 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
   return value;
 }
 
-/** A negated presence check on a bare var (`v === undefined` / `!v`), via
- *  the shared condition analyzer (§4) on the *resolved* condition. Narrows
- *  the else-branch (or the rest of the block, after an early return). */
-function negatedVarPresence(cond: TExpr): { varName: string; innerTy: Ty } | null {
-  const f = presentFact(cond);
-  if (f && f.negated && f.scrutinee.kind === "var") {
-    return { varName: f.scrutinee.name, innerTy: f.innerTy };
-  }
-  return null;
-}
-
-/** Collect all optional narrowings from an early-return condition.
- *  Handles single checks (x === undefined) and compound || chains
- *  (x === undefined || y === undefined). */
-/** Extract field-path or optional-chain narrowings guaranteed after an early
- *  return (`if (d.b === undefined) return;` or `if (b?.tag !== 1) return;`, #354). */
-function collectEarlyReturnPathNarrowings(cond: TExpr, ctx: Ctx): NarrowedPath[] {
-  if (cond.kind === "binop" && cond.op === "||") {
-    return [
-      ...collectEarlyReturnPathNarrowings(cond.left, ctx),
-      ...collectEarlyReturnPathNarrowings(cond.right, ctx),
-    ];
-  }
-  // Negated field-path presence (and indexed-path presence in specs):
-  // `d.b === undefined`, `rs[0].v === undefined`, or `!d.b`
-  const f = presentFact(cond);
-  if (f && f.negated && (f.scrutinee.kind === "field" || (ctx.inSpec && f.scrutinee.kind === "index"))) {
-    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
-    if (path) return [{ path, narrowedTy: f.innerTy }];
-  }
-  // Optional-chain comparison with non-undefined: `b?.tag !== 1` or `1 !== b?.tag`
-  // If `b` were undefined, `b?.tag` is undefined !== 1 (true -> returns early),
-  // so after the early return `b` is definitely present.
-  if (cond.kind === "binop" && cond.op === "!==") {
-    const [ocSide, otherSide] = cond.left.kind === "optChain"
-      ? [cond.left, cond.right]
-      : cond.right.kind === "optChain"
-        ? [cond.right, cond.left]
-        : [null, null];
-    if (ocSide && otherSide && excludesUndefined(otherSide, ctx.typeDecls, ctx.typeParams) &&
-        ocSide.obj.ty.kind === "optional") {
-      const path = asTExprAccessPath(ocSide.obj);
-      if (path) return [{ path, narrowedTy: ocSide.obj.ty.inner }];
-    }
-  }
-  // Bare negated optional chain `!b?.flag` or `b?.tag === undefined`
-  if (cond.kind === "unop" && cond.op === "!" && cond.expr.kind === "optChain" && cond.expr.obj.ty.kind === "optional") {
-    const path = asTExprAccessPath(cond.expr.obj);
-    if (path) return [{ path, narrowedTy: cond.expr.obj.ty.inner }];
-  }
-  if (cond.kind === "binop" && cond.op === "===") {
-    const [ocSide, otherSide] = cond.left.kind === "optChain"
-      ? [cond.left, cond.right]
-      : cond.right.kind === "optChain"
-        ? [cond.right, cond.left]
-        : [null, null];
-    if (ocSide && otherSide && otherSide.kind === "var" && otherSide.name === "undefined" &&
-        ocSide.obj.ty.kind === "optional") {
-      const path = asTExprAccessPath(ocSide.obj);
-      if (path) return [{ path, narrowedTy: ocSide.obj.ty.inner }];
-    }
-  }
-  return [];
-}
-
-function collectEarlyReturnNarrowings(cond: TExpr): { varName: string; innerTy: Ty }[] {
-  if (cond.kind === "binop" && cond.op === "||") {
-    return [...collectEarlyReturnNarrowings(cond.left), ...collectEarlyReturnNarrowings(cond.right)];
-  }
-  const n = negatedVarPresence(cond);
-  return n ? [n] : [];
-}
-
-/** Narrow `ctx` under the assumption that `cond` evaluated to false (else
- *  branch of `if` / ternary, or continuation after a terminating `if`). */
-function narrowWhenFalse(cond: TExpr, ctx: Ctx): Ctx {
-  let out = ctx;
-  for (const n of collectEarlyReturnNarrowings(cond)) {
-    out = withEnv(out, refine(out.env, n.varName, n.innerTy));
-  }
-  for (const np of collectEarlyReturnPathNarrowings(cond, ctx)) {
-    if (np.path.steps.length === 0) {
-      out = withEnv(out, refine(out.env, np.path.rootVar, np.narrowedTy));
-    } else {
-      out = { ...out, narrowedPaths: [...out.narrowedPaths, np] };
-    }
-  }
-  const elseVariant = discriminantVariantWhen(cond, false, ctx);
-  if (elseVariant) {
-    out = { ...out, narrowedPaths: [...out.narrowedPaths, elseVariant] };
-  }
-  const elseSynth = synthVariantWhen(cond, false, ctx);
-  if (elseSynth) {
-    out = applyVariantNarrowing(out, elseSynth.path, elseSynth.unionTy, elseSynth.variant);
-  }
-  return withInAtoms(out, extractInAtomsNegated(cond));
-}
-
-/** Return the payload type of `variant` on a synth array-union (`__isArray__`),
- *  or null for non-synth types. */
-function synthVariantPayloadTy(ty: Ty, variant: string, ctx: Ctx): Ty | null {
-  if (ty.kind !== "user") return null;
-  const decl = findSynthArrayUnion(ty.name, ctx.typeDecls);
-  const f = decl?.variants?.find(v => v.name === variant)?.fields[0];
-  return f ? f.type : null;
-}
-
-/** Narrow a pure access path to a union variant in `ctx`. For synth array-unions
- *  (`__isArray__`), also narrows the path's flow type to the branch's payload
- *  type so array/string methods and checked projections fire uniformly. */
-function applyVariantNarrowing(ctx: Ctx, path: AccessPath, unionTy: Ty, variant: string): Ctx {
-  const payload = synthVariantPayloadTy(unionTy, variant, ctx);
-  if (payload) {
-    const nextPaths = [...ctx.narrowedPaths, { path, narrowedTy: payload, variant }];
-    if (path.steps.length === 0) {
-      return { ...withEnv(ctx, refine(ctx.env, path.rootVar, payload)), narrowedPaths: nextPaths };
-    }
-    return { ...ctx, narrowedPaths: nextPaths };
-  }
-  return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: unionTy, variant }] };
-}
-
-/** Synth array-union branch guaranteed by `Array.isArray(path)`, `!Array.isArray(path)`,
- *  or `typeof path === "string"` when `cond` evaluates to `truth`. */
-function synthVariantWhen(
-  cond: TExpr,
-  truth: boolean,
-  ctx: Ctx,
-): { path: AccessPath; unionTy: Ty; variant: "ArrayBranch" | "NonArrayBranch" } | null {
-  if (cond.kind === "unop" && cond.op === "!") return synthVariantWhen(cond.expr, !truth, ctx);
-  const condCtx = { decls: ctx.typeDecls, oc: { n: 0 } };
-  const arr = isArrayFact(cond, condCtx);
-  if (arr) {
-    const path = asTExprAccessPath(arr.scrutinee);
-    if (!path) return null;
-    return { path, unionTy: arr.scrutinee.ty, variant: truth ? "ArrayBranch" : "NonArrayBranch" };
-  }
-  const tof = typeofStringFact(cond, condCtx);
-  if (tof) {
-    const path = asTExprAccessPath(tof.scrutinee);
-    if (!path) return null;
-    return { path, unionTy: tof.scrutinee.ty, variant: truth ? "NonArrayBranch" : "ArrayBranch" };
-  }
-  return null;
-}
-
-/** Innermost narrowed union variant recorded for `path` in `ctx.narrowedPaths`. */
-function lookupNarrowedVariant(path: AccessPath, ctx: Ctx): string | undefined {
-  for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
-    const cand = ctx.narrowedPaths[i]!;
-    if (cand.variant && accessPathsEqual(cand.path, path)) return cand.variant;
-  }
-  return undefined;
-}
-
 /** Project narrowed union arguments to nominal records expected by a callee
- *  (`helper(sh)` → `helper({ n: sh.n })`), using `ctx.narrowedPaths` so it works
+ *  (`helper(sh)` → `helper({ n: sh.n })`), using `ctx.flow` so it works
  *  uniformly on live storage and after reassignment. */
 function projectStructuralCallArgs(args: TExpr[], paramTypes: Ty[], ctx: Ctx): TExpr[] {
   return args.map((arg, i) => {
@@ -572,7 +449,7 @@ function projectStructuralCallArgs(args: TExpr[], paramTypes: Ty[], ctx: Ctx): T
     if (!targetDecl?.fields) return arg;
     const argPath = asTExprAccessPath(arg);
     if (!argPath) return arg;
-    const variantName = lookupNarrowedVariant(argPath, ctx);
+    const variantName = lookupPathVariant(ctx.flow, argPath);
     if (!variantName) return arg;
     const unionDecl = declOfKind(ctx.typeDecls, arg.ty.name, "discriminated-union");
     const variant = unionDecl?.variants?.find(v => v.name === variantName);
@@ -595,154 +472,6 @@ function projectStructuralCallArgs(args: TExpr[], paramTypes: Ty[], ctx: Ctx): T
       ty: targetTy,
     };
   });
-}
-
-/** Variant guaranteed by a discriminant comparison (`path.kind === "lit"` or
- *  `!== "lit"`, either operand order, with optional `!`) when `cond` evaluates
- *  to `truth`. Exclusions narrow only when exactly one union variant remains. */
-function discriminantVariantWhen(cond: TExpr, truth: boolean, ctx: Ctx): NarrowedPath | null {
-  if (cond.kind === "unop" && cond.op === "!") return discriminantVariantWhen(cond.expr, !truth, ctx);
-  if (cond.kind !== "binop" || (cond.op !== "===" && cond.op !== "!==")) return null;
-  const field = cond.left.kind === "field" ? cond.left : cond.right.kind === "field" ? cond.right : null;
-  const label = cond.left.kind === "str" ? cond.left : cond.right.kind === "str" ? cond.right : null;
-  if (!field?.isDiscriminant || !label || field.obj.ty.kind !== "user") return null;
-  const path = asTExprAccessPath(field.obj);
-  if (!path) return null;
-  const matches = truth === (cond.op === "===");
-  if (matches) return { path, narrowedTy: field.obj.ty, variant: label.value };
-  const decl = findDecl(ctx, field.obj.ty.name);
-  const rem = decl?.discriminant === field.field ? remainingVariant(decl, [label.value]) : undefined;
-  return rem ? { path, narrowedTy: field.obj.ty, variant: rem.name } : null;
-}
-
-/** TExpr → AccessPath. When `allowIndex` is true, also accepts pure index
- *  subscripts (`rs[0].version`, `xs[i]`, `grid[i][j]`) for optional/nullish
- *  path narrowing lowered via checked reads. */
-function asTExprAccessPath(e: TExpr, allowIndex = false): AccessPath | null {
-  if (e.kind === "var") return { rootVar: e.name, steps: [] };
-  if (e.kind === "checkedUnwrap") return asTExprAccessPath(e.expr, allowIndex);
-  if (e.kind === "field") {
-    return extendAccessPathField(asTExprAccessPath(e.obj, allowIndex), e.field);
-  }
-  if (allowIndex && e.kind === "index") {
-    return extendAccessPathIndex(asTExprAccessPath(e.obj, true), e.idx);
-  }
-  return null;
-}
-
-/** Walk `e` collecting top-level `k in m` atoms where both sides are pure
- *  access paths and the right side is map-typed. Descends through `&&` only.
- *  Does NOT descend into `==>`, `||`, negation, `forall`, or `exists` — in
- *  those positions an atom is only conditionally known (or a premise, not a
- *  conclusion), so treating it as always-true in the enclosing scope would
- *  be unsound. */
-function extractInAtoms(e: TExpr): NarrowedIndex[] {
-  if (e.kind === "binop" && e.op === "in" && e.right.ty.kind === "map") {
-    const obj = asTExprAccessPath(e.right);
-    const idx = asTExprAccessPath(e.left);
-    if (obj && idx) return [{ obj, idx }];
-    return [];
-  }
-  if (e.kind === "binop" && e.op === "&&") {
-    return [...extractInAtoms(e.left), ...extractInAtoms(e.right)];
-  }
-  return [];
-}
-
-/** Extract `k in m` atoms that hold when `e` is *false*. Currently only
- *  strips an outer `!` and hands the inner to `extractInAtoms`; that covers
- *  `if (!(k in m)) ...` for the else-branch and early-return patterns.
- *  De Morgan over `||` / nested `!(a && b)` not handled yet. */
-function extractInAtomsNegated(e: TExpr): NarrowedIndex[] {
-  if (e.kind === "unop" && e.op === "!") return extractInAtoms(e.expr);
-  return [];
-}
-
-/** Extend a Ctx with `k in m` atoms. Deduplicates against existing atoms. */
-function withInAtoms(ctx: Ctx, atoms: NarrowedIndex[]): Ctx {
-  if (atoms.length === 0) return ctx;
-  const existing = ctx.narrowedIndices;
-  const added: NarrowedIndex[] = [];
-  for (const a of atoms) {
-    if (!existing.some(e => accessPathsEqual(e.obj, a.obj) && accessPathsEqual(e.idx, a.idx))) {
-      added.push(a);
-    }
-  }
-  if (added.length === 0) return ctx;
-  return { ...ctx, narrowedIndices: [...existing, ...added] };
-}
-
-/** Walk an `&&` chain of `e !== undefined` checks on the *resolved*
- *  condition, returning a Ctx with all narrowings applied. Earlier checks
- *  are in scope for later checks (the right conjunct was already resolved
- *  under the left's narrowings by the `&&` case of resolveExpr). Consults
- *  the shared condition analyzer (§4): a positive presence fact on a bare
- *  var extends the env; on a pure field path it extends `narrowedPaths`. */
-function collectAndChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
-  if (cond.kind === "binop" && cond.op === "&&") {
-    const leftCtx = collectAndChainNarrowings(cond.left, ctx);
-    return collectAndChainNarrowings(cond.right, leftCtx);
-  }
-  const f = presentFact(cond);
-  if (f && !f.negated) {
-    if (f.scrutinee.kind === "var") {
-      return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
-    }
-    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
-    if (path) {
-      return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
-    }
-    return ctx;
-  }
-  // Positive discriminant check (`x.kind === "bool"`, `"bool" === x.kind`, or
-  // `x.kind !== "other"` on a 2-variant union): record the variant so field
-  // reads on the path resolve against that variant's field types.
-  const dv = discriminantVariantWhen(cond, true, ctx);
-  if (dv) {
-    return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, dv] };
-  }
-  const sv = synthVariantWhen(cond, true, ctx);
-  if (sv) {
-    return applyVariantNarrowing(ctx, sv.path, sv.unionTy, sv.variant);
-  }
-  const vf = variantFact(cond, { decls: ctx.typeDecls, oc: { n: 0 } });
-  if (vf) {
-    const path = asTExprAccessPath(vf.scrutinee);
-    if (path) {
-      return applyVariantNarrowing(ctx, path, vf.scrutinee.ty, vf.variant);
-    }
-  }
-  return ctx;
-}
-
-/** Walk an `||` chain of negated presence checks (`x === undefined || a.b === undefined || ...`)
- *  on the resolved left operand, returning a Ctx where those paths are narrowed
- *  for evaluating the right operand of `||` (since the RHS only runs when the
- *  LHS was false). Mirrors `collectAndChainNarrowings`. */
-function collectOrChainNarrowings(cond: TExpr, ctx: Ctx): Ctx {
-  if (cond.kind === "binop" && cond.op === "||") {
-    const leftCtx = collectOrChainNarrowings(cond.left, ctx);
-    return collectOrChainNarrowings(cond.right, leftCtx);
-  }
-  const f = presentFact(cond);
-  if (f && f.negated) {
-    if (f.scrutinee.kind === "var") {
-      return withEnv(ctx, refine(ctx.env, f.scrutinee.name, f.innerTy));
-    }
-    const path = asTExprAccessPath(f.scrutinee, ctx.inSpec);
-    if (path) {
-      return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, { path, narrowedTy: f.innerTy }] };
-    }
-  }
-  const dv = discriminantVariantWhen(cond, false, ctx);
-  if (dv) {
-    return { ...ctx, narrowedPaths: [...ctx.narrowedPaths, dv] };
-  }
-  const sv = synthVariantWhen(cond, false, ctx);
-  if (sv) {
-    return applyVariantNarrowing(ctx, sv.path, sv.unionTy, sv.variant);
-  }
-  return ctx;
 }
 
 /** TS reference types that become value types in Dafny/Lean — const bindings need mutable var. */
@@ -911,7 +640,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
   // array.includes(k) — registry `argIsKey`) where k is our variable
   if (body.kind === "call" && body.fn.kind === "field" &&
       body.args.length === 1 && body.args[0].kind === "var" && body.args[0].name === varName) {
-    const objTy = lookup(ctx.env, body.fn.obj.kind === "var" ? body.fn.obj.name : "");
+    const objTy = lookupFlow(ctx, body.fn.obj.kind === "var" ? body.fn.obj.name : "");
     const id = objTy ? recognizeBuiltin(objTy, body.fn.field) : null;
     if (id && builtinSpec(id).argIsKey && objTy) {
       if (objTy.kind === "map") return objTy.key;
@@ -954,7 +683,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
 
 function classifyCall(fn: RawExpr, ctx: Ctx): CallKind {
   if (fn.kind === "var" && binding(ctx.env, fn.name))
-    return lookup(ctx.env, fn.name)?.kind === "fn" ? "pure" : "method";
+    return lookupFlow(ctx, fn.name)?.kind === "fn" ? "pure" : "method";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Math") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "Array" && fn.field === "isArray") return "pure";
   if (fn.kind === "field" && fn.obj.kind === "var" && fn.obj.name === "String" && fn.field === "fromCharCode") return "pure";
@@ -1066,7 +795,6 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
     const frame: Env = {
       name: p.name, parent: env,
       ty: paramTy,
-      storageTy: paramTy,
       onRead: () => {
         captures?.add(i);
         // A forward reference must never resolve to an outer variable if
@@ -1148,7 +876,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
   // than silently capturing an unrelated outer binding. No source call moves.
   for (const [i, p] of pending) emit(i, p.init);
   const returnTy: Ty = e.returnTy ?? { kind: "unknown" };
-  const lambdaCtx = { ...ctx, env, inLambda: true, returnTy };
+  const lambdaCtx = { ...ctx, env, flow: leaveScope(ctx.flow, e.params.map(p => p.name)), inLambda: true, returnTy };
   const body = [...prefix, ...(Array.isArray(e.body) ? resolveBlock(e.body, lambdaCtx)
     : [{ kind: "return" as const, value: resolveExpr(e.body, lambdaCtx) }])];
   const arity = Math.max(baseArity, used.lastIndexOf(true) + 1);
@@ -1511,12 +1239,16 @@ function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
 }
 
 /** Look up the type of `field` on `objTy`. Returns `unknown` if not found. */
-function lookupFieldTy(objTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscriminant: boolean } {
+function lookupFieldTy(rawObjTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscriminant: boolean } {
+  const objTy = expandAlias(rawObjTy, ctx.typeDecls);
   if (field === "length" && (objTy.kind === "array" || objTy.kind === "string")) {
     return { ty: { kind: "nat" }, isDiscriminant: false };
   }
   if (field === "size" && (objTy.kind === "map" || objTy.kind === "set")) {
     return { ty: { kind: "nat" }, isDiscriminant: false };
+  }
+  if (ctx.inSpec && field === "keys" && objTy.kind === "map") {
+    return { ty: { kind: "set", elem: objTy.key }, isDiscriminant: false };
   }
   if (objTy.kind === "user") {
     const baseTyName = objTy.name;
@@ -1710,7 +1442,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         throw new Error(`cannot materialize callback rest parameter '${e.name}'; use its length or a constant indexed read`);
       }
       entry?.onRead?.();
-      return entry?.value ?? { kind: "var", name: entry?.emittedName ?? e.name, ty: entry?.ty ?? { kind: "unknown" } };
+      return entry?.value ?? {
+        kind: "var",
+        name: entry?.emittedName ?? e.name,
+        ty: lookupVarFlow(ctx.flow, entry?.name ?? e.name) ?? entry?.ty ?? { kind: "unknown" },
+      };
     }
 
     case "num":
@@ -1746,20 +1482,21 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let rightCtx = ctx;
       let rawRight = e.right;
       if (e.op === "&&" || e.op === "==>") {
-        rightCtx = withInAtoms(collectAndChainNarrowings(left, ctx), extractInAtoms(left));
+        rightCtx = withFlow(ctx, assume(ctx.flow, left, true, flowCtxOf(ctx)));
       } else if (e.op === "||") {
         // Preserve direct single-optional var comparisons (`opt === null || x < opt`,
         // `excludeTag === undefined || getTagId(t) !== excludeTag`) for transform's
         // native mirrored match lowering, as long as the non-optional side doesn't
         // also depend on a variable narrowed by `left` and neither side is `Nullish<T>`;
         // narrow all other RHS shapes via checked reads.
-        const orCtx = collectOrChainNarrowings(left, ctx);
+        const orFlow = assume(ctx.flow, left, false, flowCtxOf(ctx));
         const narrowedVars = new Set<string>();
-        for (let cur = orCtx.env; cur && cur !== ctx.env; cur = cur.parent) {
-          narrowedVars.add(cur.name);
+        for (const [k, v] of orFlow.vars) {
+          const prev = ctx.flow.vars.get(k);
+          if (!prev || !tyEqual(prev, v)) narrowedVars.add(k);
         }
-        const leftTy = rawRight.kind === "binop" && rawRight.left.kind === "var" ? lookup(ctx.env, rawRight.left.name) : undefined;
-        const rightTy = rawRight.kind === "binop" && rawRight.right.kind === "var" ? lookup(ctx.env, rawRight.right.name) : undefined;
+        const leftTy = rawRight.kind === "binop" && rawRight.left.kind === "var" ? lookupFlow(ctx, rawRight.left.name) : undefined;
+        const rightTy = rawRight.kind === "binop" && rawRight.right.kind === "var" ? lookupFlow(ctx, rawRight.right.name) : undefined;
         const leftIsOptVar = leftTy?.kind === "optional" && !leftTy.fromNullish;
         const rightIsOptVar = rightTy?.kind === "optional" && !rightTy.fromNullish;
         const isDirectSingleOptCmp =
@@ -1768,7 +1505,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           (leftIsOptVar !== rightIsOptVar) &&
           !rawExprMentionsAny(leftIsOptVar ? rawRight.right : rawRight.left, narrowedVars);
         if (!isDirectSingleOptCmp) {
-          rightCtx = orCtx;
+          rightCtx = withFlow(ctx, orFlow);
         }
       }
       if ((e.op === "===" || e.op === "!==" || e.op === "==" || e.op === "!=") &&
@@ -1806,13 +1543,23 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             : { kind: "optional", inner: left.ty.inner };
         } else if (e.right.kind === "var" && e.right.name === "null") {
           ty = { kind: "optional", inner: left.ty.inner, absent: "null" };
-        } else if (right.ty.kind === "optional" || right.ty.kind === "nullish") {
-          ty = right.ty;
         } else {
-          ty = left.ty.inner;
+          const fallbackTy = (right.ty.kind === "optional" || right.ty.kind === "nullish") ? right.ty : left.ty.inner;
+          ({ ty, right } = joinFallbackNumeric(left.ty.inner, right, fallbackTy, ctx.typeDecls));
         }
       }
-      else if (e.op === "||") ty = right.ty;
+      else if (e.op === "||" && (
+        left.ty.kind === "int" || left.ty.kind === "nat" ||
+        left.ty.kind === "string" || left.ty.kind === "bool" ||
+        (left.kind === "index" && left.obj.ty.kind === "map" && left.ty.kind !== "unknown")
+      ) && e.right.kind === "var" && (e.right.name === "undefined" || e.right.name === "null")) {
+        ty = e.right.name === "null"
+          ? { kind: "optional", inner: left.ty, absent: "null" }
+          : { kind: "optional", inner: left.ty };
+      }
+      else if (e.op === "||") {
+        ({ ty, right } = joinFallbackNumeric(left.ty, right, right.ty));
+      }
       else if (e.op === "/") {
         // `number / number` is real (floating-point) division: 3 / 2 === 1.5,
         // never 1 — an integer quotient requires an explicit Math.floor (which
@@ -1860,7 +1607,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     case "unop": {
       let expr = resolveExpr(e.expr, ctx);
       if (e.op === "typeof" && expr.kind === "var") {
-        const storage = storageLookup(ctx.env, expr.name);
+        const storage = lookup(ctx.env, expr.name);
         if (storage?.kind === "user" && findSynthArrayUnion(storage.name, ctx.typeDecls)) {
           expr = { ...expr, ty: storage };
         }
@@ -1894,15 +1641,18 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const b = resolveExpr(e.args[1], ctx);
         // Let the backend check argument types, including calls to proof helpers.
         const fn: TExpr = { kind: "var", name: "Perm", ty: { kind: "unknown" } };
-        return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure" };
+        return { kind: "call", fn, args: [a, b], ty: { kind: "bool" }, callKind: "pure", intrinsic: true };
       }
-      // Extern dispatch: `NS.method(args)` where NS.method is declared via
-      // `//@ extern`. Rewrite into a flat-name call (`NS_method(args)`) so the
-      // rest of the pipeline sees an ordinary named call. Pure externs remain
-      // expressions; `//@ impure` externs are lifted as method calls.
-      if (e.fn.kind === "field" && e.fn.obj.kind === "var") {
-        const qualified = `${e.fn.obj.name}.${e.fn.field}`;
-        const ext = ctx.externs.get(qualified);
+      // Extern dispatch: `NS.method(args)` / `a.b.method(args)` where the dotted
+      // callee is declared via `//@ extern` or cross-file auto-extern, and the
+      // root identifier is not shadowed by a local or parameter binding. Rewrite
+      // into a flat-name call (`a_b_method(args)`) so the rest of the pipeline
+      // sees an ordinary named call. Pure externs remain expressions; `//@ impure`
+      // externs are lifted as method calls.
+      if (e.fn.kind === "field") {
+        const qualified = rawCalleeName(e.fn);
+        const root = rawCalleeRoot(e.fn);
+        const ext = qualified && root && !binding(ctx.env, root) ? ctx.externs.get(qualified) : undefined;
         if (ext) {
           if (ext.impure && ctx.inSpec)
             throw new Error(`impure extern ${qualified} cannot be called from a specification`);
@@ -1950,9 +1700,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // arguments even when `x` was already narrowed in flow typing.
       if (fn.kind === "field" && fn.field === "isArray" &&
           fn.obj.kind === "var" && fn.obj.name === "Array" && args.length === 1 && args[0].kind === "var") {
-        const storage = storageLookup(ctx.env, args[0].name);
+        const storage = lookup(ctx.env, args[0].name);
         if (storage?.kind === "user" && findSynthArrayUnion(storage.name, ctx.typeDecls)) {
           args = [{ ...args[0], ty: storage }];
+        }
+      }
+      if (builtinId === "string.replace") {
+        if (args.length !== 2 || args[0].ty.kind !== "string" || args[1].ty.kind !== "string") {
+          throw new Error("string.replace() requires two string arguments (RegExp searches and replacer functions are not supported)");
         }
       }
       let ty = inferMethodReturnTy(fn, args, ctx);
@@ -1981,8 +1736,12 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
-      return { kind: "call", fn, args, ty, callKind: classifyCall(e.fn, ctx),
+      const isFnField = fn.kind === "field" && fn.ty.kind === "fn" && !builtinId &&
+        !isMethodField(fn.obj.ty, fn.field, fn.ofVariant, ctx);
+      const callKind: CallKind = isFnField ? "pure" : classifyCall(e.fn, ctx);
+      return { kind: "call", fn, args, ty, callKind,
         ...(builtinId ? { builtinId } : {}),
+        ...(isFnField ? { fnField: true as const } : {}),
         ...(paramTypes ? { paramTys: paramTypes } : {}),
         ...(isTopLevelFn ? { topLevelFn: true as const } : {}) };
     }
@@ -2021,9 +1780,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         idx = coerceToTargetTy(idx, obj.ty.key, ctx.typeDecls);
         const objPath = asTExprAccessPath(obj);
         const idxPath = asTExprAccessPath(idx);
-        const narrowed = Boolean(objPath && idxPath && ctx.narrowedIndices.some(
-          n => accessPathsEqual(n.obj, objPath) && accessPathsEqual(n.idx, idxPath)
-        ));
+        const narrowed = Boolean(objPath && idxPath && hasNarrowedIndex(ctx.flow, objPath, idxPath));
         if (narrowed) narrowedMapKey = true;
         // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
         // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
@@ -2033,16 +1790,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         if (recIdx) return recIdx;
         idxTy = { kind: "unknown" as const };
       }
-      if (ctx.inSpec && ctx.narrowedPaths.length > 0) {
+      if (ctx.inSpec && ctx.flow.paths.length > 0) {
         const myPath = extendAccessPathIndex(asTExprAccessPath(obj, true), idx);
-        if (myPath) {
-          for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
-            if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
-              idxTy = ctx.narrowedPaths[i]!.narrowedTy;
-              break;
-            }
-          }
-        }
+        const pathTy = myPath ? lookupPathTy(ctx.flow, myPath) : undefined;
+        if (pathTy) idxTy = pathTy;
       }
       return { kind: "index", obj, idx, ty: idxTy, ...(narrowedMapKey ? { narrowedMapKey } : {}) };
     }
@@ -2058,37 +1809,26 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
       // Check narrowed path context (from conditional optional/nullish checks).
       // Applies when the current field-access forms a pure access path (including
-      // pure index subscripts in spec contexts) present in `narrowedPaths`.
-      if (ctx.narrowedPaths.length > 0) {
+      // pure index subscripts in spec contexts) present in `ctx.flow.paths`.
+      if (ctx.flow.paths.length > 0) {
         const myPath = extendAccessPathField(asTExprAccessPath(obj, ctx.inSpec), e.field);
-        if (myPath) {
-          for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
-            if (accessPathsEqual(ctx.narrowedPaths[i]!.path, myPath)) {
-              ty = ctx.narrowedPaths[i]!.narrowedTy;
-              break;
-            }
-          }
-        }
+        const pathTy = myPath ? lookupPathTy(ctx.flow, myPath) : undefined;
+        if (pathTy) ty = pathTy;
       }
 
       // A variant narrowing on the object pins `ofVariant` (even when `myPath`
-      // itself was also narrowed in `narrowedPaths`, e.g. a nested union) and
+      // itself was also narrowed in `ctx.flow.paths`, e.g. a nested union) and
       // supplies the field's type when not already narrowed.
       let ofVariant: string | undefined;
-      if (ctx.narrowedPaths.length > 0 && obj.ty.kind === "user") {
+      const expandedObjTy = expandAlias(obj.ty, ctx.typeDecls);
+      if (ctx.flow.paths.length > 0 && expandedObjTy.kind === "user") {
         const objPath = asTExprAccessPath(obj);
-        let np: NarrowedPath | undefined;
-        if (objPath) {
-          for (let i = ctx.narrowedPaths.length - 1; i >= 0; i--) {
-            const cand = ctx.narrowedPaths[i]!;
-            if (cand.variant && accessPathsEqual(cand.path, objPath)) { np = cand; break; }
-          }
-        }
-        if (np?.variant) {
-          const decl = findDecl(ctx, obj.ty.name);
-          const f = decl?.variants?.find(v => v.name === np.variant)?.fields.find(f => f.name === e.field);
+        const variantName = objPath ? lookupPathVariant(ctx.flow, objPath) : undefined;
+        if (variantName) {
+          const decl = findDecl(ctx, expandedObjTy.name);
+          const f = decl?.variants?.find(v => v.name === variantName)?.fields.find(f => f.name === e.field);
           if (f?.type) {
-            ofVariant = np.variant;
+            ofVariant = variantName;
             if (ty.kind === "unknown") ty = f.type;
           }
         }
@@ -2100,7 +1840,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         isDiscriminant = lookup.isDiscriminant;
       }
 
-      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant };
+      return { kind: "field", obj, field: e.field, ty, isDiscriminant, ofVariant,
+        ...(e.intrinsicField ? { intrinsicField: e.intrinsicField } : {}) };
     }
 
     case "nullish": {
@@ -2124,11 +1865,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // `??` is only total when its default is: with a nullable/null/undefined
       // right operand (`x ?? undefined`, `ruleA(e) ?? ruleB(e) ?? null`), the
       // result keeps the right operand's nullability.
-      let ty: Ty = inner;
-      if (right.ty.kind === "optional" || right.ty.kind === "nullish") ty = right.ty;
-      else if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) ty = { kind: "optional", inner };
-      else if (right.ty.kind === "null" || (right.kind === "var" && right.name === "null")) ty = { kind: "optional", inner, absent: "null" };
-      return { kind: "nullish", left, right, ty };
+      if (right.ty.kind === "void" || (right.kind === "var" && right.name === "undefined")) {
+        return { kind: "nullish", left, right, ty: { kind: "optional", inner } };
+      }
+      if (right.ty.kind === "null" || (right.kind === "var" && right.name === "null")) {
+        return { kind: "nullish", left, right, ty: { kind: "optional", inner, absent: "null" } };
+      }
+      const fallbackTy = (right.ty.kind === "optional" || right.ty.kind === "nullish") ? right.ty : inner;
+      const joined = joinFallbackNumeric(inner, right, fallbackTy, ctx.typeDecls);
+      return { kind: "nullish", left, right: joined.right, ty: joined.ty };
     }
 
     case "optChain": {
@@ -2141,11 +1886,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const isObjArrayIndex = obj.kind === "index" && obj.obj.ty.kind === "array";
       const isObjNullable = obj.ty.kind === "optional" || obj.ty.kind === "nullish";
       let stepInTy = (obj.ty.kind === "optional" || obj.ty.kind === "nullish") ? obj.ty.inner : obj.ty;
+      // Computed keys and call arguments only run with the receiver present.
+      if (isObjNullable) ctx = withFlow(ctx, assumePresent(ctx.flow, obj, stepInTy, flowCtxOf(ctx)));
       const chain: import("./typedir.js").TChainStep[] = [];
       for (const step of e.chain) {
         if (step.kind === "field") {
           const fieldTy = lookupFieldTy(stepInTy, step.name, ctx).ty;
-          chain.push({ kind: "field", name: step.name, ty: fieldTy });
+          chain.push({ kind: "field", name: step.name, ty: fieldTy,
+            ...(step.intrinsicField ? { intrinsicField: step.intrinsicField } : {}) });
           stepInTy = fieldTy;
         } else if (step.kind === "index") {
           let idx = resolveExpr(step.idx, ctx);
@@ -2386,7 +2134,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
               spreadOfVariant = spread.ofVariant;
             } else {
               const spPath = asTExprAccessPath(spread);
-              spreadOfVariant = spPath ? lookupNarrowedVariant(spPath, ctx) : undefined;
+              spreadOfVariant = spPath ? lookupPathVariant(ctx.flow, spPath) : undefined;
             }
           }
           const tagRaw = e.fields.find(f => f.name === udecl.discriminant)?.value;
@@ -2418,14 +2166,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // machinery (env lookup, optional checks, path matching) just works.
       // The env in ensuresCtx is pre-seeded with "\result" → returnTy.
       if (!ctx.allowResult) throw new Error("\\result is only valid in ensures");
-      return { kind: "var", name: "\\result", ty: lookup(ctx.env, "\\result") ?? ctx.returnTy };
+      return { kind: "var", name: "\\result", ty: lookupFlow(ctx, "\\result") ?? ctx.returnTy };
 
     case "forall": {
       const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
       const qName = bound.emittedName ?? e.var;
-      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
       return { kind: "forall", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
@@ -2434,7 +2182,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
       const qName = bound.emittedName ?? e.var;
-      const bodyCtx: Ctx = { ...withEnv(ctx, bound), narrowedPaths: dropShadowedNarrowedPaths(ctx.narrowedPaths, [e.var, qName]) };
+      const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
       return { kind: "exists", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
@@ -2484,7 +2232,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // function's), so return-position record literals in the body resolve to
       // their named type rather than an anonymous tuple.
       const lambdaReturnTy: Ty = e.returnTy ?? { kind: "unknown" };
-      const lambdaCtx = { ...withEnv(ctx, lambdaEnv), inLambda: true, returnTy: lambdaReturnTy };
+      const lambdaCtx = { ...withEnv(ctx, lambdaEnv), flow: leaveScope(ctx.flow, params.map(p => p.name)), inLambda: true, returnTy: lambdaReturnTy };
       // Body: expression (wrap in return stmt) or statement block
       const body = Array.isArray(e.body)
         ? resolveBlock(e.body, lambdaCtx)
@@ -2505,15 +2253,17 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // with method calls or index ops (bind-first required).
       // For &&-chains, all positive checks narrow the then-branch; earlier
       // checks are in scope when resolving later ones.
-      const thenCtx = withInAtoms(collectAndChainNarrowings(cond, ctx), extractInAtoms(cond));
-      const elseCtx = narrowWhenFalse(cond, ctx);
+      const fCtx = flowCtxOf(ctx);
+      const thenCtx = withFlow(ctx, assume(ctx.flow, cond, true, fCtx));
+      const elseCtx = withFlow(ctx, assume(ctx.flow, cond, false, fCtx));
 
       let then_ = resolveExpr(e.then, thenCtx);
       let else_ = resolveExpr(e.else, elseCtx);
       then_ = coerceStr(then_, else_.ty, ctx.typeDecls);
       else_ = coerceStr(else_, then_.ty, ctx.typeDecls);
       const ty = conditionalResultTy(then_.ty, else_.ty);
-      return { kind: "conditional", cond, then: then_, else: else_, ty };
+      const p = isNullableTy(ty) ? ty.inner : ty;
+      return { kind: "conditional", cond, then: widenNatToInt(then_, p), else: widenNatToInt(else_, p), ty };
     }
 
     case "setFromArray": {
@@ -2526,7 +2276,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       assertSetSourceCompatible(arrTy.elem, e.elemType, ctx.typeDecls, "array", isEmptyLit);
       const elemTy = arrTy.elem.kind === "unknown" && targetElem ? targetElem : arrTy.elem;
       const fn: TExpr = { kind: "var", name: "SetFromSeq", ty: { kind: "unknown" } };
-      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure" };
+      return { kind: "call", fn, args: [arr], ty: { kind: "set", elem: elemTy }, callKind: "pure", intrinsic: true };
     }
 
     case "setClone": {
@@ -2599,17 +2349,26 @@ function resolveSpec(spec: string, ctx: Ctx): TExpr {
   return resolveExpr(parseExpr(spec), ctx);
 }
 
-function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TExpr[] {
+function resolveSpecs(
+  specs: string[],
+  ctx: Ctx,
+  threadAcrossSpecs: "none" | "indices" | "all" = "none",
+): TExpr[] {
   const result: TExpr[] = [];
   let specCtx = ctx;
   for (const spec of specs) {
     let clauseCtx = specCtx;
+    const specResolved: TExpr[] = [];
     for (const clause of splitConj(parseExpr(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
-      clauseCtx = withInAtoms(collectAndChainNarrowings(resolved, clauseCtx), extractInAtoms(resolved));
+      specResolved.push(resolved);
+      clauseCtx = withFlow(clauseCtx, assume(clauseCtx.flow, resolved, true, flowCtxOf(clauseCtx)));
     }
-    if (threadAcrossSpecs) specCtx = clauseCtx;
+    if (threadAcrossSpecs === "all") specCtx = clauseCtx;
+    else if (threadAcrossSpecs === "indices") {
+      specCtx = withFlow(specCtx, addInAtoms(specCtx.flow, specResolved.flatMap(extractInAtoms)));
+    }
   }
   return result;
 }
@@ -2631,143 +2390,105 @@ function rawExprMentionsAny(e: RawExpr, names: Set<string>): boolean {
   return hit;
 }
 
-/** Collect root variable names assigned anywhere in `stmts` (both direct
- *  assignments `x = ...` and dotted field writes `x.f = ...`). */
-function collectAssignedRootsRaw(stmts: RawStmt[], out = new Set<string>()): Set<string> {
-  walkRawStmts(stmts, s => { if (s.kind === "assign") out.add(s.target.split(".")[0]!); });
-  return out;
+function resolveIfWithFlow(
+  s: Extract<RawStmt, { kind: "if" }>,
+  ctx: Ctx,
+): { stmt: TStmt; merged: FlowExit } {
+  const resolvedCond = resolveExpr(s.cond, ctx);
+  const fCtx = flowCtxOf(ctx);
+  const invOpts = invalidateOptsOf(ctx.env, ctx.typeDecls);
+  const thenFlow = invalidate(assume(ctx.flow, resolvedCond, true, fCtx), [], s.cond, invOpts);
+  const elseFlow = invalidate(assume(ctx.flow, resolvedCond, false, fCtx), [], s.cond, invOpts);
+  const thenRes = resolveBlockWithFlow(s.then, withFlow(ctx, thenFlow));
+  const elseRes = s.else.length > 0
+    ? resolveBlockWithFlow(s.else, withFlow(ctx, elseFlow))
+    : { stmts: [] as TStmt[], exit: elseFlow as FlowExit };
+  return {
+    stmt: { kind: "if", cond: resolvedCond, then: thenRes.stmts, else: elseRes.stmts },
+    merged: join(thenRes.exit, elseRes.exit),
+  };
 }
 
-/** True when `npPath` is at or below dotted `target` (e.g. target `"b.count"`
- *  invalidates `b.count` and `b.count.x`, but preserves `b` itself). */
-function pathAtOrBelowTarget(npPath: AccessPath, target: string): boolean {
-  const parts = target.split(".");
-  if (npPath.rootVar !== parts[0]) return false;
-  const targetFields = parts.slice(1);
-  if (npPath.steps.length < targetFields.length) return false;
-  return targetFields.every((f, i) => {
-    const step = npPath.steps[i]!;
-    return step.kind === "field" && step.name === f;
-  });
-}
-
-/** Collect whole-variable assignment roots and dotted field-write targets
- *  separately, so sub-field writes (`sh.y = 10`) do not drop the parent's
- *  discriminated-union variant narrowing while whole-var writes (`sh = ...`) do. */
-function collectAssignedTargetsRaw(
-  stmts: RawStmt[],
-  wholeRoots = new Set<string>(),
-  dottedTargets = new Set<string>(),
-): { wholeRoots: Set<string>; dottedTargets: Set<string> } {
-  walkRawStmts(stmts, s => {
-    if (s.kind === "assign") {
-      if (s.target.includes(".")) dottedTargets.add(s.target);
-      else wholeRoots.add(s.target);
-    }
-  });
-  return { wholeRoots, dottedTargets };
-}
-
-/** Restore any narrowed optional/nullish/synth-union variable in `wholeRoots`
- *  back to its declared `storageTy`, drop `narrowedPaths` rooted at `wholeRoots`,
- *  and drop `narrowedPaths` at or below any `dottedTargets` (preserving parent
- *  discriminated-union variants on sub-field writes). */
-function invalidateNarrowings(
-  env: Env | null,
-  narrowedPaths: NarrowedPath[],
-  wholeRoots: Set<string>,
-  dottedTargets: Set<string>,
-  typeDecls: TypeDeclInfo[],
-): { env: Env | null; narrowedPaths: NarrowedPath[] } {
-  if (wholeRoots.size === 0 && dottedTargets.size === 0) return { env, narrowedPaths };
-  let nextEnv = env;
-  for (const root of wholeRoots) {
-    const cur = lookup(nextEnv, root);
-    const storage = storageLookup(nextEnv, root);
-    const isNarrowableStorage = storage?.kind === "optional" || storage?.kind === "nullish" ||
-      (storage?.kind === "user" && !!findSynthArrayUnion(storage.name, typeDecls));
-    if (isNarrowableStorage && cur && !tyEqual(cur, storage)) {
-      nextEnv = refine(nextEnv, root, storage);
-    }
-  }
-  const nextPaths = narrowedPaths.filter(np => {
-    if (wholeRoots.has(np.path.rootVar)) return false;
-    for (const dt of dottedTargets) {
-      if (pathAtOrBelowTarget(np.path, dt)) return false;
-    }
-    return true;
-  });
-  return { env: nextEnv, narrowedPaths: nextPaths };
-}
-
-/** True if `stmts` definitely assigns a non-optional/non-nullish value
- *  to `varName` (without subsequently clearing or shadowing it) on every
- *  non-terminating exit path. Used for `#340` assignment narrowing:
- *  `if (v === undefined) { v = 6; } return v + 3;`. */
-function definitelyAssignsNonOptional(stmts: RawStmt[], varName: string, ctx: Ctx): boolean {
-  let assigned = false;
-  let env = ctx.env;
-  const targetStorage = storageLookup(env, varName);
-  for (const st of stmts) {
-    if (isTerminatorKind(st.kind)) return true;
-    if (st.kind === "let") {
-      // Inner `let` shadowing `varName` prevents outer assignment tracking.
-      if (st.name === varName) return assigned;
-      const [, nextEnv] = resolveStmt(st, { ...ctx, env });
-      env = nextEnv;
-      continue;
-    }
-    if (st.kind === "assign" && st.target === varName) {
-      if (st.value.kind === "var" && (st.value.name === "undefined" || st.value.name === "null")) {
-        assigned = false;
-      } else {
-        const rhsCtx: Ctx = { ...ctx, env, returnTy: targetStorage ?? ctx.returnTy };
-        const rhsTy = resolveExpr(st.value, rhsCtx).ty;
-        assigned = rhsTy.kind !== "optional" && rhsTy.kind !== "nullish" &&
-          rhsTy.kind !== "void" && rhsTy.kind !== "null" && rhsTy.kind !== "unknown";
-      }
-    } else if (st.kind === "if") {
-      const subCtx: Ctx = { ...ctx, env };
-      if (st.else.length > 0 &&
-          definitelyAssignsNonOptional(st.then, varName, subCtx) &&
-          definitelyAssignsNonOptional(st.else, varName, subCtx)) {
-        assigned = true;
-      } else if (collectAssignedRootsRaw(st.then).has(varName) || collectAssignedRootsRaw(st.else).has(varName)) {
-        assigned = false;
-      }
-    } else if (st.kind === "while" || st.kind === "forof") {
-      if (collectAssignedRootsRaw(st.body).has(varName)) assigned = false;
-    } else if (st.kind === "switch") {
-      const swAssigned = sHasRootAssignSwitch(st, varName);
-      if (swAssigned) assigned = false;
-    }
-  }
-  return assigned;
-}
-
-function sHasRootAssignSwitch(s: Extract<RawStmt, { kind: "switch" }>, varName: string): boolean {
-  for (const c of s.cases) {
-    if (collectAssignedRootsRaw(c.body).has(varName)) return true;
-  }
-  return collectAssignedRootsRaw(s.defaultBody).has(varName);
+function resolveSwitchWithFlow(
+  s: Extract<RawStmt, { kind: "switch" }>,
+  ctx: Ctx,
+): { stmt: TStmt; merged: FlowExit } {
+  const expr = resolveExpr(s.expr, ctx);
+  const baseFlow = invalidate(ctx.flow, [], s.expr, invalidateOptsOf(ctx.env, ctx.typeDecls));
+  const fCtx = flowCtxOf(ctx);
+  const decl = expr.ty.kind === "user" ? findDecl(ctx, expr.ty.name) : undefined;
+  const path = decl?.kind === "discriminated-union" && decl.discriminant === s.discriminant
+    ? asTExprAccessPath(expr) : null;
+  const armCtx = (variant: string | undefined): Ctx =>
+    path && variant ? withFlow(ctx, assumeVariant(baseFlow, path, expr.ty, variant, fCtx)) : withFlow(ctx, baseFlow);
+  const caseResults = s.cases.map(c => ({ label: c.label, ...resolveBlockWithFlow(c.body, armCtx(c.label)) }));
+  const defaultVariant = path && decl ? remainingVariant(decl, s.cases.map(c => c.label))?.name : undefined;
+  const covered = new Set(s.cases.map(c => c.label));
+  const exhaustive =
+    (decl?.kind === "discriminated-union" && decl.discriminant === s.discriminant &&
+      !!decl.variants?.length && decl.variants.every(v => covered.has(v.name))) ||
+    (decl?.kind === "string-union" && s.discriminant === "" &&
+      !!decl.values?.length && decl.values.every(m => covered.has(m)));
+  const defaultRes = s.defaultBody.length > 0
+    ? resolveBlockWithFlow(s.defaultBody, armCtx(defaultVariant))
+    : exhaustive
+      ? null
+      : { stmts: [] as TStmt[], exit: armCtx(defaultVariant).flow as FlowExit };
+  const exits: FlowExit[] = caseResults.map(c => c.exit);
+  if (defaultRes) exits.push(defaultRes.exit);
+  return {
+    stmt: {
+      kind: "switch",
+      expr,
+      discriminant: s.discriminant,
+      cases: caseResults.map(c => ({ label: c.label, body: c.stmts })),
+      defaultBody: defaultRes ? defaultRes.stmts : [],
+    },
+    merged: joinAll(exits),
+  };
 }
 
 function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
+  return resolveBlockWithFlow(stmts, ctx).stmts;
+}
+
+function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exit: FlowExit } {
   const result: TStmt[] = [];
   let env = ctx.env;
-  let narrowedIndices = ctx.narrowedIndices;
-  let narrowedPaths = ctx.narrowedPaths;
+  let flow = ctx.flow;
+  const declared = new Set<string>();
+  let terminated = false;
+
   for (const s of stmts) {
-    const currentCtx = { ...ctx, env, narrowedIndices, narrowedPaths };
+    const currentCtx = { ...ctx, env, flow };
+    if (s.kind === "if" || s.kind === "switch") {
+      const { stmt, merged } = s.kind === "if"
+        ? resolveIfWithFlow(s, currentCtx)
+        : resolveSwitchWithFlow(s, currentCtx);
+      result.push(stmt);
+      if (merged === "terminated") terminated = true;
+      else flow = merged;
+      continue;
+    }
+
     const [typed, nextEnv] = resolveStmt(s, currentCtx);
     result.push(typed);
+    if (s.kind === "let" || s.kind === "ghostLet") {
+      declared.add(s.name);
+      flow = leaveScope(flow, [s.name]);
+    }
     env = nextEnv;
+    if (isTerminatorKind(s.kind)) {
+      terminated = true;
+    }
+
+    // Invalidate any flow facts (vars, paths, k in m indices) mutated by `s`.
+    flow = invalidate(flow, [s], undefined, invalidateOptsOf(env, ctx.typeDecls));
+
     // Assignment narrowing (#340) & union reassignment tracking (#405):
-    // assigning a non-optional value to an optional variable or field narrows it;
-    // assigning a variant literal / same-variant spread / synth array-union
-    // updates its narrowed variant; dotted field writes only drop narrowings
-    // at or below the written path (keeping the parent's union variant intact).
+    // re-establish narrowings proved by the assigned RHS.
     if (s.kind === "assign") {
+      const fCtx = flowCtxOf(currentCtx);
       const parts = s.target.split(".");
       const root = parts[0]!;
       const isNullLit = s.value.kind === "var" && s.value.name === "null";
@@ -2780,45 +2501,29 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
           rawTy.kind !== "void" && rawTy.kind !== "null" && rawTy.kind !== "unknown";
       };
       if (parts.length > 1) {
-        const rootStorage = storageLookup(env, root);
-        const udecl = rootStorage?.kind === "user"
-          ? declOfKind(ctx.typeDecls, rootStorage.name, "discriminated-union")
-          : undefined;
-        const writesDiscriminant = parts.length === 2 && udecl?.discriminant === parts[1];
-        narrowedPaths = narrowedPaths.filter(np =>
-          writesDiscriminant ? np.path.rootVar !== root : !pathAtOrBelowTarget(np.path, s.target));
         // Dotted assignment to an optional/nullish field (`box.val = 5`):
         // re-narrow that path when the RHS is definitely present.
-        let fieldTy: Ty | undefined = rootStorage;
+        let fieldTy: Ty | undefined = lookup(env, root);
         for (let i = 1; i < parts.length && fieldTy; i++) {
           const cur = (fieldTy.kind === "optional" || fieldTy.kind === "nullish") ? fieldTy.inner : fieldTy;
           fieldTy = lookupFieldTy(cur, parts[i]!, currentCtx).ty;
         }
         if ((fieldTy?.kind === "optional" || fieldTy?.kind === "nullish") && isDefinitelyPresent(fieldTy)) {
-          narrowedPaths = [...narrowedPaths, {
+          flow = addPath(flow, {
             path: { rootVar: root, steps: parts.slice(1).map(name => ({ kind: "field" as const, name })) },
             narrowedTy: fieldTy.inner,
-          }];
+          });
         }
       } else {
-        narrowedPaths = narrowedPaths.filter(np => np.path.rootVar !== s.target);
-        const storage = storageLookup(env, s.target);
-        if (storage?.kind === "optional" || storage?.kind === "nullish") {
-          env = refine(env, s.target, isDefinitelyPresent(storage) ? storage.inner : storage);
+        const storage = lookup(env, s.target);
+        if ((storage?.kind === "optional" || storage?.kind === "nullish") && isDefinitelyPresent(storage)) {
+          flow = refineVar(flow, s.target, storage.inner, fCtx.canonicalVar);
         } else if (storage?.kind === "user") {
           const synth = findSynthArrayUnion(storage.name, ctx.typeDecls);
           if (synth && typed.kind === "assign") {
             if (typed.value.kind === "call" && typed.value.ctorOf === synth.name && typed.value.fn.kind === "var" &&
                 (typed.value.fn.name === "ArrayBranch" || typed.value.fn.name === "NonArrayBranch")) {
-              const payload = synthVariantPayloadTy(storage, typed.value.fn.name, currentCtx);
-              if (payload) {
-                env = refine(env, s.target, payload);
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: payload, variant: typed.value.fn.name }];
-              } else {
-                env = refine(env, s.target, storage);
-              }
-            } else {
-              env = refine(env, s.target, storage);
+              flow = assumeVariant(flow, { rootVar: s.target, steps: [] }, storage, typed.value.fn.name, fCtx);
             }
           } else {
             const udecl = declOfKind(ctx.typeDecls, storage.name, "discriminated-union");
@@ -2831,52 +2536,37 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
                 nextVariant = typed.value.ofVariant;
               }
               if (nextVariant) {
-                narrowedPaths = [...narrowedPaths, { path: { rootVar: s.target, steps: [] }, narrowedTy: storage, variant: nextVariant }];
+                flow = addPath(flow, { path: { rootVar: s.target, steps: [] }, narrowedTy: storage, variant: nextVariant });
               }
             }
           }
         }
       }
     }
-    // Control-flow invalidation: if an `if`/`while`/`forof`/`switch` may assign
-    // a narrowed variable or path, restore its declared storage type before
-    // subsequent statements (definite-assignment guards re-narrow below).
-    if (s.kind === "if" || s.kind === "while" || s.kind === "forof" || s.kind === "switch") {
-      const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw([s]);
-      const inv = invalidateNarrowings(env, narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
-      env = inv.env;
-      narrowedPaths = inv.narrowedPaths;
-    }
-    // Definite-assignment guard (#340): `if (v === undefined) { v = nonOpt; }`
-    // guarantees `v` is present after the `if` on both branches.
-    if (s.kind === "if" && typed.kind === "if" && s.else.length === 0) {
-      const neg = negatedVarPresence(typed.cond);
-      if (neg && definitelyAssignsNonOptional(s.then, neg.varName, currentCtx)) {
-        env = refine(env, neg.varName, neg.innerTy);
+
+    // Loop invariants hold on normal loop exit (when no direct `break` can
+    // skip the invariant check), so restore outer `k in m` atoms established
+    // by the loop's invariants.
+    if (((s.kind === "while" && typed.kind === "while") || (s.kind === "forof" && typed.kind === "forof")) &&
+        !hasDirectBreak(s.body)) {
+      let invFlow = addInAtoms(EMPTY_FLOW, typed.invariants.flatMap(extractInAtoms));
+      if (typed.kind === "forof") {
+        invFlow = leaveScope(invFlow, [...typed.names, typed.idx]);
+      } else if (s.kind === "while") {
+        invFlow = invalidate(invFlow, [], s.cond, invalidateOptsOf(env, ctx.typeDecls));
       }
+      flow = addInAtoms(flow, invFlow.indices);
     }
-    // Flow narrowing: if (x === undefined) { return } narrows x for rest of block.
-    // Also handles compound: if (x === undefined || y === undefined) { return }
-    // Any terminator counts (return/throw/break/continue — same set as narrow's
-    // isTerminating): each exits the current block, so the rest of the block
-    // only runs when the guard was false.
-    if (s.kind === "if" && s.then.length > 0 && isTerminatorKind(s.then[s.then.length - 1].kind) && s.else.length === 0) {
-      if (typed.kind === "if") {
-        const narrowed = narrowWhenFalse(typed.cond, { ...currentCtx, env, narrowedPaths, narrowedIndices });
-        env = narrowed.env;
-        narrowedPaths = narrowed.narrowedPaths;
-        narrowedIndices = narrowed.narrowedIndices;
-      }
-    }
+
     // Assert narrowing: `//@ assert k in m` adds atoms for the rest of the block.
     if (typed.kind === "assert") {
-      const addedAtoms = extractInAtoms(typed.expr);
-      if (addedAtoms.length > 0) {
-        narrowedIndices = withInAtoms({ ...ctx, narrowedIndices }, addedAtoms).narrowedIndices;
-      }
+      flow = addInAtoms(flow, extractInAtoms(typed.expr));
     }
   }
-  return result;
+  return {
+    stmts: result,
+    exit: terminated ? "terminated" : leaveScope(flow, declared),
+  };
 }
 
 function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
@@ -2955,15 +2645,15 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // transform/emit use the right collision-renamed destructors and Lean
       // inductive match-updates at arbitrary nesting depth.
       let ownerVariants: (string | undefined)[] | undefined;
-      let targetTy: Ty = storageLookup(ctx.env, s.target) ?? { kind: "unknown" as const };
+      let targetTy: Ty = lookup(ctx.env, s.target) ?? { kind: "unknown" as const };
       if (s.target.includes(".") && !s.target.startsWith("this.")) {
         const parts = s.target.split(".");
         const root = parts[0]!;
         const fields = parts.slice(1);
         const variants: (string | undefined)[] = [];
-        let curTy: Ty | undefined = storageLookup(ctx.env, root);
+        let curTy: Ty | undefined = lookup(ctx.env, root);
         for (let i = 0; i < fields.length; i++) {
-          const v = lookupNarrowedVariant({ rootVar: root, steps: fields.slice(0, i).map(name => ({ kind: "field" as const, name })) }, ctx);
+          const v = lookupPathVariant(ctx.flow, { rootVar: root, steps: fields.slice(0, i).map(name => ({ kind: "field" as const, name })) });
           variants.push(v);
           if (curTy) {
             const unwrapped = (curTy.kind === "optional" || curTy.kind === "nullish") ? curTy.inner : curTy;
@@ -3012,40 +2702,39 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
     case "expr":
       return [{ kind: "expr", expr: resolveExpr(s.expr, ctx) }, ctx.env];
 
-    case "if": {
-      // Narrow optional<T> → T when checking !== undefined or undefined !==.
-      // For &&-chains, all positive optional checks narrow the then-branch;
-      // earlier checks are in scope when resolving later ones.
-      // Single-check === undefined narrows the else-branch.
-      const resolvedCond = resolveExpr(s.cond, ctx);
-      const thenCtx = withInAtoms(collectAndChainNarrowings(resolvedCond, ctx), extractInAtoms(resolvedCond));
-      const elseCtx = narrowWhenFalse(resolvedCond, ctx);
-      return [{ kind: "if", cond: resolvedCond, then: resolveBlock(s.then, thenCtx), else: resolveBlock(s.else, elseCtx) }, ctx.env];
-    }
+    case "if":
+      return [resolveIfWithFlow(s, ctx).stmt, ctx.env];
 
     case "while": {
-      // Any variable or path mutated inside the loop body cannot keep a pre-loop
-      // narrowing across iterations (including inside the loop condition and
-      // invariants on back-edges).
-      const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw(s.body);
-      const loopInv = invalidateNarrowings(ctx.env, ctx.narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
-      const loopCtx: Ctx = { ...ctx, env: loopInv.env, narrowedPaths: loopInv.narrowedPaths };
-      const whileSpecCtx = { ...loopCtx, inSpec: true };
-      const resolvedInvariants = resolveSpecs(s.invariants, whileSpecCtx);
-      const resolvedCond = resolveExpr(s.cond, loopCtx);
+      // Any variable, path, or map index mutated inside the loop cannot keep a
+      // pre-loop narrowing across iterations (including inside the condition
+      // and invariants on back-edges).
+      const invOpts = invalidateOptsOf(ctx.env, ctx.typeDecls);
+      const loopFlow = invalidate(ctx.flow, s.body, s.cond, invOpts);
+      const loopCtx: Ctx = withFlow(ctx, loopFlow);
+      const loopSpecCtx = { ...loopCtx, inSpec: true };
+      const resolvedInvariants = resolveSpecs(s.invariants, loopSpecCtx, "indices");
+      // Loop invariants hold before every guard and decreases evaluation, but
+      // `done_with` is resolved in `loopSpecCtx` (without invariant atoms) since
+      // Lean lowers both `break` and early `return` to loop exits that skip the
+      // invariant check.
+      const headFlow = addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms));
+      const headCtx: Ctx = withFlow(loopCtx, headFlow);
+      const headSpecCtx = { ...headCtx, inSpec: true };
+      const resolvedCond = resolveExpr(s.cond, headCtx);
       // Invariants and presence checks in the `while` condition (#339) both hold
-      // at the top of the loop body.
-      const bodyCtx = collectAndChainNarrowings(
-        resolvedCond,
-        withInAtoms(loopCtx, resolvedInvariants.flatMap(extractInAtoms)),
+      // at the top of the loop body, minus anything the guard itself may mutate.
+      const bodyFlow = invalidate(
+        assume(headFlow, resolvedCond, true, flowCtxOf(headCtx)),
+        [], s.cond, invOpts,
       );
       return [{
         kind: "while",
         cond: resolvedCond,
         invariants: resolvedInvariants,
-        decreases: s.decreases ? resolveSpec(s.decreases, whileSpecCtx) : null,
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, whileSpecCtx) : null,
-        body: resolveBlock(s.body, bodyCtx),
+        decreases: s.decreases ? resolveSpec(s.decreases, headSpecCtx) : null,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, loopSpecCtx) : null,
+        body: resolveBlock(s.body, withFlow(headCtx, bodyFlow)),
       }, ctx.env];
     }
 
@@ -3071,45 +2760,40 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // General tuple destructuring: all unknown
         for (const _ of s.names) nameTypes.push({ kind: "unknown" });
       }
-      // The loop counter is minted here, once, and recorded on the loop so
-      // transform emits the same name a spec here refers to. The first loop
-      // over a head name in a function gets `_x_idx`, later ones `_x_idx2`, ….
-      const count = ctx.forofCounts.get(s.names[0]) ?? 0;
-      ctx.forofCounts.set(s.names[0], count + 1);
-      const idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
-      const { wholeRoots, dottedTargets } = collectAssignedTargetsRaw(s.body);
-      const loopInv = invalidateNarrowings(ctx.env, ctx.narrowedPaths, wholeRoots, dottedTargets, ctx.typeDecls);
-      env = loopInv.env;
+      // The loop counter is minted by LexicalNames during extraction (or here
+      // for synthetic RawForOf nodes) and recorded on the loop so transform
+      // emits the same name a spec here refers to.
+      let idxName = s.idx;
+      if (!idxName) {
+        const count = ctx.forofCounts.get(s.names[0]) ?? 0;
+        ctx.forofCounts.set(s.names[0], count + 1);
+        idxName = freshName(`_${s.names[0]}_idx${count === 0 ? "" : count + 1}`);
+      }
+      const loopFlow = leaveScope(
+        invalidate(ctx.flow, s.body, s.iterable, invalidateOptsOf(ctx.env, ctx.typeDecls)),
+        s.names,
+      );
       env = extend(env, idxName, { kind: "nat" });
       for (let j = 0; j < s.names.length; j++) {
         env = extend(env, s.names[j], nameTypes[j] ?? { kind: "unknown" });
       }
-      const bodyCtx: Ctx = { ...ctx, env, narrowedPaths: loopInv.narrowedPaths };
+      const bodyCtx: Ctx = { ...ctx, env, flow: loopFlow };
+      const bodySpecCtx = { ...bodyCtx, inSpec: true };
+      const resolvedInvariants = resolveSpecs(s.invariants, bodySpecCtx, "indices");
+      const loopBodyCtx = withFlow(bodyCtx, addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms)));
       return [{
         kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
-        invariants: resolveSpecs(s.invariants, { ...bodyCtx, inSpec: true }),
-        doneWith: s.doneWith ? resolveSpec(s.doneWith, { ...bodyCtx, inSpec: true }) : null,
-        body: resolveBlock(s.body, bodyCtx),
+        invariants: resolvedInvariants,
+        doneWith: s.doneWith ? resolveSpec(s.doneWith, bodySpecCtx) : null,
+        body: resolveBlock(s.body, loopBodyCtx),
       }, ctx.env];
     }
 
     case "throw":
       return [{ kind: "throw" }, ctx.env];
 
-    case "switch": {
-      const expr = resolveExpr(s.expr, ctx);
-      const decl = expr.ty.kind === "user" ? findDecl(ctx, expr.ty.name) : undefined;
-      const path = decl?.kind === "discriminated-union" && decl.discriminant === s.discriminant
-        ? asTExprAccessPath(expr) : null;
-      const withVariant = (variant: string | undefined): Ctx =>
-        path && variant ? { ...ctx, narrowedPaths: [
-          ...ctx.narrowedPaths, { path, narrowedTy: expr.ty, variant },
-        ] } : ctx;
-      const cases = s.cases.map(c => ({ label: c.label, body: resolveBlock(c.body, withVariant(c.label)) }));
-      const defaultVariant = path && decl ? remainingVariant(decl, s.cases.map(c => c.label))?.name : undefined;
-      return [{ kind: "switch", expr, discriminant: s.discriminant, cases,
-        defaultBody: resolveBlock(s.defaultBody, withVariant(defaultVariant)) }, ctx.env];
-    }
+    case "switch":
+      return [resolveSwitchWithFlow(s, ctx).stmt, ctx.env];
 
     case "ghostLet": {
       const specCtx = { ...ctx, inSpec: true };
@@ -3139,8 +2823,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
 // ── Pure / return-in-loop detection ──────────────────────────
 
-/** Syntactic purity: no while, no for-of, no mutable let (in the function's
- *  own statements), and no havoc anywhere (including inside lambdas). */
+/** Syntactic purity: only `return`, immutable `let`, `if`, and `switch` in the
+ *  function's own statements, and no `havoc` anywhere (including inside lambdas).
+ *  Exhaustive over `RawStmt` so any new statement kind must be classified
+ *  explicitly; `computePureFns` propagates syntactic impurity to callers. */
 function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   let impure = false;
   // Havoc lowers to Dafny's `*`, which is only valid in a method — scan everywhere.
@@ -3148,7 +2834,28 @@ function isSyntacticallyPure(stmts: RawStmt[]): boolean {
   if (impure) return false;
   // Statement-level impurity only inspects the function's own blocks, not nested lambdas.
   walkRawStmts(stmts, s => {
-    if (s.kind === "while" || s.kind === "forof" || (s.kind === "let" && s.mutable)) impure = true;
+    switch (s.kind) {
+      case "return":
+      case "if":
+      case "switch":
+        return;
+      case "let":
+        if (s.mutable) impure = true;
+        return;
+      case "while":
+      case "forof":
+      case "assign":
+      case "expr":
+      case "break":
+      case "continue":
+      case "throw":
+      case "assert":
+      case "ghostLet":
+      case "ghostAssign":
+        impure = true;
+        return;
+      default: { const _: never = s; void _; }
+    }
   });
   return !impure;
 }
@@ -3168,14 +2875,20 @@ function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>)
   stmts.forEach(visitStmt);
 }
 
-/** Dotted/bare spelling of a raw call target, when statically named. */
-function rawCalleeName(e: RawExpr): string | null {
-  if (e.kind === "var") return e.name;
-  if (e.kind === "field") {
-    const obj = rawCalleeName(e.obj);
-    return obj ? `${obj}.${e.field}` : null;
+function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, ctx: Ctx): boolean {
+  const expanded = expandAlias(objTy, ctx.typeDecls);
+  if (expanded.kind !== "user") return false;
+  const decl = findDecl(ctx, expanded.name);
+  if (decl?.kind === "record") {
+    return decl.fields?.find(f => f.name === field)?.isMethod === true;
   }
-  return null;
+  if (decl?.kind === "discriminated-union" && decl.variants) {
+    if (ofVariant) {
+      return decl.variants.find(v => v.name === ofVariant)?.fields.find(f => f.name === field)?.isMethod === true;
+    }
+    return decl.variants.some(v => v.fields.find(f => f.name === field)?.isMethod === true);
+  }
+  return false;
 }
 
 /** Whether a raw function body invokes any extern resolved as impure. */
@@ -3256,7 +2969,7 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3270,10 +2983,10 @@ function resolveFunction(
   // into the body context and the ensures context — they hold for the whole
   // body (pure fns) and for post-state references in the ensures (map params
   // aren't mutated through their binding in the Dafny translation).
-  const resolvedRequires = resolveSpecs(fn.requires, requiresCtx, true);
+  const resolvedRequires = resolveSpecs(fn.requires, requiresCtx, "all");
   const requiresAtoms = resolvedRequires.flatMap(extractInAtoms);
-  const bodyCtx = withInAtoms(baseCtx, requiresAtoms);
-  const ensuresCtxNarrowed = withInAtoms(ensuresCtx, requiresAtoms);
+  const bodyCtx = withFlow(baseCtx, addInAtoms(baseCtx.flow, requiresAtoms));
+  const ensuresCtxNarrowed = withFlow(ensuresCtx, addInAtoms(ensuresCtx.flow, requiresAtoms));
 
   return {
     name: fn.name, typeParams, params, returnTy,
@@ -3360,14 +3073,28 @@ export function resolveModule(raw: RawModule): TModule {
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
-    const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
-    const resolveClauses = (kind: "requires" | "ensures", ctx: Ctx) => ext[kind].map(s => {
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+    let reqCtx = baseCtx;
+    const requires = ext.requires.map(s => {
       try {
-        return resolveSpec(s, ctx);
+        const resolved = resolveSpec(s, reqCtx);
+        reqCtx = withFlow(reqCtx, assume(reqCtx.flow, resolved, true, flowCtxOf(reqCtx)));
+        return resolved;
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
-        throw new Error(`extern ${ext.qualified}: //@ ${kind} ${s}: ${reason}`);
+        throw new Error(`extern ${ext.qualified}: //@ requires ${s}: ${reason}`);
+      }
+    });
+    const ensuresCtx: Ctx = withFlow(
+      { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true },
+      addInAtoms(baseCtx.flow, requires.flatMap(extractInAtoms)),
+    );
+    const ensures = ext.ensures.map(s => {
+      try {
+        return resolveSpec(s, ensuresCtx);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        throw new Error(`extern ${ext.qualified}: //@ ensures ${s}: ${reason}`);
       }
     });
     return {
@@ -3376,13 +3103,13 @@ export function resolveModule(raw: RawModule): TModule {
       typeParams: ext.typeParams,
       params: ext.params.map((p, i) => ({ name: p.name, ty: declared.params[i] })),
       returnTy: declared.returnTy,
-      requires: resolveClauses("requires", baseCtx),
-      ensures: resolveClauses("ensures", ensuresCtx),
+      requires,
+      ensures,
       impure: ext.impure,
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
-  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, narrowedPaths: [], narrowedIndices: [], forofCounts: new Map() };
+  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type, raw.typeDecls);

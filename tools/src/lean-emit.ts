@@ -6,7 +6,7 @@
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, decimalNumberLiteral, usesName, usesNameInDecl, patternBinders } from "./ir.js";
+import { anyExpr, anyExprInStmts, decimalNumberLiteral, forEachExprChild, forEachStmtChild, usesName, usesNameInDecl, patternBinders, patternCtor } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { containsNat, forEachTyChild, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
@@ -167,18 +167,57 @@ function prec(op: string): number { return PREC[op] ?? 10; }
 type CtorInfo = { name: string; fields: { name: string; type: Ty }[] };
 const _unionDecls = new Map<string, Extract<Decl, { kind: "inductive" }>>();
 
-// Types that transitively reference an `opaque` type can't derive `Repr` or
-// `DecidableEq` (the opaque type provides neither). `Inhabited` still derives
-// (via the empty array / first constructor), so only those two are dropped.
-// "Unknown" (the `any`/`unknown` carrier) is opaque by construction.
-const _opaqueNames = new Set<string>(["Unknown"]);
+// Types that transitively reference an `opaque` type or function field can't
+// derive `Repr` or `DecidableEq` (neither provides them). `Inhabited` still
+// derives (via the empty array / first constructor / `fun _ => default`), so
+// only those two are dropped. "Unknown" (the `any`/`unknown` carrier) and
+// "__Fn" (function-typed fields) are tainted by construction.
+const _opaqueNames = new Set<string>(["Unknown", "__Fn"]);
 const _typeRefs = new Map<string, Set<string>>();
 const _typeAliases = new Map<string, Ty>();
 const _taintedTypes = new Set<string>();
+const _topDecls = new Set<string>();
+let _fileBinders = new Set<string>();
+
+/** Qualify a bare Lean intrinsic only when an emitted declaration or local
+ *  binder (including spec quantifiers) shares its name — preventing capture
+ *  without triggering on non-binding member names like `arr.some(...)` (#582). */
+const intrinsic = (name: string, qualified: string): string =>
+  _topDecls.has(name) || _fileBinders.has(name) ? qualified : name;
+const optSome = (): string => intrinsic("some", "_root_.Option.some");
+const optNone = (): string => intrinsic("none", "_root_.Option.none");
+
+/** Collect every declaration and local-binder name introduced in `decls`. */
+function collectBinders(decls: Decl[], into = new Set<string>()): Set<string> {
+  const addExpr = (e: Expr): void => {
+    if (e.kind === "forall" || e.kind === "exists") into.add(e.var);
+    else if (e.kind === "let") into.add(e.name);
+    else if (e.kind === "lambda") e.params.forEach(p => into.add(p.name));
+    else if (e.kind === "match") e.arms.forEach(a => patternBinders(a.pattern).forEach(b => into.add(b)));
+    forEachExprChild(e, addExpr, addStmt);
+  };
+  const addStmt = (s: Stmt): void => {
+    if (s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet" || s.kind === "declare") into.add(s.name);
+    else if (s.kind === "forin") into.add(s.idx);
+    else if (s.kind === "match") s.arms.forEach(a => patternBinders(a.pattern).forEach(b => into.add(b)));
+    forEachStmtChild(s, addExpr, addStmt);
+  };
+  for (const d of decls) {
+    into.add(d.name);
+    if ("typeParams" in d && d.typeParams) d.typeParams.forEach(t => into.add(t));
+    if (d.kind === "namespace") collectBinders(d.decls, into);
+    else if (d.kind === "def") { d.params.forEach(p => into.add(p.name)); addExpr(d.body); if (d.decreases) addExpr(d.decreases); }
+    else if (d.kind === "method") { d.params.forEach(p => into.add(p.name)); d.requires.forEach(addExpr); d.ensures.forEach(addExpr); d.body.forEach(addStmt); }
+    else if (d.kind === "extern") { d.params.forEach(p => into.add(p.name)); d.requires.forEach(addExpr); d.ensures.forEach(addExpr); }
+    else if (d.kind === "const") addExpr(d.value);
+  }
+  return into;
+}
 
 function collectUserRefs(ty: Ty, into: Set<string>): void {
   if (ty.kind === "user") into.add(ty.name);
   else if (ty.kind === "unknown") into.add("Unknown");
+  else if (ty.kind === "fn") into.add("__Fn");
   forEachTyChild(ty, c => collectUserRefs(c, into));
 }
 
@@ -227,6 +266,13 @@ let _needsNullish = false;
 let _needsUnknown = false;
 let _unknownEmitted = false;  // across files in one run — the def file imports the types file
 let _depIfCounter = 0;
+
+/** Allocate a dependent proof binder (`_h0`, `_h1`, ...) avoiding both module
+ *  source names and every binder/parameter in the file (including imported
+ *  extern parameters that may not appear in the importing source). */
+function freshDepHyp(): string {
+  return freshNameWhere(`_h${_depIfCounter++}`, n => isUserName(n) || _fileBinders.has(n));
+}
 
 // Bool-vs-Prop context. Lean keeps `Bool` and `Prop` distinct; the IR uses the
 // Prop connectives (∧/∨/¬) uniformly. In a computational position the connectives
@@ -287,13 +333,24 @@ function matchDiscriminator(e: Expr): CtorInfo | undefined {
 }
 
 function isNonCoercibleBoolAtom(e: Expr): boolean {
-  return e.kind === "match" || matchDiscriminator(e) !== undefined;
+  if (e.kind === "match" || matchDiscriminator(e) !== undefined) return true;
+  if (e.kind === "field" && Boolean(e.fromUnion)) return true;
+  if (e.kind === "if") return isNonCoercibleBoolAtom(e.then) || isNonCoercibleBoolAtom(e.else);
+  if (e.kind === "let") return isNonCoercibleBoolAtom(e.body);
+  return false;
 }
 
-// A ∧/∨/¬ connective with a non-coercible operand — the specific node that would
-// fail to elaborate if emitted in Prop form.
+function hasPropBranch(e: Expr): boolean {
+  if (e.kind === "match") return e.arms.some(a => isPropValued(a.body) || hasPropBranch(a.body));
+  if (e.kind === "if") return isPropValued(e.then) || isPropValued(e.else) || hasPropBranch(e.then) || hasPropBranch(e.else);
+  if (e.kind === "let") return isPropValued(e.body) || hasPropBranch(e.body);
+  return false;
+}
+
+// A ∧/∨/¬/↔ connective with a non-coercible operand — the specific node that
+// would fail to elaborate if emitted in Prop form.
 function connectiveHasNonCoercibleOperand(e: Expr): boolean {
-  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨")) return isNonCoercibleBoolAtom(e.left) || isNonCoercibleBoolAtom(e.right);
+  if (e.kind === "binop" && (e.op === "∧" || e.op === "∨" || e.op === "↔")) return isNonCoercibleBoolAtom(e.left) || isNonCoercibleBoolAtom(e.right);
   if (e.kind === "unop" && e.op === "¬") return isNonCoercibleBoolAtom(e.expr);
   return false;
 }
@@ -369,15 +426,15 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
     if (method === "get") {
       const valTy = objTy.kind === "map" ? objTy.value : undefined;
       if (valTy?.kind === "optional" && optAbsent(valTy) === "undefined") {
-        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => none)`;
+        return `(match ${obj}.get? ${args[0]} with | ${optSome()} _mv => _mv | ${optNone()} => ${optNone()})`;
       }
       if (valTy?.kind === "optional" && optAbsent(valTy) === "null") {
         _needsNullish = true;
-        return `(match ${obj}.get? ${args[0]} with | some (some _mv) => Nullish.value _mv | some none => Nullish.null | none => Nullish.undefined)`;
+        return `(match ${obj}.get? ${args[0]} with | ${optSome()} (${optSome()} _mv) => Nullish.value _mv | ${optSome()} ${optNone()} => Nullish.null | ${optNone()} => Nullish.undefined)`;
       }
       if (valTy?.kind === "nullish") {
         _needsNullish = true;
-        return `(match ${obj}.get? ${args[0]} with | some _mv => _mv | none => Nullish.undefined)`;
+        return `(match ${obj}.get? ${args[0]} with | ${optSome()} _mv => _mv | ${optNone()} => Nullish.undefined)`;
       }
       return `${obj}.get? ${args[0]}`;
     }
@@ -410,10 +467,24 @@ function wrapOperand(sub: Expr, parentPrec?: number): string {
     ? `(${inner})` : inner;
 }
 
+/** Switch to Bool connectives for an `if` condition that puts a `match` or
+ *  discriminator under ∧/∨/¬/↔ (Lean cannot synthesize `Decidable` through a
+ *  Prop match), and ascribe `: Bool` when a bare `match`/`if`/`let` mixes
+ *  non-coercible Bool and Prop branches. */
+function emitIfCond(cond: Expr): string {
+  const prev = _boolCtx;
+  const needsBoolAscribe = isNonCoercibleBoolAtom(cond) && hasPropBranch(cond);
+  if (!_boolCtx && (needsBoolAscribe || anyExpr(cond, connectiveHasNonCoercibleOperand))) _boolCtx = true;
+  try {
+    const emitted = emitExpr(cond);
+    return needsBoolAscribe ? `(${emitted} : ${intrinsic("Bool", "_root_.Bool")})` : emitted;
+  } finally { _boolCtx = prev; }
+}
+
 function emitExpr(e: Expr, parentPrec?: number): string {
   switch (e.kind) {
     // `undefined` is the IR's spelling of the absent optional (mirrors dafny-emit's None)
-    case "var": return e.name === "undefined" ? "none" : escapeName(e.name);
+    case "var": return e.name === "undefined" ? optNone() : escapeName(e.name);
     case "num": return decimalNumberLiteral(e.value);
     // Already canonical decimal; Lean's `Int` is mathematical, so no `n` suffix.
     case "bigint": return e.value;
@@ -428,9 +499,10 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // and where the expected type is clear from context).
       const head = e.type ? `${escapeName(e.type)}.${leanCtorName(e.name)}` : `.${leanCtorName(e.name)}`;
       if (!e.args || e.args.length === 0) return head;
-      const args = e.args.map(a =>
-        (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if") ? `(${emitExpr(a)})` : emitExpr(a)
-      );
+      const args = e.args.map(a => {
+        const s = emitExpr(a);
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || s.startsWith("-")) ? `(${s})` : s;
+      });
       return `${head} ${args.join(" ")}`;
     }
     case "arrayLiteral":
@@ -465,6 +537,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     }
     case "emptySet": return `∅`;
     case "default": return `(default : ${tyToLean(e.type)})`;
+    case "doBlock": return `(do\n${emitStmts(e.body, 2)})`;
 
     case "methodCall": {
       const obj = emitExpr(e.obj);
@@ -474,6 +547,14 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       }
       const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
       const receiver = wrap ? `(${obj})` : obj;
+      if (e.fnField) {
+        const fnArgs = e.args.map(a => {
+          const s = emitExpr(a);
+          return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+        });
+        const target = `${receiver}.${escapeName(e.method)}`;
+        return fnArgs.length === 0 ? `(${target} ())` : `(${target} ${fnArgs.join(" ")})`;
+      }
       // Predicate-taking array methods require a Bool-valued callback even when
       // the surrounding expression returns an array/option rather than Bool.
       // Usually Lean can coerce a decidable Prop-valued predicate. A predicate
@@ -541,27 +622,30 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const op = e.op === "arrayConcat" ? "++"
         : _boolCtx && e.op === "∧" ? "&&"
         : _boolCtx && e.op === "∨" ? "||"
+        : _boolCtx && e.op === "↔" ? "=="
         : e.op;
       // In Lean 4, `&&`, `||`, `∧`, and `∨` are non-dependent, so
       // `checkedUnwrap` (`(x).get (by grind)`) in the right operand has no
       // hypothesis in context. Emit dependent `if _h : ...` when the RHS contains
       // a `checkedUnwrap` so Lean puts the presence guard in scope for `grind`.
       if ((e.op === "∧" || e.op === "∨") && anyExpr(e.right, needsDepProof)) {
-        const l = emitExpr(e.left);
+        const l = emitIfCond(e.left);
         const r = emitExpr(e.right);
         const condProp = isPropValued(e.left) ? l : `(${l}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
-        const tVal = _boolCtx ? "true" : "True";
-        const fVal = _boolCtx ? "false" : "False";
-        const rExpr = _boolCtx && isPropValued(e.right) ? `decide (${r})` : r;
+        const h = freshDepHyp();
+        const tVal = _boolCtx ? "true" : intrinsic("True", "_root_.True");
+        const fVal = _boolCtx ? "false" : intrinsic("False", "_root_.False");
+        const rExpr = _boolCtx && isPropValued(e.right) ? `${intrinsic("decide", "_root_.Decidable.decide")} (${r})` : r;
         return e.op === "∧"
           ? `(if ${h} : ${condProp} then (${rExpr}) else ${fVal})`
           : `(if ${h} : ${condProp} then ${tVal} else (${rExpr}))`;
       }
       // Comparisons and ↔ do not chain in Lean. In particular, a Boolean
       // postcondition `res = (s = t)` must keep its inner equality grouped.
-      const childPrec = ["↔", "=", "≠", "<", "≤", ">", "≥"].includes(e.op)
-        ? prec(e.op) + 1 : prec(e.op);
+      // When `↔` lowers to `==` in Bool context, `==` binds tighter than `&&`/`||`.
+      const childPrec = _boolCtx && e.op === "↔" ? prec("=") + 1
+        : ["↔", "=", "≠", "<", "≤", ">", "≥"].includes(e.op) ? prec(e.op) + 1
+        : prec(e.op);
       // `-`, `/`, `%` are left-associative and non-associative, so an equal-
       // precedence right operand must be parenthesized: `a - (b - c)` would
       // otherwise emit as `a - b - c`, i.e. `(a - b) - c`.
@@ -588,7 +672,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         if (tailHasCU(i)) {
           const pStr = emitExpr(p);
           const pProp = isPropValued(p) ? pStr : `(${pStr}) = true`;
-          const h = freshName(`_h${_depIfCounter++}`);
+          const h = freshDepHyp();
           acc = `∀ (${h} : ${pProp}), ${acc}`;
         } else {
           acc = `${wrapOperand(p, prec("→"))} → ${acc}`;
@@ -611,23 +695,18 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         const base = escapeName(e.ctorOf);
         return args.length ? `${base}.${ctor} ${args.join(" ")}` : `${base}.${ctor}`;
       }
-      // Option constructors arrive Dafny-spelled from transform (`app "Some"`);
-      // Lean core exports the lowercase forms as top-level names.
-      if (e.fn === "Some" && args.length === 1) return `some ${args[0]}`;
-      if (e.fn === "None" && args.length === 0) return `none`;
-      // SetToSeq → .toArray for Lean (HashSet has native toArray)
-      if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
-      if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
-      if (e.fn === "ToString" && args.length === 1) return `toString ${args[0]}`;
-      // JSRem (JS truncated remainder) → Lean's native truncated `Int.tmod`
-      if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;
-      // JSTruncDiv (JS truncated bigint division) → Lean's native `Int.tdiv`
-      if (e.fn === "JSTruncDiv" && args.length === 2) return `Int.tdiv ${args[0]} ${args[1]}`;
-      // perm(a, b) → `List.Perm` on the underlying lists. Dafny lowers it to
-      // `multiset(a) == multiset(b)`; the Lean image is `a.toList ~ b.toList`,
-      // which mathlib's `List.Perm` provides (reflexivity, symmetry,
-      // `perm_append_comm`, and `Perm.count_eq` for the count-invariance payoff).
-      if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
+      // Compiler-generated intrinsic apps arrive explicitly tagged so user
+      // functions/callbacks named `ToString`, `Some`, etc. are never hijacked.
+      if (e.intrinsic) {
+        if (e.fn === "Some" && args.length === 1) return `${optSome()} ${args[0]}`;
+        if (e.fn === "None" && args.length === 0) return optNone();
+        if (e.fn === "SetToSeq" && args.length === 1) return `${args[0]}.toArray`;
+        if (e.fn === "SetFromSeq" && args.length === 1) return `Std.HashSet.ofList ${args[0]}.toList`;
+        if (e.fn === "ToString" && args.length === 1) return `${intrinsic("toString", "_root_.ToString.toString")} ${args[0]}`;
+        if (e.fn === "JSRem" && args.length === 2) return `Int.tmod ${args[0]} ${args[1]}`;
+        if (e.fn === "JSTruncDiv" && args.length === 2) return `Int.tdiv ${args[0]} ${args[1]}`;
+        if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
+      }
       const fnName = escapeName(e.fn);
       return args.length ? `${fnName} ${args.join(" ")}` : fnName;
     }
@@ -667,7 +746,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       }
       const obj = emitExpr(e.obj);
       const wrap = e.obj.kind !== "var" && e.obj.kind !== "num" && e.obj.kind !== "bigint" && e.obj.kind !== "bool";
-      const field = e.field === "collectionSize" ? "size" : escapeName(e.field);
+      const field = e.intrinsic && e.field === "collectionSize" ? "size" : escapeName(e.field);
       return wrap ? `(${obj}).${field}` : `${obj}.${field}`;
     }
 
@@ -751,16 +830,16 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
+        const h = freshDepHyp();
         const t = emitExpr(e.then);
         const f = emitExpr(e.else);
-        const tExpr = _boolCtx && isPropValued(e.then) ? `decide (${t})` : t;
-        const fExpr = _boolCtx && isPropValued(e.else) ? `decide (${f})` : f;
+        const tExpr = _boolCtx && isPropValued(e.then) ? `${intrinsic("decide", "_root_.Decidable.decide")} (${t})` : t;
+        const fExpr = _boolCtx && isPropValued(e.else) ? `${intrinsic("decide", "_root_.Decidable.decide")} (${f})` : f;
         return `(if ${h} : ${condProp} then (${tExpr}) else (${fExpr}))`;
       }
-      return `if ${emitExpr(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
+      return `if ${emitIfCond(e.cond)} then ${emitExpr(e.then)} else ${emitExpr(e.else)}`;
     }
 
     case "match": {
@@ -777,7 +856,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
 
     case "let": {
       const letName = escapeName(e.name);
-      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish")) {
+      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish") || e.name.startsWith("_truthy")) {
         return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
       }
       return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
@@ -795,7 +874,7 @@ function isPropValued(e: Expr): boolean {
   switch (e.kind) {
     case "binop":
       if (matchDiscriminator(e)) return false;
-      return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨"].includes(e.op);
+      return ["=", "≠", "≥", "≤", ">", "<", "∧", "∨", "↔"].includes(e.op);
     case "unop":
       return e.op === "¬";
     case "implies":
@@ -811,6 +890,7 @@ function isPropValued(e: Expr): boolean {
 
 function emitStmts(stmts: Stmt[], indent: number): string {
   const pad = "  ".repeat(indent);
+  if (stmts.length === 0) return `${pad}pure ()`;
   const out: string[] = [];
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
@@ -821,13 +901,18 @@ function emitStmts(stmts: Stmt[], indent: number): string {
     if (s.kind === "if" && s.else.length === 0 && rest.length > 0 && s.then.length > 0 &&
         ["return", "break", "continue"].includes(s.then[s.then.length - 1].kind) &&
         anyExprInStmts(rest, needsDepProof)) {
-      const c = emitExpr(s.cond);
+      const c = emitIfCond(s.cond);
       const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-      const h = freshName(`_h${_depIfCounter++}`);
+      const h = freshDepHyp();
       out.push(`${pad}if ${h} : ${condProp} then\n${emitStmts(s.then, indent + 1)}\n${pad}else\n${emitStmts(rest, indent + 1)}`);
-      break;
+      return out.join("\n");
     }
     out.push(emitStmt(s, indent));
+  }
+  // Lean `do` blocks cannot end with a `let` / `let ←` declaration.
+  const last = stmts[stmts.length - 1];
+  if (last.kind === "let" || last.kind === "let-bind" || last.kind === "ghostLet") {
+    out.push(`${pad}pure ()`);
   }
   return out.join("\n");
 }
@@ -849,6 +934,8 @@ function emitStmt(s: Stmt, indent: number): string {
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }
+    case "declare":
+      throw new Error("declare statement not produced on the Lean path");
     case "assign": return `${pad}${escapeName(s.target)} := ${emitExpr(s.value)}`;
     case "ghostLet":
       return `${pad}let mut ${escapeName(s.name)} : ${tyToLean(s.type)} := ${emitExpr(s.value)}`;
@@ -868,7 +955,12 @@ function emitStmt(s: Stmt, indent: number): string {
       return `${pad}assertGadget (${wrapped})`;
     }
     case "bind": return `${pad}${escapeName(s.target)} ← ${emitExpr(s.value)}`;
-    case "let-bind": return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
+    case "let-bind":
+      if (s.value.kind === "doBlock") {
+        const ty = s.value.type.kind !== "unknown" ? ` : ${tyToLean(s.value.type)}` : "";
+        return `${pad}let ${escapeName(s.name)}${ty} ← (do\n${emitStmts(s.value.body, indent + 1)})`;
+      }
+      return `${pad}let ${escapeName(s.name)} ← ${emitExpr(s.value)}`;
     case "return": return `${pad}return ${emitExpr(s.value)}`;
     case "break": return `${pad}break`;
     case "continue": return `${pad}continue`;
@@ -880,11 +972,11 @@ function emitStmt(s: Stmt, indent: number): string {
         anyExprInStmts(s.else, needsDepProof);
       const condText = hasCU
         ? (() => {
-          const c = emitExpr(s.cond);
+          const c = emitIfCond(s.cond);
           const condProp = isPropValued(s.cond) ? c : `(${c}) = true`;
-          return `${freshName(`_h${_depIfCounter++}`)} : ${condProp}`;
+          return `${freshDepHyp()} : ${condProp}`;
         })()
-        : emitExpr(s.cond);
+        : emitIfCond(s.cond);
       let out = `${pad}if ${condText} then\n${emitBlock(s.then, indent + 1)}`;
       if (s.else.length > 0) {
         if (!hasCU && s.else.length === 1 && s.else[0].kind === "if") {
@@ -900,40 +992,29 @@ function emitStmt(s: Stmt, indent: number): string {
 
     case "match": {
       const scrut = emitExpr(s.scrutinee);
-      // Option match (.some/.none) → emit as if/let for WPGen.if compatibility
+      // WPGen.if uses the presence proof to justify .get in the selected arm.
       if (s.arms.length === 2) {
-        const someArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "some");
-        const noneArm = s.arms.find(a => a.pattern.kind === "ctor" && a.pattern.ctor === "none");
-        if (someArm && noneArm) {
-          const boundVar = escapeName(patternBinders(someArm.pattern)[0]); // ".some x" ⇒ "x"
+        const present = s.arms.find(a => patternCtor(a.pattern) === "some" || patternCtor(a.pattern) === "nullishValue");
+        const nullish = present && patternCtor(present.pattern) === "nullishValue";
+        const absent = s.arms.find(a => nullish ? a.pattern.kind === "wild" : patternCtor(a.pattern) === "none");
+        if (present && absent) {
+          if (nullish) _needsNullish = true;
+          const boundVar = escapeName(patternBinders(present.pattern)[0]);
           const hName = freshName(`h_${scrut.replace(/[^a-zA-Z0-9_]/g, "_")}`);
-          const lines = [
-            `${pad}if ${hName} : (${scrut}).isSome = true then`,
+          return [
+            `${pad}if ${hName} : (${scrut}).${nullish ? "isValue" : "isSome"} = true then`,
             `${pad}  let ${boundVar} := (${scrut}).get ${hName}`,
-          ];
-          if (someArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(someArm.body, indent + 1));
-          }
-          lines.push(`${pad}else`);
-          if (noneArm.body.length === 0) {
-            lines.push(`${pad}  pure ()`);
-          } else {
-            lines.push(emitStmts(noneArm.body, indent + 1));
-          }
-          return lines.join("\n");
+            emitStmts(present.body, indent + 1),
+            `${pad}else`,
+            emitStmts(absent.body, indent + 1),
+          ].join("\n");
         }
       }
       // General match
       const lines = [`${pad}match ${scrut} with`];
       for (const arm of s.arms) {
         lines.push(`${pad}| ${renderLeanPattern(arm.pattern)} =>`);
-        if (arm.body.length === 0) {
-          lines.push(`${pad}  pure ()`);
-        } else {
-          lines.push(emitStmts(arm.body, indent + 1));
-        }
+        lines.push(emitStmts(arm.body, indent + 1));
       }
       return lines.join("\n");
     }
@@ -977,16 +1058,75 @@ function emitStmt(s: Stmt, indent: number): string {
 
 // ── Declaration emission ─────────────────────────────────────
 
-/** Collect every function/variable name an IR tree references (stripping any
- *  `Pure.` qualifier), via a generic walk over `app`/`var` nodes. */
-function collectRefNames(node: unknown, into = new Set<string>()): Set<string> {
-  if (node === null || typeof node !== "object") return into;
-  if (Array.isArray(node)) { for (const x of node) collectRefNames(x, into); return into; }
-  const n = node as { kind?: string; fn?: unknown; name?: unknown };
-  if (n.kind === "app" && typeof n.fn === "string") into.add(n.fn.replace(/^Pure\./, ""));
-  if (n.kind === "var" && typeof n.name === "string") into.add(n.name.replace(/^Pure\./, ""));
-  for (const k of Object.keys(node)) collectRefNames((node as Record<string, unknown>)[k], into);
-  return into;
+/** Collect free function/variable references in a declaration's emitted Lean
+ *  subtrees, respecting parameters, local binders, and datatype constructors.
+ *  When `stripPure` is true (`namespace Pure`), `Pure.x` always counts as a
+ *  dependency on sibling `x` even when shadowed by a local binder (#583). */
+function declFreeRefs(d: Decl, stripPure: boolean): Set<string> {
+  const refs = new Set<string>();
+  const extend = (bound: ReadonlySet<string>, names: Iterable<string>): Set<string> => new Set([...bound, ...names]);
+  const addRef = (raw: string, bound: ReadonlySet<string>): void => {
+    if (stripPure && raw.startsWith("Pure.")) refs.add(raw.slice(5));
+    else if (!bound.has(raw)) refs.add(raw);
+  };
+  const visitExpr = (e: Expr, bound: ReadonlySet<string>): void => {
+    switch (e.kind) {
+      case "var": if (e.name !== "undefined") addRef(e.name, bound); return;
+      case "app": if (!e.ctorOf && !e.intrinsic) addRef(e.fn, bound); e.args.forEach(a => visitExpr(a, bound)); return;
+      case "forall": case "exists": visitExpr(e.body, extend(bound, [e.var])); return;
+      case "let": visitExpr(e.value, bound); visitExpr(e.body, extend(bound, [e.name])); return;
+      case "lambda": visitStmts(e.body, extend(bound, e.params.map(p => p.name))); return;
+      case "doBlock": visitStmts(e.body, new Set(bound)); return;
+      case "match":
+        visitExpr(e.scrutinee, bound);
+        for (const a of e.arms) visitExpr(a.body, extend(bound, patternBinders(a.pattern)));
+        return;
+      default:
+        forEachExprChild(e, c => visitExpr(c, bound), s => visitStmts([s], new Set(bound)));
+    }
+  };
+  const visitStmts = (stmts: Stmt[], bound: Set<string>): void => {
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "let": case "let-bind": case "ghostLet": visitExpr(s.value, bound); bound.add(s.name); break;
+        case "declare": bound.add(s.name); break;
+        case "forin": {
+          visitExpr(s.bound, bound);
+          const next = extend(bound, [s.idx]);
+          s.invariants.forEach(inv => visitExpr(inv, next));
+          visitStmts(s.body, next);
+          break;
+        }
+        case "match":
+          visitExpr(s.scrutinee, bound);
+          for (const a of s.arms) visitStmts(a.body, extend(bound, patternBinders(a.pattern)));
+          break;
+        case "if":
+          visitExpr(s.cond, bound);
+          visitStmts(s.then, new Set(bound));
+          visitStmts(s.else, new Set(bound));
+          break;
+        case "while":
+          forEachStmtChild(s, e => visitExpr(e, bound));
+          visitStmts(s.body, new Set(bound));
+          break;
+        default:
+          forEachStmtChild(s, e => visitExpr(e, bound));
+      }
+    }
+  };
+  if (d.kind === "def") {
+    const bound = new Set(d.params.map(p => p.name));
+    visitExpr(d.body, bound);
+    if (d.decreases) visitExpr(d.decreases, bound);
+  } else if (d.kind === "extern") {
+    const bound = new Set(d.params.map(p => p.name));
+    d.requires.forEach(r => visitExpr(r, bound));
+    d.ensures.forEach(e => visitExpr(e, bound));
+  } else if (d.kind === "const") {
+    visitExpr(d.value, new Set());
+  }
+  return refs;
 }
 
 /** Lean requires definition-before-use: order sibling decls so one that
@@ -1100,7 +1240,7 @@ function emitDecl(d: Decl): string {
     case "namespace": {
       const nsName = escapeName(d.name);
       const lines = [`namespace ${nsName}`];
-      for (const inner of orderDeclsByDeps(d.decls, d => collectRefNames(d))) lines.push("", emitDecl(inner));
+      for (const inner of orderDeclsByDeps(d.decls, x => declFreeRefs(x, d.name === "Pure"))) lines.push("", emitDecl(inner));
       lines.push("", `end ${nsName}`);
       return lines.join("\n");
     }
@@ -1112,31 +1252,88 @@ function emitDecl(d: Decl): string {
       return `def ${escapeName(d.name)} : ${tyToLean(d.type)} := ${emitExpr(d.value)}`;
 
     case "extern": {
-      if (d.impure) {
-        throw new Error(
-          "impure extern is not supported in the Lean backend; add //@ pure to this extern or use extern-default: pure",
-        );
-      }
-      // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
-      // In Lean that is an `opaque` declaration (sound — it commits to no body,
-      // only to the type being inhabited). Any `requires`/`ensures` the source
-      // carried become a characterizing `axiom`; `\result` was already replaced
-      // by the call expression in the transform, so ensures reference `name args`.
-      const tp = d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
-      const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
-      const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
-      if (d.requires.length === 0 && d.ensures.length === 0) return sig;
-      // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
-      // the proof automation can use it, matching the ghost-function convention.
-      // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
-      // the following ` ∧ …` conjuncts into its body.
-      const hyps = d.requires.map(e => `(${emitExpr(e)})`);
-      const concl = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
-      const axBody = [...hyps, concl].join(" → ");
-      const axiom = `@[grind] axiom ${escapeName(`${d.name}_spec`)}${params ? ` ${params}` : ""} : ${axBody}`;
-      return `${sig}\n${axiom}`;
+      const sig = emitExternOpaque(d);
+      const axiom = emitExternAxiom(d);
+      return axiom ? `${sig}\n${axiom}` : sig;
     }
   }
+}
+
+type LeanExternDecl = Extract<Decl, { kind: "extern" }>;
+
+function externTypeParams(d: LeanExternDecl): string {
+  return d.typeParams.length > 0 ? ` {${d.typeParams.map(escapeName).join(" ")} : Type}` : "";
+}
+
+function emitExternOpaque(d: LeanExternDecl): string {
+  if (d.impure) {
+    throw new Error(
+      "impure extern is not supported in the Lean backend; add //@ pure to this extern or use extern-default: pure",
+    );
+  }
+  // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
+  // In Lean that is an `opaque` declaration (sound — it commits to no body,
+  // only to the type being inhabited).
+  const tp = externTypeParams(d);
+  const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
+  return `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
+}
+
+function hasTopLevelForall(e: Expr): boolean {
+  return e.kind === "forall" || (e.kind === "implies" && hasTopLevelForall(e.conclusion));
+}
+
+function emitExternAxiom(d: LeanExternDecl, bindTypeParams = false): string | null {
+  if (d.ensures.length === 0) return null;
+  const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
+  // Any `requires`/`ensures` the source carried become a characterizing `axiom`;
+  // `\result` was already replaced by the call expression in the transform, so
+  // ensures reference `name args`.
+  // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
+  // the proof automation can use it, matching the ghost-function convention.
+  // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
+  // the following ` ∧ …` conjuncts into its body. When any later premise or
+  // conclusion contains `checkedUnwrap`, bind earlier premises dependently via
+  // `∀ (_hN : p), ...` so Lean puts them in local proof context for `grind`.
+  const hasMatch =
+    d.requires.some(e => anyExpr(e, x => x.kind === "match")) ||
+    d.ensures.some(e => anyExpr(e, x => x.kind === "match"));
+  const conclHasCU = d.ensures.some(e => anyExpr(e, needsDepProof));
+  let axBody = d.ensures.map(e => `(${emitExpr(e)})`).join(" ∧ ");
+  // When `hasMatch` uses an explicit `grind_pattern => d.name params`, a single
+  // top-level `∀` would become an uninstantiated theorem parameter of the axiom.
+  // Wrapping in `_root_.id` keeps the `∀` out of the pattern telescope while
+  // staying definitionally equal to the original type for direct application.
+  if (hasMatch && d.ensures.length === 1 && hasTopLevelForall(d.ensures[0])) {
+    axBody = `_root_.id ${axBody}`;
+  }
+  for (let i = d.requires.length - 1; i >= 0; i--) {
+    const req = d.requires[i];
+    const tailHasCU = conclHasCU || d.requires.slice(i + 1).some(r => anyExpr(r, needsDepProof));
+    if (tailHasCU) {
+      const pStr = emitExpr(req);
+      const pProp = isPropValued(req) ? pStr : `(${pStr}) = true`;
+      const h = freshDepHyp();
+      axBody = `∀ (${h} : ${pProp}), ${axBody}`;
+    } else {
+      axBody = `(${emitExpr(req)}) → ${axBody}`;
+    }
+  }
+  // A preceding declaration (e.g. `opaque T`, `def T`, `structure T`) can
+  // shadow an auto-implicit type parameter; bind type parameters explicitly
+  // when deferring, colliding, or referenced in an explicit `grind_pattern`.
+  const tp = bindTypeParams || hasMatch ? externTypeParams(d) : "";
+  const axName = escapeName(`${d.name}_spec`);
+  if (hasMatch) {
+    const fnHead = d.typeParams.length > 0 ? `@${escapeName(d.name)}` : escapeName(d.name);
+    const patArgs = [
+      ...d.typeParams.map(escapeName),
+      ...d.params.map(p => escapeName(p.name)),
+    ];
+    const pat = patArgs.length > 0 ? `${fnHead} ${patArgs.join(" ")}` : fnHead;
+    return `axiom ${axName}${tp}${params ? ` ${params}` : ""} : ${axBody}\ngrind_pattern ${axName} => ${pat}`;
+  }
+  return `@[grind] axiom ${axName}${tp}${params ? ` ${params}` : ""} : ${axBody}`;
 }
 
 /** Emit a pure expression with indented if/match blocks. */
@@ -1146,12 +1343,12 @@ function emitPureExpr(e: Expr, indent: number): string {
     case "if": {
       const hasCU = anyExpr(e.then, needsDepProof) || anyExpr(e.else, needsDepProof);
       if (hasCU) {
-        const c = emitExpr(e.cond);
+        const c = emitIfCond(e.cond);
         const condProp = isPropValued(e.cond) ? c : `(${c}) = true`;
-        const h = freshName(`_h${_depIfCounter++}`);
+        const h = freshDepHyp();
         return `${pad}if ${h} : ${condProp} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
       }
-      return `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
+      return `${pad}if ${emitIfCond(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
     }
     case "match": {
       const lines = [`${pad}match ${emitExpr(e.scrutinee)} with`];
@@ -1182,6 +1379,8 @@ export function resetLeanModule(): void {
   _typeRefs.clear();
   _typeAliases.clear();
   _taintedTypes.clear();
+  _topDecls.clear();
+  _fileBinders = new Set();
   _needsJSString = false;
   _needsNullish = false;
   _needsUnknown = false;
@@ -1193,34 +1392,79 @@ export function resetLeanModule(): void {
 const isTypeDecl = (d: Decl): boolean =>
   d.kind === "inductive" || d.kind === "structure" || d.kind === "type-alias" || d.kind === "opaque-type";
 
+const refsPure = (e: Expr): boolean =>
+  anyExpr(e, x =>
+    (x.kind === "app" && !x.ctorOf && x.fn.startsWith("Pure.")) ||
+    (x.kind === "var" && x.name.startsWith("Pure.")),
+  );
+
+function externSpecRefsPure(d: LeanExternDecl): boolean {
+  return d.requires.some(refsPure) || d.ensures.some(refsPure);
+}
+
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
   _needsNullish = false;
   _needsUnknown = false;
   _depIfCounter = 0;
+  for (const d of file.decls) {
+    if (d.kind !== "namespace") _topDecls.add(d.name);
+  }
+  _fileBinders = collectBinders(file.decls);
   registerInductives(file.decls);
   // Emit declarations first so _needsJSString / _needsNullish / _needsUnknown are set
   const nonTypeDecls = file.decls.filter(d => !isTypeDecl(d));
+  const pureNsIdx = nonTypeDecls.findIndex(d => d.kind === "namespace" && d.name === "Pure");
+  // Deferred externs emit only their `opaque` signature before `namespace Pure`
+  // and emit their `_spec` axiom after `end Pure`, so their spec references
+  // must not constrain pre-Pure opaque ordering.
+  const deferredExternSet = new Set(
+    pureNsIdx >= 0
+      ? nonTypeDecls.slice(0, pureNsIdx).filter((d): d is LeanExternDecl => d.kind === "extern" && externSpecRefsPure(d))
+      : [],
+  );
   const orderedExterns = orderDeclsByDeps(
     nonTypeDecls.filter(d => d.kind === "extern"),
-    d => {
-      const refs = collectRefNames(d);
-      if (d.kind === "extern") for (const p of d.params) refs.delete(p.name);
-      return refs;
-    },
+    d => deferredExternSet.has(d as LeanExternDecl) ? [] : declFreeRefs(d, false),
   );
   let externIdx = 0;
   const orderedNonTypeDecls = nonTypeDecls.map(d =>
     d.kind === "extern" ? orderedExterns[externIdx++] : d,
   );
-  const decls = [
-    ...orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []),
-    ...orderedNonTypeDecls,
-  ];
+  const typeDecls = orderDeclsByDeps(file.decls.filter(isTypeDecl), d => _typeRefs.get(d.name) ?? []);
+  const emittedDecls = new Set<string>();
   const declLines: string[] = [];
-  for (const decl of decls) {
-    declLines.push("");
-    declLines.push(emitDecl(decl));
+  for (const decl of typeDecls) {
+    emittedDecls.add(decl.name);
+    declLines.push("", emitDecl(decl));
+  }
+  // Externs whose spec references `Pure.*` emit only their `opaque` signature
+  // before `namespace Pure` and defer their `_spec` axiom until after `end Pure`,
+  // accommodating bidirectional pure↔extern dependencies with zero churn for
+  // modules whose extern axioms do not reference `Pure.*` (#572).
+  const deferredExterns: LeanExternDecl[] = [];
+  for (let i = 0; i < orderedNonTypeDecls.length; i++) {
+    const decl = orderedNonTypeDecls[i];
+    if (decl.kind === "extern") {
+      emittedDecls.add(decl.name);
+      if (i < pureNsIdx && externSpecRefsPure(decl)) {
+        declLines.push("", emitExternOpaque(decl));
+        deferredExterns.push(decl);
+      } else {
+        const sig = emitExternOpaque(decl);
+        const axiom = emitExternAxiom(decl, decl.typeParams.some(t => emittedDecls.has(t)));
+        declLines.push("", axiom ? `${sig}\n${axiom}` : sig);
+      }
+    } else {
+      emittedDecls.add(decl.name);
+      declLines.push("", emitDecl(decl));
+    }
+    if (i === pureNsIdx) {
+      for (const ext of deferredExterns) {
+        const axiom = emitExternAxiom(ext, true);
+        if (axiom) declLines.push("", axiom);
+      }
+    }
   }
   // The `unknown` carrier must precede every use (Lean is definition-before-use).
   if (_needsUnknown && !_unknownEmitted) {

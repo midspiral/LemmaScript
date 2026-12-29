@@ -15,7 +15,7 @@
  */
 
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
-import { mapTExprChildren, mapTStmtChildren } from "./typedir.js";
+import { mapTExprChildren, mapTStmtChildren, optAbsent } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { builtinSpec } from "./builtins.js";
 import { declOfDotted } from "./typedecls.js";
@@ -136,10 +136,10 @@ function extendScope(scope: Scope, names: { name: string; ty: Ty }[]): Scope {
   return { types: extendStorageTypes(scope.types, names) };
 }
 
-function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty): Scope {
+function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty, preBound?: true): Scope {
   const types = new Map(scope.types);
   types.set(binder, binderTy);
-  const key = pathKey(scrutinee);
+  const key = preBound ? null : pathKey(scrutinee);
   if (key !== null) types.set(key, binderTy);
   return { types };
 }
@@ -302,7 +302,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       }
       const fn = rewriteExpr(e.fn, scope, mod);
       const args = e.args.map(a => rewriteExpr(a, scope, mod));
-      if (fn.kind === "var" && args.length === 1 && args[0].kind === "checkedUnwrap") {
+      if (e.intrinsic && fn.kind === "var" && args.length === 1 && args[0].kind === "checkedUnwrap") {
         const inner = args[0].expr;
         // Re-wrapping a same-storage checkedUnwrap (`Some(x.value)` for Option<T>,
         // `Nullish.Value(x.value)` for Nullish<T>) is a no-op; emit `x` directly.
@@ -327,17 +327,8 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       return { ...e, body: rewriteStmts(e.body, inner, mod) };
     }
     case "someMatch": {
-      // Do NOT unwrap the scrutinee itself (it is supposed to remain Option<T>),
-      // but DO rewrite subexpressions inside non-var scrutinees (e.g. `box.inner`
-      // or `(flag ? x : undefined)`).
-      const scrutinee = e.scrutinee.kind === "field"
-        ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod) }
-        : e.scrutinee.kind === "index"
-          ? { ...e.scrutinee, obj: rewriteExpr(e.scrutinee.obj, scope, mod), idx: rewriteExpr(e.scrutinee.idx, scope, mod) }
-          : e.scrutinee.kind === "var"
-            ? e.scrutinee
-            : rewriteExpr(e.scrutinee, scope, mod);
-      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
+      const scrutinee = rewritePresenceOperand(e.scrutinee, scope, mod);
+      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy, e.preBound);
       return {
         ...e,
         scrutinee,
@@ -438,6 +429,42 @@ function rewriteFunction(fn: TFunction, className: string | null, globals: Map<s
   };
 }
 
+function expandStorageAlias(ty: Ty, mod: TModule, seen = new Set<string>()): Ty {
+  if (ty.kind === "user" && !ty.args?.length && !seen.has(ty.name)) {
+    const decl = declOfDotted(mod.typeDecls, ty.name);
+    if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
+      return expandStorageAlias(decl.aliasOfTy, mod, new Set([...seen, ty.name]));
+    }
+    return ty;
+  }
+  if (ty.kind === "optional") {
+    const inner = expandStorageAlias(ty.inner, mod, seen);
+    if (inner.kind === "nullish") return inner;
+    if (inner.kind === "optional" && optAbsent(ty) !== optAbsent(inner)) return { kind: "nullish", inner: inner.inner };
+    return { ...ty, inner: inner.kind === "optional" ? inner.inner : inner };
+  }
+  if (ty.kind === "nullish") {
+    const inner = expandStorageAlias(ty.inner, mod, seen);
+    return { kind: "nullish", inner: inner.kind === "optional" || inner.kind === "nullish" ? inner.inner : inner };
+  }
+  return ty;
+}
+
+function rewriteExtern(ext: NonNullable<TModule["externs"]>[number], mod: TModule): NonNullable<TModule["externs"]>[number] {
+  const types = new Map<string, Ty>();
+  for (const p of ext.params) types.set(p.name, expandStorageAlias(p.ty, mod));
+  const scope: Scope = { types };
+  const postTypes = new Map(types);
+  postTypes.set("\\result", expandStorageAlias(ext.returnTy, mod));
+  const postScope: Scope = { types: postTypes };
+
+  return {
+    ...ext,
+    requires: ext.requires.map(r => rewriteExpr(r, scope, mod)),
+    ensures: ext.ensures.map(e => rewriteExpr(e, postScope, mod)),
+  };
+}
+
 /** Reconcile any narrowed-but-not-someMatch-bound optional reads by inserting
  *  explicit `checkedUnwrap` nodes. */
 export function insertCheckedUnwraps(mod: TModule): TModule {
@@ -455,5 +482,6 @@ export function insertCheckedUnwraps(mod: TModule): TModule {
       ...cls,
       methods: cls.methods.map(m => rewriteFunction(m, cls.name, globals, mod)),
     })),
+    ...(mod.externs !== undefined ? { externs: mod.externs.map(ext => rewriteExtern(ext, mod)) } : {}),
   };
 }

@@ -349,6 +349,12 @@ export function dafnyVerify(
       log?.discard();
       return false;
     }
+    if (e?.code != null || e?.signal != null) {
+      const reason = e?.code != null ? e.code : `signal ${e.signal}`;
+      console.error(`ERROR: could not run \`dafny\` (${reason}) — verification did not complete.`);
+      log?.discard();
+      return false;
+    }
     // Dafny writes no results when it stops at parsing or resolution.
     const results = log?.readResults() ?? null;
     log?.finish({ stage: results ? "verify" : "resolve", exit: 1, dfyPath, results });

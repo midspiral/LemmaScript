@@ -630,3 +630,55 @@ test("bitwise XOR soundness: refutes false bigint proofs and rejects untyped Bit
     assert.match(specHelperRes.stdout + specHelperRes.stderr, /unresolved identifier: BitXor/);
   });
 });
+
+test("string.replace soundness: models non-literal $ substitutions and rejects non-string replacers", () => {
+  withTempProject((root) => {
+    // 1. Non-literal const "$&$&" must expand to "aa" and refute literal "$&$&".
+    const constFalseTs = path.join(root, "replace-const-false.ts");
+    writeFileSync(constFalseTs, [
+      "//@ backend dafny",
+      'const REP = "$&$&";',
+      "export function dupConst(s: string): string {",
+      "  //@ verify",
+      '  //@ requires s === "a"',
+      '  //@ ensures \\result === "$&$&"',
+      '  return s.replace("a", REP);',
+      "}",
+      "",
+    ].join("\n"));
+    const constFalseRes = runLsc(["check", "--backend=dafny", constFalseTs], root);
+    assert.notEqual(constFalseRes.status, 0, "const $&$& replacement must refute literal $&$&");
+    assert.match(constFalseRes.stdout + constFalseRes.stderr, /postcondition could not be proved/);
+
+    // 2. Parameter replacement with "$&$&" must also refute literal "$&$&".
+    const paramFalseTs = path.join(root, "replace-param-false.ts");
+    writeFileSync(paramFalseTs, [
+      "//@ backend dafny",
+      "export function dupParam(s: string, rep: string): string {",
+      "  //@ verify",
+      '  //@ requires s === "a" && rep === "$&$&"',
+      '  //@ ensures \\result === "$&$&"',
+      '  return s.replace("a", rep);',
+      "}",
+      "",
+    ].join("\n"));
+    const paramFalseRes = runLsc(["check", "--backend=dafny", paramFalseTs], root);
+    assert.notEqual(paramFalseRes.status, 0, "param $&$& replacement must refute literal $&$&");
+    assert.match(paramFalseRes.stdout + paramFalseRes.stderr, /postcondition could not be proved/);
+
+    // 3. Named function passed as replacer must be rejected by lsc (not Dafny).
+    const namedFnTs = path.join(root, "replace-named-fn.ts");
+    writeFileSync(namedFnTs, [
+      "//@ backend dafny",
+      "function up(m: string): string { return m; }",
+      "export function bad(s: string): string {",
+      "  //@ verify",
+      '  return s.replace("a", up);',
+      "}",
+      "",
+    ].join("\n"));
+    const namedFnRes = runLsc(["check", "--backend=dafny", namedFnTs], root);
+    assert.notEqual(namedFnRes.status, 0, "named function replacer must be rejected");
+    assert.match(namedFnRes.stdout + namedFnRes.stderr, /string\.replace\(\) requires two string arguments/);
+  });
+});

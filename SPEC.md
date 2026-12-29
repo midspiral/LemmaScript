@@ -1,6 +1,6 @@
 # LemmaScript — Implementation Specification
 
-**Version:** 0.6.24
+**Version:** 0.6.26
 **Date:** December 2026
 
 Backend-specific details:
@@ -41,10 +41,10 @@ Annotations are TypeScript comments of the form `//@ <keyword> <expression>`.
 | `decreases` | Before first statement of loop or function body | Termination metric |
 | `done_with` | Before first statement of loop body | Post-loop condition (see §5.2) |
 | `type` | Before first statement of function body | Type override for a variable (see §2.4) |
-| `ghost let x = e` | Before any statement | Ghost variable (proof-only, not runtime). See §2.3. |
-| `ghost x = e` | Before any statement | Ghost variable reassignment. |
-| `assert e` | Before any statement | Assertion (`assertGadget` in Lean, `assert` in Dafny). |
-| `assume e` | Before any statement | Trusted assumption — emits `assume e;` in Dafny. Dafny backend only. See §2.3. |
+| `ghost let x = e` | Inside a block, or trailing on a non-terminating statement | Ghost variable (proof-only, not runtime). See §2.3. |
+| `ghost x = e` | Inside a block, or trailing on a non-terminating statement | Ghost variable reassignment. |
+| `assert e` | Inside a block, or trailing on a non-terminating statement | Assertion (`assertGadget` in Lean, `assert` in Dafny). |
+| `assume e` | Inside a block, or trailing on a non-terminating statement | Trusted assumption — emits `assume e;` in Dafny. Dafny backend only. See §2.3. |
 | `pure` | Before function declaration | Force function to be pure — required to call from another function's `requires`/`ensures`. Dafny: `function by method` if body can't auto-convert (see §5.1). |
 | `inline-ensures` | Before or inside pure function | Emit `//@ ensures` as checked `ensures` clauses on the Dafny `function` declaration (omitting `<fn>_ensures`), overriding `pure-ensures: lemma`. Dafny only; rejected on `//@ extern` or impure methods. |
 | `lemma-ensures` | Before or inside pure function | Emit `//@ ensures` as a companion `<fn>_ensures` lemma, overriding `pure-ensures: inline`. Dafny only; rejected on `//@ extern` or impure methods. |
@@ -56,7 +56,7 @@ Annotations are TypeScript comments of the form `//@ <keyword> <expression>`.
 | `autohavoc` | File-level, or before a `//@ verify` function | Abstract every unmodellable expression to a nondeterministic value, so verification rests only on declared contracts (see §2.12). Dafny only. |
 | `skip` | Before a statement or top-level value declaration | Omit it from the verification model (for side-effect-only code or an intentionally unsupported declaration). |
 
-`lsc` reports a `//@` comment it does not read: a malformed one, an unknown keyword, or a `requires`, `ensures`, `contract`, `invariant`, `decreases`, `done_with` or `type` placed where nothing takes it. Placement is not checked inside declarations left out on purpose (unselected, `extern` or `skip`), and TypeScript's own `//@ts-…` comments are left alone. The `unread-annotations` option (§7.6) sets what a report does: `warn`, the default, prints `warning: <file>:<line>: …` to stderr and continues; `error` stops `lsc`; `off` skips the check. `<file>` is relative to the current directory.
+`lsc` reports a `//@` comment it does not read: a malformed one, an unknown keyword, a `requires`, `ensures`, `contract`, `invariant`, `decreases`, `done_with`, `type`, `assert`, `assume`, or `ghost` placed where nothing takes it, or a leading-only directive placed trailing on a code line. Placement is not checked inside declarations left out on purpose (unselected, `extern` or `skip`), and TypeScript's own `//@ts-…` comments are left alone. The `unread-annotations` option (§7.6) sets what a report does: `warn`, the default, prints `warning: <file>:<line>: …` to stderr and continues; `error` stops `lsc`; `off` skips the check. `<file>` is relative to the current directory.
 
 ### 2.2 Spec Expression Grammar
 
@@ -222,7 +222,7 @@ A file-level directive that restricts the file to a specific backend:
 
 When `lsc` runs with a different backend (e.g., `--backend=lean`), the file is silently skipped. This is used for features only supported in one backend, such as class methods (Dafny only).
 
-The `safe-slice` option selects JS-clamping semantics for `arr.slice(lo, hi)` and `arr.slice(lo)`: the emitted Dafny goes through a `SafeSlice` helper that clamps both bounds to `[0, |s|]` rather than producing a direct `s[lo..hi]` (which Dafny requires `0 <= lo <= hi <= |s|`). The one-argument form passes `|s|` as `hi`. It is off by default and can be enabled project-wide in `lemmascript.json` or per file with `//@ option safe-slice true`. The older top-of-file `//@ safe-slice` spelling remains an alias. A file can override a project default with `//@ option safe-slice false` when its bounds are proved.
+The `safe-slice` option selects JS-clamping semantics for array and string `.slice(lo, hi)` and `.slice(lo)`: the emitted Dafny goes through a `SafeSlice` helper that clamps both bounds to `[0, |s|]` rather than producing a direct `s[lo..hi]` (which Dafny requires `0 <= lo <= hi <= |s|`). The one-argument form passes `|s|` as `hi`, and the zero-argument form returns `s` unchanged. It is off by default and can be enabled project-wide in `lemmascript.json` or per file with `//@ option safe-slice true`. The older top-of-file `//@ safe-slice` spelling remains an alias. A file can override a project default with `//@ option safe-slice false` when its bounds are proved.
 
 ### 2.8 Classes
 
@@ -477,6 +477,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `arr.length` | `arr.size` | `\|arr\|` |
 | `arr[e]` (Nat index) | `arr[e]!` | `arr[e]` |
 | `arr[e]` (Int index) | `arr[e.toNat]!` | `arr[e]` |
+| [`arr.at(i)`](examples/atMethod.ts) | — (rejected) | `SeqAt(arr, i)` (`Some` in bounds, counting from end for negative `i`; `None` out of range) |
 | `f(a, b)` | `f a b` | `f(a, b)` |
 | `x = f(a, b)` (method call) | `x ← f a b` | `x := f(a, b);` |
 | `Math.floor(a / b)` | `a / b` (Lean int div floors) | `JSFloorDiv(a, b)` |
@@ -506,13 +507,16 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `s.lastIndexOf(sub, from)` | — (rejected) | `StringLastIndexOfFrom(s, sub, StringSearchPosition(s, from))`; position clamps to `[0, \|s\|]` |
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
 | `s.substring(start)` / `s.substring(start, end)` | — | `s[start..]` / `s[start..end]` |
+| [`s.charAt(i)`](examples/stringCharAt.ts) | — (rejected) | `StringCharAt(s, i)` (preamble: `[s[i]]` in bounds, `""` out of bounds) |
 | `s.charCodeAt(i)` | — | `(s[i] as int)` |
+| [`s.at(i)`](examples/atMethod.ts) | — (rejected) | `StringAt(s, i)` (`Some` one-element string in bounds, counting from end for negative `i`; `None` out of range) |
 | `s.trim()` | — | `StringTrim(s)` |
 | `s.trimEnd()` / `s.trimStart()` | — | `StringTrimRight(s)` / `StringTrimLeft(s)` |
 | `s.split(d)` (requires `\|d\| > 0`) | — | `StringSplit(s, d)` (axiomatic preamble: `1 <= \|res\| <= \|s\| + 1`) |
 | [`s.toLowerCase()`](examples/asciiCase.ts) | — | `StringToLower(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | [`s.toUpperCase()`](examples/asciiCase.ts) | — | `StringToUpper(s)` (axiomatic preamble: specified only for ASCII `s`) |
 | `s.includes(sub)` | — | `StringIndexOf(s, sub) >= 0` |
+| [`s.replace(search, rep)`](examples/stringReplace.ts) (string args only) | — (rejected) | `StringReplace(s, search, rep)` (first match with JS `$$`/`$&`/`$\``/`$'` substitution via `StringSubst`; `$`-free literal replacements use `StringReplaceLiteral`) |
 | `s.startsWith(p)` | — | `\|s\| >= \|p\| && s[..\|p\|] == p` |
 | `s.endsWith(p)` | — | `\|s\| >= \|p\| && s[\|s\|-\|p\|..] == p` |
 | `s.includes(sub, from)` | — | Search from the clamped position, including an empty needle at the end |
@@ -537,6 +541,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `arr.shift()` | — | `arr[0]` + `arr := arr[1..]` |
 | `arr.pop()` | — | `(if \|arr\|>0 then Some(arr[\|arr\|-1]) else None)` + `arr := (if \|arr\|>0 then arr[..\|arr\|-1] else arr)` |
 | `arr.unshift(e)` | `(#[e] ++ arr)` (mutating → reassignment) | `([e] + arr)` (mutating → reassignment) |
+| `arr.splice(s, d, ...xs)` | — | `SeqSplice(arr, s, d, [xs])` + removed = `SeqSpliceRemoved(arr, s, d)` (statement / let / assign / return) |
 | `arr.sort(cmp)` | — | `SeqSortBy(arr, cmp)` (preamble axiom: permutation + length-preserving + sorted; mutating; `requires` cmp a total preorder) |
 | `arr.sort()` (no comparator) | — | `SeqSort(arr)` (preamble axiom: permutation + length-preserving only — JS default order is type-dependent) |
 | `arr.slice(start)` | `arr.extract start arr.size` | `arr[start..]` |
@@ -1416,7 +1421,7 @@ only for that CLI invocation; per-file LemmaScript options are still resolved se
 - `--backend=lean|dafny` — select the backend (default Dafny).
 - `--config=<path>` — use a specific `lemmascript.json` instead of nearest-ancestor discovery.
 - `--jsonl` — valid with `extract`, `info --typed`, and `gen` (with one or more file arguments; required for multiple files with `extract` and `info --typed`). Prints one JSON object per input file to stdout in order: `{"file":…,"ok":true,"exitCode":0,"result":…}` on success or `{"file":…,"ok":false,"exitCode":1,"error":…}` on failure. Continues past per-file failures and exits `1` if any file failed.
-- `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`).
+- `--time-limit=<seconds>` — per-VC verification time limit (Dafny: `--verification-time-limit`). `--verification-time-limit=<seconds>` is accepted as an alias.
 - `--extra-flags=<string>` — extra flags forwarded verbatim to the backend prover.
 - `--slow` — in batch mode, verify entries whose manifest timeout exceeds 60s (otherwise those get `gen-check`, unless `--time-limit` is supplied).
 

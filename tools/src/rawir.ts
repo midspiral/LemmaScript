@@ -62,7 +62,7 @@ export function foldObjectLiteral(entries: RawObjectEntry[]): RawExpr {
         : { kind: "record", spread: acc, fields: [{ name: entry.name, value: entry.value }] };
     } else {
       const base: RawExpr = acc ?? { kind: "record", spread: null, fields: [] };
-      acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [entry.key, entry.value] };
+      acc = { kind: "call", fn: { kind: "field", obj: base, field: "set" }, args: [entry.key, entry.value], nonMutating: true };
     }
   }
   return acc ?? { kind: "record", spread: null, fields: [] };
@@ -73,7 +73,7 @@ export function foldObjectLiteral(entries: RawObjectEntry[]): RawExpr {
  *  call:  `?.foo()` or `.foo()` / `()` after `?.`.
  *  index: `?.[i]` or `[i]` after `?.`. */
 export type RawChainStep =
-  | { kind: "field"; name: string }
+  | { kind: "field"; name: string; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "call"; args: RawExpr[] }
   | { kind: "index"; idx: RawExpr };
 
@@ -85,9 +85,11 @@ export type RawExpr =
   | { kind: "bool"; value: boolean }
   | { kind: "binop"; op: string; left: RawExpr; right: RawExpr }
   | { kind: "unop"; op: string; expr: RawExpr }
-  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true }
+  /** `nonMutating`: a synthesized `.delete()` / `.set()` that copies its receiver (object rest / spread). */
+  | { kind: "call"; fn: RawExpr; args: RawExpr[]; freshClone?: true; nonMutating?: true }
   | { kind: "index"; obj: RawExpr; idx: RawExpr; freshClone?: true }
-  | { kind: "field"; obj: RawExpr; field: string; freshClone?: true }
+  /** `intrinsicField`: TS checker proved the receiver of `.length`/`.size` is unambiguously a built-in array/string/map/set. */
+  | { kind: "field"; obj: RawExpr; field: string; freshClone?: true; intrinsicField?: "size" | "length" | "collectionSize" }
   | { kind: "record"; spread: RawExpr | null; fields: { name: string; value: RawExpr }[]; assertedType?: Ty }
   | { kind: "recordMerge"; base: RawExpr; override: RawExpr }   // { ...base, ...override } — field-wise merge; resolve expands to a record using the result type's fields
   | { kind: "arrayLiteral"; elems: RawExpr[] }
@@ -191,6 +193,7 @@ export interface RawSwitch {
 export interface RawForOf {
   kind: "forof";
   names: string[];        // single name or destructured: [k, v, ...]
+  idx?: string;           // loop counter name minted by LexicalNames
   iterable: RawExpr;
   invariants: string[];  doneWith: string | null;
   body: RawStmt[];

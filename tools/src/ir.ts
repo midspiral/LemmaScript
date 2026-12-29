@@ -18,8 +18,8 @@ export type Expr =
   | { kind: "constructor"; name: string; type?: string; args: Expr[] }   // .idle / .some x — name is lowercase; emitters capitalize per backend
   | { kind: "binop"; op: string; left: Expr; right: Expr }
   | { kind: "unop"; op: string; expr: Expr }
-  | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`.
-  | { kind: "field"; obj: Expr; field: string; fromUnion?: string; ctor?: string; datatypeField?: boolean }   // x.res, arr.size; fromUnion set ⇒ `field` is a destructor of that (base) discriminated-union type. Dafny reads `x.field` directly; Lean must `match` since multi-ctor inductives have no field projections. ctor pins the owning constructor when several variants share the field name. datatypeField set ⇒ `field` is a declared record, union, or class field (proven by the transform), so the Dafny emitter projects it rather than treating `size`/`length`/`keys` as the collection intrinsic (`|obj|`, `.Keys`).
+  | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string; intrinsic?: true }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`. intrinsic set ⇒ compiler-generated intrinsic app (not a source call).
+  | { kind: "field"; obj: Expr; field: string; fromUnion?: string; ctor?: string; intrinsic?: true }   // x.res, arr.size; fromUnion set ⇒ `field` is a destructor of that (base) discriminated-union type. Dafny reads `x.field` directly; Lean must `match` since multi-ctor inductives have no field projections. ctor pins the owning constructor when several variants share the field name. intrinsic set ⇒ compiler-generated collection/string/discriminator property (`|obj|`, `.Keys`, `.size`, `.isSome`), never a user field projection.
   | { kind: "toNat"; expr: Expr }                               // expr.toNat
   | { kind: "toInt"; expr: Expr }                               // nat → int coercion
   | { kind: "toReal"; expr: Expr }                             // int/nat → real coercion
@@ -36,7 +36,7 @@ export type Expr =
   | { kind: "emptyMap" }
   | { kind: "emptySet" }
   | { kind: "mapLiteral"; entries: MapEntry[] }
-  | { kind: "methodCall"; obj: Expr; objTy: Ty; method: string; args: Expr[]; monadic: boolean }
+  | { kind: "methodCall"; obj: Expr; objTy: Ty; method: string; args: Expr[]; monadic: boolean; fnField?: true }
   | { kind: "lambda"; params: Param[]; body: Stmt[]; typedParams?: boolean }
   | { kind: "if"; cond: Expr; then: Expr; else: Expr }
   | { kind: "match"; scrutinee: Expr; arms: MatchArm[] }
@@ -46,6 +46,7 @@ export type Expr =
   | { kind: "let"; name: string; type?: Ty; value: Expr; body: Expr }
   | { kind: "havoc"; type: Ty }
   | { kind: "default"; type: Ty }                              // default value of T (Lean: `(default : T)` via Inhabited). Only produced by the return-in-loop→break rewrite, which is Lean-gated since Dafny keeps native in-loop returns; hence no Dafny producer today.
+  | { kind: "doBlock"; type: Ty; body: Stmt[] }                          // Lean `(do ...)` expression block returning a value without requiring `Inhabited`
 
 /** A match-arm pattern. Backend-neutral: `.some x`, `.syn seq`, `.none` are held
  *  structurally and rendered to each backend's constructor syntax by its emitter
@@ -90,6 +91,7 @@ export interface MatchArm {
 
 export type Stmt =
   | { kind: "let"; name: string; type: Ty; mutable: boolean; value: Expr }
+  | { kind: "declare"; name: string; type: Ty }           // Dafny-only uninitialized local (definite assignment checked by Dafny)
   | { kind: "assign"; target: string; value: Expr }
   | { kind: "bind"; target: string; value: Expr }         // x ← f a b (mutation)
   | { kind: "let-bind"; name: string; value: Expr }       // let x ← f a b (new binding)
@@ -296,7 +298,7 @@ export function forEachExprChild(
     case "arrayRange": onExpr(e.length); return;
     case "mapLiteral": e.entries.forEach(en => { onExpr(en.key); onExpr(en.value); }); return;
     case "methodCall": onExpr(e.obj); e.args.forEach(onExpr); return;
-    case "lambda": if (onStmt) e.body.forEach(onStmt); return;
+    case "lambda": case "doBlock": if (onStmt) e.body.forEach(onStmt); return;
     case "if": onExpr(e.cond); onExpr(e.then); onExpr(e.else); return;
     case "match": onExpr(e.scrutinee); e.arms.forEach(a => onExpr(a.body)); return;
     case "forall": case "exists": onExpr(e.body); return;
@@ -318,7 +320,7 @@ export function forEachStmtChild(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": ex(s.value); return;
     case "assert": ex(s.expr); return;
-    case "break": case "continue": return;
+    case "break": case "continue": case "declare": return;
     case "if": ex(s.cond); s.then.forEach(st); s.else.forEach(st); return;
     case "match": ex(s.scrutinee); s.arms.forEach(a => a.body.forEach(st)); return;
     case "while":
@@ -369,7 +371,7 @@ export function mapExprChildren(
     case "forall": case "exists": return { ...e, body: onExpr(e.body) };
     case "let": return { ...e, value: onExpr(e.value), body: onExpr(e.body) };
     case "methodCall": return { ...e, obj: onExpr(e.obj), args: e.args.map(onExpr) };
-    case "lambda": return onStmts ? { ...e, body: onStmts(e.body) } : e;
+    case "lambda": case "doBlock": return onStmts ? { ...e, body: onStmts(e.body) } : e;
   }
 }
 
@@ -385,7 +387,7 @@ export function mapStmtChildren(
     case "let": case "assign": case "bind": case "let-bind": case "return":
     case "ghostLet": case "ghostAssign": return { ...s, value: onExpr(s.value) };
     case "assert": return { ...s, expr: onExpr(s.expr) };
-    case "break": case "continue": return s;
+    case "break": case "continue": case "declare": return s;
     case "if": return { ...s, cond: onExpr(s.cond), then: onStmts(s.then), else: onStmts(s.else) };
     case "match": return { ...s, scrutinee: onExpr(s.scrutinee), arms: s.arms.map(a => ({ ...a, body: onStmts(a.body) })) };
     case "while":
@@ -493,13 +495,16 @@ export function capturesResult(e: Expr, name: string): boolean {
  *  local still duplicate-declares against a method's out-parameter in Dafny. */
 export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
   let hit = false;
+  const checkExpr = (e: Expr): void => {
+    if (!hit) e.kind === "doBlock" ? e.body.forEach(check) : forEachExprChild(e, checkExpr);
+  };
   const check = (s: Stmt): void => {
     if (hit) return;
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
+    if ((s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) { hit = true; return; }
     if ((s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") && s.target === name) { hit = true; return; }
     if (s.kind === "forin" && s.idx === name) { hit = true; return; }
     if (s.kind === "match" && s.arms.some(a => patternBinds(a.pattern, name))) { hit = true; return; }
-    forEachStmtChild(s, undefined, check, false);
+    forEachStmtChild(s, checkExpr, check, false);
   };
   for (const s of stmts) { check(s); if (hit) return true; }
   return false;

@@ -188,3 +188,21 @@ test("lsc gen-check removes a leftover base file once the proof matches again", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const args of [["--help"], ["-h"], ["gen", "--help"], ["check", "-h"]]) {
+  test(`lsc ${args.join(" ")} prints usage to stdout and exits 0 without writing files`, () => {
+    const result = runCli({ "source.ts": source }, args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /^Usage: lsc <gen\|gen-check\|check\|regen\|extract\|info>/);
+    assert.match(result.stdout, /Default backend: dafny/);
+    assert.deepEqual(result.files, ["source.ts"]);
+  });
+}
+
+test("lsc with no arguments prints usage to stderr and exits 1", () => {
+  const result = runCli({}, []);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /^Usage: lsc <gen\|gen-check\|check\|regen\|extract\|info>/);
+});
