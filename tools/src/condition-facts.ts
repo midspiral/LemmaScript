@@ -21,7 +21,7 @@
  */
 
 import type { TExpr, TStmt, Ty } from "./typedir.js";
-import { isNullishStorageTy, optAbsent } from "./typedir.js";
+import { anyTExpr, hasPreconditionExpr, isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
 import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
@@ -360,20 +360,39 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
   }
 }
 
+type OptChain = Extract<TExpr, { kind: "optChain" }>;
+
+function optChainNoneGuard(leaf: TExpr, ctx: CondCtx): { oc: OptChain; innerTy: Ty; lit: TExpr } | null {
+  if (leaf.kind !== "binop" || leaf.op !== "!==") return null;
+  const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
+  if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
+  const lit = leaf.left === oc ? leaf.right : leaf.left;
+  if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
+  if (hasPreconditionExpr(lit)) return null;
+  if (anyTExpr(lit, x => exprEqual(x, oc.obj) && x.ty.kind !== "optional" && x.ty.kind !== "nullish", true, true)) return null;
+  return { oc, innerTy: oc.obj.ty.inner, lit };
+}
+
+/** Pure lookahead for `noneDetector`: returns the optional scrutinee that `leaf`
+ *  would narrow, without allocating a binder in `ctx`. */
+export function noneDetectorScrutinee(leaf: TExpr, ctx: CondCtx): TExpr | null {
+  const g = optChainNoneGuard(leaf, ctx);
+  if (g) return binderHintFor(g.oc.obj) === null ? null : g.oc.obj;
+  const detected = optionalPresentFact(leaf);
+  return detected && detected.negated ? detected.scrutinee : null;
+}
+
 export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
   // `x?.chain !== lit` — `undefined !== lit` is true when x is None, provided
-  // `lit` itself cannot evaluate to `undefined`.
-  if (leaf.kind === "binop" && leaf.op === "!==") {
-    const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
-    if (oc && oc.kind === "optChain" && oc.obj.ty.kind === "optional" && !oc.obj.ty.fromNullish) {
-      const lit = leaf.left === oc ? leaf.right : leaf.left;
-      if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
-      const binder = freshPathBinder(oc.obj, ctx);
-      if (binder === null) return null;
-      const unwrapped = applyChain({ kind: "var", name: binder, ty: oc.obj.ty.inner }, oc.chain);
-      restoreDiscriminantFlag(unwrapped, ctx.decls);
-      return { scrutinee: oc.obj, innerTy: oc.obj.ty.inner, binder, residual: { kind: "binop", op: "!==", left: unwrapped, right: lit, ty: { kind: "bool" } } };
-    }
+  // `lit` itself cannot evaluate to `undefined` and evaluating `lit` cannot fail
+  // preconditions or unwrap `oc.obj` (which would be skipped in the None branch).
+  const g = optChainNoneGuard(leaf, ctx);
+  if (g) {
+    const binder = freshPathBinder(g.oc.obj, ctx);
+    if (binder === null) return null;
+    const unwrapped = applyChain({ kind: "var", name: binder, ty: g.innerTy }, g.oc.chain);
+    restoreDiscriminantFlag(unwrapped, ctx.decls);
+    return { scrutinee: g.oc.obj, innerTy: g.innerTy, binder, residual: { kind: "binop", op: "!==", left: unwrapped, right: g.lit, ty: { kind: "bool" } } };
   }
   // `!x` / `x === undefined` (genuine Option<T> only; Nullish<T> uses checked reads).
   const detected = optionalPresentFact(leaf);
@@ -388,8 +407,6 @@ export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
 }
 
 // ── Optional chains ─────────────────────────────────────────
-
-type OptChain = Extract<TExpr, { kind: "optChain" }>;
 
 /** Apply an optional chain's steps (field / index / call) to a base expr. */
 export function applyChain(body: TExpr, chain: OptChain["chain"]): TExpr {

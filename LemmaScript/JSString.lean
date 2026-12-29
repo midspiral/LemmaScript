@@ -11,6 +11,20 @@ namespace JSString
 def index (s : String) (i : Int) : String :=
   String.singleton (s.toList[i.toNat]!)
 
+/-- Unspecified result for out-of-bounds `charCodeAt` (JavaScript returns `NaN`,
+    which is outside `Int`). Kernel-opaque so out-of-bounds reads cannot prove
+    any concrete code, while in-bounds calls still reduce under `decide`. -/
+opaque outOfBoundsCharCode : String → Int → Int
+
+/-- JS `String.charCodeAt(i)` in the Unicode-scalar model, for `0 ≤ i < s.length`.
+    Returns the character's Unicode scalar value (`0..0x10FFFF`) when in bounds,
+    and an opaque integer otherwise. -/
+def charCodeAt (s : String) (i : Int) : Int :=
+  if h : 0 ≤ i ∧ i < (s.length : Int) then
+    ((s.toList[i.toNat]'(by simp only [String.length_toList]; omega)).val.toNat : Int)
+  else
+    outOfBoundsCharCode s i
+
 /-- Clamp an integer search position to `[0, s.length]`, matching JavaScript's
     position clamping for `String.prototype.indexOf` and related methods. -/
 def searchPosition (s : String) (pos : Int) : Nat :=
@@ -214,5 +228,78 @@ theorem indexOf_slice (s : String) (sub : String) (h : indexOf s sub ≠ -1) :
     slice s (indexOf s sub) (indexOf s sub + ↑sub.length) = sub := by
   rw [← indexOfFrom_zero] at h ⊢
   exact indexOfFrom_slice s sub 0 h
+
+theorem charCodeAt_eq_of_bounds (s : String) (i : Int)
+    (hlo : 0 ≤ i) (hhi : i < (s.length : Int)) :
+    charCodeAt s i =
+      ((s.toList[i.toNat]'(by simp only [String.length_toList]; omega)).val.toNat : Int) := by
+  unfold charCodeAt
+  simp [hlo, hhi]
+
+theorem charCodeAt_nonneg (s : String) (i : Int)
+    (hlo : 0 ≤ i) (hhi : i < (s.length : Int)) :
+    0 ≤ charCodeAt s i := by
+  rw [charCodeAt_eq_of_bounds s i hlo hhi]
+  exact Int.natCast_nonneg _
+
+theorem charCodeAt_le_max (s : String) (i : Int)
+    (hlo : 0 ≤ i) (hhi : i < (s.length : Int)) :
+    charCodeAt s i ≤ 0x10FFFF := by
+  rw [charCodeAt_eq_of_bounds s i hlo hhi]
+  have hv := (s.toList[i.toNat]'(by simp only [String.length_toList]; omega)).valid
+  have hnat : (s.toList[i.toNat]'(by simp only [String.length_toList]; omega)).val.toNat ≤ 0x10FFFF := by
+    rcases hv with h | h <;> omega
+  exact Int.ofNat_le.mpr hnat
+
+theorem charCodeAt_bounds (s : String) (i : Int)
+    (hlo : 0 ≤ i) (hhi : i < (s.length : Int)) :
+    0 ≤ charCodeAt s i ∧ charCodeAt s i ≤ 0x10FFFF :=
+  ⟨charCodeAt_nonneg s i hlo hhi, charCodeAt_le_max s i hlo hhi⟩
+
+theorem charCodeAt_eq_iff_index_eq (s t : String) (i j : Int)
+    (h1lo : 0 ≤ i) (h1hi : i < (s.length : Int))
+    (h2lo : 0 ≤ j) (h2hi : j < (t.length : Int)) :
+    charCodeAt s i = charCodeAt t j ↔ index s i = index t j := by
+  rw [charCodeAt_eq_of_bounds s i h1lo h1hi, charCodeAt_eq_of_bounds t j h2lo h2hi]
+  have hb1 : i.toNat < s.toList.length := by simp only [String.length_toList]; omega
+  have hb2 : j.toNat < t.toList.length := by simp only [String.length_toList]; omega
+  unfold index
+  rw [getElem!_pos s.toList i.toNat hb1, getElem!_pos t.toList j.toNat hb2]
+  constructor
+  · intro h
+    have hnat : (s.toList[i.toNat]'hb1).val.toNat = (t.toList[j.toNat]'hb2).val.toNat :=
+      Int.ofNat.inj h
+    have hc : s.toList[i.toNat]'hb1 = t.toList[j.toNat]'hb2 :=
+      Char.ext (UInt32.toNat_inj.mp hnat)
+    rw [hc]
+  · intro h
+    have hc : s.toList[i.toNat]'hb1 = t.toList[j.toNat]'hb2 := String.singleton_inj.mp h
+    rw [hc]
+
+theorem charCodeAt_slice (s : String) (lo hi i : Int)
+    (hlo : 0 ≤ lo) (hhi : hi ≤ (s.length : Int))
+    (hilo : 0 ≤ i) (hihi : lo + i < hi) :
+    charCodeAt (slice s lo hi) i = charCodeAt s (lo + i) := by
+  have hlo_norm : (if lo < 0 then max 0 ((s.length : Int) + lo) else min (s.length : Int) lo).toNat = lo.toNat := by
+    omega
+  have hhi_norm : (if hi < 0 then max 0 ((s.length : Int) + hi) else min (s.length : Int) hi).toNat = hi.toNat := by
+    omega
+  have hsl_list : (slice s lo hi).toList = (s.toList.drop lo.toNat).take (hi.toNat - lo.toNat) := by
+    unfold slice
+    dsimp only
+    rw [hlo_norm, hhi_norm, String.toList_ofList]
+  have hsl_len : ((slice s lo hi).length : Int) = hi - lo := by
+    rw [← String.length_toList, hsl_list, List.length_take, List.length_drop, String.length_toList]
+    omega
+  rw [charCodeAt_eq_of_bounds (slice s lo hi) i hilo (by omega)]
+  rw [charCodeAt_eq_of_bounds s (lo + i) (by omega) (by omega)]
+  have hidx : (lo + i).toNat = lo.toNat + i.toNat := by omega
+  congr 1
+  congr 1
+  congr 1
+  have hget : (slice s lo hi).toList[i.toNat]'(by rw [String.length_toList]; omega) =
+      s.toList[(lo + i).toNat]'(by rw [String.length_toList]; omega) := by
+    simp only [hsl_list, List.getElem_take, List.getElem_drop, hidx]
+  exact hget
 
 end JSString

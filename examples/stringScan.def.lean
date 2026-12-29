@@ -35,3 +35,17 @@ method countOccurrences (s : String) (c : String) returns (res : Int)
       count := count + 1
       pos := found + 1
     return count
+
+method codeAt (s : String) (i : Int) returns (res : Int)
+  requires require_1: (0 ≤ i : Prop)
+  requires require_2: (i < s.length : Prop)
+  ensures ensures_1: (0 ≤ res : Prop)
+  ensures ensures_2: (res ≤ 1114111 : Prop)
+  do
+    return Pure.codeAt s i
+
+method firstMatchCode (s : String) (c : String) («from» : Int) returns (res : Int)
+  requires require_1: (c.length > 0 : Prop)
+  ensures ensures_1: (res = -1 ∨ res = JSString.charCodeAt c 0 : Prop)
+  do
+    return Pure.firstMatchCode s c «from»

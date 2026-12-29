@@ -38,10 +38,10 @@ import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
 import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
-  type CondCtx, type PresentFact, type NoneDetector,
-  optionalPresentFact, canBeFalsy, leadingPresent, leadingIsArray, flattenOr, noneDetector,
-  excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
-  applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
+  type CondCtx, type PresentFact,
+  optionalPresentFact, canBeFalsy, leadingPresent, leadingIsArray, flattenOr, noneDetector, noneDetectorScrutinee,
+  excludesUndefined, binderHintForMapAccess, freshOcBinder,
+  applyChain, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
   presentMatchStmts, presentMatchExpr,
 } from "./condition-facts.js";
@@ -95,10 +95,14 @@ function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
       i += tagged.consumed - 1;
       continue;
     }
-    const consumed = ruleEarlyReturnOrChain(s, rest, ctx) ?? ruleEarlyReturnConsume(s, rest, ctx) ?? ruleEarlyReturnOptChainCompare(s, rest, ctx);
+    const consumed = ruleEarlyReturnConsume(s, rest, ctx);
     if (consumed) {
       result.push(walkStmt(consumed, ctx));
       return result;
+    }
+    const split = ruleEarlyReturnOr(s, rest, ctx);
+    if (split) {
+      return [...result, ...walkStmts(split, ctx)];
     }
     result.push(walkStmt(s, ctx));
   }
@@ -178,77 +182,60 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   return presentMatchStmts(check, rest, noneBranch, ctx);
 }
 
-/** Driver: `if (D1 || … || Dn) terminate; rest` — De-Morgan position. Each `Di`
- *  that detects some optional `x` is None (`!x`, `x === undefined`,
- *  `x?.chain !== lit`) narrows that `x` to Some across `rest`; the rest —
- *  value guards reading a narrowed `x` directly, plus the detectors' Some-case
- *  residuals — become a trailing early-return. Sound: reaching `rest` means
- *  every disjunct was false, so every detected optional is present. */
-function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (rest.length === 0) return null;
-  if (s.then.length === 0 || s.else.length !== 0 || !isTerminating(s.then)) return null;
-  if (s.cond.kind !== "binop" || s.cond.op !== "||") return null;  // single check is the simpler rule
-  const leaves = flattenOr(s.cond);
-  if (leaves.length < 2) return null;
-
-  const detectors: NoneDetector[] = [];
-  const residualLeaves: TExpr[] = [];
-  const seen = new Set<string>();
-  for (const leaf of leaves) {
-    const d = noneDetector(leaf, ctx);
-    if (!d) { residualLeaves.push(leaf); continue; }
-    const key = d.binder;  // memoized by full path, not by the ambiguous hint
-    if (seen.has(key)) return null;  // two detectors on one optional: rare; leave to other rules
-    seen.add(key);
-    detectors.push(d);
-    if (d.residual) residualLeaves.push(d.residual);
-  }
-  if (detectors.length === 0) return null;
-  if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
-
-  let inner: TStmt[] = residualLeaves.length === 0
-    ? rest
-    : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
-  for (let i = detectors.length - 1; i >= 0; i--) {
-    const d = detectors[i]!;
-    inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
-  }
-  return inner[0];
+function orExpr(leaves: TExpr[]): TExpr {
+  return leaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } }));
 }
 
-/** Driver: `if (opt?.chain !== lit) terminate; rest` — bound-optional
- *  early-return. `opt?.chain` is `undefined` when `opt` is None, and
- *  `undefined !== lit` is true, so the None case takes the terminating branch —
- *  falling through to `rest` proves `opt` is Some. Rewrite to
- *    someMatch opt { Some(v) => [if (v.chain !== lit) terminate; rest]; None => terminate }
- *  narrowing `opt` to `v` across `rest` and handing the now-non-optional inner
- *  guard to the ordinary rules (e.g. discriminant narrowing). Restricted to
- *  `!==` so the None case is guaranteed to terminate. */
-function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (rest.length === 0) return null;
-  if (s.else.length !== 0 || !isTerminating(s.then)) return null;
-  const c = s.cond;
-  if (c.kind !== "binop" || c.op !== "!==") return null;
-  const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
-  if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
-  if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
-  const lit = c.left === oc ? c.right : c.left;
-  if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
-  const innerTy = oc.obj.ty.inner;
-  const binder = freshPathBinder(oc.obj, ctx);
-  if (binder === null) return null;
-  const binderVar: TExpr = { kind: "var", name: binder, ty: innerTy };
-  const unwrapped = applyChain(binderVar, oc.chain);
-  restoreDiscriminantFlag(unwrapped, ctx.decls);
-  const innerGuard: TExpr = { kind: "binop", op: "!==", left: unwrapped, right: lit, ty: { kind: "bool" } };
-  // Keep `rest` as trailing statements (not an else branch) — `s.then` terminates,
-  // so `if (g) terminate; rest` ≡ `if (g) terminate else rest`, and the trailing
-  // form lets the ordinary early-exit rules (e.g. discriminant narrowing) fire on
-  // the now-non-optional inner guard when `chain` is a union discriminant.
-  const someBody: TStmt[] = [{ kind: "if", cond: innerGuard, then: s.then, else: [] }, ...rest];
-  return { kind: "someMatch", scrutinee: oc.obj, binder, binderTy: innerTy, someBody, noneBody: s.then };
+function canNarrowEarlyReturn(leaf: TExpr, rest: TStmt[], ctx: CondCtx): boolean {
+  const sc = noneDetectorScrutinee(leaf, ctx);
+  return sc !== null && !scrutineeMayBeReassigned(sc, rest);
+}
+
+/** Driver: `if (D1 || … || Dn) terminate; rest` (including a single
+ *  `opt?.chain !== lit`) — ordered early-return narrowing. Because `then`
+ *  terminates, `if (A || B) then; rest` is equivalent to `if (A) then; if (B) then; rest`
+ *  with identical left-to-right short-circuit evaluation order. Splitting at
+ *  optional detectors preserves every precondition before later detectors while
+ *  letting subsequent narrowing rules fire across `rest`. */
+function ruleEarlyReturnOr(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt[] | null {
+  if (s.kind !== "if" || rest.length === 0 || s.then.length === 0 || s.else.length !== 0 || !isTerminating(s.then)) return null;
+  const leaves = flattenOr(s.cond);
+
+  // Two optional detectors on the same scrutinee: leave to other rules so we
+  // never nest a second `someMatch` over an already-unwrapped optional path.
+  const optScrutinees: TExpr[] = [];
+  for (const leaf of leaves) {
+    const sc = noneDetectorScrutinee(leaf, ctx);
+    if (!sc) continue;
+    if (optScrutinees.some(prev => exprEqual(prev, sc))) return null;
+    optScrutinees.push(sc);
+  }
+
+  const firstIdx = leaves.findIndex(leaf => canNarrowEarlyReturn(leaf, rest, ctx));
+  if (firstIdx < 0) return null;
+  if (firstIdx > 0) {
+    return [
+      { kind: "if", cond: orExpr(leaves.slice(0, firstIdx)), then: s.then, else: [] },
+      { kind: "if", cond: orExpr(leaves.slice(firstIdx)), then: s.then, else: [] },
+      ...rest,
+    ];
+  }
+
+  const first = leaves[0];
+  const tail = leaves.slice(1);
+  const d = noneDetector(first, ctx);
+  if (!d || scrutineeMayBeReassigned(d.scrutinee, rest)) return null;
+
+  const keepCombined = d.residual !== null && tail.length > 0 &&
+    !canNarrowEarlyReturn(d.residual, rest, ctx) && !tail.some(leaf => canNarrowEarlyReturn(leaf, rest, ctx));
+  const someBody: TStmt[] = keepCombined
+    ? [{ kind: "if", cond: orExpr([d.residual!, ...tail]), then: s.then, else: [] }, ...rest]
+    : [
+      ...(d.residual ? [{ kind: "if" as const, cond: d.residual, then: s.then, else: [] }] : []),
+      ...(tail.length > 0 ? [{ kind: "if" as const, cond: orExpr(tail), then: s.then, else: [] }] : []),
+      ...rest,
+    ];
+  return [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody, noneBody: s.then }];
 }
 
 /** When `noneBody` is copied into `someBody` and still mentions `check.scrutinee`

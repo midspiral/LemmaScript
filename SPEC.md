@@ -508,7 +508,7 @@ With `local`, `SeqFilter` and `SeqAll` replace the corresponding
 | `s.slice(start, end)` | `JSString.slice s start end` | `s[start..end]` |
 | `s.substring(start)` / `s.substring(start, end)` | — | `s[start..]` / `s[start..end]` |
 | [`s.charAt(i)`](examples/stringCharAt.ts) | — (rejected) | `StringCharAt(s, i)` (preamble: `[s[i]]` in bounds, `""` out of bounds) |
-| `s.charCodeAt(i)` | — | `(s[i] as int)` |
+| `s.charCodeAt(i)` | `JSString.charCodeAt s i` (scalar code in `0..0x10FFFF` when `0 ≤ i < s.length`; opaque out of bounds) | `(s[i] as int)` |
 | [`s.at(i)`](examples/atMethod.ts) | — (rejected) | `StringAt(s, i)` (`Some` one-element string in bounds, counting from end for negative `i`; `None` out of range) |
 | `s.trim()` | — | `StringTrim(s)` |
 | `s.trimEnd()` / `s.trimStart()` | — | `StringTrimRight(s)` / `StringTrimLeft(s)` |

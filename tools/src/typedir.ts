@@ -574,3 +574,30 @@ export function anyTStmt(
   for (const s of stmts) { walk(s); if (hit) return true; }
   return false;
 }
+
+const TOTAL_PURE_BUILTINS: ReadonlySet<BuiltinId> = new Set<BuiltinId>([
+  "set.has", "map.has", "array.includes", "array.at", "string.includes",
+  "string.startsWith", "string.endsWith", "string.indexOf",
+  "string.trim", "string.toLowerCase", "string.toUpperCase", "string.at",
+]);
+
+/** True if `e` contains any subexpression that can carry a backend precondition
+ *  (calls other than total pure builtins, indexing, checked unwraps, div/mod),
+ *  including call/index steps inside optional chains. */
+export function hasPreconditionExpr(e: TExpr): boolean {
+  if (e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
+  if (e.kind === "optChain") {
+    if (e.chain.some(st =>
+      st.kind === "index" ||
+      (st.kind === "call" && !(st.builtinId && TOTAL_PURE_BUILTINS.has(st.builtinId))))) {
+      return true;
+    }
+  } else if (e.kind === "index" || e.kind === "checkedUnwrap" ||
+      (e.kind === "binop" && (e.op === "/" || e.op === "%")) ||
+      (e.kind === "call" && !(e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)))) {
+    return true;
+  }
+  let hit = false;
+  forEachTExprChild(e, c => { if (!hit && hasPreconditionExpr(c)) hit = true; });
+  return hit;
+}
