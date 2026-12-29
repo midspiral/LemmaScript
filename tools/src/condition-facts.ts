@@ -21,7 +21,7 @@
  */
 
 import type { TExpr, TStmt, Ty } from "./typedir.js";
-import { isNullishStorageTy, optAbsent } from "./typedir.js";
+import { anyTExpr, hasPreconditionExpr, isNullishStorageTy, optAbsent } from "./typedir.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import type { TypeDecls } from "./typedecls.js";
 import { unionDeclOfTy, discriminantOf, declOfDotted, tyBaseName, isAlwaysTruthyTy } from "./typedecls.js";
@@ -362,12 +362,15 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
 
 export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
   // `x?.chain !== lit` — `undefined !== lit` is true when x is None, provided
-  // `lit` itself cannot evaluate to `undefined`.
+  // `lit` itself cannot evaluate to `undefined` and evaluating `lit` cannot fail
+  // preconditions or unwrap `oc.obj` (which would be skipped in the None branch).
   if (leaf.kind === "binop" && leaf.op === "!==") {
     const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
     if (oc && oc.kind === "optChain" && oc.obj.ty.kind === "optional" && !oc.obj.ty.fromNullish) {
       const lit = leaf.left === oc ? leaf.right : leaf.left;
       if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
+      if (hasPreconditionExpr(lit)) return null;
+      if (anyTExpr(lit, x => exprEqual(x, oc.obj) && x.ty.kind !== "optional" && x.ty.kind !== "nullish", true, true)) return null;
       const binder = freshPathBinder(oc.obj, ctx);
       if (binder === null) return null;
       const unwrapped = applyChain({ kind: "var", name: binder, ty: oc.obj.ty.inner }, oc.chain);

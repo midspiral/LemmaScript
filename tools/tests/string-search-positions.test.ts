@@ -269,6 +269,36 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
         return 0;
       }
     `],
+    ["opt-chain early return with s!.charCodeAt(0) || flag", `
+      //@ requires s === undefined || s.length > 0
+      //@ ensures s === undefined ==> \\result === -1
+      export function earlyOr(s: string | undefined, flag: boolean): number {
+        if (s?.length !== s!.charCodeAt(0) || flag) return -1;
+        return 0;
+      }
+    `],
+    ["opt-chain early return with nested optional charCodeAt call in RHS", `
+      //@ ensures s === undefined ==> \\result === -1
+      export function earlyNested(s: string | undefined, t: string | undefined): number {
+        if (s?.length !== (t?.charCodeAt(0) ?? 0)) return -1;
+        return 0;
+      }
+    `],
+    ["left precondition before || s === undefined", `
+      //@ requires s === undefined || s.length > 0
+      //@ ensures s === undefined ==> \\result === -1
+      export function orLeftPrecond(s: string | undefined): number {
+        if (s!.charCodeAt(0) === 0 || s === undefined) return -1;
+        return 0;
+      }
+    `],
+    ["precondition-bearing optChain detector before || b === undefined", `
+      //@ ensures b === undefined ==> \\result === -1
+      export function orOptChainThenUndef(a: string | undefined, b: string | undefined): number {
+        if (a?.charCodeAt(0) !== 97 || b === undefined) return -1;
+        return 0;
+      }
+    `],
     ["opt-chain early return with s!.length", `
       //@ requires s === undefined || s.length > 0
       //@ ensures s === undefined ==> \\result === -1
@@ -339,8 +369,10 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
 
       for (const [name, src] of [
         ["Early", cases[0][1]],
-        ["EarlyLen", cases[1][1]],
-        ["DeadUnwrap", cases[2][1]],
+        ["EarlyOr", cases[1][1]],
+        ["OrLeftPrecond", cases[3][1]],
+        ["EarlyLen", cases[5][1]],
+        ["DeadUnwrap", cases[6][1]],
       ] as const) {
         const r = compilePureLean(src, name);
         assert.notEqual(r.status, 0, `Lean unexpectedly accepted unsafe unwrap in ${name}:\n${r.pureOut}`);
