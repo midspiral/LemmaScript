@@ -1,7 +1,7 @@
 /**
- * String scanning with positioned `indexOf` (#480).
+ * String scanning with positioned `indexOf` and `charCodeAt` (#480).
  * Both the Dafny and Lean backends support jumping to the next candidate
- * position without slicing the string at every step.
+ * position without slicing the string at every step, and reading scalar codes.
  */
 
 export function nextAt(s: string, c: string, from: number): number {
@@ -29,4 +29,20 @@ export function countOccurrences(s: string, c: string): number {
     pos = found + 1;
   }
   return count;
+}
+
+export function codeAt(s: string, i: number): number {
+  //@ requires 0 <= i && i < s.length
+  //@ ensures 0 <= \result && \result <= 1114111
+  return s.charCodeAt(i);
+}
+
+export function firstMatchCode(s: string, c: string, from: number): number {
+  //@ requires c.length > 0
+  //@ ensures \result === -1 || \result === c.charCodeAt(0)
+  const found = s.indexOf(c, from);
+  if (found < 0) {
+    return -1;
+  }
+  return s.charCodeAt(found);
 }

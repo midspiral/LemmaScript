@@ -82,12 +82,54 @@ test("Lean emits indexOf with position through JSString (#480)", () => {
   assert.match(defOut, /Pure\.nextAt s c «from»/, defOut);
 });
 
+test("Lean emits charCodeAt through JSString and resolves optional-chain typing (#480)", () => {
+  const mod = sourceModule(`
+    export function codeAt(s: string, i: number): number {
+      return s.charCodeAt(i);
+    }
+    export function codeNeg(s: string): number {
+      return s.charCodeAt(-1);
+    }
+    export function optCode(s: string | undefined, i: number): number | undefined {
+      return s?.charCodeAt(i);
+    }
+    export function shadowed(JSString: number, s: string, i: number): number {
+      return JSString + s.charCodeAt(i);
+    }
+  `);
+  const optCodeRet = mod.functions.find(f => f.name === "optCode")!.body[0];
+  assert.equal(optCodeRet.kind, "return");
+  if (optCodeRet.kind === "return") assert.deepEqual(optCodeRet.value.ty, { kind: "optional", inner: { kind: "int" } });
+
+  const { typesFile, defFile } = transformModuleLean(mod);
+  resetLeanModule();
+  const typesOut = typesFile ? emitLeanFile(typesFile) : "";
+  const defOut = emitLeanFile(defFile);
+  assert.match(typesOut, /import LemmaScript\.JSString/, typesOut);
+  assert.match(typesOut, /JSString\.charCodeAt s i/, typesOut);
+  assert.match(typesOut, /JSString\.charCodeAt s \(-1\)/, typesOut);
+  assert.match(typesOut, /_root_\.JSString\.charCodeAt s i/, typesOut);
+  assert.doesNotMatch(typesOut, /Unknown/, typesOut);
+  assert.match(defOut, /Pure\.codeAt s i/, defOut);
+
+  // Wrong-arity charCodeAt in specs is rejected cleanly.
+  for (const spec of ["s.charCodeAt() === 0", "s.charCodeAt(0, 1) === 0"]) {
+    const bad = sourceModule(`
+      //@ ensures ${spec}
+      export function bad(s: string): boolean { return true; }
+    `);
+    const { typesFile: bt, defFile: bd } = transformModuleLean(bad);
+    resetLeanModule();
+    assert.throws(() => emitLeanFile({ ...bd, decls: [...(bt?.decls ?? []), ...bd.decls] }),
+      /Lean string\.charCodeAt expects 1 argument/);
+  }
+});
+
 test("Lean still refuses unsupported string search methods", () => {
   for (const snippet of [
     'export function f(s: string, p: number): boolean { return s.includes("a", p); }',
     'export function f(s: string, p: number): boolean { return s.startsWith("a", p); }',
     'export function f(s: string, p: number): number { return s.lastIndexOf("a", p); }',
-    'export function f(s: string, i: number): number { return s.charCodeAt(i); }',
   ]) {
     const { typesFile, defFile } = transformModuleLean(sourceModule(snippet));
     resetLeanModule();
@@ -97,7 +139,7 @@ test("Lean still refuses unsupported string search methods", () => {
 });
 
 const leanProbe = spawnSync("lean", ["--version"], { encoding: "utf8", timeout: 10_000 });
-test("Lean JSString.indexOfFrom matches JS and typechecks emitted mirrors (#480)",
+test("Lean JSString.indexOfFrom and charCodeAt match JS and keep out-of-bounds opaque (#480)",
   { skip: leanProbe.status !== 0 }, () => {
   const mod = sourceModule(`
     export function nextAt(s: string, c: string, from: number): number {
@@ -105,6 +147,19 @@ test("Lean JSString.indexOfFrom matches JS and typechecks emitted mirrors (#480)
     }
     export function optScan(s: string | undefined, c: string, from: number): number | undefined {
       return s?.indexOf(c, from);
+    }
+    export function codeAt(s: string, i: number): number {
+      return s.charCodeAt(i);
+    }
+    export function codeAtNat(s: string, i: number): number {
+      //@ type i nat
+      return s.charCodeAt(i);
+    }
+    export function optCode(s: string | undefined, i: number): number | undefined {
+      return s?.charCodeAt(i);
+    }
+    export function shadowed(JSString: number, s: string, i: number): number {
+      return JSString + s.charCodeAt(i);
     }
   `);
   const { typesFile, defFile } = transformModuleLean(mod);
@@ -126,6 +181,17 @@ test("Lean JSString.indexOfFrom matches JS and typechecks emitted mirrors (#480)
     }
   }
 
+  const charCodeCases: string[] = [];
+  for (const text of ["a", "abc", "AZ09", "\n\t\\\"", "é"]) {
+    for (let i = 0; i < text.length; i++) {
+      const expected = text.charCodeAt(i);
+      charCodeCases.push(
+        `example : Pure.codeAt ${JSON.stringify(text)} ${i} = ${expected} := by decide`,
+        `example : Pure.codeAtNat ${JSON.stringify(text)} ${i} = ${expected} := by decide`,
+      );
+    }
+  }
+
   const dir = mkdtempSync(join(tmpdir(), "lsc-string-search-lean-"));
   try {
     mkdirSync(join(dir, "LemmaScript"));
@@ -137,14 +203,36 @@ test("Lean JSString.indexOfFrom matches JS and typechecks emitted mirrors (#480)
     assert.ifError(helper.error);
     assert.equal(helper.status, 0, helper.stdout + helper.stderr);
     const path = join(dir, "Search.lean");
-    writeFileSync(path, pureOut + "\n" + indexOfCases.join("\n") + `
+    writeFileSync(path, pureOut + "\n" + indexOfCases.join("\n") + "\n" + charCodeCases.join("\n") + `
 example : Pure.nextAt "😀a😀" "😀" 1 = 2 := by decide
 example : Pure.optScan none "a" 0 = none := by decide
 example : Pure.optScan (some "aba") "a" 1 = some 2 := by decide
+example : Pure.codeAt "😀a" 0 = 128512 := by decide
+example : Pure.codeAt "😀a" 1 = 97 := by decide
+example : Pure.optCode none 0 = none := by decide
+example : Pure.optCode (some "abc") 1 = some 98 := by decide
+example : Pure.shadowed 10 "a" 0 = 107 := by decide
 `);
     const result = spawnSync("lean", ["--root", dir, path], { env, encoding: "utf8", timeout: 30_000 });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
+
+    // Soundness: out-of-bounds charCodeAt is opaque, so Lean must NOT prove
+    // default Char ('A' = 65), 0, negative-index clamping, nonnegativity, or
+    // equality across distinct out-of-bounds reads.
+    for (const [label, prop] of [
+      ["empty string = 65 (default Char)", 'Pure.codeAt "" 0 = 65'],
+      ["empty string = 0", 'Pure.codeAt "" 0 = 0'],
+      ["empty string >= 0", '0 ≤ Pure.codeAt "" 0'],
+      ["negative index clamps to 0", 'Pure.codeAt "abc" (-1) = 97'],
+      ["distinct out-of-bounds calls equate", 'Pure.codeAt "" 0 = Pure.codeAt "abc" 5'],
+    ] as const) {
+      const negPath = join(dir, "Neg.lean");
+      writeFileSync(negPath, pureOut + `\nexample : ${prop} := by first | rfl | decide | omega | grind\n`);
+      const neg = spawnSync("lean", ["--root", dir, negPath], { env, encoding: "utf8", timeout: 30_000 });
+      assert.ifError(neg.error);
+      assert.notEqual(neg.status, 0, `Lean unexpectedly proved out-of-bounds property (${label}): ${prop}`);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

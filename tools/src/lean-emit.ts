@@ -414,6 +414,13 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
         ? `JSString.slice ${obj} ${args[0]} (${obj}.length : Int)`
         : `JSString.slice ${obj} ${args[0]} ${args[1]}`;
     }
+    if (method === "charCodeAt") {
+      if (args.length !== 1) {
+        throw new Error(`Lean string.charCodeAt expects 1 argument, got ${args.length}`);
+      }
+      _needsJSString = true;
+      return `${intrinsic("JSString", "_root_.JSString")}.charCodeAt ${obj} ${args[0]}`;
+    }
   }
   // Map methods
   if (tyKind === "map") {

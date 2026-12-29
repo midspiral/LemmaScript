@@ -9,4 +9,14 @@ namespace Pure
 def nextAt (s : String) (c : String) («from» : Int) : Int :=
   JSString.indexOfFrom s c «from»
 
+def codeAt (s : String) (i : Int) : Int :=
+  JSString.charCodeAt s i
+
+def firstMatchCode (s : String) (c : String) («from» : Int) : Int :=
+  let found := JSString.indexOfFrom s c «from»
+  if found < 0 then
+    -1
+  else
+    JSString.charCodeAt s found
+
 end Pure

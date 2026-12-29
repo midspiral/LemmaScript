@@ -139,6 +139,7 @@ export const BUILTINS = {
   "string.indexOf": { ret: INT, pure: true },
   "string.at": { ret: () => ({ kind: "optional", inner: { kind: "string" } }), pure: true },
   "string.charAt": { ret: STRING, pure: true },
+  "string.charCodeAt": { ret: INT, pure: true },
   "string.replace": { ret: STRING, pure: true },
 
   // ── map ───────────────────────────────────────────────────

@@ -45,6 +45,37 @@ lemma nextAt_ensures(s: string, c: string, from: int)
 {
 }
 
+function codeAt(s: string, i: int): int
+  requires (0 <= i)
+  requires (i < |s|)
+{
+  (s[i] as int)
+}
+
+lemma codeAt_ensures(s: string, i: int)
+  requires (0 <= i)
+  requires (i < |s|)
+  ensures (0 <= codeAt(s, i))
+  ensures (codeAt(s, i) <= 1114111)
+{
+}
+
+function firstMatchCode(s: string, c: string, from: int): int
+  requires (|c| > 0)
+{
+  var found := StringIndexOfFrom(s, c, StringSearchPosition(s, from));
+  if (found < 0) then
+    -1
+  else
+    (s[found] as int)
+}
+
+lemma firstMatchCode_ensures(s: string, c: string, from: int)
+  requires (|c| > 0)
+  ensures ((firstMatchCode(s, c, from) == -1) || (firstMatchCode(s, c, from) == (c[0] as int)))
+{
+}
+
 method countOccurrences(s: string, c: string) returns (res: int)
   requires (|c| > 0)
   ensures (res >= 0)
