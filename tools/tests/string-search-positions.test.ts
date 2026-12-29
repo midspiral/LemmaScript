@@ -368,6 +368,42 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
       if (s.kind !== "a" || bad) return -1;
       return s.n;
     }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder1(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (s.kind !== "a" || x === undefined || bad) return -1;
+      return s.n + x;
+    }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder2(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (s.kind !== "a" || bad || x === undefined) return -1;
+      return s.n + x;
+    }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder3(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (x === undefined || s.kind !== "a" || bad) return -1;
+      return s.n + x;
+    }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder4(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (x === undefined || bad || s.kind !== "a") return -1;
+      return s.n + x;
+    }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder5(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (bad || s.kind !== "a" || x === undefined) return -1;
+      return s.n + x;
+    }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && x !== undefined && !bad ==> \\result === s.n + x
+    export function okNullishOrder6(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (bad || x === undefined || s.kind !== "a") return -1;
+      return s.n + x;
+    }
   `);
   assert.equal(ok.status, 0, `Dafny rejected valid guarded comparisons:\n${ok.dfy}\n${ok.output}`);
 
@@ -441,6 +477,36 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
           if (s == null) return 0;
           if (s.kind !== "a" || bad) return -1;
           return s.n;
+        }
+        export function okNullishOrder1(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (s.kind !== "a" || x === undefined || bad) return -1;
+          return s.n + x;
+        }
+        export function okNullishOrder2(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (s.kind !== "a" || bad || x === undefined) return -1;
+          return s.n + x;
+        }
+        export function okNullishOrder3(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (x === undefined || s.kind !== "a" || bad) return -1;
+          return s.n + x;
+        }
+        export function okNullishOrder4(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (x === undefined || bad || s.kind !== "a") return -1;
+          return s.n + x;
+        }
+        export function okNullishOrder5(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (bad || s.kind !== "a" || x === undefined) return -1;
+          return s.n + x;
+        }
+        export function okNullishOrder6(s: Shape | null | undefined, x: number | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (bad || x === undefined || s.kind !== "a") return -1;
+          return s.n + x;
         }
       `, "Ok");
       assert.equal(okLean.status, 0, `Lean rejected valid guarded comparisons:\n${okLean.pureOut}\n${okLean.output}`);

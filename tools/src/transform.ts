@@ -1980,7 +1980,10 @@ function replaceFieldAccess(e: Expr, varName: string, fields: { name: string; ts
  *  must refer to the variant's sole payload binder (`i_content_arr`). */
 function replaceVarInExpr(e: Expr, oldName: string, newName: string): Expr {
   const fn = (x: Expr): Expr | null => {
-    if (x.kind === "var" && x.name === oldName) return { kind: "var", name: newName };
+    if ((x.kind === "var" && x.name === oldName) ||
+        (x.kind === "checkedUnwrap" && x.expr.kind === "var" && x.expr.name === oldName)) {
+      return { kind: "var", name: newName };
+    }
     if (x.kind === "match") return substIntoMatch(x, oldName, [newName], y => replaceVarInExpr(y, oldName, newName));
     if (x.kind === "lambda") return mapLambdaBody(x, oldName, fn);
     // If a binding shadows the name, stop substituting inside its body.
@@ -3052,13 +3055,6 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
 
 // ── Discriminant if-chain detection ──────────────────────────
 
-interface Chain {
-  varName: string;
-  typeName: string;
-  cases: { variant: string; body: TStmt[] }[];
-  fallthrough: TStmt[];
-}
-
 /** Build match arms from variant cases — shared by imperative and pure paths.
  *  Pure paths bind constructor fields via `buildMatchPattern`; imperative paths
  *  pass `wildcard: true` so arms read and update live storage directly (#405). */
@@ -3198,10 +3194,7 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
 function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | null {
   // tagMatch (from narrow's discriminant detection) is the leading stmt and consumes the rest.
   if (stmts.length > 0 && stmts[0].kind === "tagMatch") {
-    const t = stmts[0];
-    const varName = t.scrutinee.kind === "var" ? t.scrutinee.name : "?";
-    const chain: Chain = { varName, typeName: t.typeName, cases: t.cases, fallthrough: t.fallthrough };
-    return transformPureMatch(chain, typeDecls);
+    return transformPureMatch(stmts[0], typeDecls);
   }
 
   for (let i = 0; i < stmts.length; i++) {
@@ -3310,18 +3303,22 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
   return { kind: "match", scrutinee: varE(s.expr.name), arms };
 }
 
-function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | null {
-  const cases = chain.cases.map(c => ({ name: c.variant, body: c.body }));
-  const decl = declOf(typeDecls, chain.typeName);
+function transformPureMatch(t: Extract<TStmt, { kind: "tagMatch" }>, typeDecls: TypeDeclInfo[]): Expr | null {
+  const varName = t.scrutinee.kind === "var" ? t.scrutinee.name
+    : t.scrutinee.kind === "checkedUnwrap" && t.scrutinee.expr.kind === "var" ? t.scrutinee.expr.name
+    : undefined;
+  if (!varName) return null;
+  const cases = t.cases.map(c => ({ name: c.variant, body: c.body }));
+  const decl = declOf(typeDecls, t.typeName);
   // Synth array-unions have single-field variants and user code refers to the
   // scrutinee by its bare name, not field-accessed. See emitMatchStmt for
   // the statement-level counterpart of this substitution.
   const isSynthArrayUnion = decl?.discriminant === "__isArray__";
-  const arms = buildMatchArms(cases, chain.varName, chain.typeName, typeDecls,
+  const arms = buildMatchArms(cases, varName, t.typeName, typeDecls,
     (body, vn, fields, ctorName) => {
       let result = transformPureBody(body, typeDecls);
       if (!result) return null;
-      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(chain.typeName));
+      if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(t.typeName));
       if (isSynthArrayUnion && fields.length === 1 && vn) {
         result = replaceVarInExpr(result, vn, matchBinder(fields[0].name, vn));
       }
@@ -3331,25 +3328,25 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
   // Idiomatic TS often has an unreachable fallthrough after exhaustive if-chains on
   // discriminated unions. Skip the catch-all arm when all variants are matched,
   // since Lean errors on redundant match arms.
-  const allCovered = coversAllVariants(decl, chain.cases.map(c => c.variant));
-  if (chain.fallthrough.length > 0 && !allCovered) {
-    const remaining = remainingVariant(decl, chain.cases.map(c => c.variant));
+  const allCovered = coversAllVariants(decl, t.cases.map(c => c.variant));
+  if (t.fallthrough.length > 0 && !allCovered) {
+    const remaining = remainingVariant(decl, t.cases.map(c => c.variant));
     if (remaining) {
       // Exactly one variant left — destructure for variant-specific field access.
-      let body = transformPureBody(chain.fallthrough, typeDecls);
+      let body = transformPureBody(t.fallthrough, typeDecls);
       if (!body) return null;
-      if (remaining.fields.length > 0) body = replaceFieldAccess(body, chain.varName, remaining.fields, remaining.name, tyBaseName(chain.typeName));
+      if (remaining.fields.length > 0) body = replaceFieldAccess(body, varName, remaining.fields, remaining.name, tyBaseName(t.typeName));
       if (isSynthArrayUnion && remaining.fields.length === 1) {
-        body = replaceVarInExpr(body, chain.varName, matchBinder(remaining.fields[0].name, chain.varName));
+        body = replaceVarInExpr(body, varName, matchBinder(remaining.fields[0].name, varName));
       }
-      arms.push({ pattern: buildMatchPattern(remaining.name, remaining.fields, chain.varName), body });
+      arms.push({ pattern: buildMatchPattern(remaining.name, remaining.fields, varName), body });
     } else {
-      const body = transformPureBody(chain.fallthrough, typeDecls);
+      const body = transformPureBody(t.fallthrough, typeDecls);
       if (!body) return null;
       arms.push({ pattern: pWild(), body });
     }
   }
-  return { kind: "match", scrutinee: varE(chain.varName), arms };
+  return { kind: "match", scrutinee: transformExpr(t.scrutinee), arms };
 }
 
 // ── Generate type declarations ───────────────────────────────
