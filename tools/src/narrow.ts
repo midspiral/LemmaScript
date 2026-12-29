@@ -490,7 +490,13 @@ function ruleStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
   const first = leadingPresent(cond, true);
   if (!first) {
     if (!leadingPresent(cond)) return null;
-    return walkStmt({ kind: "if", cond: cond.left, then: [tail(cond.right)], else: [] }, ctx);
+    // A synthetic if (a && Array.isArray(b)) would let the array rule
+    // skip a on the non-array path. Give each prefix operand its own guard.
+    function guard(test: TExpr, body: TStmt): TStmt {
+      if (test.kind === "binop" && test.op === "&&") return guard(test.left, guard(test.right, body));
+      return { kind: "if", cond: test, then: [body], else: [] };
+    }
+    return walkStmt(guard(cond.left, tail(cond.right)), ctx);
   }
   if (s.kind === "if" && scrutineeMayBeReassigned(first.check.scrutinee, s.then)) return null;
   return presentMatchStmts(first.check, [walkStmt(tail(first.restCond), ctx)], [], ctx);

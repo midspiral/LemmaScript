@@ -282,6 +282,21 @@ test("a later presence check cannot hide an earlier obligation in an if or a dis
   assert.match(lean, /method callFirst[^]*?do\s+let \w+ ← probe 0/);
 });
 
+test("a discarded && checks reads before an array test in the prefix", () => {
+  const src = `
+    export function mixed(a: string | number[], xs: number[] | undefined, ys: number[] | undefined): void {
+      //@ requires !Array.isArray(a)
+      //@ requires ys !== undefined
+      xs!.length > 0 && Array.isArray(a) && ys !== undefined;
+    }
+  `;
+  const res = verifyDafnyInline(src);
+  assert.notEqual(res.status, 0, res.output);
+  assert.match(res.output, /destructor 'value'/, res.output);
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /do\s+if [^\n]*\(xs\)\.get \(by grind\)/, lean);
+});
+
 test("a prefix before a presence check keeps the binder around the suffix and body", () => {
   const src = `
     function accept(n: number): boolean {
