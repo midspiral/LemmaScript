@@ -326,8 +326,11 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
     assert.notEqual(res.status, 0, `Dafny unexpectedly verified ${label}:\n${res.dfy}\n${res.output}`);
   }
 
-  // Positive counterparts: pure literal comparisons and guarded charCodeAt still verify.
+  // Positive counterparts: pure literal comparisons, guarded charCodeAt, and
+  // discriminated-union narrowing after precondition-bearing || disjuncts still verify.
   const ok = verifyDafny(`
+    type Shape = { kind: "a"; n: number } | { kind: "b"; s: string };
+    function isBad(x: number): boolean { return x < 0; }
     //@ ensures s !== undefined && s.length === 3 ==> \\result >= 0
     export function okEarly(s: string | undefined): number {
       if (s?.length !== 3) return -1;
@@ -337,6 +340,27 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
     //@ ensures \\result === true
     export function okSentinel(s: string | undefined): boolean {
       return s!.charCodeAt(0) !== undefined;
+    }
+    //@ ensures sh !== undefined && sh.kind === "a" && x >= 0 ==> \\result === sh.n
+    export function okShapeAfterCall(x: number, sh: Shape | undefined): number {
+      if (isBad(x) || sh === undefined || sh.kind !== "a") return -1;
+      return sh.n;
+    }
+    //@ requires a === undefined || a.length > 0
+    //@ ensures a !== undefined && a.charCodeAt(0) === 97 && sh !== undefined && sh.kind === "a" ==> \\result === sh.n
+    export function okShapeAfterOptCall(a: string | undefined, sh: Shape | undefined): number {
+      if (a?.charCodeAt(0) !== 97 || sh?.kind !== "a") return -1;
+      return sh.n;
+    }
+    //@ ensures !flag && sh !== undefined && sh.kind === "a" ==> \\result === sh.n
+    export function okShapeOptOrFlag(sh: Shape | undefined, flag: boolean): number {
+      if (sh?.kind !== "a" || flag) return -1;
+      return sh.n;
+    }
+    //@ ensures sh !== undefined && sh.kind === "a" && x >= 0 ==> \\result === sh.n
+    export function okShapeMiddleCall(x: number, sh: Shape | undefined): number {
+      if (sh === undefined || isBad(x) || sh.kind !== "a") return -1;
+      return sh.n;
     }
   `);
   assert.equal(ok.status, 0, `Dafny rejected valid guarded comparisons:\n${ok.dfy}\n${ok.output}`);
@@ -359,7 +383,7 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
         const { typesFile, defFile } = transformModuleLean(sourceModule(src));
         resetLeanModule();
         const pureOut = emitLeanFile({ comment: "", imports: [], options: [],
-          decls: [...(typesFile?.decls ?? []), ...defFile.decls].filter(d => d.kind === "namespace") });
+          decls: [...(typesFile?.decls ?? []), ...defFile.decls].filter(d => d.kind !== "method") });
         const p = join(dir, `${name}.lean`);
         writeFileSync(p, pureOut);
         const r = spawnSync("lean", ["--root", dir, p], { env, encoding: "utf8", timeout: 30_000 });
@@ -379,6 +403,8 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
       }
 
       const okLean = compilePureLean(`
+        type Shape = { kind: "a"; n: number } | { kind: "b"; s: string };
+        function isBad(x: number): boolean { return x < 0; }
         //@ requires s !== undefined && s.length > 0
         export function okGuarded(s: string | undefined): boolean {
           return s !== undefined && s.charCodeAt(0) !== undefined;
@@ -386,6 +412,22 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
         export function okEarly(s: string | undefined): number {
           if (s?.length !== 3) return -1;
           return s!.charCodeAt(0);
+        }
+        export function okShapeAfterCall(x: number, sh: Shape | undefined): number {
+          if (isBad(x) || sh === undefined || sh.kind !== "a") return -1;
+          return sh.n;
+        }
+        export function okShapeAfterOptCall(a: string | undefined, sh: Shape | undefined): number {
+          if (a?.charCodeAt(0) !== 97 || sh?.kind !== "a") return -1;
+          return sh.n;
+        }
+        export function okShapeOptOrFlag(sh: Shape | undefined, flag: boolean): number {
+          if (sh?.kind !== "a" || flag) return -1;
+          return sh.n;
+        }
+        export function okShapeMiddleCall(x: number, sh: Shape | undefined): number {
+          if (sh === undefined || isBad(x) || sh.kind !== "a") return -1;
+          return sh.n;
         }
       `, "Ok");
       assert.equal(okLean.status, 0, `Lean rejected valid guarded comparisons:\n${okLean.pureOut}\n${okLean.output}`);
