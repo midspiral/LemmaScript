@@ -64,6 +64,8 @@ jobs:
               { repo: "midspiral/raft-lemmascript", branch: "main" },
               { repo: "midspiral/cordis-lemmascript", branch: "main" },
               { repo: "midspiral/theseus-lemmascript", branch: "main" },
+              { repo: "midspiral/chord-lemmascript", branch: "main" },
+              { repo: "midspiral/chord-harness-lemmascript", branch: "main" },
               { repo: "metareflection/turing-tissue", branch: "main" },
               { repo: "metareflection/waymark", branch: "main" },
               { repo: "CHARM-BDF/charmdec", branch: "main" },
