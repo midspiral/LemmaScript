@@ -244,3 +244,119 @@ test("default-position searches do not add positional helpers", () => {
   const output = emitDafnyFile({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] });
   assert.doesNotMatch(output, /StringSearchPosition|StringStartsWithAt|StringEndsWithAt/);
 });
+
+test("comparison narrowing and sentinel folding preserve evaluation of charCodeAt and non-null reads (#480)", () => {
+  const verifyDafny = (src: string) => {
+    const { typesFile, defFile } = transformModuleDafny(sourceModule(src));
+    const dfy = emitDafnyFile({ ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] }, "cmp.ts");
+    const dir = mkdtempSync(join(tmpdir(), "lsc-charcode-cmp-dfy-"));
+    try {
+      const dfyPath = join(dir, "cmp.dfy");
+      writeFileSync(dfyPath, dfy);
+      const res = spawnSync("dafny", ["verify", "--verification-time-limit=10", "--unicode-char:true", dfyPath],
+        { encoding: "utf8", timeout: 60_000 });
+      assert.ifError(res.error);
+      return { status: res.status, output: res.stdout + res.stderr, dfy };
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+
+  const cases = [
+    ["opt-chain early return with s!.charCodeAt(0)", `
+      //@ requires s === undefined || s.length > 0
+      //@ ensures s === undefined ==> \\result === -1
+      export function early(s: string | undefined): number {
+        if (s?.length !== s!.charCodeAt(0)) return -1;
+        return 0;
+      }
+    `],
+    ["opt-chain early return with s!.length", `
+      //@ requires s === undefined || s.length > 0
+      //@ ensures s === undefined ==> \\result === -1
+      export function earlyLen(s: string | undefined): number {
+        if (s?.length !== s!.length) return -1;
+        return 0;
+      }
+    `],
+    ["non-null charCodeAt !== undefined constant folding", `
+      //@ ensures \\result === true
+      export function deadUnwrap(s: string | undefined): boolean {
+        return s!.charCodeAt(0) !== undefined;
+      }
+    `],
+    ["optional charCodeAt !== null strict other-sentinel folding", `
+      //@ ensures \\result === true
+      export function otherSentinel(s: string | undefined): boolean {
+        return s?.charCodeAt(0) !== null;
+      }
+    `],
+  ] as const;
+
+  for (const [label, src] of cases) {
+    const res = verifyDafny(src);
+    assert.notEqual(res.status, 0, `Dafny unexpectedly verified ${label}:\n${res.dfy}\n${res.output}`);
+  }
+
+  // Positive counterparts: pure literal comparisons and guarded charCodeAt still verify.
+  const ok = verifyDafny(`
+    //@ ensures s !== undefined && s.length === 3 ==> \\result >= 0
+    export function okEarly(s: string | undefined): number {
+      if (s?.length !== 3) return -1;
+      return s!.charCodeAt(0);
+    }
+    //@ requires s !== undefined && s.length > 0
+    //@ ensures \\result === true
+    export function okSentinel(s: string | undefined): boolean {
+      return s!.charCodeAt(0) !== undefined;
+    }
+  `);
+  assert.equal(ok.status, 0, `Dafny rejected valid guarded comparisons:\n${ok.dfy}\n${ok.output}`);
+
+  // Lean checks: unsafe unwraps in both comparison shapes must fail to elaborate,
+  // while guarded comparisons compile cleanly.
+  if (leanProbe.status === 0) {
+    const dir = mkdtempSync(join(tmpdir(), "lsc-charcode-cmp-lean-"));
+    try {
+      mkdirSync(join(dir, "LemmaScript"));
+      writeFileSync(join(dir, "LemmaScript", "JSString.lean"),
+        readFileSync(new URL("../../LemmaScript/JSString.lean", import.meta.url)));
+      const env = { ...process.env, LEAN_PATH: dir };
+      const helper = spawnSync("lean", ["--root", dir, "-o", join(dir, "LemmaScript", "JSString.olean"),
+        join(dir, "LemmaScript", "JSString.lean")], { env, encoding: "utf8", timeout: 30_000 });
+      assert.ifError(helper.error);
+      assert.equal(helper.status, 0, helper.stdout + helper.stderr);
+
+      const compilePureLean = (src: string, name: string) => {
+        const { typesFile, defFile } = transformModuleLean(sourceModule(src));
+        resetLeanModule();
+        const pureOut = emitLeanFile({ comment: "", imports: [], options: [],
+          decls: [...(typesFile?.decls ?? []), ...defFile.decls].filter(d => d.kind === "namespace") });
+        const p = join(dir, `${name}.lean`);
+        writeFileSync(p, pureOut);
+        const r = spawnSync("lean", ["--root", dir, p], { env, encoding: "utf8", timeout: 30_000 });
+        assert.ifError(r.error);
+        return { status: r.status, output: r.stdout + r.stderr, pureOut };
+      };
+
+      for (const [name, src] of [
+        ["Early", cases[0][1]],
+        ["EarlyLen", cases[1][1]],
+        ["DeadUnwrap", cases[2][1]],
+      ] as const) {
+        const r = compilePureLean(src, name);
+        assert.notEqual(r.status, 0, `Lean unexpectedly accepted unsafe unwrap in ${name}:\n${r.pureOut}`);
+      }
+
+      const okLean = compilePureLean(`
+        //@ requires s !== undefined && s.length > 0
+        export function okGuarded(s: string | undefined): boolean {
+          return s !== undefined && s.charCodeAt(0) !== undefined;
+        }
+        export function okEarly(s: string | undefined): number {
+          if (s?.length !== 3) return -1;
+          return s!.charCodeAt(0);
+        }
+      `, "Ok");
+      assert.equal(okLean.status, 0, `Lean rejected valid guarded comparisons:\n${okLean.pureOut}\n${okLean.output}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});

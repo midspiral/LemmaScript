@@ -6,7 +6,7 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
+import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTStmtChild, forEachTyChild, hasPreconditionExpr, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachExprChild, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
@@ -549,12 +549,20 @@ function lowerNullableComparison(
 ): Expr {
   const isLeftNullable = left.ty.kind === nullableKind;
   const [nullSide, valSide] = isLeftNullable ? [left, right] : [right, left];
-  const nullExpr = lowerExpr(nullSide, binds);
 
   // Sentinel comparison: `x === undefined`, `x === null`, `x == null`, etc.
   if (valSide.kind === "var" && (valSide.name === "undefined" || valSide.name === "null")) {
     const isLoose = rawOp === "==" || rawOp === "!=";
     const isEq = rawOp === "===" || rawOp === "==";
+    if (nullableKind === "optional") {
+      const optTy = nullSide.ty as Extract<Ty, { kind: "optional" }>;
+      // Strict comparison against the OTHER sentinel (`x: T | undefined; x === null`
+      // or `x: T | null; x === undefined`) is always false (and `!==` is always true).
+      if (!isLoose && valSide.name !== optAbsent(optTy)) {
+        return lowerConstantTruthy(nullSide, !isEq, binds);
+      }
+    }
+    const nullExpr = lowerExpr(nullSide, binds);
     if (nullableKind === "nullish") {
       const nulTy = nullSide.ty as Extract<Ty, { kind: "nullish" }>;
       if (isLoose) {
@@ -567,14 +575,10 @@ function lowerNullableComparison(
       };
       return isEq ? pred : { kind: "unop", op: "¬", expr: pred };
     }
-    const optTy = nullSide.ty as Extract<Ty, { kind: "optional" }>;
-    // Strict comparison against the OTHER sentinel (`x: T | undefined; x === null`
-    // or `x: T | null; x === undefined`) is always false (and `!==` is always true).
-    if (!isLoose && valSide.name !== optAbsent(optTy)) {
-      return { kind: "bool", value: !isEq };
-    }
     return optionMatch(nullExpr, "_", { kind: "bool", value: !isEq }, { kind: "bool", value: isEq });
   }
+
+  const nullExpr = lowerExpr(nullSide, binds);
 
   // A string literal compared against an optional/nullish user type is the variant
   // constructor (`o === "red"` → `Some(v) => v == Color.red`).
@@ -1082,8 +1086,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
-            lowerExpr(other, binds);
-            return { kind: "bool", value: e.op === "!==" || e.op === "!=" };
+            return lowerConstantTruthy(other, e.op === "!==" || e.op === "!=", binds);
           }
         }
       }
@@ -2630,29 +2633,6 @@ function lookupFieldPathInfo(
     }
   }
   return { fieldTy: cur ?? null, unionsByDepth };
-}
-
-/** True if `e` contains any subexpression that can carry a backend precondition
- *  (calls, indexing, checked unwraps, division/modulo). Used to ensure optional
- *  comparisons evaluate `valSide` unconditionally instead of skipping it in a
- *  `None` match arm (#349), while leaving pure literal/variable comparisons
- *  untouched (zero churn on `pi-lemmascript` and existing `examples/`). */
-const TOTAL_PURE_BUILTINS = new Set([
-  "set.has", "map.has", "array.includes", "array.at", "string.includes",
-  "string.startsWith", "string.endsWith", "string.indexOf", "string.lastIndexOf",
-  "string.trim", "string.toLowerCase", "string.toUpperCase", "string.at",
-]);
-
-function hasPreconditionExpr(e: TExpr): boolean {
-  if (e.kind === "optChain" || e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
-  if (e.kind === "index" || e.kind === "checkedUnwrap" ||
-      (e.kind === "binop" && (e.op === "/" || e.op === "%")) ||
-      (e.kind === "call" && !(e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)))) {
-    return true;
-  }
-  let hit = false;
-  forEachTExprChild(e, c => { if (!hit && hasPreconditionExpr(c)) hit = true; });
-  return hit;
 }
 
 function liftMethodCalls(e: TExpr): LoweredExpr {

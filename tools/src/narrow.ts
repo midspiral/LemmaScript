@@ -35,7 +35,7 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, hasPreconditionExpr, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
@@ -236,6 +236,10 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
   const lit = c.left === oc ? c.right : c.left;
   if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
+  // Moving `lit` into the `Some` branch skips evaluating it when `oc.obj` is
+  // absent. Only rewrite when `lit` cannot fail preconditions or unwrap `oc.obj`.
+  if (hasPreconditionExpr(lit)) return null;
+  if (anyTExpr(lit, x => exprEqual(x, oc.obj) && !isNullable(x.ty), true, true)) return null;
   const innerTy = oc.obj.ty.inner;
   const binder = freshPathBinder(oc.obj, ctx);
   if (binder === null) return null;
