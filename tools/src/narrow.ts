@@ -187,7 +187,6 @@ function orExpr(leaves: TExpr[]): TExpr {
 }
 
 function canNarrowEarlyReturn(leaf: TExpr, rest: TStmt[], ctx: CondCtx): boolean {
-  if (negVariantFact(leaf, ctx) !== null) return true;
   const sc = noneDetectorScrutinee(leaf, ctx);
   return sc !== null && !scrutineeMayBeReassigned(sc, rest);
 }
@@ -196,8 +195,8 @@ function canNarrowEarlyReturn(leaf: TExpr, rest: TStmt[], ctx: CondCtx): boolean
  *  `opt?.chain !== lit`) — ordered early-return narrowing. Because `then`
  *  terminates, `if (A || B) then; rest` is equivalent to `if (A) then; if (B) then; rest`
  *  with identical left-to-right short-circuit evaluation order. Splitting at
- *  narrowing leaves preserves every precondition before later detectors while
- *  letting both optional and discriminated-union narrowing fire across `rest`. */
+ *  optional detectors preserves every precondition before later detectors while
+ *  letting subsequent narrowing rules fire across `rest`. */
 function ruleEarlyReturnOr(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt[] | null {
   if (s.kind !== "if" || rest.length === 0 || s.then.length === 0 || s.else.length !== 0 || !isTerminating(s.then)) return null;
   const leaves = flattenOr(s.cond);
@@ -225,13 +224,7 @@ function ruleEarlyReturnOr(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt[] | nul
   const first = leaves[0];
   const tail = leaves.slice(1);
   const d = noneDetector(first, ctx);
-  if (!d || scrutineeMayBeReassigned(d.scrutinee, rest)) {
-    return tail.length === 0 ? null : [
-      { kind: "if", cond: first, then: s.then, else: [] },
-      { kind: "if", cond: orExpr(tail), then: s.then, else: [] },
-      ...rest,
-    ];
-  }
+  if (!d || scrutineeMayBeReassigned(d.scrutinee, rest)) return null;
 
   const keepCombined = d.residual !== null && tail.length > 0 &&
     !canNarrowEarlyReturn(d.residual, rest, ctx) && !tail.some(leaf => canNarrowEarlyReturn(leaf, rest, ctx));

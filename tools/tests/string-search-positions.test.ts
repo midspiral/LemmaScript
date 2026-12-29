@@ -362,6 +362,12 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
       if (sh === undefined || isBad(x) || sh.kind !== "a") return -1;
       return sh.n;
     }
+    //@ ensures s !== null && s !== undefined && s.kind === "a" && !bad ==> \\result === s.n
+    export function okNullishShapeOrFlag(s: Shape | null | undefined, bad: boolean): number {
+      if (s == null) return 0;
+      if (s.kind !== "a" || bad) return -1;
+      return s.n;
+    }
   `);
   assert.equal(ok.status, 0, `Dafny rejected valid guarded comparisons:\n${ok.dfy}\n${ok.output}`);
 
@@ -371,13 +377,15 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
     const dir = mkdtempSync(join(tmpdir(), "lsc-charcode-cmp-lean-"));
     try {
       mkdirSync(join(dir, "LemmaScript"));
-      writeFileSync(join(dir, "LemmaScript", "JSString.lean"),
-        readFileSync(new URL("../../LemmaScript/JSString.lean", import.meta.url)));
       const env = { ...process.env, LEAN_PATH: dir };
-      const helper = spawnSync("lean", ["--root", dir, "-o", join(dir, "LemmaScript", "JSString.olean"),
-        join(dir, "LemmaScript", "JSString.lean")], { env, encoding: "utf8", timeout: 30_000 });
-      assert.ifError(helper.error);
-      assert.equal(helper.status, 0, helper.stdout + helper.stderr);
+      for (const mod of ["JSString", "Nullish"]) {
+        writeFileSync(join(dir, "LemmaScript", `${mod}.lean`),
+          readFileSync(new URL(`../../LemmaScript/${mod}.lean`, import.meta.url)));
+        const helper = spawnSync("lean", ["--root", dir, "-o", join(dir, "LemmaScript", `${mod}.olean`),
+          join(dir, "LemmaScript", `${mod}.lean`)], { env, encoding: "utf8", timeout: 30_000 });
+        assert.ifError(helper.error);
+        assert.equal(helper.status, 0, helper.stdout + helper.stderr);
+      }
 
       const compilePureLean = (src: string, name: string) => {
         const { typesFile, defFile } = transformModuleLean(sourceModule(src));
@@ -428,6 +436,11 @@ test("comparison narrowing and sentinel folding preserve evaluation of charCodeA
         export function okShapeMiddleCall(x: number, sh: Shape | undefined): number {
           if (sh === undefined || isBad(x) || sh.kind !== "a") return -1;
           return sh.n;
+        }
+        export function okNullishShapeOrFlag(s: Shape | null | undefined, bad: boolean): number {
+          if (s == null) return 0;
+          if (s.kind !== "a" || bad) return -1;
+          return s.n;
         }
       `, "Ok");
       assert.equal(okLean.status, 0, `Lean rejected valid guarded comparisons:\n${okLean.pureOut}\n${okLean.output}`);
