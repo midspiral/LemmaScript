@@ -254,3 +254,51 @@ export function badChain(x: Tag): number {
   const lean = compileInline(falseSrc, "lean");
   assert.equal((lean.match(/if \(match x with/g) ?? []).length, 2, lean);
 });
+
+test("a later presence check cannot hide an earlier obligation in an if or a discarded &&", () => {
+  const src = `
+    function probe(n: number): boolean {
+      //@ requires n > 0
+      if (n <= 0) throw new Error("bad");
+      let ok = true;
+      return ok;
+    }
+    export function readFirst(xs: number[] | undefined): number {
+      let r = 0;
+      if (xs!.length > 0 && xs !== undefined) r = 1;
+      return r;
+    }
+    export function callFirst(xs: number[] | undefined): void {
+      //@ requires xs === undefined
+      probe(0) && xs !== undefined;
+    }
+  `;
+  const res = verifyDafnyInline(src);
+  assert.notEqual(res.status, 0, res.output);
+  assert.match(res.output, /destructor 'value'/, res.output);
+  assert.match(res.output, /precondition for this call/, res.output);
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /method readFirst[^]*?\.get \(by grind\)/);
+  assert.match(lean, /method callFirst[^]*?do\s+let \w+ ← probe 0/);
+});
+
+test("a prefix before a presence check keeps the binder around the suffix and body", () => {
+  const src = `
+    function accept(n: number): boolean {
+      //@ requires n >= 0
+      let ok = true;
+      return ok;
+    }
+    export function count(p: boolean, xs: number[] | undefined): number {
+      //@ ensures \\result >= 0
+      let r = 0;
+      if (p && xs !== undefined && accept(xs.length)) r = xs.length;
+      return r;
+    }
+  `;
+  const res = verifyDafnyInline(src);
+  assert.equal(res.status, 0, res.output);
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /if p then\s+if \w+ : \(xs\)\.isSome/);
+  assert.doesNotMatch(lean, /\.get \(by grind\)/);
+});

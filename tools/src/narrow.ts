@@ -76,11 +76,9 @@ function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
   // Optional narrowing fires before Array.isArray narrowing: in a chain like
   // `next && Array.isArray(next.content)` the optional check must unwrap `next`
   // *outside* the array match, since `next.content` is unreachable until then.
-  // (When the chain has no leading optional, ruleIfAndOptional no-ops and the
-  // array rule fires; independent narrows commute, so the order is harmless.)
   // && rules fire before the simple rule because they produce nested ifs whose
   // inner shape doesn't match the simple rule directly.
-  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
+  return ruleStmtAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
 }
 
 function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
@@ -480,34 +478,22 @@ function ruleConditionalInMap(e: TExpr, ctx: CondCtx): TExpr | null {
   };
 }
 
-/** Driver: `if (x !== undefined && rest) then` (no else) — presence fact in
- *  guarded-if position.
- *  → `someMatch x { Some(_x_val) => if rest then then; , None => {} }`.
- *  Walks the inner if back through narrow so that nested optional checks in
- *  rest also become someMatches. */
-function ruleIfAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (s.else.length !== 0) return null;
-  const extracted = leadingPresent(s.cond);
-  if (!extracted) return null;
-  const { check, restCond } = extracted;
-  if (scrutineeMayBeReassigned(check.scrutinee, s.then)) return null;
-  const innerIf: TStmt = { kind: "if", cond: restCond, then: s.then, else: [] };
-  return presentMatchStmts(check, [walkStmt(innerIf, ctx)], [], ctx);
-}
-
-/** Driver: a bare expression statement `x !== undefined && rest` (the
- *  `if`-less guard idiom, TS-equivalent to `if (x !== undefined) rest;`).
- *  → `someMatch x { Some(_x_val) => rest;, None => {} }`.
- *  Runs `rest` for effect inside the narrowed scope. */
-function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
-  if (s.kind !== "expr") return null;
-  if (s.expr.kind !== "binop" || s.expr.op !== "&&") return null;
-  const extracted = leadingPresent(s.expr);
-  if (!extracted) return null;
-  const { check, restCond } = extracted;
-  const innerStmt: TStmt = { kind: "expr", expr: restCond };
-  return presentMatchStmts(check, [walkStmt(innerStmt, ctx)], [], ctx);
+/** A match can replace only the first test. For a later presence check,
+ *  keep the prefix outside the match: if (a && b) S → if (a) { if (b) S }.
+ *  This also works for a discarded a && b, where b runs for effect.
+ *  Each split recurs on shorter operands and never duplicates the body. */
+function ruleStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
+  if (s.kind !== "expr" && (s.kind !== "if" || s.else.length !== 0)) return null;
+  const cond = s.kind === "expr" ? s.expr : s.cond;
+  if (cond.kind !== "binop" || cond.op !== "&&") return null;
+  const tail = (rhs: TExpr): TStmt => s.kind === "expr" ? { ...s, expr: rhs } : { ...s, cond: rhs };
+  const first = leadingPresent(cond, true);
+  if (!first) {
+    if (!leadingPresent(cond)) return null;
+    return walkStmt({ kind: "if", cond: cond.left, then: [tail(cond.right)], else: [] }, ctx);
+  }
+  if (s.kind === "if" && scrutineeMayBeReassigned(first.check.scrutinee, s.then)) return null;
+  return presentMatchStmts(first.check, [walkStmt(tail(first.restCond), ctx)], [], ctx);
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
