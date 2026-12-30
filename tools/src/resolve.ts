@@ -2694,6 +2694,11 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "forof": {
       const iterable = resolveExpr(s.iterable, ctx);
+      // A `//@ type` override can model an `any` iterable as a collection.
+      const iterKind = expandAlias(iterable.ty, ctx.typeDecls).kind;
+      if (s.forIn && (iterKind === "array" || iterKind === "set")) {
+        throw new Error(`Unsupported for...in at line ${s.line}: the iterable is modeled as '${iterKind}', but its TypeScript type is not an array`);
+      }
       // Determine element types for each destructured name
       const nameTypes: Ty[] = [];
       let env = ctx.env;

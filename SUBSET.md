@@ -64,6 +64,7 @@ A handful of `Math.*` helpers are understood: `abs`, `min`, `max`, `floor`, `cei
 | `while` | ✅ — annotate with `//@ invariant` and `//@ decreases` |
 | `for (let i = ...; ...; i++)` | ✅ — desugared to a `while` |
 | `for (const x of xs)` | ✅ — over arrays, sets, `Object.entries/values` |
+| `for (const k in r)` | ✅ — over a `Record`, or an array (`k` is the index string); not sets or maps |
 | `switch` on a discriminant | ✅ — becomes a `match` |
 | `if`-chain on a `.tag` field | ✅ — also becomes a `match` |
 | `break` | ✅ — add `//@ done_with` to say what holds on exit |

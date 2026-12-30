@@ -156,6 +156,25 @@ function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; ind
   return null;
 }
 
+/** What `for...in` over `type` enumerates at runtime: array indices, or the keys
+ *  of a plain object. Null when `type` admits a `Set` or `Map` (whose entries
+ *  are not enumerable) or mixes arrays with plain objects. */
+export function forInKeyKind(type: Type): "index" | "key" | null {
+  const constraint = type.isTypeParameter() ? type.getConstraint() : undefined;
+  if (constraint) return forInKeyKind(constraint);
+  if (type.isUnion()) {
+    const kinds = new Set(type.getUnionTypes().map(forInKeyKind));
+    return kinds.size === 1 ? [...kinds][0] : null;
+  }
+  if (type.isIntersection()) {
+    const kinds = type.getIntersectionTypes().map(forInKeyKind);
+    return kinds.includes(null) ? null : kinds.includes("index") ? "index" : "key";
+  }
+  if (isBuiltinArrayType(type) || type.isTuple()) return "index";
+  const sym = unwrapAliasSymbol(type.getSymbol());
+  return isDefaultLibCollectionSymbol(sym) && sym?.getName() !== "Record" ? null : "key";
+}
+
 function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {
   if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 2) {
     const target = unwrapAliasSymbol(resolveTypeRefSymbol(tn, ctx));
