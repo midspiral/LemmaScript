@@ -370,3 +370,18 @@ test("ordered exits preserve computed tags and whole array unions", () => {
   assert.match(lean, /Shape_kind _oc\d+_val/, lean);
   assert.doesNotMatch(lean, /score _a_(arr|val)/, lean);
 });
+
+test("narrowed payloads keep the union when passed back to a nullable parameter", () => {
+  const src = `
+    function score(a: (string | number[]) | null | undefined): number { return 1; }
+    export function retry(a: (string | number[]) | null | undefined): number {
+      if (a == null) return 0;
+      let z = 2;
+      if (Array.isArray(a)) z = score(a);
+      return z;
+    }
+  `;
+  const good = verifyDafnyInline(src);
+  assert.equal(good.status, 0, good.output);
+  assert.match(compileInline(src, "lean"), /← score a\b/);
+});
