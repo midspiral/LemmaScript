@@ -135,6 +135,18 @@ function mergeSourceInfo(parts: AliasSourceInfo[]): AliasSourceInfo {
   return { direct: [...direct], shallow: [...shallow], derefBases: [...derefBases] };
 }
 
+/** Alias sources of a member read from `container` (`b.items`, `b[0]`, `m.get(k)`).
+ *  A member of an inline shallow copy (`[...a][0]`) is the original's own member. */
+function memberSourceInfo(container: TExpr, typeDecls: TypeDeclInfo[]): AliasSourceInfo {
+  const base = aliasSourceInfo(container, typeDecls, true);
+  const root = accessPathRoot(container);
+  return {
+    direct: [...new Set([...base.direct, ...base.shallow])],
+    shallow: base.shallow,
+    derefBases: [...new Set(root ? [root, ...base.derefBases] : base.derefBases)],
+  };
+}
+
 /** Collect all direct and shallow-copy alias sources of `e` (handling
  *  conditionals, `??`, `?.`, `||`/`&&`, `record`, `arrayLiteral`, `m.get`,
  *  `m.values()`, `m.entries()`, and `freshClone` shallow clones). */
@@ -161,18 +173,10 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
       return e.name === "undefined" || e.name === "null"
         ? empty
         : { direct: [e.name], shallow: [], derefBases: [] };
-    case "field": {
-      const base = aliasSourceInfo(e.obj, typeDecls, true);
-      const root = accessPathRoot(e.obj);
-      const derefs = root ? [root, ...base.derefBases] : base.derefBases;
-      return { direct: [...base.direct], shallow: [...base.shallow], derefBases: [...new Set(derefs)] };
-    }
-    case "index": {
-      const base = aliasSourceInfo(e.obj, typeDecls, true);
-      const root = accessPathRoot(e.obj);
-      const derefs = root ? [root, ...base.derefBases] : base.derefBases;
-      return { direct: [...base.direct], shallow: [...base.shallow], derefBases: [...new Set(derefs)] };
-    }
+    case "field":
+    case "index":
+    case "optChain":
+      return memberSourceInfo(e.obj, typeDecls);
     case "call":
       if (e.fn.kind === "var" && e.args.length === 1 && (
         e.fn.name === "Some" ||
@@ -192,10 +196,21 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
           (objTy === "map" && (m === "get" || m === "values" || m === "entries")) ||
           ((objTy === "set" || objTy === "array") && (m === "values" || m === "entries"))
         ) {
-          const base = aliasSourceInfo(e.fn.obj, typeDecls, true);
-          const root = accessPathRoot(e.fn.obj);
-          const derefs = root ? [root, ...base.derefBases] : base.derefBases;
-          return { direct: [...base.direct], shallow: [...base.shallow], derefBases: [...new Set(derefs)] };
+          return memberSourceInfo(e.fn.obj, typeDecls);
+        }
+        if (objTy === "array") {
+          // The result is an element of the receiver.
+          if (m === "find" || m === "findLast" || m === "at") return memberSourceInfo(e.fn.obj, typeDecls);
+          // A removed element is no longer in the receiver, but may still be
+          // held by whatever the receiver was built from.
+          if (m === "pop" || m === "shift") return { ...empty, derefBases: memberSourceInfo(e.fn.obj, typeDecls).derefBases };
+          // The result is a new array holding the same elements.
+          if (m === "filter" || m === "slice" || m === "concat" || m === "with") {
+            if (!hasNestedMutableRef(e.ty, typeDecls)) return empty;
+            const sources = m === "concat" || m === "with" ? [e.fn.obj, ...e.args] : [e.fn.obj];
+            const merged = mergeSourceInfo(sources.map(src => aliasSourceInfo(src, typeDecls, true)));
+            return { ...empty, shallow: [...new Set([...merged.direct, ...merged.shallow, ...merged.derefBases])] };
+          }
         }
       }
       return empty;
@@ -209,12 +224,6 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
         aliasSourceInfo(e.left, typeDecls),
         aliasSourceInfo(e.right, typeDecls),
       ]);
-    case "optChain": {
-      const base = aliasSourceInfo(e.obj, typeDecls, true);
-      const root = accessPathRoot(e.obj);
-      const derefs = root ? [root, ...base.derefBases] : base.derefBases;
-      return { direct: [...base.direct], shallow: [...base.shallow], derefBases: [...new Set(derefs)] };
-    }
     case "binop":
       if (e.op === "||" || e.op === "&&") {
         return mergeSourceInfo([
@@ -934,13 +943,7 @@ function checkStmts(
       }
       case "forof": {
         const loopLiveAfter = liveBeforeStmt(s, liveAfter, ensuresVars, breakLive, continueLive);
-        const iterInfo = aliasSourceInfo(s.iterable, typeDecls, true);
-        const iterRoot = accessPathRoot(s.iterable);
-        const elemInfo: AliasSourceInfo = {
-          direct: iterInfo.direct,
-          shallow: iterInfo.shallow,
-          derefBases: [...new Set([...iterInfo.derefBases, ...(iterRoot ? [iterRoot] : [])])],
-        };
+        const elemInfo = memberSourceInfo(s.iterable, typeDecls);
         const iterContainerTy: Ty | null =
           s.iterable.kind === "call" && s.iterable.fn.kind === "field" &&
           (s.iterable.fn.field === "values" || s.iterable.fn.field === "entries")
