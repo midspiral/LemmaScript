@@ -7,8 +7,10 @@ import LemmaScript.JSString
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.stringIndex
+
 method firstIsA (s : String) returns (res : Bool)
-  ensures ensures_1: (res = (s.length > 0 ∧ (JSString.index (s) (0)) = "a") : Prop)
+  ensures ensures_1: (res = (s.length > 0 ∧ (_root_.JSString.index (s) (0)) = "a") : Prop)
   do
     return Pure.firstIsA s
 
@@ -17,7 +19,7 @@ method sameAt (s : String) (t : String) (i : Int) (j : Int) returns (res : Bool)
   requires require_2: (i < s.length : Prop)
   requires require_3: (0 ≤ j : Prop)
   requires require_4: (j < t.length : Prop)
-  ensures ensures_1: (res = (JSString.slice s i (i + 1) = JSString.slice t j (j + 1)) : Prop)
+  ensures ensures_1: (res = (_root_.JSString.slice s i (i + 1) = _root_.JSString.slice t j (j + 1)) : Prop)
   do
     return Pure.sameAt s t i j
 
@@ -25,6 +27,8 @@ method indexedChar (s : String) (i : Int) returns (res : String)
   requires require_1: (0 ≤ i : Prop)
   requires require_2: (i < s.length : Prop)
   ensures ensures_1: (res.length = 1 : Prop)
-  ensures ensures_2: (res = JSString.slice s i (i + 1) : Prop)
+  ensures ensures_2: (res = _root_.JSString.slice s i (i + 1) : Prop)
   do
     return Pure.indexedChar s i
+
+end LS.stringIndex

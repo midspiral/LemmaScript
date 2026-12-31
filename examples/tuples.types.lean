@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.tuples
+
 namespace Pure
 
 def swap (p : Int × String) : String × Int :=
@@ -20,3 +22,5 @@ def homogeneousStaysSeq (xs : Array Int) : Int :=
   xs[0]! + xs[1]!
 
 end Pure
+
+end LS.tuples

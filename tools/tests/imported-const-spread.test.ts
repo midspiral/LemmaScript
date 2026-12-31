@@ -78,7 +78,9 @@ const hasLean = !leanProbe.error && leanProbe.status === 0;
 function checkStandaloneLean(typesText: string, checkCode: string): void {
   const dir = mkdtempSync(join(tmpdir(), "lsc-imported-const-lean-"));
   try {
-    const standalone = typesText.replace(/^import LemmaScript$/m, "import Std") + "\n" + checkCode + "\n";
+    const nsMatch = typesText.match(/^namespace (\S+)$/m);
+    const wrappedCheck = nsMatch ? `namespace ${nsMatch[1]}\n${checkCode}\nend ${nsMatch[1]}` : checkCode;
+    const standalone = typesText.replace(/^import LemmaScript$/m, "import Std") + "\n" + wrappedCheck + "\n";
     const filePath = join(dir, "check.lean");
     writeFileSync(filePath, standalone);
     const res = spawnSync("lean", [filePath], { encoding: "utf8", timeout: 60_000 });

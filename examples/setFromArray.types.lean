@@ -3,14 +3,18 @@
 -/
 import LemmaScript
 
+namespace LS.setFromArray
+
 namespace Pure
 
 def dedupSize (arr : Array Int) : Int :=
-  let s := Std.HashSet.ofList arr.toList
+  let s := _root_.Std.HashSet.ofList arr.toList
   s.size
 
 def member (arr : Array Int) (x : Int) : Bool :=
-  let s := Std.HashSet.ofList arr.toList
+  let s := _root_.Std.HashSet.ofList arr.toList
   s.contains x
 
 end Pure
+
+end LS.setFromArray

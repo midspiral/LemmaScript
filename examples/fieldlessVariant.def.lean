@@ -6,6 +6,8 @@ import «fieldlessVariant.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.fieldlessVariant
+
 method isEmpty (shape : Shape) returns (res : Bool)
   ensures ensures_1: (res = (match shape with | .empty => true | _ => false) : Prop)
   do
@@ -20,3 +22,5 @@ method enabledEmpty (shape : Shape) (enabled : Bool) returns (res : Bool)
   ensures ensures_1: (res = ((match shape with | .empty => true | _ => false) ∧ enabled) : Prop)
   do
     return Pure.enabledEmpty shape enabled
+
+end LS.fieldlessVariant

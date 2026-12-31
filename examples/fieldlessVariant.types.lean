@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.fieldlessVariant
+
 inductive Shape where
   | circle (radius : Int) : Shape
   | empty : Shape
@@ -20,3 +22,5 @@ def enabledEmpty (shape : Shape) (enabled : Bool) : Bool :=
   (match shape with | .empty => true | _ => false) && enabled
 
 end Pure
+
+end LS.fieldlessVariant

@@ -6,6 +6,8 @@ import «compoundNarrowing.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.compoundNarrowing
+
 method bothEqual (a : Option String) (b : Option String) returns (res : Bool)
   ensures ensures_1: (res ↔ (if _h0 : (match a with | .some _ => true | .none => false) && (match b with | .some _ => true | .none => false) then (((a).get (by grind)) = ((b).get (by grind))) else False) : Prop)
   do
@@ -33,7 +35,7 @@ method hasMatch (arr : Array Int) (x : Option Int) returns (res : Bool)
       return false
 
 method unionBoolField (m : Mode) (k : Int) returns (res : Int)
-  ensures ensures_1: (res = (if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (default : Bool)) && k > 0 then 1 else 0) : Prop)
+  ensures ensures_1: (res = (if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (_root_.Inhabited.default : Bool)) && k > 0 then 1 else 0) : Prop)
   do
     return Pure.unionBoolField m k
 
@@ -46,3 +48,5 @@ method pickMixed (k : Int) (arr : Array Int) (x : Option Int) returns (res : Int
   ensures ensures_1: (res = ((if _h3 : k ≥ 0 && k < arr.size && (match x with | .some _ => true | .none => false) then (((x).get (by grind))) else (0))) : Prop)
   do
     return Pure.pickMixed k arr x
+
+end LS.compoundNarrowing

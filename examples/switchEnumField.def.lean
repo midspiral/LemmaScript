@@ -6,6 +6,8 @@ import «switchEnumField.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.switchEnumField
+
 method weight (p : Perm) returns (res : Int)
   ensures ensures_1: (res ≥ 1 : Prop)
   do
@@ -25,3 +27,5 @@ method pickPlainString (kind : String) returns (res : Int)
       return 4
     | _ =>
       return 0
+
+end LS.switchEnumField

@@ -43,7 +43,7 @@ export function switchEmptyWithDefault(t: Tag): number {
 }
 `, "switch_empty_default.ts");
 
-  assert.match(lean, /if t = Tag\.a then\n\s+pure \(\)\n\s+else\n\s+x := 1/, lean);
+  assert.match(lean, /if t = Tag\.a then\n\s+_root_\.Pure\.pure \(\)\n\s+else\n\s+x := 1/, lean);
 });
 
 test("exhaustive switch keeps empty arm before non-empty final arm", () => {
@@ -70,7 +70,7 @@ export function switchMiddleEmpty(t: Tag): number {
 }
 `, "switch_middle_empty.ts");
 
-  assert.match(lean, /if t = Tag\.a then\n\s+x := 1\n\s+else if t = Tag\.b then\n\s+pure \(\)\n\s+else\n\s+x := 2/, lean);
+  assert.match(lean, /if t = Tag\.a then\n\s+x := 1\n\s+else if t = Tag\.b then\n\s+_root_\.Pure\.pure \(\)\n\s+else\n\s+x := 2/, lean);
 });
 
 test("discriminated union switch keeps empty arm before non-empty payload arm", () => {
@@ -91,7 +91,7 @@ export function shapeWidth(s: Shape): number {
 }
 `, "switch_union_empty.ts");
 
-  assert.match(lean, /if \(?match s with \| \.empty => true \| _ => false\)? then\n\s+pure \(\)\n\s+else/, lean);
+  assert.match(lean, /if \(?match s with \| \.empty => true \| _ => false\)? then\n\s+_root_\.Pure\.pure \(\)\n\s+else/, lean);
 });
 
 test("trailing empty arm with no default is still omitted cleanly", () => {
@@ -213,11 +213,11 @@ export function earlyExitVoid(b: boolean, v: Shape | undefined): void {
 }
 `, "trailing_empty_switch.ts");
 
-  assert.match(lean, /method voidUnwrap[\s\S]*?do\n    let _ := \(\(v\)\.get \(by grind\)\)\n    pure \(\)/, lean);
-  assert.match(lean, /method voidCall[\s\S]*?do\n    let _t\d+ ← check v\n    pure \(\)/, lean);
-  assert.match(lean, /if _h\d+ : \(b\) = true then\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    else\n      let _t\d+ ← check s\n      pure \(\)\n    return 0/, lean);
-  assert.match(lean, /i := i \+ 1\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n    return i/, lean);
-  assert.match(lean, /method earlyExitVoid[\s\S]*?else\n      let _ := \(\(v\)\.get \(by grind\)\)\n      pure \(\)\n$/, lean);
+  assert.match(lean, /method voidUnwrap[\s\S]*?do\n    let _ := \(\(v\)\.get \(by grind\)\)\n    _root_\.Pure\.pure \(\)/, lean);
+  assert.match(lean, /method voidCall[\s\S]*?do\n    let _t\d+ ← check v\n    _root_\.Pure\.pure \(\)/, lean);
+  assert.match(lean, /if _h\d+ : \(b\) = true then\n      let _ := \(\(v\)\.get \(by grind\)\)\n      _root_\.Pure\.pure \(\)\n    else\n      let _t\d+ ← check s\n      _root_\.Pure\.pure \(\)\n    return 0/, lean);
+  assert.match(lean, /i := i \+ 1\n      let _ := \(\(v\)\.get \(by grind\)\)\n      _root_\.Pure\.pure \(\)\n    return i/, lean);
+  assert.match(lean, /method earlyExitVoid[\s\S]*?else\n      let _ := \(\(v\)\.get \(by grind\)\)\n      _root_\.Pure\.pure \(\)\n\nend LS\.trailing_empty_switch\n$/, lean);
 });
 
 test("Lean omits redundant default on exhaustive switch while still evaluating a checked scrutinee once", () => {

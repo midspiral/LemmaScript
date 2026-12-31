@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.crossFileNat
+
 abbrev Count := Nat
 
 opaque natId (n : Nat) : Nat
@@ -17,3 +19,5 @@ def useNatHelpers (k : Nat) : Int :=
   natId k + countId k
 
 end Pure
+
+end LS.crossFileNat

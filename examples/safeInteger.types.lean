@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.safeInteger
+
 namespace Pure
 
 def isSafeInteger (n : Int) : Bool :=
@@ -15,7 +17,9 @@ def integerBoundaries  : Bool :=
   -9007199254740991 ≤ 0 ∧ 0 ≤ 9007199254740991 ∧ -9007199254740991 ≤ 9007199254740991 ∧ 9007199254740991 ≤ 9007199254740991 ∧ -9007199254740991 ≤ -9007199254740991 ∧ -9007199254740991 ≤ 9007199254740991 ∧ ¬(-9007199254740991 ≤ 9007199254740992 ∧ 9007199254740992 ≤ 9007199254740991) ∧ ¬(-9007199254740991 ≤ -9007199254740992 ∧ -9007199254740992 ≤ 9007199254740991) ∧ ¬(false) ∧ ¬(false) ∧ ¬(false) ∧ ¬(false)
 
 def isSafeBigIntQuotient (a : Int) (b : Int) : Bool :=
-  let _safeIntegerArg : Int := Int.tdiv a b
+  let _safeIntegerArg : Int := _root_.Int.tdiv a b
   false
 
 end Pure
+
+end LS.safeInteger

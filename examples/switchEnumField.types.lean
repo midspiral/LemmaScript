@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.switchEnumField
+
 inductive Tag where
   | read : Tag
   | write : Tag
@@ -26,3 +28,5 @@ def weight (p : Perm) : Int :=
     3
 
 end Pure
+
+end LS.switchEnumField

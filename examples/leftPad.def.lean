@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.leftPad
+
 method leftPad (str : String) (len : Int) (ch : String) returns (res : String)
   requires require_1: (ch.length = 1 : Prop)
   ensures ensures_1: (str.length ≥ len → res = str : Prop)
@@ -25,3 +27,5 @@ method leftPad (str : String) (len : Int) (ch : String) returns (res : String)
       result := ch ++ result
       i := i + 1
     return result
+
+end LS.leftPad

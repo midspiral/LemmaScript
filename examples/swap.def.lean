@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.swap
+
 method swap (arr : Array Int) (i : Nat) (j : Nat) returns (res : Array Int)
   requires require_1: (i < arr.size : Prop)
   requires require_2: (j < arr.size : Prop)
@@ -18,3 +20,5 @@ method swap (arr : Array Int) (i : Nat) (j : Nat) returns (res : Array Int)
     result := result.set! i result[j]!
     result := result.set! j tmp
     return result
+
+end LS.swap

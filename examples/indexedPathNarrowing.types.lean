@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.indexedPathNarrowing
+
 structure R where
   version : Option String
 deriving Repr, Inhabited, DecidableEq
@@ -33,7 +35,7 @@ def versions (rs : Array R) : Array String :=
       rest
 termination_by rs.size
 
-def lookupVersion (m : Std.HashMap String R) (k : String) : Array String :=
+def lookupVersion (m : _root_.Std.HashMap String R) (k : String) : Array String :=
   if m.contains k then
     let v := (m.get! k).version
     match v with
@@ -44,7 +46,7 @@ def lookupVersion (m : Std.HashMap String R) (k : String) : Array String :=
   else
     #[]
 
-def requireMapVersion (m : Std.HashMap String R) (k : String) : Array String :=
+def requireMapVersion (m : _root_.Std.HashMap String R) (k : String) : Array String :=
   let v := (m.get! k).version
   match v with
   | .some _v_val =>
@@ -53,3 +55,5 @@ def requireMapVersion (m : Std.HashMap String R) (k : String) : Array String :=
     #[]
 
 end Pure
+
+end LS.indexedPathNarrowing

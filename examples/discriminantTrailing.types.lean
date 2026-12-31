@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.discriminantTrailing
+
 inductive Shape where
   | circle : Shape
   | square : Shape
@@ -21,3 +23,5 @@ def classify (s : Shape) : String :=
     "other"
 
 end Pure
+
+end LS.discriminantTrailing

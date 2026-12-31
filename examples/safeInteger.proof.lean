@@ -2,6 +2,8 @@ import «safeInteger.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.safeInteger
+
 prove_correct isSafeInteger by
   velvet_vcgen [isSafeInteger] with finish [Pure.isSafeInteger]
 
@@ -19,3 +21,5 @@ prove_correct checkedBigInt by
 
 prove_correct isSafeBigIntCall by
   velvet_vcgen [isSafeBigIntCall] with finish
+
+end LS.safeInteger

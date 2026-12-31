@@ -7,6 +7,8 @@ import LemmaScript.Nullish
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.objectDefaults
+
 method readLimit (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.limit with | .some _ => false | .none => true) → res = 10 : Prop)
   ensures ensures_2: ((match options.limit with | .some _options_limit_val => res = _options_limit_val | .none => true) : Prop)
@@ -32,7 +34,7 @@ method checkedDefault (enabled : Bool) returns (res : Int)
   ensures ensures_1: (res = 10 : Prop)
   do
     if !(enabled) then
-      assertGadget ((false) = true)
+      _root_.assertGadget ((false) = true)
     let mut value : Int := 0
     value := value + 10
     return value
@@ -46,9 +48,9 @@ method lazyDefault (options : NullableOptions) returns (res : Option Int)
     let _branch0 : Option Int ← (do
       if (_destr4).isUndefined then
         let _t0 ← checkedDefault ((options.limit).isUndefined)
-        return Option.some _t0
+        return _root_.Option.some _t0
       else
-        return (match _destr4 with | .value _value => Option.some _value | .null => Option.none | .undefined => Option.none))
+        return (match _destr4 with | .value _value => _root_.Option.some _value | .null => _root_.Option.none | .undefined => _root_.Option.none))
     let limit := _branch0
     return limit
 
@@ -76,9 +78,9 @@ method checkedPresent (value : Option Int) returns (res : Option Int)
       if h_value : (value).isSome = true then
         let _value_val := (value).get h_value
         let _t2 ← checkedDefault (_value_val ≥ 0)
-        return Option.some _t2
+        return _root_.Option.some _t2
       else
-        return Option.none)
+        return _root_.Option.none)
     return _branch2
 
 method coalesceDefault (options : Options) returns (res : Int)
@@ -94,11 +96,11 @@ method coalesceDefault (options : Options) returns (res : Int)
         return _t3)
     return _branch3
 
-method mapDefault (map : Std.HashMap String Int) (key : String) returns (res : Int)
+method mapDefault (map : _root_.Std.HashMap String Int) (key : String) returns (res : Int)
   ensures ensures_1: ((if map.contains key then false else true) → res = 10 : Prop)
   ensures ensures_2: (∀ (_h2 : (if map.contains key then true else false) = true), res = ((map.get? key).get (by grind)) : Prop)
   do
-    let mut _destr6 : Std.HashMap String Int := map
+    let mut _destr6 : _root_.Std.HashMap String Int := map
     let _destr7 := key
     let _destr8 := _destr6.get? _destr7
     let _branch4 : Int ← (do
@@ -109,25 +111,25 @@ method mapDefault (map : Std.HashMap String Int) (key : String) returns (res : I
         let _t4 ← checkedDefault (if map.contains key then false else true)
         return _t4)
     let value := _branch4
-    let mut rest : Std.HashMap String Int := _destr6.erase _destr7
-    assertGadget (¬(rest.contains key))
+    let mut rest : _root_.Std.HashMap String Int := _destr6.erase _destr7
+    _root_.assertGadget (¬(rest.contains key))
     return value
 
-method mapDependentDefault (map : Std.HashMap String Int) (first : String) (second : String) returns (res : Int)
+method mapDependentDefault (map : _root_.Std.HashMap String Int) (first : String) (second : String) returns (res : Int)
   ensures ensures_1: (∀ (_h3 : (if map.contains second then true else false) = true), res = ((map.get? second).get (by grind)) : Prop)
   ensures ensures_2: (∀ (_h5 : (if map.contains second then false else true) = true), ∀ (_h4 : (if map.contains first then true else false) = true), res = ((map.get? first).get (by grind)) + 1 : Prop)
   ensures ensures_3: ((if map.contains second then false else true) → (if map.contains first then false else true) → res = 11 : Prop)
   do
-    let mut _destr9 : Std.HashMap String Int := map
+    let mut _destr9 : _root_.Std.HashMap String Int := map
     let _destr10 := first
     let _destr11 := _destr9.get? _destr10
     let a : Int := (match _destr11 with | .some __destr11_val => __destr11_val | .none => 10)
     let _destr12 := second
     let _destr13 := _destr9.get? _destr12
     let b : Int := (match _destr13 with | .some __destr13_val => __destr13_val | .none => a + 1)
-    let mut _destr14 : Std.HashMap String Int := _destr9.erase _destr10
-    let mut rest : Std.HashMap String Int := _destr14.erase _destr12
-    assertGadget (¬(rest.contains first) ∧ ¬(rest.contains second))
+    let mut _destr14 : _root_.Std.HashMap String Int := _destr9.erase _destr10
+    let mut rest : _root_.Std.HashMap String Int := _destr14.erase _destr12
+    _root_.assertGadget (¬(rest.contains first) ∧ ¬(rest.contains second))
     return b
 
 method mixedRecordDefaults (options : Options) returns (res : Int)
@@ -135,36 +137,38 @@ method mixedRecordDefaults (options : Options) returns (res : Int)
   do
     return Pure.mixedRecordDefaults options
 
-method numericMapDefaults (map : Std.HashMap Int Int) (key : Int) returns (res : Int)
+method numericMapDefaults (map : _root_.Std.HashMap Int Int) (key : Int) returns (res : Int)
   ensures ensures_1: (res = ((if _h6 : (if map.contains 0 then false else true) = true then (10) else (((map.get? 0).get (by grind))))) + ((if _h7 : (if map.contains key then false else true) = true then (1) else (((map.get? key).get (by grind))))) : Prop)
   do
-    let mut _destr18 : Std.HashMap Int Int := map
+    let mut _destr18 : _root_.Std.HashMap Int Int := map
     let _destr19 := _destr18.get? 0
     let first : Int := (match _destr19 with | .some __destr19_val => __destr19_val | .none => 10)
     let _destr20 := key
     let _destr21 := _destr18.get? _destr20
     let value : Int := (match _destr21 with | .some __destr21_val => __destr21_val | .none => 1)
-    let mut _destr22 : Std.HashMap Int Int := _destr18.erase 0
-    let mut rest : Std.HashMap Int Int := _destr22.erase _destr20
-    assertGadget (¬(rest.contains 0) ∧ ¬(rest.contains key))
+    let mut _destr22 : _root_.Std.HashMap Int Int := _destr18.erase 0
+    let mut rest : _root_.Std.HashMap Int Int := _destr22.erase _destr20
+    _root_.assertGadget (¬(rest.contains 0) ∧ ¬(rest.contains key))
     return first + value
 
-method stringMapNumericDefault (map : Std.HashMap String Int) returns (res : Int)
+method stringMapNumericDefault (map : _root_.Std.HashMap String Int) returns (res : Int)
   ensures ensures_1: (res = ((if _h8 : (if map.contains "0" then false else true) = true then (10) else (((map.get? "0").get (by grind))))) : Prop)
   do
     return Pure.stringMapNumericDefault map
 
-method selectedValue (map : Std.HashMap String Int) (key : String) returns (res : Option Int)
+method selectedValue (map : _root_.Std.HashMap String Int) (key : String) returns (res : Option Int)
   ensures ensures_1: (res = map.get? key : Prop)
   do
     return Pure.selectedValue map key
 
-method specSelectedValue (map : Std.HashMap String Int) (key : String) returns (res : Std.HashMap String Int)
+method specSelectedValue (map : _root_.Std.HashMap String Int) (key : String) returns (res : _root_.Std.HashMap String Int)
   ensures ensures_1: (¬(res.contains key) : Prop)
   do
-    let mut _destr26 : Std.HashMap String Int := map
+    let mut _destr26 : _root_.Std.HashMap String Int := map
     let _destr27 := key
     let value := _destr26.get? _destr27
-    let mut rest : Std.HashMap String Int := _destr26.erase _destr27
-    assertGadget (value = map.get? key)
+    let mut rest : _root_.Std.HashMap String Int := _destr26.erase _destr27
+    _root_.assertGadget (value = map.get? key)
     return rest
+
+end LS.objectDefaults

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.ctorName
+
 inductive CallKind where
   | «spec-pure» (depth : Int) : CallKind
   | plain : CallKind
@@ -27,3 +29,5 @@ def plain  : CallKind :=
   CallKind.plain
 
 end Pure
+
+end LS.ctorName

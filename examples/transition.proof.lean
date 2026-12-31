@@ -2,6 +2,8 @@ import «transition.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.transition
+
 prove_correct transition by
   velvet_vcgen [transition] with finish [Pure.transition]
 
@@ -23,3 +25,5 @@ theorem runSession_timeout_resets (events : Array Event)
   · apply invariant_2 (by omega)
     have hidx : ((i : Int) - 1).toNat = events.size - 1 := by omega
     simpa only [hidx, lastEvent] using h2
+
+end LS.transition

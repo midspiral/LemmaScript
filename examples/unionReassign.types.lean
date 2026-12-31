@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.unionReassign
+
 inductive Shape where
   | a (n : Int) : Shape
   | b (n : Int) : Shape
@@ -41,3 +43,5 @@ def bumpMixed (sh : MixedOpt) (nextVal : Int) : MixedOpt :=
     MixedOpt.b (some nextVal)
 
 end Pure
+
+end LS.unionReassign

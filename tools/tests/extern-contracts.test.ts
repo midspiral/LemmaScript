@@ -1396,6 +1396,7 @@ export function tagOpt<T>(x?: T): number {
         "import Std.Data.HashMap",
         nullishSrc,
         stripped,
+        "namespace LS.main",
         "example : Pure.spotGiven = 5 := by unfold Pure.spotGiven; grind",
         "example : Pure.spotUndef = 10 := by unfold Pure.spotUndef; grind",
         "example : Pure.spotClamp2 = 5 := by unfold Pure.spotClamp2; grind",
@@ -1407,6 +1408,7 @@ export function tagOpt<T>(x?: T): number {
         "example : Pure.spotCollide = 4 := by unfold Pure.spotCollide; grind",
         "example (xs : Array Int) (h : xs.size > 0) : Pure.spotQuant xs ≥ xs[0]! := by unfold Pure.spotQuant; have := quantCapture_spec 2 xs 0; grind",
         "example (m : Std.HashMap String Int) (k : String) (h : m.contains k = true) : Pure.spotMap m k = m.get! k := by unfold Pure.spotMap; grind",
+        "end LS.main",
       ].join("\n");
       const checkFile = join(dir, "Check579.lean");
       writeFileSync(checkFile, checkLean);
@@ -1416,7 +1418,9 @@ export function tagOpt<T>(x?: T): number {
       const deferredCheck = join(dir, "CheckDeferred579.lean");
       writeFileSync(deferredCheck, [
         deferredTypes.replace(/import LemmaScript\n/g, ""),
+        "namespace LS.main",
         'example : tagOpt (some "hi") = 1 := by grind [Pure.base]',
+        "end LS.main",
       ].join("\n"));
       const defRes = spawnSync("lean", [deferredCheck], { encoding: "utf8", timeout: 60_000 });
       assert.equal(defRes.status, 0, defRes.stdout + defRes.stderr);
@@ -1529,9 +1533,11 @@ export function useHyp(): number { return hypParam(3); }
       const p2File = join(dir, "CheckP2.lean");
       writeFileSync(p2File, [
         leTypes.replace(/import LemmaScript\n/g, ""),
+        "namespace LS.main",
         "example (xs : Array Int) (h : xs.size > 0) : Pure.useQuant xs ≥ xs[0]! + 5 := by unfold Pure.useQuant; grind",
         "example (xs : Array Int) (h : 0 < xs.size) : quantMatch xs (some 5) ≥ xs[0]! + 5 := quantMatch_spec xs (some 5) 0 h",
         "example : Pure.useHyp ≥ 1 := by unfold Pure.useHyp; grind",
+        "end LS.main",
       ].join("\n"));
       const p2Res = spawnSync("lean", [p2File], { encoding: "utf8", timeout: 60_000 });
       assert.equal(p2Res.status, 0, p2Res.stdout + p2Res.stderr);
@@ -1545,9 +1551,10 @@ export function useHyp(): number { return hypParam(3); }
         resetLeanModule();
         const t = emitLeanFile(leanPair.typesFile!).replace(/import LemmaScript\n/g, "");
         const f = join(dir, `Check_${label}.lean`);
-        writeFileSync(f, `${t}\n${goal}\n`);
+        writeFileSync(f, `${t}\nnamespace LS.main\n${goal}\nend LS.main\n`);
         const r = spawnSync("lean", [f], { encoding: "utf8", timeout: 60_000 });
         assert.notEqual(r.status, 0, `${label}: false proof must fail in Lean:\n${t}`);
+        assert.match(r.stdout + r.stderr, /`grind` failed/, `${label}: expected grind failure (not lookup error):\n${r.stdout + r.stderr}`);
         // Confirm the axiom itself compiles (only the false `example` fails).
         const okFile = join(dir, `Ok_${label}.lean`);
         writeFileSync(okFile, t);

@@ -4,6 +4,8 @@
 import LemmaScript
 import LemmaScript.Nullish
 
+namespace LS.nullish
+
 namespace Pure
 
 def classifyNullish (value : Nullish Int) : Int :=
@@ -28,14 +30,16 @@ def widenNullish (value : Option Int) (fallback : Option Int) (useValue : Bool) 
   if useValue then
     match value with
     | .some _value =>
-      Nullish.value _value
+      _root_.Nullish.value _value
     | .none =>
-      Nullish.null
+      _root_.Nullish.null
   else
     match fallback with
     | .some _value =>
-      Nullish.value _value
+      _root_.Nullish.value _value
     | .none =>
-      Nullish.undefined
+      _root_.Nullish.undefined
 
 end Pure
+
+end LS.nullish

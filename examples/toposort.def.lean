@@ -6,13 +6,15 @@ import «toposort.spec»
 
 set_option velvet.semantics.termination "total"
 
-method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.HashSet String)) returns (res : Array String)
+namespace LS.toposort
+
+method topologicalSort (nodeIds : Array String) (deps : _root_.Std.HashMap String (_root_.Std.HashSet String)) returns (res : Array String)
   requires require_1: (allDistinct nodeIds nodeIds.size : Prop)
   ensures ensures_1: (res.size ≤ nodeIds.size : Prop)
   do
-    let mut inDegree : Std.HashMap String Int := ∅
-    let mut adjacency : Std.HashMap String (Array String) := ∅
-    let mut nodeIdSet : Std.HashSet String := ∅
+    let mut inDegree : _root_.Std.HashMap String Int := ∅
+    let mut adjacency : _root_.Std.HashMap String (Array String) := ∅
+    let mut nodeIdSet : _root_.Std.HashSet String := ∅
     let _rangeStop0 : Nat := nodeIds.size
     for _id_idx in [:_rangeStop0]
       invariant invariant_1: (_id_idx ≤ nodeIds.size : Prop)
@@ -55,7 +57,7 @@ method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.
           if adjacency.contains dep then
             let _adj_val := adjacency[dep]!
             adjacency := adjacency.insert dep (_adj_val ++ #[id])
-    let mut enqueued : Std.HashSet String := ∅
+    let mut enqueued : _root_.Std.HashSet String := ∅
     let mut queue : Array String := #[]
     let _rangeStop3 : Nat := nodeIds.size
     for _id_idx3 in [:_rangeStop3]
@@ -74,7 +76,7 @@ method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.
       let id := nodeIds[_id_idx3]!
       if if inDegree.contains id then let _value := inDegree[id]!
 _value == 0 else false then
-        assertGadget (¬(enqueued.contains id))
+        _root_.assertGadget (¬(enqueued.contains id))
         queue := queue ++ #[id]
         enqueued := enqueued.insert id
     let mut sorted : Array String := #[]
@@ -115,13 +117,15 @@ _value == 0 else false then
         do
           let _neighbor_idx : Nat := _neighbor_idx
           let neighbor := _neighbors_val[_neighbor_idx]!
-          assertGadget ((nodeIdSet.contains neighbor) = true)
+          _root_.assertGadget ((nodeIdSet.contains neighbor) = true)
           if inDegree.contains neighbor then
             let _deg_val := inDegree[neighbor]!
             let newDeg := (_deg_val : Int) - (1 : Int)
             inDegree := inDegree.insert neighbor newDeg
             if newDeg = 0 then
-              assertGadget (¬(enqueued.contains neighbor))
+              _root_.assertGadget (¬(enqueued.contains neighbor))
               queue := queue ++ #[neighbor]
               enqueued := enqueued.insert neighbor
     return sorted
+
+end LS.toposort

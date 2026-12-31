@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.forContinue
+
 inductive Kind where
   | keep : Kind
   | skip : Kind
@@ -12,3 +14,5 @@ deriving Repr, Inhabited, DecidableEq
 structure Item where
   kind : Kind
 deriving Repr, Inhabited, DecidableEq
+
+end LS.forContinue

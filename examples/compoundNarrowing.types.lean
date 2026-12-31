@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.compoundNarrowing
+
 inductive Mode where
   | a (enabled : Bool) : Mode
   | b : Mode
@@ -22,7 +24,7 @@ def bothEqual (a : Option String) (b : Option String) : Bool :=
     false
 
 def unionBoolField (m : Mode) (k : Int) : Int :=
-  if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (default : Bool)) && k > 0 then
+  if (match m with | .a .. => true | _ => false) && (match m with | .a _v => _v | _ => (_root_.Inhabited.default : Bool)) && k > 0 then
     1
   else
     0
@@ -37,3 +39,5 @@ def pickMixed (k : Int) (arr : Array Int) (x : Option Int) : Int :=
     0
 
 end Pure
+
+end LS.compoundNarrowing

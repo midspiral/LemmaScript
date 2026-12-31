@@ -7,10 +7,12 @@ import LemmaScript.JSString
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.switchNoDefault
+
 method findCloseParen (code : String) (openPos : Int) returns (res : Int)
   requires require_1: (0 ≤ openPos : Prop)
   requires require_2: (openPos ≤ code.length : Prop)
-  ensures ensures_1: (res = -1 ∨ openPos ≤ res ∧ res < code.length ∧ (JSString.index (code) (res)) = ")" : Prop)
+  ensures ensures_1: (res = -1 ∨ openPos ≤ res ∧ res < code.length ∧ (_root_.JSString.index (code) (res)) = ")" : Prop)
   do
     let mut depth : Int := 1
     let mut pos : Int := openPos
@@ -19,11 +21,11 @@ method findCloseParen (code : String) (openPos : Int) returns (res : Int)
       invariant invariant_1: (openPos ≤ pos : Prop)
       invariant invariant_2: (pos ≤ code.length : Prop)
       invariant invariant_3: (depth ≥ 1 : Prop)
-      invariant invariant_4: (∀ (_h3 : (_loopRet.isSome) = true), (if _h2 : ((_loopRet).get (by grind)) = -1 then True else ((if _h1 : (if _h0 : openPos ≤ ((_loopRet).get (by grind)) then (((_loopRet).get (by grind)) < code.length) else False) then ((JSString.index (code) (((_loopRet).get (by grind)))) = ")") else False))) : Prop)
+      invariant invariant_4: (∀ (_h3 : (_loopRet.isSome) = true), (if _h2 : ((_loopRet).get (by grind)) = -1 then True else ((if _h1 : (if _h0 : openPos ≤ ((_loopRet).get (by grind)) then (((_loopRet).get (by grind)) < code.length) else False) then ((_root_.JSString.index (code) (((_loopRet).get (by grind)))) = ")") else False))) : Prop)
       decreasing _root_.Int.toNat ((code.length : Int) - (pos : Int))
       done_with (true : Prop)
     do
-      match (JSString.index (code) (pos)) with
+      match (_root_.JSString.index (code) (pos)) with
       | "(" =>
         depth := depth + 1
       | ")" =>
@@ -32,7 +34,7 @@ method findCloseParen (code : String) (openPos : Int) returns (res : Int)
           break
         depth := (depth : Int) - (1 : Int)
       | _ =>
-        pure ()
+        _root_.Pure.pure ()
       pos := pos + 1
     if h__loopRet : (_loopRet).isSome = true then
       let _loopRet_val := (_loopRet).get h__loopRet
@@ -62,3 +64,5 @@ method modeDelta (m : Mode) returns (res : Int)
     else if m = Mode.dec then
       return -1
     return 0
+
+end LS.switchNoDefault

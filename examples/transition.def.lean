@@ -6,6 +6,8 @@ import «transition.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.transition
+
 method transition (state : State) (event : Event) returns (res : State)
   ensures ensures_1: (event = Event.timeout → res = State.idle : Prop)
   do
@@ -23,3 +25,5 @@ method runSession (events : Array Event) returns (res : State)
       state ← transition state events[i]!
       i := i + 1
     return state
+
+end LS.transition

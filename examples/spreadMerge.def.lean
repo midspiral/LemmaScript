@@ -6,6 +6,8 @@ import «spreadMerge.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.spreadMerge
+
 method mergeComplete (base : Budgets) (over : Budgets) returns (res : Budgets)
   ensures ensures_1: (res.low = over.low : Prop)
   ensures ensures_2: (res.high = over.high : Prop)
@@ -31,3 +33,5 @@ method mergeChain (a : Budgets) (b : Budgets) (c : Budgets) returns (res : Budge
   ensures ensures_2: (res.high = c.high : Prop)
   do
     return Pure.mergeChain a b c
+
+end LS.spreadMerge

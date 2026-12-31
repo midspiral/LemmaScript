@@ -6,6 +6,8 @@ import «optChainElse.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.optChainElse
+
 method ternaryOptChainElse (b : Option Box) returns (res : Int)
   ensures ensures_1: ((match b with | .some _b_val => _b_val.tag = 1 → res = 1 | .none => true) : Prop)
   ensures ensures_2: ((if _h0 : ((match b with | .some _ => false | .none => true)) = true then True else ((((b).get (by grind))).tag ≠ 1)) → res = 0 : Prop)
@@ -17,3 +19,5 @@ method ifOptChainElse (b : Option Box) returns (res : Int)
   ensures ensures_2: ((if _h1 : ((match b with | .some _ => false | .none => true)) = true then True else ((((b).get (by grind))).tag ≠ 1)) → res = 0 : Prop)
   do
     return Pure.ifOptChainElse b
+
+end LS.optChainElse

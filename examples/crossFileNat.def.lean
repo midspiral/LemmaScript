@@ -6,8 +6,12 @@ import «crossFileNat.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.crossFileNat
+
 method useNatHelpers (k : Nat) returns (res : Int)
   ensures ensures_1: (res = k + k : Prop)
   ensures ensures_2: (res ≥ 0 : Prop)
   do
     return Pure.useNatHelpers k
+
+end LS.crossFileNat

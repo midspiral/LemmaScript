@@ -2,6 +2,8 @@ import «truthiness.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.truthiness
+
 -- These functions are expression-bodied, so the Lean backend emits a `Pure.*`
 -- mirror and the method just delegates (`return Pure.f x`). The verifier
 -- treats that mirror as opaque, so each VC discharger supplies the mirror's
@@ -43,3 +45,5 @@ prove_correct optStrCond by
 
 prove_correct optPresent by
   velvet_vcgen [optPresent] with finish [Pure.optPresent]
+
+end LS.truthiness

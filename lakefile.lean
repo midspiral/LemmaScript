@@ -69,5 +69,6 @@ lean_lib Examples where
     `«optChainElse.types», `«optChainElse.def», `«optChainElse.proof»,
     `«optionalPush.types», `«optionalPush.def», `«optionalPush.proof»,
     `«switchNoDefault.types», `«switchNoDefault.def», `«switchNoDefault.proof»,
-    `«compoundNarrowing.types», `«compoundNarrowing.def», `«compoundNarrowing.proof»
+    `«compoundNarrowing.types», `«compoundNarrowing.def», `«compoundNarrowing.proof»,
+    `«preludeCollision.types», `«preludeCollision.def», `«preludeCollision.proof»
   ]

@@ -6,6 +6,8 @@ import «whileConditionCalls.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.whileConditionCalls
+
 method small (k : Int) returns (res : Bool)
   do
     return Pure.small k
@@ -50,3 +52,5 @@ method countWithCallback (small : Predicate) returns (res : Int)
     do
       k := k + 1
     return k
+
+end LS.whileConditionCalls

@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.unionInArray
+
 inductive Shape where
   | circle (r : Int) : Shape
   | rect (w : Int) (h : Int) : Shape
@@ -29,3 +31,5 @@ def total  : Int :=
   area xs[0]! + area xs[1]!
 
 end Pure
+
+end LS.unionInArray

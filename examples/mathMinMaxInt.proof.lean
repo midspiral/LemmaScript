@@ -2,6 +2,8 @@ import «mathMinMaxInt.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.mathMinMaxInt
+
 prove_correct singleValue by
   velvet_vcgen [singleValue] with finish [Pure.singleValue]
 
@@ -66,3 +68,5 @@ example : ¬ Std.WP.Triple (arrayRange #[]) True (fun _ => True) (fun _ => False
   intro h
   simpa [arrayRange, highestInArray, LemmaScript.maxOfArray,
     Std.WP.WP.wp, Std.WP.WP.wpTrans] using h.le_wp trivial
+
+end LS.mathMinMaxInt

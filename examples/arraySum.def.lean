@@ -6,6 +6,8 @@ import «arraySum.spec»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.arraySum
+
 method arraySum (arr : Array Int) returns (res : Int)
   ensures ensures_1: (res = sumTo arr arr.size : Prop)
   do
@@ -20,3 +22,5 @@ method arraySum (arr : Array Int) returns (res : Int)
       sum := sum + arr[i]!
       i := i + 1
     return sum
+
+end LS.arraySum

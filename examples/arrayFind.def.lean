@@ -6,6 +6,8 @@ import «arrayFind.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.arrayFind
+
 method lookup (entries : Array Entry) (key : String) returns (res : Int)
   do
     return Pure.lookup entries key
@@ -13,3 +15,5 @@ method lookup (entries : Array Entry) (key : String) returns (res : Int)
 method hasEntry (entries : Array Entry) (key : String) returns (res : Bool)
   do
     return Pure.hasEntry entries key
+
+end LS.arrayFind

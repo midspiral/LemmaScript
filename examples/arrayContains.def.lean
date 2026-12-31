@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.arrayContains
+
 method arrayContains (arr : Array Int) (target : Int) returns (res : Bool)
   ensures ensures_1: (res = true → ∃ k : Nat, k < arr.size ∧ arr[k]! = target : Prop)
   ensures ensures_2: (res = false → ∀ k : Nat, k < arr.size → arr[k]! ≠ target : Prop)
@@ -24,3 +26,5 @@ method arrayContains (arr : Array Int) (target : Int) returns (res : Bool)
         found := true
         break
     return found
+
+end LS.arrayContains

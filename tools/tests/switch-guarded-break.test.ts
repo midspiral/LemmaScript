@@ -289,7 +289,7 @@ export function narrowingBeforeFlagGuard(t: Tag, p: boolean, q: boolean, v: numb
 test("guarded break inside switch emits structured if/else without break in Lean", () => {
   const lean = compile(guardedBreakInLoopSource, "switch_guarded_break.ts", "lean");
   assert.doesNotMatch(lean, /\bbreak\b/, lean);
-  assert.match(lean, /if flag then\n\s+pure \(\)\n\s+else\n\s+count := count \+ 10/, lean);
+  assert.match(lean, /if flag then\n\s+_root_\.Pure\.pure \(\)\n\s+else\n\s+count := count \+ 10/, lean);
 });
 
 test("break inside a nested loop inside a switch case is preserved", () => {

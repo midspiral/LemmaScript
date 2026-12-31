@@ -6,6 +6,8 @@ import «setSpread.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.setSpread
+
 method distinct (xs : Array Int) returns (res : Array Int)
   ensures ensures_1: (res.size ≤ xs.size : Prop)
   do
@@ -17,3 +19,5 @@ method distinctSample  returns (res : Array Int)
   ensures ensures_3: (res[1]! = 1 : Prop)
   do
     return Pure.distinctSample
+
+end LS.setSpread

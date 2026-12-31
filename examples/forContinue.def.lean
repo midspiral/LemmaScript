@@ -6,6 +6,8 @@ import «forContinue.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.forContinue
+
 method countOdds (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res ≤ xs.size : Prop)
   do
@@ -16,7 +18,7 @@ method countOdds (xs : Array Int) returns (res : Int)
       invariant invariant_2: (n ≤ i : Prop)
       decreasing xs.size - i
     do
-      if Int.tmod xs[i]! 2 = 0 then
+      if _root_.Int.tmod xs[i]! 2 = 0 then
         i := i + 1
       else
         n := n + 1
@@ -39,7 +41,7 @@ method copyNonzero (xs : Array Int) returns (res : Array Int)
       else if v < 0 then
         i := i + 1
       else
-        out := Array.push out v
+        out := _root_.Array.push out v
         i := i + 1
     return out
 
@@ -81,7 +83,7 @@ method lastPresent (xs : Array (Option Int)) returns (res : Option Int)
         let _x_val := (x).get h_x
         cur := some _x_val
       else
-        pure ()
+        _root_.Pure.pure ()
     return cur
 
 method lastBeforeGap (xs : Array (Option Int)) returns (res : Option Int)
@@ -131,3 +133,5 @@ method countKeep (items : Array Item) returns (res : Int)
       return _loopRet_val
     else
       return count
+
+end LS.forContinue

@@ -4,15 +4,19 @@
 import LemmaScript
 import LemmaScript.JSString
 
+namespace LS.stringIndex
+
 namespace Pure
 
 def firstIsA (s : String) : Bool :=
-  s.length > 0 ∧ (JSString.index (s) (0)) = "a"
+  s.length > 0 ∧ (_root_.JSString.index (s) (0)) = "a"
 
 def sameAt (s : String) (t : String) (i : Int) (j : Int) : Bool :=
-  (JSString.index (s) (i)) = (JSString.index (t) (j))
+  (_root_.JSString.index (s) (i)) = (_root_.JSString.index (t) (j))
 
 def indexedChar (s : String) (i : Int) : String :=
-  (JSString.index (s) (i))
+  (_root_.JSString.index (s) (i))
 
 end Pure
+
+end LS.stringIndex

@@ -6,6 +6,8 @@ import «spec.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.spec
+
 method evalPartial (e : Expr) returns (res : Int)
   ensures ensures_1: ((match e with | .lit _e_val => res = _e_val | _ => true) : Prop)
   ensures ensures_2: ((match e with | .add _e_a _e_b => res = _e_a + _e_b | _ => true) : Prop)
@@ -234,13 +236,13 @@ method ocChain (o : Option Outer) returns (res : Option Int)
   do
     return Pure.ocChain o
 
-method ocMethodCall (s : Option (Std.HashSet String)) (k : String) returns (res : Option Bool)
+method ocMethodCall (s : Option (_root_.Std.HashSet String)) (k : String) returns (res : Option Bool)
   ensures ensures_1: ((match s with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match s with | .some _s_val => (match res with | .some _value => _value == _s_val.contains k | .none => false) | .none => true) : Prop)
   do
     return Pure.ocMethodCall s k
 
-method ocIndex (m : Option (Std.HashMap String String)) (k : String) returns (res : Option String)
+method ocIndex (m : Option (_root_.Std.HashMap String String)) (k : String) returns (res : Option String)
   ensures ensures_1: ((match m with | .some _ => false | .none => true) → (match res with | .some _ => false | .none => true) : Prop)
   ensures ensures_2: ((match m with | .some _m_val => res = _m_val.get? k | .none => true) : Prop)
   do
@@ -252,46 +254,46 @@ method nullishVar (o : Option Inner) (fallback : Int) returns (res : Int)
   do
     return Pure.nullishVar o fallback
 
-method nullishMapGet (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
+method nullishMapGet (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
   do
     return Pure.nullishMapGet m k fallback
 
-method inCheckRecordGet (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
+method inCheckRecordGet (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
   do
     return Pure.inCheckRecordGet m k fallback
 
-method requiresInMap (m : Std.HashMap String Int) (k : String) returns (res : Int)
+method requiresInMap (m : _root_.Std.HashMap String Int) (k : String) returns (res : Int)
   requires require_1: (m.contains k : Prop)
   ensures ensures_1: (res = m.get! k : Prop)
   do
     return Pure.requiresInMap m k
 
-method ifInMapBlock (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
+method ifInMapBlock (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (m.contains k → res = m.get! k : Prop)
   ensures ensures_2: (¬(m.contains k) → res = fallback : Prop)
   do
     return Pure.ifInMapBlock m k fallback
 
-method ifNotInMapEarlyReturn (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
+method ifNotInMapEarlyReturn (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (¬(m.contains k) → res = fallback : Prop)
   ensures ensures_2: (m.contains k → res = m.get! k : Prop)
   do
     return Pure.ifNotInMapEarlyReturn m k fallback
 
-method assertInMap (m : Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
+method assertInMap (m : _root_.Std.HashMap String Int) (k : String) (fallback : Int) returns (res : Int)
   ensures ensures_1: (m.contains k → res = m.get! k : Prop)
   ensures ensures_2: (¬(m.contains k) → res = fallback : Prop)
   do
     if !(m.contains k) then
       return fallback
-    assertGadget ((m.contains k) = true)
+    _root_.assertGadget ((m.contains k) = true)
     return m.get! k
 
-method whileInvariantInMap (m : Std.HashMap String Int) (k : String) (reps : Nat) returns (res : Int)
+method whileInvariantInMap (m : _root_.Std.HashMap String Int) (k : String) (reps : Nat) returns (res : Int)
   requires require_1: (m.contains k : Prop)
   ensures ensures_1: (res = m.get! k * reps : Prop)
   do
@@ -369,7 +371,9 @@ method dispatchProjected (outcome : ProjectedOutcome) returns (res : Int)
   ensures ensures_1: ((match outcome with | .«rpc-error» _outcome_code _outcome_message _outcome_data => res = _outcome_code | _ => true) : Prop)
   do
     if (match outcome with | .«rpc-error» .. => true | _ => false) then
-      let _t5 ← projectedCode { code := (match outcome with | .«rpc-error» _v _ _ => _v | _ => (default : Int)), message := (match outcome with | .«rpc-error» _ _v _ => _v | _ => (default : String)), data := (match outcome with | .«rpc-error» _ _ _v => _v | _ => (default : Option String)) }
+      let _t5 ← projectedCode { code := (match outcome with | .«rpc-error» _v _ _ => _v | _ => (_root_.Inhabited.default : Int)), message := (match outcome with | .«rpc-error» _ _v _ => _v | _ => (_root_.Inhabited.default : String)), data := (match outcome with | .«rpc-error» _ _ _v => _v | _ => (_root_.Inhabited.default : Option String)) }
       return _t5
     else
       return 0
+
+end LS.spec

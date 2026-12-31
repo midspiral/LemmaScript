@@ -2,6 +2,8 @@ import «objectDefaults.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.objectDefaults
+
 prove_correct readLimit by
   velvet_vcgen [readLimit] with finish [Pure.readLimit]
 
@@ -65,3 +67,5 @@ prove_correct selectedValue by
 
 prove_correct specSelectedValue by
   velvet_vcgen [specSelectedValue] with finish
+
+end LS.objectDefaults

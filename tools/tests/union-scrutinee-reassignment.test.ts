@@ -585,7 +585,7 @@ export function binderNoCapture(input: Pair, _f1: number): Pair {
   // Finding 1: shared-field read after `sh = next` projects from BOTH `.a` and `.b` (not `.a` + `default`).
   assert.match(leanDef, /sh := next\n\s+return \(match sh with \| \.a _v => _v \| \.b _v => _v\)/, leanDef);
   // Finding 2: tag-changing spread constructs `Shape.b` preserving payload `n` from `.a`.
-  assert.match(leanDef, /sh := Shape\.b \(match sh with \| \.a _v => _v \| _ => \(default : Int\)\)/, leanDef);
+  assert.match(leanDef, /sh := Shape\.b \(match sh with \| \.a _v => _v \| _ => \(_root_\.Inhabited\.default : Int\)\)/, leanDef);
   // Finding 3: `_f1` parameter in module forces primed pattern binder `_f1'`, preventing capture.
   assert.match(leanDef, /match sh with \| \.a _ _f1' => Pair\.a \(_f1\) _f1'/, leanDef);
   assert.match(leanDef, /match sh with \| \.a _ _f1' => Pair\.a \(5\) _f1'/, leanDef);

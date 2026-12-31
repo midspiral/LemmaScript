@@ -2,6 +2,8 @@ import «mathTruncRound.def»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.mathTruncRound
+
 prove_correct truncDivision by
   velvet_vcgen [truncDivision] with finish [Pure.truncDivision]
 
@@ -29,3 +31,5 @@ prove_correct truncInt by
 
 prove_correct roundInt by
   velvet_vcgen [roundInt] with finish [Pure.roundInt]
+
+end LS.mathTruncRound

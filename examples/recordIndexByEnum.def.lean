@@ -6,6 +6,8 @@ import «recordIndexByEnum.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.recordIndexByEnum
+
 method budgetFor (b : Budgets) (level : Level) returns (res : Int)
   ensures ensures_1: (res = b.low ∨ res = b.medium ∨ res = b.high : Prop)
   do
@@ -20,3 +22,5 @@ method lowOrMid (b : Budgets) (level : String) returns (res : Int)
   ensures ensures_1: (res = b.low ∨ res = b.medium : Prop)
   do
     return Pure.lowOrMid b level
+
+end LS.recordIndexByEnum

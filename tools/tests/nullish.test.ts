@@ -572,8 +572,10 @@ test("Milestone 5 (#304): review regressions — alias check on Nullish, two-sid
         leanCheckFile,
         `import LemmaScript.Nullish\n\n` +
         `${structBlock}\n` +
+        `namespace LS.lean_review_regressions\n` +
         `theorem dep_imp_check (x : Nullish Int) : ∀ (_h0 : (x).isValue = true), Pure.impNullishSpec x = ((x).get (by grind)) + 10 := by\n` +
-        `  intro h; cases x <;> simp [Pure.impNullishSpec, Nullish.isValue, Nullish.isNull, Nullish.isUndefined, Nullish.get] at h ⊢\n`,
+        `  intro h; cases x <;> simp [Pure.impNullishSpec, Nullish.isValue, Nullish.isNull, Nullish.isUndefined, Nullish.get] at h ⊢\n` +
+        `end LS.lean_review_regressions\n`,
       );
       const leanRes = spawnSync("lean", ["--root", workDir, leanCheckFile], { env, encoding: "utf8", timeout: 60_000 });
       assert.equal(leanRes.status, 0, `Lean review check failed:\n${leanRes.stdout}\n${leanRes.stderr}`);

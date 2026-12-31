@@ -15,7 +15,7 @@ export type Expr =
   | { kind: "bigint"; value: string }   // exact integer literal, canonical decimal — emitted verbatim
   | { kind: "bool"; value: boolean }
   | { kind: "str"; value: string }
-  | { kind: "constructor"; name: string; type?: string; args: Expr[] }   // .idle / .some x — name is lowercase; emitters capitalize per backend
+  | { kind: "constructor"; name: string; type?: string; args: Expr[]; intrinsic?: true }   // .idle / .some x — name is lowercase; emitters capitalize per backend
   | { kind: "binop"; op: string; left: Expr; right: Expr }
   | { kind: "unop"; op: string; expr: Expr }
   | { kind: "app"; fn: string; args: Expr[]; ctorOf?: string; intrinsic?: true }  // f a b; ctorOf set ⇒ fn is a datatype constructor of that (base) type. Dafny takes the bare name `fn(args)`; Lean must qualify it as `ctorOf.fn args`. intrinsic set ⇒ compiler-generated intrinsic app (not a source call).
@@ -225,6 +225,7 @@ export interface Module {
   comment: string;
   imports: string[];
   options: EmitOption[];
+  namespace?: string;
   decls: Decl[];
 }
 

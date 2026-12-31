@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.crossFileOverloads
+
 structure Item where
   id : Int
 deriving Repr, Inhabited, DecidableEq
@@ -25,3 +27,5 @@ def preserveId (item : Item) : Int :=
   (identity_overload1 item).id
 
 end Pure
+
+end LS.crossFileOverloads

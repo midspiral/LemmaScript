@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.linearSearch
+
 method linearSearch (arr : Array Int) (target : Int) returns (res : Int)
   ensures ensures_1: (res ≥ -1 : Prop)
   ensures ensures_2: (res < arr.size : Prop)
@@ -27,3 +29,5 @@ method linearSearch (arr : Array Int) (target : Int) returns (res : Int)
         break
       i := i + 1
     return result
+
+end LS.linearSearch

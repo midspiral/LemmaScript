@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.transition
+
 inductive State where
   | idle : State
   | connecting : State
@@ -38,3 +40,5 @@ def transition (state : State) (event : Event) : State :=
             state
 
 end Pure
+
+end LS.transition

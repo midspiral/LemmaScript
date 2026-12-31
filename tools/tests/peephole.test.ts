@@ -239,8 +239,8 @@ for (const backend of ["dafny", "lean"] as const) {
     const expectedFlag: Expr = {
       kind: "if", cond: variable("enabled"),
       then: { kind: "constructor", name: "some", type: "Option",
-        args: [backend === "dafny" ? variable("flag") : identity("flag")] },
-      else: { kind: "constructor", name: "none", type: "Option", args: [] },
+        args: [backend === "dafny" ? variable("flag") : identity("flag")], intrinsic: true },
+      else: { kind: "constructor", name: "none", type: "Option", args: [], intrinsic: true },
     };
     assert.deepEqual(definition(optimized, "optionalFlag"), expectedFlag);
     const optimizedLookup = definition(optimized, "optionalLookup");
@@ -373,7 +373,7 @@ export function mapUndefinedValueFalse(): number {
 
   const lean = compile(trueSrc, "lean");
   assert.match(lean, /match m\.get\? "a" with \| some _mv => _mv \| none => none/, lean);
-  assert.match(lean, /match m\.get\? "a" with \| some \(some _mv\) => Nullish\.value _mv \| some none => Nullish\.null \| none => Nullish\.undefined/, lean);
+  assert.match(lean, /match m\.get\? "a" with \| some \(some _mv\) => _root_\.Nullish\.value _mv \| some none => _root_\.Nullish\.null \| none => _root_\.Nullish\.undefined/, lean);
 
   // Spec-context Map.get must select direct lookup (m[k]) even for nullable value types:
   // 1. Out-of-domain lookup on Map<string, number | null | undefined> must be rejected by Dafny.

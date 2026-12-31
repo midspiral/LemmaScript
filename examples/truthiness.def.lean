@@ -6,6 +6,8 @@ import «truthiness.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.truthiness
+
 method boolCond (b : Bool) returns (res : Int)
   ensures ensures_1: (b → res = 1 : Prop)
   ensures ensures_2: (¬(b) → res = 0 : Prop)
@@ -113,3 +115,5 @@ method optPresent (o : Option Int) returns (res : Int)
   ensures ensures_2: ((match o with | .some _ => false | .none => true) → res = 0 : Prop)
   do
     return Pure.optPresent o
+
+end LS.truthiness

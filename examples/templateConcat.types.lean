@@ -3,6 +3,8 @@
 -/
 import LemmaScript
 
+namespace LS.templateConcat
+
 namespace Pure
 
 def noSep (a : Int) (b : Int) : String :=
@@ -12,3 +14,5 @@ def bracketed (a : Int) (b : Int) : Int :=
   ("[" ++ toString a ++ "][" ++ toString b ++ "]").length
 
 end Pure
+
+end LS.templateConcat

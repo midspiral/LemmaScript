@@ -6,6 +6,8 @@ import LemmaScript
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.maxElement
+
 method maxElement (arr : Array Int) returns (res : Int)
   requires require_1: (arr.size > 0 : Prop)
   ensures ensures_1: (∀ k : Nat, k < arr.size → arr[k]! ≤ res : Prop)
@@ -24,3 +26,5 @@ method maxElement (arr : Array Int) returns (res : Int)
         max := arr[i]!
       i := i + 1
     return max
+
+end LS.maxElement

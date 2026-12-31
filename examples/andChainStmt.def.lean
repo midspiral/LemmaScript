@@ -6,6 +6,8 @@ import «andChainStmt.types»
 
 set_option velvet.semantics.termination "total"
 
+namespace LS.andChainStmt
+
 method total (xs : Array Int) returns (res : Int)
   ensures ensures_1: (res = xs.size : Prop)
   do
@@ -23,7 +25,7 @@ method single (b : Option Box) returns (res : Unit)
       let _t0 ← total _b_val.items
       _ := _t0
     else
-      pure ()
+      _root_.Pure.pure ()
 
 method chained (b : Option Box) returns (res : Unit)
   do
@@ -34,9 +36,9 @@ method chained (b : Option Box) returns (res : Unit)
         let _t1 ← use _b_inner_val.val
         _ := _t1
       else
-        pure ()
+        _root_.Pure.pure ()
     else
-      pure ()
+      _root_.Pure.pure ()
 
 method fieldPath (b : Box) returns (res : Unit)
   do
@@ -45,9 +47,11 @@ method fieldPath (b : Box) returns (res : Unit)
       let _t2 ← use _b_inner_val.val
       _ := _t2
     else
-      pure ()
+      _root_.Pure.pure ()
 
 method plain (p : Bool) (q : Bool) returns (res : Bool)
   ensures ensures_1: (res = (p ∧ q) : Prop)
   do
     return Pure.plain p q
+
+end LS.andChainStmt
