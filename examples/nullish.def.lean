@@ -22,9 +22,9 @@ method defaultNullish (value : Nullish Int) (fallback : Int) returns (res : Int)
 
 method widenNullish (value : Option Int) (fallback : Option Int) (useValue : Bool) returns (res : Nullish Int)
   ensures ensures_1: (useValue → (match value with | .some _ => false | .none => true) → (res).isNull : Prop)
-  ensures ensures_2: ((match value with | .some _value_val => useValue → (match res with | .value _value => _value == _value_val | .null => false | .undefined => false) | .none => true) : Prop)
+  ensures ensures_2: (useValue → (match value with | .some _value_val => (match res with | .value _value => _value == _value_val | .null => false | .undefined => false) | .none => true) : Prop)
   ensures ensures_3: (¬(useValue) → (match fallback with | .some _ => false | .none => true) → (res).isUndefined : Prop)
-  ensures ensures_4: ((match fallback with | .some _fallback_val => ¬(useValue) → (match res with | .value _value => _value == _fallback_val | .null => false | .undefined => false) | .none => true) : Prop)
+  ensures ensures_4: (¬(useValue) → (match fallback with | .some _fallback_val => (match res with | .value _value => _value == _fallback_val | .null => false | .undefined => false) | .none => true) : Prop)
   do
     return Pure.widenNullish value fallback useValue
 

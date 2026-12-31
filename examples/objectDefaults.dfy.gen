@@ -46,7 +46,7 @@ function dependentDefault(options: Options): int
 
 lemma dependentDefault_ensures(options: Options)
   ensures (match options.next { case Some(i_options_next_val) => (dependentDefault(options) == i_options_next_val) case None => true })
-  ensures (match options.limit { case Some(i_options_limit_val) => ((match options.next { case Some(_) => false case None => true }) ==> (dependentDefault(options) == (i_options_limit_val + 1))) case None => true })
+  ensures ((match options.next { case Some(_) => false case None => true }) ==> (match options.limit { case Some(i_options_limit_val) => (dependentDefault(options) == (i_options_limit_val + 1)) case None => true }))
   ensures ((match options.next { case Some(_) => false case None => true }) ==> (match options.limit { case Some(_) => false case None => true }) ==> (dependentDefault(options) == 11))
 {
 }

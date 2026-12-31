@@ -20,12 +20,12 @@ const parse = (e: TExpr) => e.kind === "var" && e.name !== "noise" ? e.name : nu
 for (const [name, condition, expected] of [
   ["left-associated", and(and(a, b), c), { check: "a", restCond: and(b, c) }],
   ["right-associated", and(a, and(b, c)), { check: "a", restCond: and(b, c) }],
-  ["nested after an unrelated guard", and(and(noise, a), b), { check: "a", restCond: and(noise, b) }],
-  ["right subtree", and(noise, and(a, b)), { check: "a", restCond: and(noise, b) }],
-  ["right operand only", and(and(noise, noise), a), { check: "a", restCond: and(noise, noise) }],
+  ["nested after an unrelated guard", and(and(noise, a), b), null],
+  ["right subtree", and(noise, and(a, b)), null],
+  ["right operand only", and(and(noise, noise), a), null],
   ["no matching conjunct", and(noise, noise), null],
 ] as const) {
-  test(`extracts the first matching conjunct in source order: ${name}`, () => {
+  test(`only extracts a matching first conjunct: ${name}`, () => {
     assert.deepEqual(extractConjunct(condition, parse), expected);
   });
 }

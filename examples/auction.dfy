@@ -98,16 +98,11 @@ method firstFunded(bids: seq<Option<Bid>>, key: string) returns (res: int)
     invariant (i <= |bids|)
   {
     var bid := bids[i];
-    match bid {
-      case Some(i_bid_val) =>
-        if ((i_bid_val.key != key) || (i_bid_val.amount <= 0)) {
-          i := (i + 1);
-          continue;
-        }
-        return i;
-        i := (i + 1);
-      case None =>
-        i := (i + 1);
+    if ((match (match bid { case Some(i_oc0_val) => Option.Some(i_oc0_val.key) case None => Option.None }) { case Some(i_value) => (i_value != key) case None => true }) || (bid.value.amount <= 0)) {
+      i := (i + 1);
+    } else {
+      return i;
+      i := (i + 1);
     }
   }
   return -1;

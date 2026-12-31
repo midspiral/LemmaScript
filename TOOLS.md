@@ -234,7 +234,9 @@ not implement routing themselves.
 
 `narrow.ts` (structural-narrowing rewrite pass) takes typed IR and rewrites narrowing patterns into IR nodes that transform lowers uniformly: `someMatch` (binary, for optional checks) or `tagMatch` (multi-case, for discriminated unions). Each carries the scrutinee, the matched cases, and the fallthrough.
 
-The walker is bottom-up over TExpr/TStmt. At each node, recurse into children, then try the rules in order.
+Only the first test may become the outer match. A later optional check in `A && B` stays inside the branch where `A` holds. For an `if` without an `else` or a discarded expression, the walker splits the guards before descending. In a spec, `A && B ==> C` becomes `A ==> (B ==> C)`.
+
+For terminating `||` guards with distinct optional paths, the walker emits successive exits in source order. The shortcut for `x?.field !== literal` requires a literal because the other operand still runs when `x` is absent.
 
 Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare truthiness `e` where `e` is optional-typed, and (for the negative direction) `e === undefined`, `undefined === e`, `!e`. A double negation `!!c` is the same check as `c`, so `!!e` is a truthiness form and `!!!e` a negative one.
 
@@ -254,7 +256,7 @@ Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare
 |---------|-------------|
 | `if (x.kind === "v1") S1 [else if (x.kind === "v2") S2 ...]` (also `'k' in x` and `Array.isArray(x)` forms) | `tagMatch x { v1 => S1, v2 => S2, ..., _ => fallthrough }` |
 | `if (x.kind !== "v") terminate; rest` (also `!Array.isArray(x)` form) | `tagMatch x { v => rest, _ => terminate }` |
-| `if (<rest> && Array.isArray(path) && <more>) S [else]` | `tagMatch path { ArrayBranch => if (<rest && more>) S [else] }` |
+| `if (Array.isArray(path) && rest) S [else]` | `tagMatch path { ArrayBranch => if rest S [else] }` |
 
 For the chain and neg-early-return rules, the `Array.isArray(x)` / `!Array.isArray(x)` discriminant forms match bare-var scrutinees; path scrutinees like `m.content` go through the guarded-if and expression-form rules below.
 
@@ -282,7 +284,7 @@ The `k in m` map rule mirrors the discriminant-`in` path but is gated on `map`; 
 | Pattern | Rewrites to |
 |---------|-------------|
 | `Array.isArray(x) ? a : b` (or `!Array.isArray(x) ? a : b`) | `tagMatch x { ArrayBranch => a } fallthrough b` (`NonArrayBranch` when negated) |
-| `(<rest> && Array.isArray(path)) ? a : b` | `tagMatch path { ArrayBranch => (<rest>) ? a : b } fallthrough b` |
+| `(Array.isArray(path) && rest) ? a : b` | `tagMatch path { ArrayBranch => rest ? a : b } fallthrough b` |
 | `Array.isArray(x) ==> B` (or `!Array.isArray(x) ==> B`) | `tagMatch x { ArrayBranch => B, _ => true }` (`NonArrayBranch` when negated) |
 
 The `==>` form mirrors `ruleImplOptional`: the unmatched variant becomes a vacuous-`true` fallthrough, since the implication is trivially satisfied when the premise is false.

@@ -17,13 +17,8 @@ method countAssistantParts(msgs: seq<Msg>) returns (res: int)
     decreases (|msgs| - i)
   {
     var m := msgs[i];
-    match m.content {
-      case ArrayBranch(_) =>
-        if (m.role == "assistant") {
-          n := (n + |m.content.arr|);
-        }
-      case NonArrayBranch(_) =>
-
+    if ((m.role == "assistant") && m.content.ArrayBranch?) {
+      n := (n + |m.content.arr|);
     }
     i := (i + 1);
   }
