@@ -234,7 +234,7 @@ not implement routing themselves.
 
 `narrow.ts` (structural-narrowing rewrite pass) takes typed IR and rewrites narrowing patterns into IR nodes that transform lowers uniformly: `someMatch` (binary, for optional checks) or `tagMatch` (multi-case, for discriminated unions). Each carries the scrutinee, the matched cases, and the fallthrough.
 
-Only the first test may become the outer match. A later optional check in `A && B` stays inside the branch where `A` holds. For an `if` without an `else` or a discarded expression, the walker splits the guards before descending. In a spec, `A && B ==> C` becomes `A ==> (B ==> C)`.
+Only the first test may become the outer match (see [Guard order](ARCHITECTURE_NARROWING.md#guard-order)). A later optional check in `A && B` stays inside the branch where `A` holds. For an `if` without an `else` or a discarded expression, the walker splits the guards before descending. For a spec premise with an optional presence test, `A && B ==> C` becomes `A ==> (B ==> C)`.
 
 For terminating `||` guards with distinct optional paths, the walker emits successive exits in source order. The shortcut for `x?.field !== literal` requires a literal because the other operand still runs when `x` is absent.
 
