@@ -454,6 +454,7 @@ No normalization of operators. Both backends handle all comparison directions.
 **Strict vs. loose equality on nullable types:**
 - On non-nullable values, `==`/`!=` in specs behave identically to `===`/`!==`.
 - On `Option<T>` (`T | undefined` or `T | null`) and `Nullish<T>` (`T | null | undefined`), strict `===`/`!==` distinguishes `null` from `undefined` (for example, `null === undefined` is `false`, and comparing `x: T | undefined` with `=== null` is always `false`), while loose `== null`, `== undefined`, `!= null`, and `!= undefined` treat `null` and `undefined` as equivalent — both in TypeScript code and in `//@ ` specs.
+- `xs[i] === undefined` (or loose `xs[i] == null`) on an array or string whose elements are never `undefined` tests whether `i` is out of bounds: `!(i < xs.length && 0 <= i)`. See [`examples/indexedUndefined.ts`](examples/indexedUndefined.ts).
 - When an executable optional or nullish comparison (`===`, `!==`, `<`, `<=`, `>`, `>=`) has a precondition-bearing non-nullable operand (calls, indexing, checked reads, `/`, `%`), `transform.ts` evaluates that operand into a `let _cmpN` binding before matching so its preconditions are checked even when the nullable side is absent. Spec clauses skip this hoisting.
 
 **Truthiness coercion:** `!expr` is translated based on the operand's type:

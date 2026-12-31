@@ -537,6 +537,19 @@ function lowerValueOr(e: TExpr & { kind: "binop" }, binds: Stmt[] | null): Expr 
   return { kind: "binop", op: OP_MAP[e.op], left: value, right: lowerExpr(right, binds) };
 }
 
+/** The array/string read in `xs[i] === undefined` (any equality operator, either
+ *  operand order) when it is absent only out of bounds; null when an in-bounds
+ *  element may also match the sentinel, or when `undefined` does not match it. */
+function outOfBoundsTest(e: TExpr & { kind: "binop" }): (TExpr & { kind: "index" }) | null {
+  const isLoose = e.op === "==" || e.op === "!=";
+  if (!isLoose && e.op !== "===" && e.op !== "!==") return null;
+  const [read, sentinel] = e.left.kind === "index" ? [e.left, e.right] : [e.right, e.left];
+  if (read.kind !== "index" || (read.obj.ty.kind !== "array" && read.obj.ty.kind !== "string")) return null;
+  if (sentinel.kind !== "var" || !(sentinel.name === "undefined" || (isLoose && sentinel.name === "null"))) return null;
+  const onlyNull = !isLoose && read.ty.kind === "optional" && optAbsent(read.ty) === "null";
+  return onlyNull || excludesUndefined(read, _typeDecls, _typeParams) ? read : null;
+}
+
 /** Lower one-sided `Nullish<T>` or `Option<T>` comparisons against a sentinel
  *  (`null`/`undefined`) or a concrete value, hoisting precondition-bearing
  *  non-nullable operands into `let _cmpN` before matching (#304, #349). */
@@ -1058,6 +1071,22 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
             ],
           };
         }
+      }
+      // `xs[i] === undefined` (or loose `== null`) where no element can be absent
+      // asks whether `i` is out of bounds, so it must not fold to a constant below.
+      const oobIndex = outOfBoundsTest(e);
+      if (oobIndex) {
+        const isEq = e.op === "===" || e.op === "==";
+        const obj = lowerExpr(oobIndex.obj, binds);
+        const idx = lowerExpr(oobIndex.idx, binds);
+        const inBounds: Expr = {
+          // The upper bound comes first: it checks the preconditions of both operands.
+          kind: "binop", op: "∧",
+          left: { kind: "binop", op: "<", left: idx,
+            right: { kind: "field", obj, field: isArray(oobIndex.obj.ty) ? "size" : "length", intrinsic: true } },
+          right: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: idx },
+        };
+        return isEq ? { kind: "unop", op: "¬", expr: inBounds } : inBounds;
       }
       // One-sided Nullish<T> or Option<T> comparison against null/undefined/value (#304, #349).
       if (["===", "!==", "==", "!=", ">=", "<=", ">", "<"].includes(e.op)) {
