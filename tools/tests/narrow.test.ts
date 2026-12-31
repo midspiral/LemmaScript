@@ -348,3 +348,25 @@ test("ordered guards keep payloads in scope and short circuit skipped calls", ()
   const lean = compileInline(src, "lean");
   assert.match(lean, /if p then\s+if \w+ : \(xs\)\.isSome/, lean);
 });
+
+test("ordered exits preserve computed tags and whole array unions", () => {
+  const src = `
+    type Shape = { kind: "a", n: number } | { kind: "b", m: number };
+    export function sameTag(s: Shape | undefined, k: string): number {
+      if (s?.kind !== k) return 0;
+      return 1;
+    }
+    function score(a: number[] | string): number {
+      return Array.isArray(a) ? a.length : 1;
+    }
+    export function select(a: number[] | string, p: boolean, n: number | undefined): number {
+      if (p || Array.isArray(a) || n === undefined) return score(a);
+      return n;
+    }
+  `;
+  const good = verifyDafnyInline(src);
+  assert.equal(good.status, 0, good.output);
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /Shape_kind _oc\d+_val/, lean);
+  assert.doesNotMatch(lean, /score _a_(arr|val)/, lean);
+});

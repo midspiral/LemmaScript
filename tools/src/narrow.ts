@@ -412,6 +412,7 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
   const innerTy = e.obj.ty.inner;
   const binder = freshOcBinder(ctx);
   const body = applyChain({ kind: "var", name: binder, ty: innerTy }, e.chain);
+  restoreDiscriminantFlag(body, ctx.decls);
   const noneBody: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return {
     kind: "someMatch",

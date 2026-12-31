@@ -218,7 +218,11 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
       const storage = storageTyOf(e, scope.types, mod);
       if (isNullable(storage)) {
         if (isDefinitelyUnwrappedStamp(e.ty)) {
-          return { kind: "checkedUnwrap", expr: { ...e, ty: storage }, ty: e.ty };
+          // A nullable array union needs two projections when narrowed to
+          // its payload. Keep the union itself for a subsequent tag test.
+          const proj = synthArrayProjection(storage.inner, e.ty, mod);
+          const obj: TExpr = { kind: "checkedUnwrap", expr: { ...e, ty: storage }, ty: proj ? storage.inner : e.ty };
+          return proj ? { kind: "field", obj, field: proj.field, ty: e.ty, ofVariant: proj.variant } : obj;
         }
         // Partially narrowed `fromNullish` value still lives in `Nullish<T>` storage.
         if (storage.kind === "nullish" && e.ty.kind === "optional" && e.ty.fromNullish) {

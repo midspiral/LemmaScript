@@ -3328,18 +3328,13 @@ function transformPureMatch(chain: Extract<TStmt, { kind: "tagMatch" }>, typeDec
   const varName = root.name;
   const cases = chain.cases.map(c => ({ name: c.variant, body: c.body }));
   const decl = declOf(typeDecls, chain.typeName);
-  // Synth array-unions have single-field variants and user code refers to the
-  // scrutinee by its bare name, not field-accessed. See emitMatchStmt for
-  // the statement-level counterpart of this substitution.
-  const isSynthArrayUnion = decl?.discriminant === "__isArray__";
+  // Checked reads mark payload uses as field projections. A bare reference
+  // still denotes the union, e.g. an argument to a helper in a shared exit.
   const arms = buildMatchArms(cases, varName, chain.typeName, typeDecls,
     (body, vn, fields, ctorName) => {
       let result = transformPureBody(body, typeDecls);
       if (!result) return null;
       if (fields.length > 0 && vn) result = replaceFieldAccess(result, vn, fields, ctorName, tyBaseName(chain.typeName));
-      if (isSynthArrayUnion && fields.length === 1 && vn) {
-        result = replaceVarInExpr(result, vn, matchBinder(fields[0].name, vn));
-      }
       return result;
     });
   if (!arms) return null;
@@ -3354,9 +3349,6 @@ function transformPureMatch(chain: Extract<TStmt, { kind: "tagMatch" }>, typeDec
       let body = transformPureBody(chain.fallthrough, typeDecls);
       if (!body) return null;
       if (remaining.fields.length > 0) body = replaceFieldAccess(body, varName, remaining.fields, remaining.name, tyBaseName(chain.typeName));
-      if (isSynthArrayUnion && remaining.fields.length === 1) {
-        body = replaceVarInExpr(body, varName, matchBinder(remaining.fields[0].name, varName));
-      }
       arms.push({ pattern: buildMatchPattern(remaining.name, remaining.fields, varName), body });
     } else {
       const body = transformPureBody(chain.fallthrough, typeDecls);
