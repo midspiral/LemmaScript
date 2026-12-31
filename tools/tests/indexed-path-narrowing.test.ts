@@ -301,3 +301,32 @@ export function firstVersion(rs: readonly R[]): string[] {
   const oobRes = verifyDafny(unguardedOob);
   assert.notEqual(oobRes.status, 0, "unguarded rs[0] must be rejected by Dafny");
 });
+
+test("folded sentinel comparisons preserve the operand's obligations", () => {
+  // The property access needs an element even if a bare xs[0] can observe a miss.
+  for (const src of [
+    "export function f(xs: string[]): boolean { return xs[0].length === undefined; }",
+    "type Box = { n: number | null };\nexport function f(xs: Box[]): boolean { return undefined === xs[0].n; }",
+    "//@ ensures xs[0].length !== undefined\nexport function f(xs: string[]): number { return xs.length; }",
+  ]) {
+    const res = verifyDafny(src);
+    assert.notEqual(res.status, 0, src);
+    assert.match(res.output, /index out of range/, src + "\n" + res.output);
+  }
+
+  const call = verifyDafny(`
+    //@ requires x > 0
+    export function positive(x: number): number { return x; }
+    export function f(): boolean { return positive(0) != null; }
+  `);
+  assert.notEqual(call.status, 0, call.output);
+  assert.match(call.output, /precondition could not be proved/, call.output);
+
+  const guarded = verifyDafny(`
+    //@ ensures \\result === false
+    export function f(xs: string[]): boolean {
+      return xs.length > 0 && xs[0].length === undefined;
+    }
+  `);
+  assert.equal(guarded.status, 0, guarded.output);
+});
