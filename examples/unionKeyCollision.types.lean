@@ -21,6 +21,32 @@ deriving Repr, Inhabited
 
 namespace Pure
 
+def readFirst (keys : ArrayOf_a_b_Or_number) (fields : KeyFields) : Int :=
+  match keys with
+  | .ArrayBranch _keys_arr =>
+    if _keys_arr.size > 0 then
+      if _keys_arr[0]! = "a" then
+        fields.a
+      else
+        fields.b
+    else
+      0
+  | .NonArrayBranch _keys_val =>
+    0
+
+def readSecond (keys : ArrayOf_a_b_Or_number_2) (fields : KeyFields) : Int :=
+  match keys with
+  | .ArrayBranch _keys_arr =>
+    if _keys_arr.size > 0 then
+      if _keys_arr[0]! = "a" then
+        fields.a
+      else
+        fields.b_
+    else
+      0
+  | .NonArrayBranch _keys_val =>
+    0
+
 def secondKeys  : ArrayOf_a_b_Or_number_2 :=
   ArrayOf_a_b_Or_number_2.ArrayBranch #["b_"]
 

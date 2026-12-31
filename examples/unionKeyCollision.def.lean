@@ -9,18 +9,12 @@ set_option velvet.semantics.termination "total"
 method readFirst (keys : ArrayOf_a_b_Or_number) (fields : KeyFields) returns (res : Int)
   ensures ensures_1: (res = fields.a ∨ res = fields.b ∨ res = 0 : Prop)
   do
-    if (match keys with | .ArrayBranch .. => true | _ => false) then
-      if ((match keys with | .ArrayBranch _v => _v | _ => (default : Array String))).size > 0 then
-        return if (match keys with | .ArrayBranch _v => _v | _ => (default : Array String))[0]! = "a" then fields.a else fields.b
-    return 0
+    return Pure.readFirst keys fields
 
 method readSecond (keys : ArrayOf_a_b_Or_number_2) (fields : KeyFields) returns (res : Int)
   ensures ensures_1: (res = fields.a ∨ res = fields.b_ ∨ res = 0 : Prop)
   do
-    if (match keys with | .ArrayBranch .. => true | _ => false) then
-      if ((match keys with | .ArrayBranch _v => _v | _ => (default : Array String))).size > 0 then
-        return if (match keys with | .ArrayBranch _v => _v | _ => (default : Array String))[0]! = "a" then fields.a else fields.b_
-    return 0
+    return Pure.readSecond keys fields
 
 method secondKeys  returns (res : ArrayOf_a_b_Or_number_2)
   do

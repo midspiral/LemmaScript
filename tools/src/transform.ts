@@ -3208,11 +3208,6 @@ function emitSwitchStmt(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclInfo[]
 // ── Pure function generation ─────────────────────────────────
 
 function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | null {
-  // tagMatch (from narrow's discriminant detection) is the leading stmt and consumes the rest.
-  if (stmts.length > 0 && stmts[0].kind === "tagMatch") {
-    return transformPureMatch(stmts[0], typeDecls);
-  }
-
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
     const rest = stmts.slice(i + 1);
@@ -3251,6 +3246,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         return { kind: "if", cond: transformExpr(asCondition(s.cond)), then: thenExpr, else: elseExpr };
       }
       case "switch": return transformPureSwitch(s, typeDecls);
+      case "tagMatch": return transformPureMatch(s, rest, typeDecls);
       case "someMatch": {
         const path = asTAccessPath(s.scrutinee);
         if (path) {
@@ -3319,14 +3315,17 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
   return { kind: "match", scrutinee: varE(s.expr.name), arms };
 }
 
-function transformPureMatch(chain: Extract<TStmt, { kind: "tagMatch" }>, typeDecls: TypeDeclInfo[]): Expr | null {
+function transformPureMatch(chain: Extract<TStmt, { kind: "tagMatch" }>, rest: TStmt[], typeDecls: TypeDeclInfo[]): Expr | null {
   // The root names the arm binders. Match on the full expression so a
   // preceding nullish guard still has to justify the checked projection.
   const { scrutinee } = chain;
   const root = scrutinee.kind === "checkedUnwrap" ? scrutinee.expr : scrutinee;
   if (root.kind !== "var") return null;
   const varName = root.name;
-  const cases = chain.cases.map(c => ({ name: c.variant, body: c.body }));
+  // A nested match can fall through to the enclosing block's continuation
+  // from any arm. As for "if", an early return stops before reaching rest.
+  const cases = chain.cases.map(c => ({ name: c.variant, body: [...c.body, ...rest] }));
+  const fallthrough = [...chain.fallthrough, ...rest];
   const decl = declOf(typeDecls, chain.typeName);
   // Checked reads mark payload uses as field projections. A bare reference
   // still denotes the union, e.g. an argument to a helper in a shared exit.
@@ -3342,16 +3341,16 @@ function transformPureMatch(chain: Extract<TStmt, { kind: "tagMatch" }>, typeDec
   // discriminated unions. Skip the catch-all arm when all variants are matched,
   // since Lean errors on redundant match arms.
   const allCovered = coversAllVariants(decl, chain.cases.map(c => c.variant));
-  if (chain.fallthrough.length > 0 && !allCovered) {
+  if (fallthrough.length > 0 && !allCovered) {
     const remaining = remainingVariant(decl, chain.cases.map(c => c.variant));
     if (remaining) {
       // Exactly one variant left — destructure for variant-specific field access.
-      let body = transformPureBody(chain.fallthrough, typeDecls);
+      let body = transformPureBody(fallthrough, typeDecls);
       if (!body) return null;
       if (remaining.fields.length > 0) body = replaceFieldAccess(body, varName, remaining.fields, remaining.name, tyBaseName(chain.typeName));
       arms.push({ pattern: buildMatchPattern(remaining.name, remaining.fields, varName), body });
     } else {
-      const body = transformPureBody(chain.fallthrough, typeDecls);
+      const body = transformPureBody(fallthrough, typeDecls);
       if (!body) return null;
       arms.push({ pattern: pWild(), body });
     }

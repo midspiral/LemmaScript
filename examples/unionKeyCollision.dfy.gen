@@ -6,6 +6,48 @@ datatype ArrayOf_a_b_Or_number = ArrayBranch(arr: seq<string>) | NonArrayBranch(
 
 datatype ArrayOf_a_b_Or_number_2 = ArrayBranch(arr: seq<string>) | NonArrayBranch(val: int)
 
+function readFirst(keys: ArrayOf_a_b_Or_number, fields: KeyFields): int
+{
+  match keys {
+    case ArrayBranch(i_keys_arr) =>
+      if (|i_keys_arr| > 0) then
+        if (i_keys_arr[0] == "a") then
+          fields.a
+        else
+          fields.b
+      else
+        0
+    case NonArrayBranch(i_keys_val) =>
+      0
+  }
+}
+
+lemma readFirst_ensures(keys: ArrayOf_a_b_Or_number, fields: KeyFields)
+  ensures (((readFirst(keys, fields) == fields.a) || (readFirst(keys, fields) == fields.b)) || (readFirst(keys, fields) == 0))
+{
+}
+
+function readSecond(keys: ArrayOf_a_b_Or_number_2, fields: KeyFields): int
+{
+  match keys {
+    case ArrayBranch(i_keys_arr) =>
+      if (|i_keys_arr| > 0) then
+        if (i_keys_arr[0] == "a") then
+          fields.a
+        else
+          fields.b_
+      else
+        0
+    case NonArrayBranch(i_keys_val) =>
+      0
+  }
+}
+
+lemma readSecond_ensures(keys: ArrayOf_a_b_Or_number_2, fields: KeyFields)
+  ensures (((readSecond(keys, fields) == fields.a) || (readSecond(keys, fields) == fields.b_)) || (readSecond(keys, fields) == 0))
+{
+}
+
 function secondKeys(): ArrayOf_a_b_Or_number_2
 {
   ArrayOf_a_b_Or_number_2.ArrayBranch(["b_"])
@@ -29,32 +71,4 @@ function useKeys(): int
 lemma useKeys_ensures()
   ensures (useKeys() == 2)
 {
-}
-
-method readFirst(keys: ArrayOf_a_b_Or_number, fields: KeyFields) returns (res: int)
-  ensures (((res == fields.a) || (res == fields.b)) || (res == 0))
-{
-  match keys {
-    case ArrayBranch(_) =>
-      if (|keys.arr| > 0) {
-        return (if (keys.arr[0] == "a") then fields.a else fields.b);
-      }
-    case NonArrayBranch(_) =>
-
-  }
-  return 0;
-}
-
-method readSecond(keys: ArrayOf_a_b_Or_number_2, fields: KeyFields) returns (res: int)
-  ensures (((res == fields.a) || (res == fields.b_)) || (res == 0))
-{
-  match keys {
-    case ArrayBranch(_) =>
-      if (|keys.arr| > 0) {
-        return (if (keys.arr[0] == "a") then fields.a else fields.b_);
-      }
-    case NonArrayBranch(_) =>
-
-  }
-  return 0;
 }

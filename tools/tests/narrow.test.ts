@@ -385,3 +385,28 @@ test("narrowed payloads keep the union when passed back to a nullable parameter"
   assert.equal(good.status, 0, good.output);
   assert.match(compileInline(src, "lean"), /← score a\b/);
 });
+
+test("pure tag matches keep the trailing return on both unmatched and matched paths", () => {
+  const src = `
+    type S = { kind: "a", n: number } | { kind: "b", m: number };
+    export function value(s: S | undefined): number {
+      if (s !== undefined && s.kind === "a") return s.n;
+      return 0;
+    }
+    export function count(x: number | undefined, a: number[] | string, p: boolean): number {
+      if (x !== undefined && Array.isArray(a)) {
+        if (p) return a.length + x;
+      }
+      return 42;
+    }
+    export function caller(x: number | undefined, a: number[] | string): number {
+      //@ ensures \\result === count(x, a, false)
+      return 42;
+    }
+  `;
+  const good = verifyDafnyInline(src);
+  assert.equal(good.status, 0, good.output);
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /\| \.b \w+ =>\s+0/);
+  assert.match(lean, /\| \.NonArrayBranch \w+ =>\s+42/);
+});
