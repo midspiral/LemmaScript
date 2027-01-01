@@ -84,16 +84,6 @@ function envContains(env: Env | null, name: string): boolean {
   return false;
 }
 
-/** A quantified variable that reuses the name of a binding in scope is emitted
- *  under a fresh name, so no later pass confuses it with that binding. */
-function quantified(env: Env | null, name: string, ty: Ty): Env {
-  const frame = extend(env, name, ty);
-  if (envContains(env, name)) {
-    frame.emittedName = freshNameWhere(name, n => isUserName(n) || envContains(env, n));
-  }
-  return frame;
-}
-
 // ── Context ──────────────────────────────────────────────────
 
 interface ExternSignature {
@@ -575,6 +565,26 @@ function isWidenedStringUnionTy(declTy: Ty, initTy: Ty, typeDecls: TypeDeclInfo[
   return false;
 }
 
+/** Inference and resolution must see the same lexical scope. Introduce a
+ *  nested binder immediately, but infer its type only on lookup. Otherwise
+ *  every unannotated binder triggers two walks of the remaining formula. */
+function quantifierScope(e: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx: Ctx) {
+  const name = e.var;
+  const emittedName = envContains(ctx.env, name)
+    ? freshNameWhere(name, n => isUserName(n) || envContains(ctx.env, n)) : name;
+  let ty: Ty | undefined;
+  const env = {
+    name, emittedName, parent: ctx.env,
+    get ty(): Ty {
+      // An explicit int must keep negative witnesses.
+      return ty ??= e.varType !== null
+        ? parseSpecType(e.varType)
+        : inferQuantVarType(name, e.body, ctx) ?? { kind: "int" };
+    },
+  };
+  return { ...ctx, env, flow: leaveScope(ctx.flow, [name, emittedName]) };
+}
+
 /** Infer quantifier variable type from usage in body.
  *  If the variable is used as a map/set key (e.g. map.has(k), map.get(k)),
  *  return the collection's key type. Otherwise return null (default to int). */
@@ -619,7 +629,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
       inferQuantVarType(varName, body.then, ctx) ?? inferQuantVarType(varName, body.else, ctx);
   }
   if ((body.kind === "forall" || body.kind === "exists") && body.var !== varName) {
-    return inferQuantVarType(varName, body.body, ctx);
+    return inferQuantVarType(varName, body.body, quantifierScope(body, ctx));
   }
   if (body.kind === "arrayLiteral") {
     for (const el of body.elems) { const r = inferQuantVarType(varName, el, ctx); if (r) return r; }
@@ -2122,22 +2132,11 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       if (!ctx.allowResult) throw new Error("\\result is only valid in ensures");
       return { kind: "var", name: "\\result", ty: lookupFlow(ctx, "\\result") ?? ctx.returnTy };
 
-    case "forall": {
-      const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
-        : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
-      const bound = quantified(ctx.env, e.var, varTy);
-      const qName = bound.emittedName ?? e.var;
-      const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
-      return { kind: "forall", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
-    }
-
+    case "forall":
     case "exists": {
-      const varTy: Ty = e.varType !== "int" ? parseSpecType(e.varType)
-        : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
-      const bound = quantified(ctx.env, e.var, varTy);
-      const qName = bound.emittedName ?? e.var;
-      const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
-      return { kind: "exists", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
+      const bodyCtx = quantifierScope(e, ctx);
+      const { emittedName, ty } = bodyCtx.env;
+      return { kind: e.kind, var: emittedName, varTy: ty, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "arrayLiteral": {

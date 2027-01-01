@@ -81,13 +81,19 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, flag)"), {
     kind: "forall",
     var: "r",
+    varType: null,
+    body: { kind: "var", name: "flag" },
+  });
+  assert.deepEqual(parseExpr("forall(r: int, flag)"), {
+    kind: "forall",
+    var: "r",
     varType: "int",
     body: { kind: "var", name: "flag" },
   });
   assert.deepEqual(parseExpr("forall(r, u ? a : b)"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "conditional",
       cond: { kind: "var", name: "u" },
@@ -98,7 +104,7 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, f(r, u))"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "call",
       fn: { kind: "var", name: "f" },
@@ -108,11 +114,11 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, exists(u, r === u))"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "exists",
       var: "u",
-      varType: "int",
+      varType: null,
       body: {
         kind: "binop",
         op: "===",
@@ -185,6 +191,97 @@ export function checkCollections(m: Map<string, number>, s: Set<number>): boolea
 `);
   // Dafny omits `: string` on string binders while emitting `: int` for inferred number binders.
   assert.match(dafny, /forall k, v: int ::/);
+});
+
+test("untyped binders can depend on a later binder without eagerly inferring the entire suffix", () => {
+  const names = Array.from({ length: 22 }, (_, i) => `i${i}`);
+  const { dafny } = compile(`
+//@ ensures forall(${names.join(", ")}, ${names.join(" + ")} >= 0)
+//@ ensures forall(x, row, x in row ==> row in rows)
+export function check(rows: string[][]): boolean { return true; }
+`);
+  assert.match(dafny, /i21: int ::/);
+  assert.match(dafny, /forall x, row: seq<string> ::/);
+});
+
+test("explicit int binders keep negative witnesses when membership would infer nat", () => {
+  const { dafny, lean } = compile(`
+//@ type nat[]
+export type Row = number[];
+
+//@ verify
+//@ ensures forall(i: int, i in r || i >= 0)
+//@ ensures exists(i: int, i in r || i < 0)
+//@ ensures forall(j, j in r || j >= 0)
+export function check(r: Row): boolean { return true; }
+`);
+  assert.match(dafny, /forall i: int ::/);
+  assert.match(dafny, /exists i: int ::/);
+  assert.match(dafny, /forall j: nat ::/);
+  assert.match(lean, /∀ i : Int,/);
+  assert.match(lean, /∃ i : Int,/);
+  assert.match(lean, /∀ j : Nat,/);
+});
+
+test("inner shadowed binder overrides outer collection type during quantifier inference", () => {
+  const { dafny, lean } = compile(`
+//@ type nat[]
+export type Nats = number[];
+export type Ints = number[];
+
+//@ verify
+//@ ensures forall(i, forall(r, r in ys ==> i in r || i >= 0))
+export function check(r: Nats, ys: Ints[]): boolean { return true; }
+`);
+  assert.match(dafny, /forall i: int, r': seq<int> ::/);
+  assert.match(lean, /∀ i : Int, ∀ r' : Array Int,/);
+});
+
+test("Dafny rejects false proofs for explicit int and shadowed quantifiers", async t => {
+  const cases = [
+    {
+      name: "explicit int binder over nat[] keeps -1 as counterexample",
+      source: `//@ backend dafny
+//@ type nat[]
+export type Row = number[];
+export function check(r: Row): boolean {
+  //@ ensures forall(i: int, i in r || i >= 0)
+  return true;
+}
+`,
+    },
+    {
+      name: "inner shadowed Ints binder keeps -1 as counterexample",
+      source: `//@ backend dafny
+//@ type nat[]
+export type Nats = number[];
+export type Ints = number[];
+export function check(r: Nats, ys: Ints[]): boolean {
+  //@ ensures forall(i, forall(r, r in ys ==> i in r || i >= 0))
+  return true;
+}
+`,
+    },
+  ];
+  for (const { name, source } of cases) await t.test(name, () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "lsc-quant-sound-")));
+    try {
+      const file = join(dir, "main.ts");
+      writeFileSync(file, source, "utf8");
+      const result = spawnSync(
+        process.execPath,
+        [cli, "check", "--backend=dafny", "--time-limit=10", file],
+        { cwd: dir, env: { ...process.env, LSC_RUN_LOG: "false" }, encoding: "utf8", timeout: 60_000 },
+      );
+      assert.ifError(result.error);
+      const combined = result.stdout + result.stderr;
+      assert.doesNotMatch(combined, /could not run `dafny`/i, combined);
+      assert.equal(result.status, 1, combined);
+      assert.match(combined, /postcondition could not be proved/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("joint-quantifier checkAll verifies in Dafny with --allow-warnings=false (#488)", () => {
