@@ -331,10 +331,16 @@ export function okOverrides(raw: any, s: string, n: number, m: Record<string, nu
   const _r = n + 0.5;
   return raw.length + m.size + (b.phase ? b.phase.length : 0);
 }
+
+//@ verify
+//@ type x nat
+//@ type \\result nat
+export const arrowNat = (x: number): number => x;
 `;
   const dfy = compile(src, "dafny");
   assert.match(dfy, /raw: seq<string>/);
   assert.match(dfy, /s: Unknown/);
   assert.match(dfy, /n: real/);
   assert.match(dfy, /m: map<string, int>/);
+  assert.match(dfy, /function arrowNat\(x: nat\): nat/);
 });

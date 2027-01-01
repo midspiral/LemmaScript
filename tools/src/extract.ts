@@ -3014,7 +3014,7 @@ function extractFunctionSignature(
           if (args.length === 1) orig = args[0]!;
         }
         return orig;
-      }, retOverride, parseSpecType(retOverride), `${fn.getName() ?? "<anonymous>"} (\\result)`);
+      }, retOverride, parseSpecType(retOverride), `${(fn as { getName?: () => string | undefined }).getName?.() ?? "<anonymous>"} (\\result)`);
       return { tsType: retOverride, ty };
     }
     // `async` with no `await`: the `Promise<T>` wrapper is just the calling
@@ -3093,7 +3093,7 @@ function extractFunctionSignature(
     const paramName = p.getName();
     const paramOverride = typeOverrideMap.get(paramName);
     if (paramOverride) {
-      const parsedParam = checkPrimitiveOverride(() => pType, paramOverride, parseSpecType(paramOverride), `${fn.getName() ?? "<anonymous>"}(${paramName})`);
+      const parsedParam = checkPrimitiveOverride(() => pType, paramOverride, parseSpecType(paramOverride), `${(fn as { getName?: () => string | undefined }).getName?.() ?? "<anonymous>"}(${paramName})`);
       let origTsType = tn
         ? erase(tn.getText())
         : erase(typeToString(pType));
