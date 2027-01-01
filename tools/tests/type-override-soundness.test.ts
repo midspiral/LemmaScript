@@ -39,7 +39,8 @@ function verifyDafny(tsText: string) {
     const p = join(dir, "override_soundness.dfy");
     const dfy = compile(tsText, "dafny");
     writeFileSync(p, dfy);
-    const res = spawnSync("dafny", ["verify", "--verification-time-limit=15", p], { encoding: "utf8", timeout: 120_000 });
+    const stdlib = dfy.includes("Std.") ? ["--standard-libraries"] : [];
+    const res = spawnSync("dafny", ["verify", ...stdlib, "--verification-time-limit=15", p], { encoding: "utf8", timeout: 120_000 });
     assert.ifError(res.error);
     return { status: res.status, output: res.stdout + res.stderr, dfy };
   } finally {
@@ -86,6 +87,18 @@ export function compareNestedLocalShadow(): boolean {
     const k = "0";
     return k < "1";
   }
+}
+
+//@ verify
+export function compareNestedBeforeEnclosing(flag: boolean): boolean {
+  //@ type k nat
+  //@ ensures \\result
+  if (flag) {
+    const k = "0";
+    return k < "1";
+  }
+  const k = 0;
+  return k === 0;
 }
 `;
   const ok = verifyDafny(trueSrc);
@@ -328,16 +341,35 @@ export function forOfNeg(): number {
   //@ type x nat
   //@ ensures \\result === 1
   let x = 0;
-  for (const e of [0, -1]) {
+  for (const e of [0].with(0, -1)) {
     x = e;
   }
   return x % 2;
+}`],
+    ["sibling nat local does not make for...of binder trusted", `//@ verify
+export function sibling(flag: boolean): number {
+  //@ type k nat
+  //@ type x nat
+  //@ ensures \\result === 1
+  if (flag) {
+    const k = 1;
+    return k;
+  }
+  for (const k of [0].with(0, -1)) {
+    const x = k;
+    return x % 2;
+  }
+  return 1;
 }`],
   ];
 
   for (const [label, src] of mustFail) {
     const res = verifyDafny(src);
     assert.notEqual(res.status, 0, `${label} must fail Dafny verification:\n${res.output}\n${res.dfy}`);
+    assert.doesNotMatch(res.output, /unresolved identifier|not a sequence|parse errors/i,
+      `${label} failed for an unrelated reason:\n${res.output}\n${res.dfy}`);
+    assert.match(res.output, /not known to be an instance of type|subset constraints|does not match type of bound variable|cannot be assigned to|not assignable to|RHS .* not assignable|expected type/i,
+      `${label} should fail on type/subset enforcement:\n${res.output}\n${res.dfy}`);
   }
 
   // Valid nat reassignment with precondition verifies, and pure nat loop stays bare.
@@ -369,7 +401,7 @@ export function countUp(n: number): number {
   assert.match(ok.dfy, /var x: nat := 0;/);
   assert.match(ok.dfy, /var i := 0;/);
 
-  // Integer parameter bound/assigned to a real-overridden local emits explicit `as real`.
+  // Integer parameter and integer-returning method call bound/assigned to a real local emit explicit `as real`.
   const realOk = verifyDafny(`//@ verify
 export function toRealPure(i: number): number {
   //@ type x real
@@ -379,17 +411,32 @@ export function toRealPure(i: number): number {
 }
 
 //@ verify
+function impureInt(n: number): number {
+  let acc = 0;
+  let k = 0;
+  while (k < 1) {
+    //@ invariant 0 <= k && k <= 1
+    //@ decreases 1 - k
+    acc = n;
+    k = k + 1;
+  }
+  return acc;
+}
+
+//@ verify
 export function toRealImpure(i: number, j: number): number {
   //@ type x real
   //@ type \\result real
   let x = i;
   x = j;
+  x = impureInt(j);
   return x;
 }
 `);
   assert.equal(realOk.status, 0, `int->real local overrides should verify:\n${realOk.output}\n${realOk.dfy}`);
   assert.match(realOk.dfy, /var x: real := \(i as real\);/);
   assert.match(realOk.dfy, /x := \(j as real\);/);
+  assert.match(realOk.dfy, /x := \(i?_t\d+ as real\);/);
 });
 
 test("legitimate overrides remain accepted (any, unknown, real, Record->Map, nullable string-union)", () => {

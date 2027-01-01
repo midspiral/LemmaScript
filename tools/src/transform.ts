@@ -2622,22 +2622,32 @@ function isGuaranteedNonNeg(e: TExpr, resolveAliasTy: (name: string) => Ty | und
 function initNatWriteAnalysis(params: readonly { name: string; ty: Ty }[], stmts: TStmt[], typeDecls: TypeDeclInfo[]): void {
   const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
   const trusted = new Set<string>();
+  const untrusted = new Set<string>();
   for (const p of params) {
     if (unwrapAlias(p.ty, resolveAliasTy).kind === "nat") trusted.add(p.name);
   }
-  const visitExprFor = (onStmt: (s: TStmt) => void) => {
+  const visitExprFor = (onStmt: (s: TStmt) => void, onExpr?: (e: TExpr) => void) => {
     const walk = (e: TExpr): void => {
+      onExpr?.(e);
       if (e.kind === "lambda") e.body.forEach(onStmt);
       else forEachTExprChild(e, walk);
     };
     return walk;
   };
-  const collectTrusted = (s: TStmt): void => {
+  const collectBinders = (s: TStmt): void => {
     if (s.kind === "let" && unwrapAlias(s.ty, resolveAliasTy).kind === "nat") trusted.add(s.name);
-    if (s.kind === "forof") trusted.add(s.idx);
-    forEachTStmtChild(s, visitExprFor(collectTrusted), collectTrusted, false);
+    if (s.kind === "forof") {
+      trusted.add(s.idx);
+      for (const n of s.names) untrusted.add(n);
+    }
+    if (s.kind === "someMatch") untrusted.add(s.binder);
+    forEachTStmtChild(s, visitExprFor(collectBinders, e => {
+      if (e.kind === "lambda") for (const p of e.params) untrusted.add(p.name);
+      else if (e.kind === "someMatch") untrusted.add(e.binder);
+    }), collectBinders, false);
   };
-  stmts.forEach(collectTrusted);
+  stmts.forEach(collectBinders);
+  for (const u of untrusted) trusted.delete(u);
   _trustedNatVars = trusted;
 
   const out = new Set<string>();
@@ -2933,8 +2943,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       // preserve builtin dispatch (e.g. `Math.max(...xs)` → `LemmaScript.maxOfArray`)
       // and checked `Nat` call-argument assertions without a redundant temporary.
       const { binds, expr } = liftMethodCalls(s.value);
+      const coerced = coerceRealTarget(_varTypes.get(s.target), s.value.ty, expr);
       const last = binds[binds.length - 1];
-      if (s.value.kind === "call" && last?.kind === "let-bind" &&
+      if (coerced === expr && s.value.kind === "call" && last?.kind === "let-bind" &&
           expr.kind === "var" && expr.name === last.name) {
         if (last.name === `_t${_liftCounter - 1}`) _liftCounter--;
         return [
@@ -2943,7 +2954,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ...emitWriteBacksForTarget(s.target, _writeBackFrames),
         ];
       }
-      return [...binds, { kind: "assign", target: s.target, value: coerceRealTarget(_varTypes.get(s.target), s.value.ty, expr) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      return [...binds, { kind: "assign", target: s.target, value: coerced }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {

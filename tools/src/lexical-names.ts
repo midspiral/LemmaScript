@@ -128,7 +128,10 @@ export class LexicalNames {
           && a.getChildrenOfKind(SyntaxKind.Parameter).some(p => bindings(p.getNameNode()).some(b => b.getText() === name)));
         const symbol = id.getSymbol();
         const localClash = locals.some(l => l.name === name && (l.scope === scope || scope.getAncestors().includes(l.scope)));
-        const localShadow = locals.some(l => l.sourceName === name && l.start < decl.getStart() && rawScope.getAncestors().includes(l.rawScope));
+        const localShadow = locals.some(l =>
+          l.sourceName === name &&
+          rawScope.getAncestors().includes(l.rawScope) &&
+          (!Node.isForStatement(rawScope) || l.start < decl.getStart()));
         let emitted = name;
         if (symbol && ((mayCapture ? outer : moduleNames).has(name) || parameterClash || localClash
             || (owner && receiverMentions(owner, name)))) {
