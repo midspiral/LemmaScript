@@ -2590,7 +2590,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       }
       // const collections are mutable in value-semantics world (TS mutates in place, Dafny/Lean reassign)
       const mutable = s.mutable || isRefMutableInTS(ty);
-      return [{ kind: "let", name: s.name, ty, mutable, init }, extend(ctx.env, s.name, ty)];
+      return [{ kind: "let", name: s.name, ty, mutable, ...(ctx.overrides.has(s.name) ? { overridden: true as const } : {}), init }, extend(ctx.env, s.name, ty)];
     }
 
     case "assign": {

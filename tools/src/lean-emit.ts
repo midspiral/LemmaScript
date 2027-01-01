@@ -925,7 +925,7 @@ function emitStmt(s: Stmt, indent: number): string {
       // previously generated artifacts byte-stable.
       const resolveAliasTy = (name: string): Ty | undefined =>
         _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
-      const ascribe = s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
+      const ascribe = s.ascribe || s.mutable || s.value.kind === "match" || containsNat(s.type, resolveAliasTy);
       const ty = ascribe && s.type.kind !== "unknown" ? ` : ${tyToLean(s.type)}` : "";
       return `${pad}let ${s.mutable ? "mut " : ""}${escapeName(s.name)}${ty} := ${emitExpr(s.value)}`;
     }

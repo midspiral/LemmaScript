@@ -309,7 +309,7 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
   if (first.kind === "return") return first.value;
   if (first.kind === "let" && !first.mutable) {
     const body = flattenLambdaBody(rest);
-    return body === null ? null : { kind: "let", name: first.name, value: first.value, body };
+    return body === null ? null : { kind: "let", name: first.name, ...(first.ascribe ? { type: first.type } : {}), value: first.value, body };
   }
   if (first.kind === "if") {
     const thenTerminates = flattenLambdaBody(first.then);
@@ -1719,12 +1719,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
       const prevInWhileCond = _inWhileCond;
+      const prevVarTypes = _varTypes;
       _inWhileCond = false;
+      _varTypes = new Map(prevVarTypes);
+      for (const p of e.params) _varTypes.set(p.name, p.ty);
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);
       } finally {
         _inWhileCond = prevInWhileCond;
+        _varTypes = prevVarTypes;
       }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
@@ -2401,12 +2405,15 @@ function eliminateTopLevelContinue(stmts: Stmt[]): Stmt[] {
 }
 
 function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
-  const result: Stmt[] = [];
-  let i = 0;
-  while (i < stmts.length) {
-    const s = stmts[i];
-    // Transform for-of → for-in over range
-    if (s.kind === "forof") {
+  const prevVarTypes = _varTypes;
+  _varTypes = new Map(prevVarTypes);
+  try {
+    const result: Stmt[] = [];
+    let i = 0;
+    while (i < stmts.length) {
+      const s = stmts[i];
+      // Transform for-of → for-in over range
+      if (s.kind === "forof") {
       const headName = s.names[0];
       const headTy = s.nameTypes[0] ?? { kind: "unknown" as const };
       const iterExpr = transformExpr(s.iterable);
@@ -2470,8 +2477,16 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
       const arrSize: Expr = { kind: "field", obj: seq, field: "size", intrinsic: true };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
-      const bodyStmts = insertIncrementBeforeContinue(
-        eliminateTopLevelContinue(transformStmts(s.body, typeDecls)), idxName);
+      const savedVarTypes = _varTypes;
+      _varTypes = new Map(savedVarTypes);
+      for (const b of perIter) if (b.kind === "let") _varTypes.set(b.name, b.type);
+      let bodyStmts: Stmt[];
+      try {
+        bodyStmts = insertIncrementBeforeContinue(
+          eliminateTopLevelContinue(transformStmts(s.body, typeDecls)), idxName);
+      } finally {
+        _varTypes = savedVarTypes;
+      }
       result.push({
         kind: "forin", idx: idxName, bound: arrSize,
         invariants: [boundInv, ...s.invariants.map(transformSpecExpr)],
@@ -2484,6 +2499,9 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
     i++;
   }
   return result;
+  } finally {
+    _varTypes = prevVarTypes;
+  }
 }
 
 let _liftCounter = 0;
@@ -2586,10 +2604,99 @@ function transformDecreasesExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
+// Scalar `nat` bindings whose non-negativity is enforced by a signature,
+// loop counter, or `let` declaration in the current body (never `for...of`
+// element binders or lambda params whose `nat` may come from optimistic inference).
+let _trustedNatVars: Set<string> = new Set();
+// Variables assigned a non-guaranteed-non-negative RHS in the current method body.
+let _nonNatAssigned: Set<string> = new Set();
 // Type parameters in scope for the currently lowered function/method/extern (#435).
 let _typeParams: ReadonlySet<string> = new Set();
 const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
   new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
+
+/** True only when `e` is syntactically guaranteed to evaluate to a non-negative
+ *  integer (`num >= 0`, trusted `nat` var, `.length`/`.size`, or `+`/`*`/`?:`
+ *  built from them). Calls (`.reduce()`, `.concat()`, `.with()`), indexing,
+ *  subtraction, etc. return `false` so locals receiving them get explicit `: nat`. */
+function isGuaranteedNonNeg(e: TExpr, resolveAliasTy: (name: string) => Ty | undefined): boolean {
+  switch (e.kind) {
+    case "num": return Number.isInteger(e.value) && e.value >= 0;
+    case "var": return unwrapAlias(e.ty, resolveAliasTy).kind === "nat" && _trustedNatVars.has(e.name);
+    case "field":
+      return (e.field === "length" && (e.obj.ty.kind === "array" || e.obj.ty.kind === "string")) ||
+        (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"));
+    case "binop":
+      return (e.op === "+" || e.op === "*") &&
+        unwrapAlias(e.ty, resolveAliasTy).kind === "nat" &&
+        isGuaranteedNonNeg(e.left, resolveAliasTy) && isGuaranteedNonNeg(e.right, resolveAliasTy);
+    case "conditional":
+      return unwrapAlias(e.ty, resolveAliasTy).kind === "nat" &&
+        isGuaranteedNonNeg(e.then, resolveAliasTy) && isGuaranteedNonNeg(e.else, resolveAliasTy);
+    default: return false;
+  }
+}
+
+function initNatWriteAnalysis(params: readonly { name: string; ty: Ty }[], stmts: TStmt[], typeDecls: TypeDeclInfo[]): void {
+  const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+  const trusted = new Set<string>();
+  const untrusted = new Set<string>();
+  for (const p of params) {
+    if (unwrapAlias(p.ty, resolveAliasTy).kind === "nat") trusted.add(p.name);
+  }
+  const visitExprFor = (onStmt: (s: TStmt) => void, onExpr?: (e: TExpr) => void) => {
+    const walk = (e: TExpr): void => {
+      onExpr?.(e);
+      if (e.kind === "lambda") e.body.forEach(onStmt);
+      else forEachTExprChild(e, walk);
+    };
+    return walk;
+  };
+  const collectBinders = (s: TStmt): void => {
+    if (s.kind === "let" && unwrapAlias(s.ty, resolveAliasTy).kind === "nat") trusted.add(s.name);
+    if (s.kind === "forof") {
+      trusted.add(s.idx);
+      for (const n of s.names) untrusted.add(n);
+    }
+    if (s.kind === "someMatch") untrusted.add(s.binder);
+    forEachTStmtChild(s, visitExprFor(collectBinders, e => {
+      if (e.kind === "lambda") for (const p of e.params) untrusted.add(p.name);
+      else if (e.kind === "someMatch") untrusted.add(e.binder);
+    }), collectBinders, false);
+  };
+  stmts.forEach(collectBinders);
+  for (const u of untrusted) trusted.delete(u);
+  _trustedNatVars = trusted;
+
+  const out = new Set<string>();
+  const collectBadAssign = (s: TStmt): void => {
+    if (s.kind === "assign" && !isGuaranteedNonNeg(s.value, resolveAliasTy)) out.add(s.target);
+    forEachTStmtChild(s, visitExprFor(collectBadAssign), collectBadAssign, false);
+  };
+  stmts.forEach(collectBadAssign);
+  _nonNatAssigned = out;
+}
+
+/** Explicit `int`/`nat` → `real` conversion when binding/assigning to a `real` local. */
+function coerceRealTarget(targetTy: Ty | undefined, srcTy: Ty, value: Expr): Expr {
+  if (!targetTy) return value;
+  const dst = unwrapAlias(targetTy, resolveAliasInModule);
+  const src = unwrapAlias(srcTy, resolveAliasInModule);
+  return dst.kind === "real" && isIntegral(src) && !isBigInt(src) ? { kind: "toReal", expr: value } : value;
+}
+
+/** Whether a local `let` needs an explicit `: T` ascription so Dafny/Lean
+ *  enforces `s.ty` rather than inferring a wider or incompatible type from the
+ *  initializer. Scalar `nat` locals initialized and only reassigned with
+ *  syntactically guaranteed non-negative expressions stay bare to avoid churn. */
+function needsLetAscribe(s: TStmt & { kind: "let" }, typeDecls: TypeDeclInfo[]): boolean {
+  if (s.ty.kind === "unknown") return false;
+  const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+  if (s.overridden && !tyEqual(s.ty, s.init.ty)) return true;
+  if (!containsNat(s.ty, resolveAliasTy)) return false;
+  if (unwrapAlias(s.ty, resolveAliasTy).kind !== "nat") return true;
+  return !isGuaranteedNonNeg(s.init, resolveAliasTy) || _nonNatAssigned.has(s.name);
+}
 
 /** Look up the declared field type and union-owner tags reached by walking
  *  `fields` from `rootTy`. */
@@ -2662,6 +2769,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
   switch (s.kind) {
     case "let": {
       _varTypes.set(s.name, s.ty);
+      const ascribe = needsLetAscribe(s, typeDecls) ? { ascribe: true as const } : {};
       // Whole-init havoc: emit directly, no lifting
       if (s.init.kind === "havoc") {
         return [{ kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: { kind: "havoc", type: s.init.ty } }];
@@ -2672,7 +2780,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const popOrShiftLet = lowerArrayPopOrShift(s.init, "value");
       if (popOrShiftLet) {
         return [
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: popOrShiftLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, popOrShiftLet.result) },
           ...popOrShiftLet.writeStmts,
         ];
       }
@@ -2680,7 +2788,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (spliceLet) {
         return [
           ...spliceLet.binds,
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: spliceLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, spliceLet.result) },
           ...spliceLet.writeStmts,
         ];
       }
@@ -2732,7 +2840,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr }];
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, expr) }];
     }
 
     case "assign": {
@@ -2853,8 +2961,9 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       // preserve builtin dispatch (e.g. `Math.max(...xs)` → `LemmaScript.maxOfArray`)
       // and checked `Nat` call-argument assertions without a redundant temporary.
       const { binds, expr } = liftMethodCalls(s.value);
+      const coerced = coerceRealTarget(_varTypes.get(s.target), s.value.ty, expr);
       const last = binds[binds.length - 1];
-      if (s.value.kind === "call" && last?.kind === "let-bind" &&
+      if (coerced === expr && s.value.kind === "call" && last?.kind === "let-bind" &&
           expr.kind === "var" && expr.name === last.name) {
         if (last.name === `_t${_liftCounter - 1}`) _liftCounter--;
         return [
@@ -2863,7 +2972,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ...emitWriteBacksForTarget(s.target, _writeBackFrames),
         ];
       }
-      return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      return [...binds, { kind: "assign", target: s.target, value: coerced }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {
@@ -3023,6 +3132,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const path = asTAccessPath(s.scrutinee);
       if (path) {
         const replaced = replacePathInTStmts(s.someBody, path, s.binder, s.binderTy);
+        const prevVarTypes = _varTypes;
+        _varTypes = new Map(prevVarTypes);
         _varTypes.set(s.binder, s.binderTy);
         _writeBackFrames.push(makeUnwrapFrame(s.binder, path.rootVar, path.fields));
         let someBody: Stmt[];
@@ -3030,6 +3141,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           someBody = transformStmts(replaced, typeDecls);
         } finally {
           _writeBackFrames.pop();
+          _varTypes = prevVarTypes;
         }
         let patternBinder = s.binder;
         if (collectAssignedIrTargets(someBody).has(s.binder)) {
@@ -3238,8 +3350,9 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         // immutable pure locals so Lean enforces the Nat type rather than silently
         // inferring Int (#429).
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
-        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
-        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
+        const type = (_opts.backend === "lean" && containsNat(s.ty, resolveAliasTy)) || needsLetAscribe(s, typeDecls)
+          ? s.ty : undefined;
+        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: coerceRealTarget(s.ty, s.init.ty, transformExpr(s.init)), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3537,6 +3650,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
+    initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // Preserve `\result` on Dafny pure defs so the emitter can bind a named
@@ -3561,6 +3675,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
+      _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in
       // inline mode or substitute `fn(args)` in companion-lemma mode.
@@ -3685,6 +3801,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _forofCounters.clear();
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+    if (!pureDefNames.has(fn.name)) initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
@@ -3738,6 +3855,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);

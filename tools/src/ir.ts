@@ -90,7 +90,7 @@ export interface MatchArm {
 // ── Statements ──────────────────────────────────────────────
 
 export type Stmt =
-  | { kind: "let"; name: string; type: Ty; mutable: boolean; value: Expr }
+  | { kind: "let"; name: string; type: Ty; mutable: boolean; ascribe?: true; value: Expr }
   | { kind: "declare"; name: string; type: Ty }           // Dafny-only uninitialized local (definite assignment checked by Dafny)
   | { kind: "assign"; target: string; value: Expr }
   | { kind: "bind"; target: string; value: Expr }         // x ← f a b (mutation)
