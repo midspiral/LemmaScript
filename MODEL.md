@@ -32,7 +32,7 @@ Arrays, records, `Map`, and `Set` are modeled as immutable values (`seq`, `datat
   - **Call boundaries:** Callers do not pass aliased mutable arguments, rely on a callee's in-place mutation of an argument while reading the old binding, or mutate an object returned inside a container through a surviving alias.
   - **Container-held aliasing:** Mutating a value also stored inside an array, record, `Map`, or `Set` is not modeled as updating the outer container.
   - **Mutable closure captures:** Closures model values captured at creation time, not later mutations to outer variables.
-  - **Module-level `const` bindings:** Local and imported `const` values are modeled as deeply immutable and fixed at their initializer; later mutations (e.g., from top-level statements, unselected functions, other modules, or aliases) are not modeled.
+  - **Module-level `const` bindings:** Module-level constants, including imported ones, are assumed to retain their initial contents, including nested values.
   - **Mutation during `for..of`:** Mutating or resizing the iterated collection inside `for..of` is unmodeled.
 
 ### Structural Equality & Collection Order
