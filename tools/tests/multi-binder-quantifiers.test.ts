@@ -370,3 +370,32 @@ export function checkAll(n: number): boolean {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Lean signed nat membership keeps receiver references to the spec binder", () => {
+  const { lean } = compile(`
+//@ type nat[]
+export type Row = number[];
+export function f(r: Row, s: Row): boolean {
+  //@ requires 0 in r
+  //@ ensures forall(_m1: int, (_m1 === 0 ? r : s).includes(1 - 1))
+  return true;
+}
+`);
+  // For r = [0], s = [], the witness _m1 = 1 must still select s.
+  assert.match(lean, /∀ _m1 : Int, \(let (\w+'*) : Int := .*?; \1 ≥ 0 ∧ \(if _m1 = 0 then r else s\)\.contains \1\.toNat/);
+  assert.doesNotMatch(lean, /let _m1 :/);
+});
+
+test("Lean guarded nat map lookups narrow an explicit int key for both spellings", () => {
+  const { lean } = compile(`
+//@ type Map<nat, number>
+export type M = Map<number, number>;
+export function f(m: M): boolean {
+  //@ ensures forall(k: int, m.has(k) ==> m.get(k) === m.get(k))
+  //@ ensures forall(k: int, k in m ==> m[k] === m[k])
+  return true;
+}
+`);
+  assert.equal(lean.match(/∀ k : Int, ∀ \(_h\d+ : k ≥ 0 ∧ m\.contains k\.toNat\)/g)?.length, 2);
+  assert.equal(lean.match(/m\.get! \(_root_\.LemmaScript\.checkedToNat \(k\)\)/g)?.length, 4);
+});

@@ -254,7 +254,10 @@ function wrapLeanSignedNatMembership(
     right: build({ kind: "toNat", expr: v }),
   });
   if (loweredElem.kind === "var") return buildGuarded(loweredElem);
-  const tmp = freshName(`_m${_liftCounter++}`);
+  // Quantifiers in spec comments are absent from the module's TypeScript names.
+  const membership = build(loweredElem);
+  const tmp = freshNameWhere(`_m${_liftCounter++}`, n =>
+    isUserName(n) || anyExpr(membership, x => x.kind === "var" && x.name === n));
   return { kind: "let", name: tmp, type: { kind: "int" }, value: asLeanInt(loweredElem), body: buildGuarded({ kind: "var", name: tmp }) };
 }
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
@@ -1262,7 +1265,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.obj.ty.kind === "string") {
         return { kind: "stringIndex", str: lowerExpr(e.obj, binds), idx: lowerExpr(e.idx, binds) };
       }
-      const idx = transformExpr(e.idx);
+      const idx = _inSpec && e.obj.ty.kind === "map"
+        ? lowerCallArg(e.idx, e.obj.ty.key, null) : transformExpr(e.idx);
       if (e.obj.ty.kind === "tuple") {
         // resolve guarantees a numeric-literal index here; project at that slot.
         return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
@@ -1441,8 +1445,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         // Lambda-taking array builtins (registry `hof`, comparator excluded —
         // mirrors the historical HOF_METHODS set).
         const isHOF = spec?.hof !== undefined && spec.hof.shape !== "comparator";
+        const specGetKey = _inSpec && e.builtinId === "map.get" && e.fn.obj.ty.kind === "map"
+          ? e.fn.obj.ty.key : undefined;
         const args = e.args.map((a, i) => {
-          const lowered = lowerExpr(a, binds);
+          const lowered = lowerCallArg(a, i === 0 ? specGetKey : undefined, binds);
           // Lean: a pure fn passed to a HOF by name resolves to the monadic
           // method; redirect to its pure `Pure.` mirror.
           if (_opts.backend === "lean" && isHOF &&
