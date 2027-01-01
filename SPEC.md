@@ -177,7 +177,7 @@ export interface Model {
 }
 ```
 
-Class properties remain present in the verification model. A trailing `//@ type unknown` makes an irrelevant field opaque without extracting its original type's dependencies; accesses that require that hidden structure still need a suitable model. A named override can refer to a local `//@ declare-type` projection. Type overrides are trusted: the compiler does not check correspondence with the original TypeScript type. The projection must preserve the observations and mutations used by the selected code, including any relevant aliasing or identity.
+Class properties remain present in the verification model. A trailing `//@ type unknown` makes an irrelevant field opaque without extracting its original type's dependencies; accesses that require that hidden structure still need a suitable model. A named override can refer to a local `//@ declare-type` projection. Contradictory overrides against definite primitive or collection runtime kinds (such as overriding `string` with `nat`) are rejected, while object/projection overrides remain trusted: the compiler does not verify structural correspondence with the original TypeScript object type. The projection must preserve the observations and mutations used by the selected code, including any relevant aliasing or identity.
 
 ### 2.5 Type Declarations: `//@ declare-type`
 

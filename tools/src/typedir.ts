@@ -90,6 +90,155 @@ export function containsNat(
   return found;
 }
 
+/** Definite JS runtime kind of a TypeScript type (non-nullish payload), used to
+ *  reject contradictory `//@ type` overrides (e.g. `string` → `nat`) while
+ *  preserving legitimate refinements (`number` → `nat`/`real`, `any` → `T`,
+ *  `T` → `unknown`, `Record` → `Map`, opaque/structural projections). */
+export type TsRuntimeKind =
+  | { kind: "string" }
+  | { kind: "number" }
+  | { kind: "bigint" }
+  | { kind: "boolean" }
+  | { kind: "null" | "void" | "nullish-void" }
+  | { kind: "array"; elem: TsRuntimeKind | null }
+  | { kind: "set"; elem: TsRuntimeKind | null }
+  | { kind: "map"; key: TsRuntimeKind | null; value: TsRuntimeKind | null };
+
+function describeTsRuntimeKind(k: TsRuntimeKind): string {
+  switch (k.kind) {
+    case "nullish-void": return "null | undefined";
+    case "void": return "undefined";
+    case "array": return k.elem ? `${describeTsRuntimeKind(k.elem)}[]` : "Array";
+    case "set": return k.elem ? `Set<${describeTsRuntimeKind(k.elem)}>` : "Set";
+    case "map": return "Map";
+    default: return k.kind;
+  }
+}
+
+function describeTyKind(ty: Ty): string {
+  switch (ty.kind) {
+    case "int": return ty.big ? "bigint" : "int";
+    case "nat": return ty.big ? "bigint" : "nat";
+    case "bool": return "boolean";
+    case "void": return "undefined";
+    case "array": return `${describeTyKind(ty.elem)}[]`;
+    case "set": return `Set<${describeTyKind(ty.elem)}>`;
+    case "map": return `Map<${describeTyKind(ty.key)}, ${describeTyKind(ty.value)}>`;
+    case "optional": return `${describeTyKind(ty.inner)} | ${ty.absent ?? "undefined"}`;
+    case "nullish": return `${describeTyKind(ty.inner)} | null | undefined`;
+    case "tuple": return `[${ty.elems.map(describeTyKind).join(", ")}]`;
+    case "user": return ty.name;
+    default: return ty.kind;
+  }
+}
+
+/** Return a diagnostic reason when `overrideTy` contradicts a definite JS
+ *  runtime kind `tsKind`, or `null` when compatible (or undetermined). */
+export function checkOverrideCompatibility(
+  tsKind: TsRuntimeKind | null,
+  overrideTy: Ty,
+  resolveTy?: (ty: Ty) => Ty,
+  isAllowedUser?: (name: string, expected: TsRuntimeKind["kind"]) => boolean,
+): string | null {
+  if (!tsKind) return null;
+  const expanded = resolveTy ? resolveTy(overrideTy) : overrideTy;
+  if (expanded.kind === "unknown") return null;
+
+  if (tsKind.kind === "null" || tsKind.kind === "void" || tsKind.kind === "nullish-void") {
+    if (expanded.kind === "null" || expanded.kind === "void" ||
+        expanded.kind === "optional" || expanded.kind === "nullish" ||
+        expanded.kind === "user") {
+      return null;
+    }
+    return `cannot override ${describeTsRuntimeKind(tsKind)} with '${describeTyKind(expanded)}'`;
+  }
+
+  const inner = (expanded.kind === "optional" || expanded.kind === "nullish") ? expanded.inner : expanded;
+  const ov = resolveTy ? resolveTy(inner) : inner;
+  if (ov.kind === "unknown") return null;
+  if (ov.kind === "user") {
+    if (!resolveTy || !isAllowedUser || isAllowedUser(ov.name, tsKind.kind)) return null;
+    return `cannot override ${describeTsRuntimeKind(tsKind)} with '${ov.name}'`;
+  }
+
+  switch (tsKind.kind) {
+    case "string":
+      return ov.kind === "string" ? null : `cannot override string with '${describeTyKind(ov)}'`;
+    case "number":
+      return (((ov.kind === "int" || ov.kind === "nat") && !ov.big) || ov.kind === "real")
+        ? null : `cannot override number with '${describeTyKind(ov)}'`;
+    case "bigint":
+      return (ov.kind === "int" || ov.kind === "nat")
+        ? null : `cannot override bigint with '${describeTyKind(ov)}'`;
+    case "boolean":
+      return ov.kind === "bool" ? null : `cannot override boolean with '${describeTyKind(ov)}'`;
+    case "array":
+      if (ov.kind !== "array") return `cannot override ${describeTsRuntimeKind(tsKind)} with '${describeTyKind(ov)}'`;
+      return checkOverrideCompatibility(tsKind.elem, ov.elem, resolveTy, isAllowedUser);
+    case "set":
+      if (ov.kind !== "set") return `cannot override ${describeTsRuntimeKind(tsKind)} with '${describeTyKind(ov)}'`;
+      return checkOverrideCompatibility(tsKind.elem, ov.elem, resolveTy, isAllowedUser);
+    case "map":
+      if (ov.kind !== "map") return `cannot override ${describeTsRuntimeKind(tsKind)} with '${describeTyKind(ov)}'`;
+      return checkOverrideCompatibility(tsKind.key, ov.key, resolveTy, isAllowedUser)
+        ?? checkOverrideCompatibility(tsKind.value, ov.value, resolveTy, isAllowedUser);
+  }
+}
+
+/** Return a diagnostic reason when an initializer's resolved `initTy` contradicts
+ *  an overridden local's `declTy` (e.g. `string` or `real` init into `nat`). */
+export function checkInitOverrideCompatibility(
+  initTy: Ty,
+  declTy: Ty,
+  resolveTy: (ty: Ty) => Ty,
+  isAllowedUser?: (name: string, expected: TsRuntimeKind["kind"]) => boolean,
+): string | null {
+  const init = resolveTy(initTy);
+  const decl = resolveTy(declTy);
+  if (init.kind === "unknown" || decl.kind === "unknown") return null;
+
+  if (init.kind === "void" || init.kind === "null") {
+    if (decl.kind === "void" || decl.kind === "null" ||
+        decl.kind === "optional" || decl.kind === "nullish" ||
+        decl.kind === "user") {
+      return null;
+    }
+    return `cannot override ${describeTyKind(init)} initializer with '${describeTyKind(decl)}'`;
+  }
+
+  const initPayload = resolveTy((init.kind === "optional" || init.kind === "nullish") ? init.inner : init);
+  const declPayload = resolveTy((decl.kind === "optional" || decl.kind === "nullish") ? decl.inner : decl);
+  if (initPayload.kind === "unknown" || declPayload.kind === "unknown") return null;
+
+  if (initPayload.kind === "real" && (declPayload.kind === "int" || declPayload.kind === "nat")) {
+    return `cannot override real initializer with '${describeTyKind(declPayload)}'`;
+  }
+  if (initPayload.kind === "int" && initPayload.big && declPayload.kind === "real") {
+    return `cannot override bigint initializer with 'real'`;
+  }
+
+  const toKind = (t: Ty): TsRuntimeKind | null => {
+    const r = resolveTy(t);
+    const p = resolveTy((r.kind === "optional" || r.kind === "nullish") ? r.inner : r);
+    switch (p.kind) {
+      case "string": return { kind: "string" };
+      case "bool": return { kind: "boolean" };
+      case "real": return { kind: "number" };
+      case "int": case "nat": return p.big ? { kind: "bigint" } : { kind: "number" };
+      case "array": return { kind: "array", elem: toKind(p.elem) };
+      case "set": return { kind: "set", elem: toKind(p.elem) };
+      default: return null;
+    }
+  };
+  if (initPayload.kind === "array" && declPayload.kind === "array") {
+    return checkInitOverrideCompatibility(initPayload.elem, declPayload.elem, resolveTy, isAllowedUser);
+  }
+  if (initPayload.kind === "set" && declPayload.kind === "set") {
+    return checkInitOverrideCompatibility(initPayload.elem, declPayload.elem, resolveTy, isAllowedUser);
+  }
+  return checkOverrideCompatibility(toKind(initPayload), declPayload, resolveTy, isAllowedUser);
+}
+
 /** Which absent sentinel an `optional` type models (`"undefined"` by default). */
 export function optAbsent(ty: Extract<Ty, { kind: "optional" }>): "undefined" | "null" {
   return ty.absent ?? "undefined";

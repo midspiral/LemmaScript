@@ -8,7 +8,7 @@
  * Layer 2 (planned): add Ty to each node
  */
 
-import type { Ty } from "./typedir.js";
+import type { TsRuntimeKind, Ty } from "./typedir.js";
 
 // ── Expressions ──────────────────────────────────────────────
 
@@ -134,6 +134,7 @@ export interface RawLet {
   mutable: boolean;
   tsType: string | null;
   type?: Ty;
+  overrideSourceKind?: TsRuntimeKind;
   init: RawExpr;
   line: number;
 }
@@ -240,6 +241,7 @@ export interface RawParam {
   name: string;
   tsType: string;
   type?: Ty;
+  overrideSourceKind?: TsRuntimeKind;
 }
 
 /** One original TS parameter, before `params` flattens it for the provers
@@ -259,6 +261,7 @@ export interface RawFunction {
 
   returnType: string;
   returnTy?: Ty;
+  returnOverrideSourceKind?: TsRuntimeKind;
   requires: string[];     // //@ annotation strings
   ensures: string[];
   contract: string[];     // //@ contract — natural-language description of intent (NOT a spec; provers ignore it)

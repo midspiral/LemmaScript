@@ -5,7 +5,7 @@
 // serialization or re-parsing with a scratch ts-morph SourceFile.
 
 import { Node, SyntaxKind, ts, type Signature, type SourceFile, type Symbol as MorphSymbol, type Type, type TypeNode, type TypeReferenceNode } from "ts-morph";
-import { optAbsent, type Ty, tyEqual } from "./typedir.js";
+import { optAbsent, type TsRuntimeKind, type Ty, tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
 
 export interface ErasedTypeParam {
@@ -165,6 +165,64 @@ export function admitsSetOrMap(type: Type): boolean {
   if (parts.length > 0) return parts.some(admitsSetOrMap);
   const sym = unwrapAliasSymbol(type.getSymbol());
   return isDefaultLibCollectionSymbol(sym) && /^(Readonly)?(Set|Map)$/.test(sym!.getName());
+}
+
+/** Classify a TypeScript `Type` into its definite JS runtime kind (if any) without
+ *  triggering full extraction or dependency discovery. Returns `null` for `any`,
+ *  `unknown`, unconstrained type parameters, mixed unions, tuples, callables, and
+ *  plain objects/records so trusted projection overrides remain allowed. */
+export function classifyTsRuntimeKind(
+  type: Type,
+  isConstEnum?: (t: Type) => boolean,
+  seen: Set<Type> = new Set(),
+): TsRuntimeKind | null {
+  if (seen.has(type)) return null;
+  if (type.isAny() || type.isUnknown() || type.isNever()) return null;
+  if (type.isTypeParameter()) {
+    const constraint = type.getConstraint();
+    if (!constraint) return null;
+    const next = new Set(seen);
+    next.add(type);
+    return classifyTsRuntimeKind(constraint, isConstEnum, next);
+  }
+  const members = type.isUnion() ? type.getUnionTypes() : [type];
+  const hasNull = members.some(m => m.isNull());
+  const hasUndef = members.some(m => m.isUndefined() || m.isVoid());
+  const nonNullish = members.filter(m => !m.isNull() && !m.isUndefined() && !m.isVoid());
+  if (nonNullish.length === 0) {
+    if (hasNull && hasUndef) return { kind: "nullish-void" };
+    if (hasNull) return { kind: "null" };
+    if (hasUndef) return { kind: "void" };
+    return null;
+  }
+  if (nonNullish.every(m => m.isString() || m.isStringLiteral())) return { kind: "string" };
+  if (nonNullish.every(m => m.isNumber() || m.isNumberLiteral() || !!isConstEnum?.(m))) return { kind: "number" };
+  if (nonNullish.every(m => m.isBigInt() || m.isBigIntLiteral())) return { kind: "bigint" };
+  if (nonNullish.every(m => m.isBoolean() || m.isBooleanLiteral())) return { kind: "boolean" };
+  if (nonNullish.length === 1) {
+    const sole = nonNullish[0];
+    const next = new Set(seen);
+    next.add(type);
+    next.add(sole);
+    if (isBuiltinArrayType(sole)) {
+      return { kind: "array", elem: classifyTsRuntimeKind(sole.getArrayElementTypeOrThrow(), isConstEnum, next) };
+    }
+    const sym = unwrapAliasSymbol(sole.getSymbol());
+    if (isDefaultLibCollectionSymbol(sym)) {
+      const args = sole.getTypeArguments();
+      if (/^(Readonly)?Set$/.test(sym!.getName()) && args.length === 1) {
+        return { kind: "set", elem: classifyTsRuntimeKind(args[0], isConstEnum, next) };
+      }
+      if (/^(Readonly)?Map$/.test(sym!.getName()) && args.length === 2) {
+        return {
+          kind: "map",
+          key: classifyTsRuntimeKind(args[0], isConstEnum, next),
+          value: classifyTsRuntimeKind(args[1], isConstEnum, next),
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {

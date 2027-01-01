@@ -8,12 +8,13 @@
 import path from "path";
 import { Project, Node, Block, CaseClause, DefaultClause, FunctionDeclaration, MethodDeclaration, PropertyDeclaration, EnumDeclaration, EnumMember, InterfaceDeclaration, SourceFile, Symbol as MorphSymbol, TypeAliasDeclaration, Type, TypeNode, SyntaxKind, Expression, ScriptTarget, VariableDeclaration, VariableDeclarationKind, ts, type CallExpression, type Signature } from "ts-morph";
 import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
-import type { Ty } from "./typedir.js";
-import { forEachTyChild, tyEqual } from "./typedir.js";
+import type { TsRuntimeKind, Ty } from "./typedir.js";
+import { checkOverrideCompatibility, forEachTyChild, tyEqual } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import { parseExpr } from "./specparser.js";
 import {
   admitsSetOrMap,
+  classifyTsRuntimeKind,
   eraseTypeText,
   extractBuiltinCollection,
   extractSetElemTy,
@@ -695,6 +696,23 @@ let _typeParamTyMap: Map<string, ErasedTypeParam> = new Map();
  *  extracted, so local `let`/`const` declarations bypass eager TS type
  *  extraction when explicitly overridden. */
 let _fnTypeOverrides: Map<string, string> = new Map();
+
+function assertValidTypeOverride(
+  label: string,
+  tsType: Type,
+  overrideText: string,
+  overrideTy: Ty,
+  line?: number,
+): TsRuntimeKind | undefined {
+  if (overrideTy.kind === "unknown") return undefined;
+  const tsKind = classifyTsRuntimeKind(tsType, t => constEnumInfo(t) !== undefined);
+  const err = checkOverrideCompatibility(tsKind, overrideTy);
+  if (err) {
+    const loc = line !== undefined ? ` at line ${line}` : "";
+    throw new Error(`Incompatible //@ type override '${overrideText}' for ${label}${loc}: ${err}`);
+  }
+  return tsKind ?? undefined;
+}
 
 function isSynthNameReserved(name: string): boolean {
   return isUserName(name) || _symbolOwners.has(name);
@@ -1589,7 +1607,11 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // replaced by the annotated backend type. Used to coerce literal unions
   // (`5 | 15 | 30` → `nat`) and other types LS can't model precisely.
   const override = firstAnnotExpr(parseAnnotations(decl), "type");
-  if (override) return { name, typeParams: tpField, kind: "alias", aliasOf: override, aliasOfTy: parseSpecType(override) };
+  if (override) {
+    const overrideTy = parseSpecType(override);
+    assertValidTypeOverride(`type '${name}'`, type, override, overrideTy, decl.getStartLineNumber());
+    return { name, typeParams: tpField, kind: "alias", aliasOf: override, aliasOfTy: overrideTy };
+  }
 
   const enumInfo = constEnumInfo(type);
   if (enumInfo) {
@@ -1801,7 +1823,18 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
     const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
       ? { isMethod: true as const } : {};
     const override = overrides?.get(prop.getName());
-    if (override) { fields.push({ name: prop.getName(), tsType: override, type: parseSpecType(override), ...optionalKey, ...isMethod }); continue; }
+    if (override) {
+      const overrideTy = parseSpecType(override);
+      assertValidTypeOverride(
+        `field '${name}.${prop.getName()}'`,
+        prop.getTypeAtLocation(locationNode),
+        override,
+        overrideTy,
+        propDecl?.getStartLineNumber(),
+      );
+      fields.push({ name: prop.getName(), tsType: override, type: overrideTy, ...optionalKey, ...isMethod });
+      continue;
+    }
 
     const propType = prop.getTypeAtLocation(locationNode);
     let tsType = typeToString(propType);
@@ -2397,7 +2430,17 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         // `//@ type <local> <Override>`.
         let tsType: string | null;
         let letType: Ty | undefined;
+        let overrideSourceKind: TsRuntimeKind | undefined;
         if (explicitOverride && parsedOverride) {
+          if (localOverride && !havocType) {
+            overrideSourceKind = assertValidTypeOverride(
+              `local '${varName}'`,
+              declType,
+              localOverride,
+              parsedOverride,
+              line,
+            );
+          }
           tsType = explicitOverride;
           letType = parsedOverride;
         } else {
@@ -2419,6 +2462,7 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
           mutable: s.getDeclarationKind() === "let",
           tsType,
           ...(letType ? { type: letType } : {}),
+          ...(overrideSourceKind ? { overrideSourceKind } : {}),
           init,
           line,
         });
@@ -2524,6 +2568,10 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         const name = sourceName(decl.getNameNode());
         const typeNode = decl.getTypeNode();
         const declT = decl.getType();
+        const forOverride = _fnTypeOverrides.get(name);
+        const overrideSourceKind = forOverride
+          ? assertValidTypeOverride(`local '${name}'`, declT, forOverride, parseSpecType(forOverride), decl.getStartLineNumber())
+          : undefined;
         const tsType = (typeNode && annotationTypeText(typeNode, declT))
           ?? typeNode?.getText() ?? typeToString(declT);
         const forTy = extractTy(declT, typeNode, currentTypeCtx({ eraseGenerics: true }));
@@ -2531,6 +2579,7 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         if (!initExpr) throw new Error(`for(...) at line ${line}: missing initializer for ${name}`);
         hoisted.push({
           kind: "let", name, mutable: true, tsType, type: forTy,
+          ...(overrideSourceKind ? { overrideSourceKind } : {}),
           init: extractExpr(initExpr as Expression),
           line: decl.getStartLineNumber(),
         });
@@ -2940,7 +2989,25 @@ function extractFunctionSignature(
   const retInfo = (() => {
     const retOverride = typeOverrideMap.get("\\result");
     if (retOverride) {
-      return { tsType: retOverride, ty: parseSpecType(retOverride) };
+      const parsedRet = parseSpecType(retOverride);
+      let returnOverrideSourceKind: TsRuntimeKind | undefined;
+      if (parsedRet.kind !== "unknown") {
+        let retCheckType = selected?.signature.getReturnType() ?? fn.getReturnType();
+        const isAsync = (fn as { isAsync?: () => boolean }).isAsync?.() ?? false;
+        const noAwait = fn.getDescendantsOfKind(SyntaxKind.AwaitExpression).length === 0;
+        if (isAsync && noAwait && retCheckType.getTypeArguments().length === 1) {
+          const sym = unwrapAliasSymbol(retCheckType.getSymbol());
+          if (sym?.getName() === "Promise") retCheckType = retCheckType.getTypeArguments()[0];
+        }
+        returnOverrideSourceKind = assertValidTypeOverride(
+          `\\result of '${fn.getName() ?? "<anonymous>"}'`,
+          retCheckType,
+          retOverride,
+          parsedRet,
+          fn.getStartLineNumber(),
+        );
+      }
+      return { tsType: retOverride, ty: parsedRet, returnOverrideSourceKind };
     }
     // `async` with no `await`: the `Promise<T>` wrapper is just the calling
     // convention (the body returns T-typed values), so unwrap to T. Gated on
@@ -3018,13 +3085,26 @@ function extractFunctionSignature(
     const paramName = p.getName();
     const paramOverride = typeOverrideMap.get(paramName);
     if (paramOverride) {
+      const parsedParam = parseSpecType(paramOverride);
+      const overrideSourceKind = assertValidTypeOverride(
+        `parameter '${paramName}'`,
+        pType,
+        paramOverride,
+        parsedParam,
+        p.getStartLineNumber(),
+      );
       let origTsType = tn
         ? erase(tn.getText())
         : erase(typeToString(pType));
       if (signatureParam.hasQuestionToken()) {
         origTsType = `${origTsType} | undefined`;
       }
-      return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
+      return [{
+        name: paramName,
+        tsType: origTsType,
+        type: parsedParam,
+        ...(overrideSourceKind ? { overrideSourceKind } : {}),
+      }];
     }
     // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
     // and aliases are preserved. Non-union nodes use the syntactic text;
@@ -3057,6 +3137,8 @@ function extractFunctionSignature(
     params,
     returnType: retInfo.tsType,
     returnTy: retInfo.ty,
+    ...("returnOverrideSourceKind" in retInfo && retInfo.returnOverrideSourceKind
+      ? { returnOverrideSourceKind: retInfo.returnOverrideSourceKind } : {}),
     requires: listExprs("requires"),
     ensures: listExprs("ensures"),
     contract: listExprs("contract"),
@@ -3106,6 +3188,7 @@ function extractFunctionInner(fn: FunctionDeclaration | MethodDeclaration, paren
     params: sig.params,
     returnType: sig.returnType,
     returnTy: sig.returnTy,
+    ...(sig.returnOverrideSourceKind ? { returnOverrideSourceKind: sig.returnOverrideSourceKind } : {}),
     requires: sig.requires,
     ensures: sig.ensures,
     contract: sig.contract,
@@ -3680,7 +3763,17 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       classFields.push(prop);
       const override = fieldTypeOverride(prop);
       if (override) {
-        return { name: prop.getName(), tsType: override, type: parseSpecType(override) };
+        const overrideTy = parseSpecType(override);
+        if (overrideTy.kind !== "unknown") {
+          assertValidTypeOverride(
+            `field '${name}.${prop.getName()}'`,
+            prop.getType(),
+            override,
+            overrideTy,
+            prop.getStartLineNumber(),
+          );
+        }
+        return { name: prop.getName(), tsType: override, type: overrideTy };
       }
       const pt = prop.getType();
       return {
