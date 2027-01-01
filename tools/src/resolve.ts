@@ -429,13 +429,33 @@ function findDecl(ctx: Ctx, name: string): TypeDeclInfo | undefined {
   return declOfDotted(ctx.typeDecls, name);
 }
 
+function tyMentionsAnyUser(ty: Ty, names: ReadonlySet<string>): boolean {
+  switch (ty.kind) {
+    case "user": {
+      if (names.has(ty.name)) return true;
+      const lt = ty.name.indexOf("<");
+      if (lt < 0) return false;
+      for (const m of ty.name.slice(lt).matchAll(/(?<!\.)\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
+        if (names.has(m[1])) return true;
+      }
+      return false;
+    }
+    case "array": case "set": return tyMentionsAnyUser(ty.elem, names);
+    case "tuple": return ty.elems.some(e => tyMentionsAnyUser(e, names));
+    case "map": return tyMentionsAnyUser(ty.key, names) || tyMentionsAnyUser(ty.value, names);
+    case "optional": case "nullish": return tyMentionsAnyUser(ty.inner, names);
+    case "fn": return ty.params.some(p => tyMentionsAnyUser(p, names)) || tyMentionsAnyUser(ty.result, names);
+    default: return false;
+  }
+}
+
 /** Expand alias-kind typeDecls when the alias target is structural (array,
  *  map, set, optional, or another user type). Primitive-typed aliases like
  *  `type TaskId = number` stay as `user("TaskId")` so the generated Dafny
  *  preserves the alias name. Recursive through compound types; cycle-safe. */
-function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], typeParams?: ReadonlySet<string>, seen: Set<string> = new Set()): Ty {
   if (ty.kind === "user") {
-    if (seen.has(ty.name)) return ty;
+    if (typeParams?.has(ty.name) || seen.has(ty.name)) return ty;
     const dot = ty.name.lastIndexOf(".");
     const enumDecl = typeDecls.find(d => d.name === ty.name.slice(0, dot));
     if (dot > 0 && enumDecl?.constEnumMembers?.some(m => m.name === ty.name.slice(dot + 1))) return { kind: "int" };
@@ -450,13 +470,17 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
         return ty;
       }
       if (target.kind === "array" || target.kind === "map" || target.kind === "set" || target.kind === "optional" || target.kind === "nullish" || target.kind === "user") {
-        return expandAlias(target, typeDecls, new Set([...seen, ty.name]));
+        // The alias definition is in module scope, outside the caller's type
+        // parameters. Refuse expansion if its body would be captured by `<T>`.
+        const expanded = expandAlias(target, typeDecls, undefined, new Set([...seen, ty.name]));
+        if (typeParams?.size && tyMentionsAnyUser(expanded, typeParams)) return ty;
+        return expanded;
       }
     }
     return ty;
   }
   if (ty.kind === "optional") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, typeParams, seen);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") {
       const mergedNull = optAbsent(ty) === "null" || optAbsent(expanded) === "null";
@@ -467,15 +491,15 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
     return { ...ty, inner: expanded };
   }
   if (ty.kind === "nullish") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, typeParams, seen);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") return { kind: "nullish", inner: expanded.inner };
     return { kind: "nullish", inner: expanded };
   }
-  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen)) };
-  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
+  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, typeParams, seen) };
+  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, typeParams, seen)) };
+  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, typeParams, seen) };
+  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, typeParams, seen), value: expandAlias(ty.value, typeDecls, typeParams, seen) };
   return ty;
 }
 
@@ -578,7 +602,7 @@ function quantifierScope(e: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx
     get ty(): Ty {
       // An explicit int must keep negative witnesses.
       return ty ??= e.varType !== null
-        ? parseSpecType(e.varType)
+        ? expandAlias(parseSpecType(e.varType), ctx.typeDecls, ctx.typeParams)
         : inferQuantVarType(name, e.body, ctx) ?? { kind: "int" };
     },
   };
@@ -2246,10 +2270,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return resolveSpreadSegment(e.expr, ctx);
 
     case "emptyCollection": {
-      const ty = e.type ?? parseSpecType(e.tsType);
-      const setTy = expandAlias(ty, ctx.typeDecls);
+      const ty = expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls, ctx.typeParams);
       const hasInitElems = !!(e.initElems && e.initElems.length > 0);
-      const elemTy = setTy.kind === "set" ? setTy.elem : null;
+      const elemTy = ty.kind === "set" ? ty.elem : null;
       if (hasInitElems && elemTy) {
         assertSetElemHasJsValueEquality(elemTy, ctx.typeDecls);
       }
@@ -2292,7 +2315,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "havoc":
-      return { kind: "havoc", ty: e.type ?? parseSpecType(e.tsType) };
+      return { kind: "havoc", ty: expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls, ctx.typeParams) };
   }
 }
 
@@ -2756,7 +2779,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const init = collMatch && collTsType
         ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", tsType: collTsType, type: parseSpecType(collTsType), fromSpec: true }, specCtx)
         : resolveExpr(parseExpr(s.init), specCtx);
-      const ty = s.tsType ? parseSpecType(s.tsType) : init.ty;
+      const ty = s.tsType ? expandAlias(parseSpecType(s.tsType), ctx.typeDecls, ctx.typeParams) : init.ty;
       return [{ kind: "ghostLet", name: s.name, ty, init }, extend(ctx.env, s.name, ty)];
     }
 
