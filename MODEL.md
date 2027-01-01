@@ -30,8 +30,9 @@ Arrays, records, `Map`, and `Set` are modeled as immutable values (`seq`, `datat
 - **Checked (best-effort):** An intra-procedural alias pass rejects obvious live-alias mutations within a function (e.g., `const b = a; b.push(1); return a.length;`).
 - **Assumed:**
   - **Call boundaries:** Callers do not pass aliased mutable arguments, rely on a callee's in-place mutation of an argument while reading the old binding, or mutate an object returned inside a container through a surviving alias.
-  - **Container-held aliasing:** Mutating an object/array also stored inside another array, record, `Map`, or `Set` is not modeled as updating the outer container.
+  - **Container-held aliasing:** Mutating a value also stored inside an array, record, `Map`, or `Set` is not modeled as updating the outer container.
   - **Mutable closure captures:** Closures model values captured at creation time, not later mutations to outer variables.
+  - **Module-level `const` bindings:** Local and imported `const` values are modeled as deeply immutable and fixed at their initializer; later mutations (e.g., from top-level statements, unselected functions, other modules, or aliases) are not modeled.
   - **Mutation during `for..of`:** Mutating or resizing the iterated collection inside `for..of` is unmodeled.
 
 ### Structural Equality & Collection Order
