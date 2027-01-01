@@ -309,7 +309,7 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
   if (first.kind === "return") return first.value;
   if (first.kind === "let" && !first.mutable) {
     const body = flattenLambdaBody(rest);
-    return body === null ? null : { kind: "let", name: first.name, value: first.value, body };
+    return body === null ? null : { kind: "let", name: first.name, ...(first.ascribe ? { type: first.type } : {}), value: first.value, body };
   }
   if (first.kind === "if") {
     const thenTerminates = flattenLambdaBody(first.then);
@@ -2586,10 +2586,42 @@ function transformDecreasesExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
+// Variables assigned a non-`nat` RHS in the current method body (forces `: nat` on Dafny `let`).
+let _nonNatAssigned: Set<string> = new Set();
 // Type parameters in scope for the currently lowered function/method/extern (#435).
 let _typeParams: ReadonlySet<string> = new Set();
 const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
   new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
+
+function collectNonNatAssigned(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Set<string> {
+  const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+  const out = new Set<string>();
+  const visitExpr = (e: TExpr): void => {
+    if (e.kind === "lambda") e.body.forEach(visitStmt);
+    else forEachTExprChild(e, visitExpr);
+  };
+  const visitStmt = (s: TStmt): void => {
+    if (s.kind === "assign" && unwrapAlias(s.value.ty, resolveAliasTy).kind !== "nat") {
+      out.add(s.target);
+    }
+    forEachTStmtChild(s, visitExpr, visitStmt, false);
+  };
+  stmts.forEach(visitStmt);
+  return out;
+}
+
+/** Whether a local `let` needs an explicit `: T` ascription so Dafny/Lean
+ *  enforces `s.ty` rather than inferring a wider or incompatible type from the
+ *  initializer. Scalar `nat` locals initialized and only reassigned with `nat`
+ *  expressions (e.g. loop counters) stay bare to avoid diff churn. */
+function needsLetAscribe(s: TStmt & { kind: "let" }, typeDecls: TypeDeclInfo[]): boolean {
+  if (s.ty.kind === "unknown") return false;
+  const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+  if (s.overridden && !tyEqual(s.ty, s.init.ty)) return true;
+  if (!containsNat(s.ty, resolveAliasTy)) return false;
+  if (unwrapAlias(s.ty, resolveAliasTy).kind !== "nat") return true;
+  return unwrapAlias(s.init.ty, resolveAliasTy).kind !== "nat" || _nonNatAssigned.has(s.name);
+}
 
 /** Look up the declared field type and union-owner tags reached by walking
  *  `fields` from `rootTy`. */
@@ -2662,6 +2694,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
   switch (s.kind) {
     case "let": {
       _varTypes.set(s.name, s.ty);
+      const ascribe = needsLetAscribe(s, typeDecls) ? { ascribe: true as const } : {};
       // Whole-init havoc: emit directly, no lifting
       if (s.init.kind === "havoc") {
         return [{ kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: { kind: "havoc", type: s.init.ty } }];
@@ -2672,7 +2705,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const popOrShiftLet = lowerArrayPopOrShift(s.init, "value");
       if (popOrShiftLet) {
         return [
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: popOrShiftLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: popOrShiftLet.result },
           ...popOrShiftLet.writeStmts,
         ];
       }
@@ -2680,7 +2713,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (spliceLet) {
         return [
           ...spliceLet.binds,
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: spliceLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: spliceLet.result },
           ...spliceLet.writeStmts,
         ];
       }
@@ -2732,7 +2765,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr }];
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: expr }];
     }
 
     case "assign": {
@@ -3238,7 +3271,8 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         // immutable pure locals so Lean enforces the Nat type rather than silently
         // inferring Int (#429).
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
-        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        const type = (_opts.backend === "lean" && containsNat(s.ty, resolveAliasTy)) || needsLetAscribe(s, typeDecls)
+          ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
@@ -3537,6 +3571,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
+    _nonNatAssigned = new Set();
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // Preserve `\result` on Dafny pure defs so the emitter can bind a named
@@ -3561,6 +3596,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
+      _nonNatAssigned = collectNonNatAssigned(fn.body, mod.typeDecls);
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in
       // inline mode or substitute `fn(args)` in companion-lemma mode.
@@ -3685,6 +3721,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _forofCounters.clear();
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+    _nonNatAssigned = pureDefNames.has(fn.name) ? new Set() : collectNonNatAssigned(fn.body, mod.typeDecls);
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
@@ -3738,6 +3775,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      _nonNatAssigned = collectNonNatAssigned(fn.body, mod.typeDecls);
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);

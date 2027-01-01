@@ -32,7 +32,7 @@ method dodgeTakenName(n: int) returns (res: int)
   ensures (res >= 0)
 {
   var acc := 0;
-  var i_2 := n;
+  var i_2: nat := n;
   var i_3 := 0;
   while (i_3 < n)
     invariant (i_3 <= n)

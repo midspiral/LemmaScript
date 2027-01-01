@@ -696,6 +696,60 @@ let _typeParamTyMap: Map<string, ErasedTypeParam> = new Map();
  *  extraction when explicitly overridden. */
 let _fnTypeOverrides: Map<string, string> = new Map();
 
+type PrimTag = "string" | "number" | "bigint" | "boolean";
+
+let _deferredOverrideChecks: { tag: PrimTag; override: string; overrideTy: Ty; context: string }[] = [];
+
+/** Return the runtime JS primitive tag when every non-nullish value of `t`
+ *  unconditionally has that `typeof` result, or `null` otherwise. */
+function tsPrimitiveTag(t: Type, seen: Set<Type> = new Set()): PrimTag | null {
+  if (t.isAny() || t.isUnknown() || t.isNever() || seen.has(t)) return null;
+  if (t.isTypeParameter()) {
+    const c = t.getConstraint();
+    if (!c) return null;
+    seen.add(t);
+    return tsPrimitiveTag(c, seen);
+  }
+  if (t.isUnion()) {
+    const parts = t.getUnionTypes().filter(m => !m.isUndefined() && !m.isNull());
+    if (parts.length === 0) return null;
+    const first = tsPrimitiveTag(parts[0]!, seen);
+    return first && parts.every(m => tsPrimitiveTag(m, seen) === first) ? first : null;
+  }
+  if (t.isString() || t.isStringLiteral() || t.isTemplateLiteral()) return "string";
+  if (t.isNumber() || t.isNumberLiteral() || constEnumInfo(t) !== undefined) return "number";
+  if (t.isBigInt() || t.isBigIntLiteral()) return "bigint";
+  if (t.isBoolean() || t.isBooleanLiteral()) return "boolean";
+  return null;
+}
+
+function matchesPrimitiveTag(tag: PrimTag, ty: Ty): boolean {
+  switch (tag) {
+    case "string": return ty.kind === "string";
+    case "number": return ((ty.kind === "int" || ty.kind === "nat") && !ty.big) || ty.kind === "real";
+    case "bigint": return (ty.kind === "int" || ty.kind === "nat") && !!ty.big;
+    case "boolean": return ty.kind === "bool";
+  }
+}
+
+/** Reject `//@ type` overrides that change a definite TS primitive into an
+ *  incompatible runtime type. User-named overrides are deferred until
+ *  `typeDecls` is complete so aliases, unions, and records resolve accurately. */
+function checkPrimitiveOverride(getTsType: () => Type, override: string, overrideTy: Ty, context: string): Ty {
+  const inner = (overrideTy.kind === "optional" || overrideTy.kind === "nullish") ? overrideTy.inner : overrideTy;
+  if (inner.kind === "unknown") return overrideTy;
+  const tag = tsPrimitiveTag(getTsType());
+  if (!tag) return overrideTy;
+  if (inner.kind === "user") {
+    _deferredOverrideChecks.push({ tag, override, overrideTy: inner, context });
+    return overrideTy;
+  }
+  if (!matchesPrimitiveTag(tag, inner)) {
+    throw new Error(`${context}: //@ type override '${override}' is incompatible with TypeScript type '${tag}'`);
+  }
+  return overrideTy;
+}
+
 function isSynthNameReserved(name: string): boolean {
   return isUserName(name) || _symbolOwners.has(name);
 }
@@ -1589,7 +1643,9 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // replaced by the annotated backend type. Used to coerce literal unions
   // (`5 | 15 | 30` → `nat`) and other types LS can't model precisely.
   const override = firstAnnotExpr(parseAnnotations(decl), "type");
-  if (override) return { name, typeParams: tpField, kind: "alias", aliasOf: override, aliasOfTy: parseSpecType(override) };
+  if (override) {
+    return { name, typeParams: tpField, kind: "alias", aliasOf: override, aliasOfTy: checkPrimitiveOverride(() => type, override, parseSpecType(override), `type ${name}`) };
+  }
 
   const enumInfo = constEnumInfo(type);
   if (enumInfo) {
@@ -1801,7 +1857,11 @@ function extractRecord(name: string, type: Type, locationNode: Node, overrides?:
     const isMethod = propDecl && (Node.isMethodDeclaration(propDecl) || Node.isMethodSignature(propDecl))
       ? { isMethod: true as const } : {};
     const override = overrides?.get(prop.getName());
-    if (override) { fields.push({ name: prop.getName(), tsType: override, type: parseSpecType(override), ...optionalKey, ...isMethod }); continue; }
+    if (override) {
+      const overrideTy = checkPrimitiveOverride(() => prop.getTypeAtLocation(locationNode), override, parseSpecType(override), `${name}.${prop.getName()}`);
+      fields.push({ name: prop.getName(), tsType: override, type: overrideTy, ...optionalKey, ...isMethod });
+      continue;
+    }
 
     const propType = prop.getTypeAtLocation(locationNode);
     let tsType = typeToString(propType);
@@ -2350,6 +2410,8 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         const explicitOverride = havocType ?? localOverride;
         const parsedOverride = explicitOverride ? parseSpecType(explicitOverride) : undefined;
         const declType = d.getType();
+        const fnOverride = !havocType ? _fnTypeOverrides.get(varName) : undefined;
+        if (fnOverride) checkPrimitiveOverride(() => declType, fnOverride, parsedOverride ?? parseSpecType(fnOverride), `local '${varName}'`);
         const stmtCtx = currentTypeCtx({ eraseGenerics: true });
         const annotationNode = d.getTypeNode();
         let init: RawExpr;
@@ -2524,6 +2586,8 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         const name = sourceName(decl.getNameNode());
         const typeNode = decl.getTypeNode();
         const declT = decl.getType();
+        const forOverride = _fnTypeOverrides.get(name);
+        if (forOverride) checkPrimitiveOverride(() => declT, forOverride, parseSpecType(forOverride), `local '${name}'`);
         const tsType = (typeNode && annotationTypeText(typeNode, declT))
           ?? typeNode?.getText() ?? typeToString(declT);
         const forTy = extractTy(declT, typeNode, currentTypeCtx({ eraseGenerics: true }));
@@ -2583,6 +2647,8 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
         if (decl) {
           name = sourceName(decl.getNameNode());
           rawName = decl.getNameNode().getText();
+          const forInOverride = _fnTypeOverrides.get(name);
+          if (forInOverride) checkPrimitiveOverride(() => decl.getType(), forInOverride, parseSpecType(forInOverride), `for...in binding '${name}'`);
         }
       }
       const iterable = extractExpr(s.getExpression());
@@ -2940,7 +3006,16 @@ function extractFunctionSignature(
   const retInfo = (() => {
     const retOverride = typeOverrideMap.get("\\result");
     if (retOverride) {
-      return { tsType: retOverride, ty: parseSpecType(retOverride) };
+      const ty = checkPrimitiveOverride(() => {
+        let orig = selected?.signature.getReturnType() ?? fn.getReturnType();
+        const isAsync = (fn as { isAsync?: () => boolean }).isAsync?.() ?? false;
+        if (isAsync && fn.getDescendantsOfKind(SyntaxKind.AwaitExpression).length === 0) {
+          const args = orig.getTypeArguments();
+          if (args.length === 1) orig = args[0]!;
+        }
+        return orig;
+      }, retOverride, parseSpecType(retOverride), `${fn.getName() ?? "<anonymous>"} (\\result)`);
+      return { tsType: retOverride, ty };
     }
     // `async` with no `await`: the `Promise<T>` wrapper is just the calling
     // convention (the body returns T-typed values), so unwrap to T. Gated on
@@ -3018,13 +3093,14 @@ function extractFunctionSignature(
     const paramName = p.getName();
     const paramOverride = typeOverrideMap.get(paramName);
     if (paramOverride) {
+      const parsedParam = checkPrimitiveOverride(() => pType, paramOverride, parseSpecType(paramOverride), `${fn.getName() ?? "<anonymous>"}(${paramName})`);
       let origTsType = tn
         ? erase(tn.getText())
         : erase(typeToString(pType));
       if (signatureParam.hasQuestionToken()) {
         origTsType = `${origTsType} | undefined`;
       }
-      return [{ name: paramName, tsType: origTsType, type: parseSpecType(paramOverride) }];
+      return [{ name: paramName, tsType: origTsType, type: parsedParam }];
     }
     // Syntactic union nodes go through _tsTypeFromUnionNode so synth fires
     // and aliases are preserved. Non-union nodes use the syntactic text;
@@ -3130,6 +3206,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     _checkSynthCollisions = false;
     _inFunctionExtraction = false;
     _fnTypeOverrides = new Map();
+    _deferredOverrideChecks = [];
     _collapsedUnionMap = new Map();
     _symbolOwners = new Map();
     _localTypeSymbols = new Map();
@@ -3149,6 +3226,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   _switchBreakCounter = 0;
   _lexicalNames = null;
   _typeParamTyMap = new Map();
+  _deferredOverrideChecks = [];
   // Seed the fresh-name check (names.ts) before anything mints: every
   // Identifier token in the module, a deliberate over-approximation.
   setUserNames(new Set(sourceFile.getDescendantsOfKind(SyntaxKind.Identifier).map(i => i.getText())));
@@ -3680,7 +3758,7 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
       classFields.push(prop);
       const override = fieldTypeOverride(prop);
       if (override) {
-        return { name: prop.getName(), tsType: override, type: parseSpecType(override) };
+        return { name: prop.getName(), tsType: override, type: checkPrimitiveOverride(() => prop.getType(), override, parseSpecType(override), `${name}.${prop.getName()}`) };
       }
       const pt = prop.getType();
       return {
@@ -4438,6 +4516,30 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // Clear the synth-union accumulator so typeToString reverts to plain
   // union stringification outside of an extractModule call.
   _synthArrayUnions = null;
+
+  for (const check of _deferredOverrideChecks) {
+    let cur: Ty = check.overrideTy;
+    const seen = new Set<string>();
+    while (cur.kind === "user" && !seen.has(cur.name)) {
+      seen.add(cur.name);
+      const base = cur.name.includes("<") ? cur.name.slice(0, cur.name.indexOf("<")) : cur.name;
+      const seg = base.slice(base.lastIndexOf(".") + 1);
+      const d = typeDecls.find(t => t.name === base) ?? typeDecls.find(t => t.name === seg);
+      if (!d) break;
+      if (d.kind === "alias" && d.aliasOfTy) {
+        cur = (d.aliasOfTy.kind === "optional" || d.aliasOfTy.kind === "nullish") ? d.aliasOfTy.inner : d.aliasOfTy;
+      } else if (d.kind === "string-union") {
+        cur = { kind: "string" };
+      } else if (d.kind === "record" || d.kind === "discriminated-union") {
+        throw new Error(`${check.context}: //@ type override '${check.override}' is incompatible with TypeScript type '${check.tag}'`);
+      } else {
+        break;
+      }
+    }
+    if (cur.kind !== "user" && cur.kind !== "unknown" && !matchesPrimitiveTag(check.tag, cur)) {
+      throw new Error(`${check.context}: //@ type override '${check.override}' is incompatible with TypeScript type '${check.tag}'`);
+    }
+  }
 
   checkAnnotationsRead(sourceFile);
 

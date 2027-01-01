@@ -133,7 +133,9 @@ export class LexicalNames {
           const fresh = this.fresh(name);
           emitted = fresh;
           this.renamed.set(symbol.compilerSymbol, fresh);
-          this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
+          if (!parameterClash && !owner && !Node.isForInStatement(decl.getParent()?.getParent())) {
+            this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
+          }
         }
         locals.push({ name: emitted, scope });
         bound.add(emitted);

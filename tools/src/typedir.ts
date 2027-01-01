@@ -212,7 +212,7 @@ export type TExpr =
 // ── Statements ───────────────────────────────────────────────
 
 export type TStmt =
-  | { kind: "let"; name: string; ty: Ty; mutable: boolean; init: TExpr }
+  | { kind: "let"; name: string; ty: Ty; mutable: boolean; overridden?: true; init: TExpr }
   | { kind: "assign"; target: string; value: TExpr; ownerVariants?: (string | undefined)[] }
   | { kind: "return"; value: TExpr }
   | { kind: "break" }
