@@ -448,16 +448,15 @@ function emitMethodCall(objTy: Ty, method: string, monadic: boolean, obj: string
 
 // ── Expression emission ─────────────────────────────────────
 
-// Some Lean term forms extend their body as far as possible: `∀`/`∃` bodies,
-// and `if`/`let` tails. As an operator operand they would swallow the operator
-// — `(if c then 1 else 0) + r` written bare parses as `if c then 1 else (0 + r)`.
+// Some Lean term forms extend their body as far as possible: `∀`/`∃` bodies
+// and `if` tails. As an operator operand they would swallow the operator —
+// `(if c then 1 else 0) + r` written bare parses as `if c then 1 else (0 + r)`.
 // Wrap these forms in parens so the operand is closed before the operator.
-// (`match` self-parenthesizes in `emitExpr`, and other forms close via
+// (`match` and `let` self-parenthesize in `emitExpr`, and other forms close via
 // precedence, so neither needs wrapping here.)
 function wrapOperand(sub: Expr, parentPrec?: number): string {
   const inner = emitExpr(sub, parentPrec);
-  return (sub.kind === "forall" || sub.kind === "exists" ||
-          sub.kind === "if" || sub.kind === "let")
+  return (sub.kind === "forall" || sub.kind === "exists" || sub.kind === "if")
     ? `(${inner})` : inner;
 }
 
@@ -495,7 +494,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (!e.args || e.args.length === 0) return head;
       const args = e.args.map(a => {
         const s = emitExpr(a);
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || s.startsWith("-")) ? `(${s})` : s;
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || s.startsWith("-")) ? `(${s})` : s;
       });
       return `${head} ${args.join(" ")}`;
     }
@@ -505,7 +504,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "arrayRange": return `((Array.range ${emitExpr(e.length)}).map Int.ofNat)`;
     case "seqDistinct": {
       const s = emitExpr(e.expr);
-      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "let" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+      const arg = (e.expr.kind === "binop" || e.expr.kind === "unop" || e.expr.kind === "implies" || e.expr.kind === "app" || e.expr.kind === "methodCall" || e.expr.kind === "if" || e.expr.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       return `${arg}.toList.eraseDups.toArray`;
     }
     case "tupleLiteral":
@@ -539,12 +538,12 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       while (unwrapObj.kind === "record" && unwrapObj.spread && unwrapObj.fields.length === 0) {
         unwrapObj = unwrapObj.spread;
       }
-      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if" || unwrapObj.kind === "let";
+      const wrap = unwrapObj.kind === "binop" || unwrapObj.kind === "app" || unwrapObj.kind === "methodCall" || unwrapObj.kind === "if";
       const receiver = wrap ? `(${obj})` : obj;
       if (e.fnField) {
         const fnArgs = e.args.map(a => {
           const s = emitExpr(a);
-          return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+          return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
         });
         const target = `${receiver}.${escapeName(e.method)}`;
         return fnArgs.length === 0 ? `(${target} ())` : `(${target} ${fnArgs.join(" ")})`;
@@ -568,7 +567,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
         } finally {
           _boolCtx = prevBoolCtx;
         }
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || rendered.startsWith("-"))
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "match" || rendered.startsWith("-"))
           ? `(${rendered})` : rendered;
       });
       return emitMethodCall(e.objTy, e.method, e.monadic, receiver, args);
@@ -592,7 +591,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       if (e.expr.kind === "num" || e.expr.kind === "bigint") return `-${e.expr.value}`;
       const inner = emitExpr(e.expr);
       const needsParen = e.expr.kind !== "var" && e.expr.kind !== "toInt" &&
-        e.expr.kind !== "field" && e.expr.kind !== "index" && e.expr.kind !== "match";
+        e.expr.kind !== "field" && e.expr.kind !== "index" && e.expr.kind !== "match" && e.expr.kind !== "let";
       return needsParen ? `(-(${inner}))` : `(-${inner})`;
     }
 
@@ -679,7 +678,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // A bare negative literal argument (`f -7 2`) parses as subtraction in Lean.
       const args = e.args.map(a => {
         const s = emitExpr(a);
-        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "let" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
+        return (a.kind === "binop" || a.kind === "unop" || a.kind === "implies" || a.kind === "app" || a.kind === "methodCall" || a.kind === "if" || a.kind === "match" || s.startsWith("-")) ? `(${s})` : s;
       });
       // Datatype constructor (tagged by transform): Lean needs the qualified name
       // `BaseType.variant`; a bare `variant` is an unknown identifier. (Dafny keeps
@@ -771,7 +770,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const arr = emitExpr(e.arr);
       // Parenthesize a low-precedence array expr (e.g. a function application)
       // so the index binds to the whole thing, not its last token.
-      const wrap = e.arr.kind === "app" || e.arr.kind === "binop" || e.arr.kind === "methodCall" || e.arr.kind === "if" || e.arr.kind === "let" || e.arr.kind === "unop";
+      const wrap = e.arr.kind === "app" || e.arr.kind === "binop" || e.arr.kind === "methodCall" || e.arr.kind === "if" || e.arr.kind === "unop";
       return `${wrap ? `(${arr})` : arr}[${emitExpr(e.idx)}]!`;
     }
 
@@ -849,11 +848,12 @@ function emitExpr(e: Expr, parentPrec?: number): string {
     case "exists": return `∃ ${escapeName(e.var)} : ${tyToLean(e.type)}, ${emitExpr(e.body)}`;
 
     case "let": {
+      // Always parenthesize inline lets — Lean parses `let` tails greedily and
+      // relies on indentation without `;`, so a bare multiline `let` inside an
+      // operator, call, `if`, or spec clause breaks layout or parsing.
+      // Block-level pure `def` bodies go through `emitPureExpr` instead.
       const letName = escapeName(e.name);
-      if (e.name.startsWith("_cmp") || e.name.startsWith("_nullish") || e.name.startsWith("_truthy")) {
-        return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
-      }
-      return `let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}\n${emitExpr(e.body)}`;
+      return `(let ${letName}${e.type ? ` : ${tyToLean(e.type)}` : ""} := ${emitExpr(e.value)}; ${emitExpr(e.body)})`;
     }
     default: throw new Error(`Unsupported Lean expression: ${(e as Expr).kind}`);
   }

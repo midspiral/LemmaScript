@@ -72,8 +72,7 @@ method topologicalSort (nodeIds : Array String) (deps : Std.HashMap String (Std.
     do
       let _id_idx3 : Nat := _id_idx3
       let id := nodeIds[_id_idx3]!
-      if if inDegree.contains id then let _value := inDegree[id]!
-_value == 0 else false then
+      if if inDegree.contains id then (let _value := inDegree[id]!; _value == 0) else false then
         assertGadget (¬(enqueued.contains id))
         queue := queue ++ #[id]
         enqueued := enqueued.insert id
