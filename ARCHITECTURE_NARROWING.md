@@ -16,9 +16,12 @@ TypeScript narrows types **by control flow**. After `if (x !== undefined)`,
 inside the then-branch, `x` has type `T` instead of `T | undefined`. The
 same identifier carries different types in different scopes.
 
-In Dafny and Lean, the binding for `x` keeps its declared type. The
-translation can bind the payload in a match arm or read it from storage
-where the verifier can prove that it is present.
+Dafny and Lean have single-typed bindings: `x` stays `Option<T>` for its
+entire scope, so narrowed uses of `x` cannot be emitted as bare `x`.
+Instead, the translation lowers narrowing at the use sites in one of two
+ways — either by binding the unwrapped payload in a match arm
+(`match x { case Some(i_x_val) => i_x_val + 1 }`) or by projecting from
+storage under a guard that proves `x` is present (`if x.Some? { x.value + 1 }`).
 
 ## Guard order
 
