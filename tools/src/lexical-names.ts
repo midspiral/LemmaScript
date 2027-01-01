@@ -133,7 +133,7 @@ export class LexicalNames {
           rawScope.getAncestors().includes(l.rawScope) &&
           (!Node.isForStatement(rawScope) || l.start < decl.getStart()));
         let emitted = name;
-        if (symbol && ((mayCapture ? outer : moduleNames).has(name) || parameterClash || localClash
+        if (symbol && ((mayCapture ? outer : moduleNames).has(name) || parameterClash || localClash || localShadow
             || (owner && receiverMentions(owner, name)))) {
           const fresh = this.fresh(name);
           emitted = fresh;

@@ -1719,12 +1719,16 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // body — e.g. a `switch`'s variant fields — resolve. A bare `[]` left a
       // discriminated-union switch in a lambda with binderless patterns.
       const prevInWhileCond = _inWhileCond;
+      const prevVarTypes = _varTypes;
       _inWhileCond = false;
+      _varTypes = new Map(prevVarTypes);
+      for (const p of e.params) _varTypes.set(p.name, p.ty);
       let body: Stmt[];
       try {
         body = transformStmts(e.body, _typeDecls);
       } finally {
         _inWhileCond = prevInWhileCond;
+        _varTypes = prevVarTypes;
       }
       // Flatten an if/let/return-shaped multi-statement body into a single
       // `return <expr>` so both backends' single-return-lambda fast path emits
@@ -2401,12 +2405,15 @@ function eliminateTopLevelContinue(stmts: Stmt[]): Stmt[] {
 }
 
 function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
-  const result: Stmt[] = [];
-  let i = 0;
-  while (i < stmts.length) {
-    const s = stmts[i];
-    // Transform for-of → for-in over range
-    if (s.kind === "forof") {
+  const prevVarTypes = _varTypes;
+  _varTypes = new Map(prevVarTypes);
+  try {
+    const result: Stmt[] = [];
+    let i = 0;
+    while (i < stmts.length) {
+      const s = stmts[i];
+      // Transform for-of → for-in over range
+      if (s.kind === "forof") {
       const headName = s.names[0];
       const headTy = s.nameTypes[0] ?? { kind: "unknown" as const };
       const iterExpr = transformExpr(s.iterable);
@@ -2470,8 +2477,16 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
       const arrSize: Expr = { kind: "field", obj: seq, field: "size", intrinsic: true };
       // Auto-add bound invariant: idx ≤ bound (always true for range loops)
       const boundInv: Expr = { kind: "binop", op: "≤", left: idxVar, right: arrSize };
-      const bodyStmts = insertIncrementBeforeContinue(
-        eliminateTopLevelContinue(transformStmts(s.body, typeDecls)), idxName);
+      const savedVarTypes = _varTypes;
+      _varTypes = new Map(savedVarTypes);
+      for (const b of perIter) if (b.kind === "let") _varTypes.set(b.name, b.type);
+      let bodyStmts: Stmt[];
+      try {
+        bodyStmts = insertIncrementBeforeContinue(
+          eliminateTopLevelContinue(transformStmts(s.body, typeDecls)), idxName);
+      } finally {
+        _varTypes = savedVarTypes;
+      }
       result.push({
         kind: "forin", idx: idxName, bound: arrSize,
         invariants: [boundInv, ...s.invariants.map(transformSpecExpr)],
@@ -2484,6 +2499,9 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
     i++;
   }
   return result;
+  } finally {
+    _varTypes = prevVarTypes;
+  }
 }
 
 let _liftCounter = 0;
@@ -3114,6 +3132,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const path = asTAccessPath(s.scrutinee);
       if (path) {
         const replaced = replacePathInTStmts(s.someBody, path, s.binder, s.binderTy);
+        const prevVarTypes = _varTypes;
+        _varTypes = new Map(prevVarTypes);
         _varTypes.set(s.binder, s.binderTy);
         _writeBackFrames.push(makeUnwrapFrame(s.binder, path.rootVar, path.fields));
         let someBody: Stmt[];
@@ -3121,6 +3141,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           someBody = transformStmts(replaced, typeDecls);
         } finally {
           _writeBackFrames.pop();
+          _varTypes = prevVarTypes;
         }
         let patternBinder = s.binder;
         if (collectAssignedIrTargets(someBody).has(s.binder)) {
@@ -3654,6 +3675,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
+      _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
       initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in

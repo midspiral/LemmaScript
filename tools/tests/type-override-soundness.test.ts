@@ -100,6 +100,22 @@ export function compareNestedBeforeEnclosing(flag: boolean): boolean {
   const k = 0;
   return k === 0;
 }
+
+//@ verify
+export function compareGlobalRenamedOuterShadow(flag: boolean): boolean {
+  //@ type Map nat
+  //@ requires flag
+  //@ ensures \\result
+  if (flag) {
+    const Map = 0;
+    for (const _ of [0]) {
+      const Map = "0";
+      return Map < "1";
+    }
+    return Map === 0;
+  }
+  return false;
+}
 `;
   const ok = verifyDafny(trueSrc);
   assert.equal(ok.status, 0, `true postconditions should verify:\n${ok.output}\n${ok.dfy}`);
@@ -437,6 +453,24 @@ export function toRealImpure(i: number, j: number): number {
   assert.match(realOk.dfy, /var x: real := \(i as real\);/);
   assert.match(realOk.dfy, /x := \(j as real\);/);
   assert.match(realOk.dfy, /x := \(i?_t\d+ as real\);/);
+
+  // A real local in an earlier branch must not leak its type into a sibling for...of int binder.
+  const siblingRealOk = verifyDafny(`//@ verify
+export function siblingRealThenForOf(flag: boolean, xs: number[]): number {
+  if (flag) {
+    const x = 1.5;
+    return Math.floor(x);
+  }
+  let last = 0;
+  for (let x of xs) {
+    x = 2;
+    last = x;
+  }
+  return last;
+}
+`);
+  assert.equal(siblingRealOk.status, 0, `sibling real branch must not corrupt for...of int assignment:\n${siblingRealOk.output}\n${siblingRealOk.dfy}`);
+  assert.match(siblingRealOk.dfy, /x := 2;/);
 });
 
 test("legitimate overrides remain accepted (any, unknown, real, Record->Map, nullable string-union)", () => {
