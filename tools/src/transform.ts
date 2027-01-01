@@ -8,7 +8,7 @@
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
 import { isNullishStorageTy, anyTExpr, asTAccessPath, containsNat, forEachTExprChild, forEachTStmtChild, forEachTyChild, isBigInt, optAbsent, replacePathInTExpr, replacePathInTStmts, tyEqual, unwrapAlias } from "./typedir.js";
 import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
-import { anyExpr, anyExprInStmts, bindsNameInStmts, forEachExprChild, forEachStmtChild, freeNames, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
+import { anyExpr, anyExprInStmts, bindsNameInStmts, collectIrNames, forEachExprChild, forEachStmtChild, mapExpr, mapStmt, mapStmtChildren, pWild, pCtor, pLiteral, patternBinders, patternCtor, usesNameInStmts } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
@@ -59,6 +59,7 @@ function mapLambdaBody(x: Expr & { kind: "lambda" }, name: string, f: (e: Expr) 
 function renameFreeVar(e: Expr, from: string, to: string): Expr {
   const f = (x: Expr): Expr | null => {
     if (x.kind === "var") return x.name === from ? { ...x, name: to } : x;
+    if (x.kind === "app" && x.fn === from) return { ...x, fn: to, args: x.args.map(a => mapExpr(a, f)) };
     // let-expression: `value` is in the outer scope (rename), `body` sees the
     // rebound `from` (leave it), so handle the recursion here to stop descent.
     if (x.kind === "let" && x.name === from) return { ...x, value: mapExpr(x.value, f) };
@@ -1836,7 +1837,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // with the same hint (`u` and `m.u` both give `_u_arr`). Prime this
       // match's binders past those names so the arm does not capture them.
       const read = new Set<string>();
-      for (const b of [...lowered, ...(loweredFallthrough ? [loweredFallthrough] : [])]) freeNames(b, read);
+      for (const b of [...lowered, ...(loweredFallthrough ? [loweredFallthrough] : [])]) collectIrNames(b, read, true);
       const taken = (n: string) => read.has(n);
       const arms: MatchArm[] = e.cases.map((c, i) => {
         const variant = decl?.variants?.find(v => v.name === c.variant);
@@ -1905,7 +1906,7 @@ function ensuresToMatch(e: TExpr, typeDecls: TypeDeclInfo[]): Expr | null {
 
   const fields = variant.fields;
   const raw = transformExpr(e.right);
-  const read = freeNames(raw);
+  const read = collectIrNames(raw, new Set(), true);
   const taken = (n: string) => read.has(n);
   const pattern = buildMatchPattern(variantName, fields, obj.name, taken);
   const rhs = replaceFieldAccess(raw, obj.name, fields, undefined, undefined, taken);
@@ -1929,8 +1930,8 @@ function substIntoMatch(x: Expr & { kind: "match" }, oldName: string, introduced
     for (let i = 0; i < binders.length; i++) {
       const b = binders[i];
       if (!introduced.includes(b)) continue;
-      const fresh = freshNameWhere(b, n => isUserName(n) || introduced.includes(n) || binders.includes(n) ||
-        anyExpr(body, y => y.kind === "var" && y.name === n));
+      const bodyNames = collectIrNames(body);
+      const fresh = freshNameWhere(b, n => isUserName(n) || introduced.includes(n) || binders.includes(n) || bodyNames.has(n));
       binders[i] = fresh;
       body = renameFreeVar(body, b, fresh);
     }
@@ -1999,7 +2000,7 @@ function exprPathEqual(a: Expr, b: Expr): boolean {
 /** Extract the root variable name of an access-path Expr (e.g. `m.u` → `m`). */
 function exprPathRoot(e: Expr): string | null {
   let cur = e;
-  while (cur.kind === "field") cur = cur.obj;
+  while (cur.kind === "field" || cur.kind === "checkedUnwrap") cur = cur.kind === "field" ? cur.obj : cur.expr;
   return cur.kind === "var" ? cur.name : null;
 }
 
@@ -3103,7 +3104,7 @@ function buildPureMatchArm(
 ): MatchArm | null {
   const raw = transformPureBody(body, typeDecls);
   if (!raw) return null;
-  const read = freeNames(raw);
+  const read = collectIrNames(raw, new Set(), true);
   const taken = (n: string) => read.has(n);
   const replaced = fields.length > 0 && varName
     ? replaceFieldAccess(raw, varName, fields, variant, tyBaseName(typeName), taken)

@@ -463,62 +463,39 @@ export function usesName(e: Expr, name: string): boolean {
   return anyExpr(e, _refsName(name));
 }
 
-/** Names referenced free in `e` (excluding names bound by nested `let`,
- *  `match`, `lambda`, `forall`/`exists`, or statement locals). */
-export function freeNames(e: Expr, into = new Set<string>()): Set<string> {
-  const walkExpr = (x: Expr, bound: ReadonlySet<string>): void => {
+/** Names referenced or bound in `e` that an enclosing binder must avoid.
+ *  When `skipExprMatchBinders` is set, binders introduced by nested expression
+ *  `match` arms (and their local reads) are omitted so outer union matches keep
+ *  their unprimed names while `substIntoMatch` renames colliding inner arms. */
+export function collectIrNames(e: Expr, into = new Set<string>(), skipExprMatchBinders = false): Set<string> {
+  const walkExpr = (x: Expr, matchBound: ReadonlySet<string>): void => {
     switch (x.kind) {
-      case "var": if (!bound.has(x.name)) into.add(x.name); return;
-      case "app": if (!bound.has(x.fn)) into.add(x.fn); x.args.forEach(a => walkExpr(a, bound)); return;
-      case "let": walkExpr(x.value, bound); walkExpr(x.body, new Set([...bound, x.name])); return;
-      case "forall": case "exists": walkExpr(x.body, new Set([...bound, x.var])); return;
+      case "var": if (!matchBound.has(x.name)) into.add(x.name); return;
+      case "app": if (!matchBound.has(x.fn)) into.add(x.fn); x.args.forEach(a => walkExpr(a, matchBound)); return;
+      case "let": into.add(x.name); walkExpr(x.value, matchBound); walkExpr(x.body, matchBound); return;
+      case "forall": case "exists": into.add(x.var); walkExpr(x.body, matchBound); return;
+      case "lambda": x.params.forEach(p => into.add(p.name)); walkStmts(x.body, matchBound); return;
+      case "doBlock": walkStmts(x.body, matchBound); return;
       case "match":
-        walkExpr(x.scrutinee, bound);
-        for (const a of x.arms) walkExpr(a.body, new Set([...bound, ...patternBinders(a.pattern)]));
+        walkExpr(x.scrutinee, matchBound);
+        for (const a of x.arms) {
+          const bs = patternBinders(a.pattern);
+          if (skipExprMatchBinders) walkExpr(a.body, new Set([...matchBound, ...bs]));
+          else { bs.forEach(b => into.add(b)); walkExpr(a.body, matchBound); }
+        }
         return;
-      case "lambda": walkStmts(x.body, new Set([...bound, ...x.params.map(p => p.name)])); return;
-      case "doBlock": walkStmts(x.body, bound); return;
-      default: forEachExprChild(x, c => walkExpr(c, bound)); return;
+      default: forEachExprChild(x, c => walkExpr(c, matchBound)); return;
     }
   };
-  const walkStmts = (stmts: Stmt[], outer: ReadonlySet<string>): void => {
-    const cur = new Set(outer);
+  const walkStmts = (stmts: Stmt[], matchBound: ReadonlySet<string>): void => {
     for (const s of stmts) {
-      switch (s.kind) {
-        case "let": case "let-bind": case "ghostLet":
-          walkExpr(s.value, cur); cur.add(s.name); break;
-        case "declare":
-          cur.add(s.name); break;
-        case "assign": case "bind": case "ghostAssign": {
-          const root = s.target.split(".")[0]!;
-          if (!cur.has(root)) into.add(root);
-          walkExpr(s.value, cur);
-          break;
-        }
-        case "if":
-          walkExpr(s.cond, cur); walkStmts(s.then, cur); walkStmts(s.else, cur); break;
-        case "match":
-          walkExpr(s.scrutinee, cur);
-          for (const a of s.arms) walkStmts(a.body, new Set([...cur, ...patternBinders(a.pattern)]));
-          break;
-        case "while":
-          walkExpr(s.cond, cur);
-          s.invariants.forEach(inv => walkExpr(inv, cur));
-          if (s.decreasing) walkExpr(s.decreasing, cur);
-          if (s.doneWith) walkExpr(s.doneWith, cur);
-          walkStmts(s.body, cur);
-          break;
-        case "forin": {
-          walkExpr(s.bound, cur);
-          const inner = new Set([...cur, s.idx]);
-          s.invariants.forEach(inv => walkExpr(inv, inner));
-          walkStmts(s.body, inner);
-          break;
-        }
-        default:
-          forEachStmtChild(s, c => walkExpr(c, cur), () => {});
-          break;
-      }
+      if (s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") into.add(s.name);
+      else if (s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") {
+        const root = s.target.split(".")[0]!;
+        if (!matchBound.has(root)) into.add(root);
+      } else if (s.kind === "forin") into.add(s.idx);
+      else if (s.kind === "match") s.arms.forEach(a => patternBinders(a.pattern).forEach(b => into.add(b)));
+      forEachStmtChild(s, c => walkExpr(c, matchBound), c => walkStmts([c], matchBound));
     }
   };
   walkExpr(e, new Set());

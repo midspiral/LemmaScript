@@ -530,3 +530,39 @@ test("optional path substitution keeps optional-typed reads in shared exits and 
   assert.doesNotMatch(lean, /helper _x_val\b/, lean);
   assert.doesNotMatch(lean, /score _a_val/, lean);
 });
+
+test("match binders avoid bound quantifier names in specs", () => {
+  const falseSrc = `
+    type S = { kind: "a", n: number } | { kind: "b" };
+    interface Msg { a: number[] | number }
+    function box(n: number): number { return n + 1; }
+    export function forallArray(a: number[] | number): number {
+      //@ ensures !Array.isArray(a) ==> forall(_a_val: number, box(a) === box(_a_val))
+      return 0;
+    }
+    export function existsUnused(a: number[] | number): number {
+      //@ ensures !Array.isArray(a) ==> exists(_a_val: number, a === 0)
+      return 0;
+    }
+    export function forallEnsuresUnion(x: S): number {
+      //@ ensures x.kind === "a" ==> forall(_x_n: number, x.n === _x_n)
+      let r = 0;
+      r = 0;
+      return r;
+    }
+    export function forallNestedMatch(a: number[] | number, m: Msg): number {
+      //@ ensures !Array.isArray(a) ==> forall(_a_val: number, !Array.isArray(m.a) ? box(a) === box(_a_val) : true)
+      return 0;
+    }
+  `;
+  const bad = verifyDafnyInline(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.doesNotMatch(bad.output, /resolution|type errors/i, bad.output);
+  assert.equal(bad.output.match(/Error: a postcondition could not be proved/g)?.length, 4, bad.output);
+
+  const lean = compileInline(falseSrc, "lean");
+  assert.match(lean, /\| \.NonArrayBranch _a_val' => ∀ _a_val : Int, Pure\.box _a_val' = Pure\.box _a_val/, lean);
+  assert.match(lean, /\| \.NonArrayBranch _a_val' => ∃ _a_val : Int, _a_val' = 0/, lean);
+  assert.match(lean, /\| \.a _x_n' => ∀ _x_n : Int, _x_n' = _x_n/, lean);
+  assert.match(lean, /\| \.NonArrayBranch _a_val' => ∀ _a_val : Int, \(match m\.a with \| \.NonArrayBranch _a_val'' => Pure\.box _a_val' = Pure\.box _a_val/, lean);
+});
