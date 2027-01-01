@@ -66,7 +66,17 @@ export function topLevelLet(x: number): number {
   const y = x + 1;
   return y;
 }
+
+export function hit(xs: number[]): number {
+  let n = 0;
+  if (xs.some((x, i) => x === i)) n = 1;
+  return n;
+}
 `);
+
+  // In a do block, Lean parses bare `if let` as a pattern match and rejects
+  // the type annotation on the indexed callback's source binding.
+  assert.match(def, /method hit\b[\s\S]*?\n    if \(let /, def);
 
   // Inline _safeIntegerArg emits single-line parenthesized form in both def and spec,
   // without redundant double parens from wrapOperand or app argument wrapping.
