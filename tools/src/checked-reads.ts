@@ -18,7 +18,7 @@ import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
 import { mapTExprChildren, mapTStmtChildren, optAbsent } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { builtinSpec } from "./builtins.js";
-import { declOfDotted, tyBaseName } from "./typedecls.js";
+import { declOfDotted } from "./typedecls.js";
 
 const ARITH = new Set(["+", "-", "*", "/", "%", "**"]);
 
@@ -64,7 +64,7 @@ function declField(decl: TypeDeclInfo, field: string, ofVariant: string | undefi
 
 function fieldStorageTy(ty: Ty, field: string, ofVariant: string | undefined, mod: TModule, depth = 0): Ty | null {
   if (depth > 8 || ty.kind !== "user") return null;
-  const base = tyBaseName(ty.name);
+  const base = ty.name;
   const cls = mod.classes.find(c => c.name === base);
   if (cls) return cls.fields.find(f => f.name === field)?.ty ?? null;
   const decl = declOfDotted(mod.typeDecls, base);
@@ -83,7 +83,7 @@ function fieldStorageTy(ty: Ty, field: string, ofVariant: string | undefined, mo
 function indexStorageTy(e: Extract<TExpr, { kind: "index" }>, objTy: Ty, mod: TModule, depth = 0): Ty | null {
   if (depth > 8) return null;
   if (objTy.kind === "user") {
-    const decl = declOfDotted(mod.typeDecls, tyBaseName(objTy.name));
+    const decl = declOfDotted(mod.typeDecls, objTy.name);
     if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
       return indexStorageTy(e, decl.aliasOfTy, mod, depth + 1);
     }
@@ -430,7 +430,7 @@ function rewriteFunction(fn: TFunction, className: string | null, globals: Map<s
 }
 
 function expandStorageAlias(ty: Ty, mod: TModule, seen = new Set<string>()): Ty {
-  if (ty.kind === "user" && !seen.has(ty.name)) {
+  if (ty.kind === "user" && !ty.args?.length && !seen.has(ty.name)) {
     const decl = declOfDotted(mod.typeDecls, ty.name);
     if (decl?.kind === "alias" && decl.aliasOfTy && !(decl.typeParams && decl.typeParams.length > 0)) {
       return expandStorageAlias(decl.aliasOfTy, mod, new Set([...seen, ty.name]));

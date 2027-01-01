@@ -59,11 +59,13 @@ export type SpecTy =
   | { kind: "array"; elem: SpecTy }
   | { kind: "tuple"; elems: SpecTy[] }
   | { kind: "map"; key: SpecTy; value: SpecTy }
+  | { kind: "recordMap"; key: SpecTy; value: SpecTy }
   | { kind: "set"; elem: SpecTy }
   | { kind: "optionalUndef"; inner: SpecTy }
   | { kind: "optionalNull"; inner: SpecTy }
   | { kind: "nullish"; inner: SpecTy }
   | { kind: "user"; name: string }
+  | { kind: "genericUser"; name: string; args: SpecTy[] }
   | { kind: "fn"; params: SpecTy[]; result: SpecTy }
   | { kind: "unknown" };
 
@@ -497,6 +499,8 @@ export function specTyEqual(a: SpecTy, b: SpecTy): boolean {
       return b.kind === "stringUnion" && stringSeqEqual(a.values, b.values);
     case "user":
       return b.kind === "user" && a.name === b.name;
+    case "genericUser":
+      return b.kind === "genericUser" && a.name === b.name && specTyListEqual(a.args, b.args);
     case "array":
       return b.kind === "array" && specTyEqual(a.elem, b.elem);
     case "set":
@@ -509,6 +513,8 @@ export function specTyEqual(a: SpecTy, b: SpecTy): boolean {
       return b.kind === "nullish" && specTyEqual(a.inner, b.inner);
     case "map":
       return b.kind === "map" && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
+    case "recordMap":
+      return b.kind === "recordMap" && specTyEqual(a.key, b.key) && specTyEqual(a.value, b.value);
     case "tuple":
       return b.kind === "tuple" && specTyListEqual(a.elems, b.elems);
     case "fn":
@@ -1067,12 +1073,16 @@ function parsePrimary(tokens: SpecTypeToken[], pos: number): SpecParseResult {
           if (args.length !== 1) return { kind: "err", error: name + " expects exactly 1 type argument" };
           return { kind: "ok", ty: { kind: "set", elem: args[0] }, raw: fullRaw, nextPos: cur };
         }
-        if (name === "Map" || name === "ReadonlyMap" || name === "Record") {
+        if (name === "Map" || name === "ReadonlyMap") {
           if (args.length !== 2) return { kind: "err", error: name + " expects exactly 2 type arguments" };
           return { kind: "ok", ty: { kind: "map", key: args[0], value: args[1] }, raw: fullRaw, nextPos: cur };
         }
+        if (name === "Record") {
+          if (args.length !== 2) return { kind: "err", error: name + " expects exactly 2 type arguments" };
+          return { kind: "ok", ty: { kind: "recordMap", key: args[0], value: args[1] }, raw: fullRaw, nextPos: cur };
+        }
       }
-      return { kind: "ok", ty: { kind: "user", name: fullRaw }, raw: fullRaw, nextPos: cur };
+      return { kind: "ok", ty: { kind: "genericUser", name, args }, raw: fullRaw, nextPos: cur };
     }
     if (!hasDot) {
       if (name === "number" || name === "int") return { kind: "ok", ty: { kind: "int" }, raw: name, nextPos: cur };

@@ -14,7 +14,6 @@ import { writeFileSync } from "fs";
 import type { RawFunction, RawModule } from "./rawir.js";
 import type { TFunction, TModule } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
-import { parseSpecType } from "./spec-type.js";
 import type { LscOptions } from "./config.js";
 import type { DafnyAxiomInfo, UnprobedAxiom } from "./dafny-axioms.js";
 
@@ -27,9 +26,9 @@ interface FnInfo {
 
 function renderSig(fn: RawFunction): string {
   const params = fn.params
-    .map(p => `${p.name}: ${tyToCanonical(p.type ?? parseSpecType(p.tsType))}`)
+    .map(p => `${p.name}: ${tyToCanonical(p.type)}`)
     .join(", ");
-  return `(${params}): ${tyToCanonical(fn.returnTy ?? parseSpecType(fn.returnType))}`;
+  return `(${params}): ${tyToCanonical(fn.returnTy)}`;
 }
 
 function fnToInfo(fn: RawFunction): FnInfo {
@@ -104,15 +103,11 @@ function bodyKinds(fn: TFunction): string[] {
 }
 
 function typedFn(fn: TFunction, rawFn: RawFunction | undefined, includeBodies = false) {
-  // Carry the original TS type string per parameter: Ty conflates types whose
-  // runtime shapes differ (Map<K,V> and Record<K,V> both map to kind "map"),
-  // and satellites that construct runtime values need to tell them apart.
-  const rawTsTypes = new Map((rawFn?.params ?? []).map(p => [p.name, p.tsType]));
   return {
     name: fn.name,
     exported: rawFn?.exported ?? false,
     typeParams: fn.typeParams,
-    params: fn.params.map(p => ({ ...p, tsType: rawTsTypes.get(p.name) })),
+    params: fn.params,
     returnTy: fn.returnTy,
     requires: fn.requires,
     ensures: fn.ensures,
@@ -139,7 +134,7 @@ export function buildTypedInfo(
   const rawMethods = new Map(
     raw.classes.flatMap(c => c.methods.map(m => [`${c.name}.${m.name}`, m] as const)));
   return {
-    schema: 1,
+    schema: 2,
     lemmascript: version,
     file: typed.file,
     backendDirective,

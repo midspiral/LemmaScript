@@ -32,8 +32,7 @@ import { forEachRawExprChild, walkRawStmts } from "./rawir.js";
 import type { TExpr, Ty } from "./typedir.js";
 import { tyEqual } from "./typedir.js";
 import type { TypeDeclInfo } from "./types.js";
-import { declOf, declOfDotted, tyBaseName, remainingVariant } from "./typedecls.js";
-import { parseSpecType } from "./spec-type.js";
+import { declOf, declOfDotted, remainingVariant } from "./typedecls.js";
 import { isMutatingMethodName, isResizingMethodName, isKeyRemovingMethodName } from "./builtins.js";
 import {
   presentFact,
@@ -245,7 +244,7 @@ export function synthVariantPayloadTy(ty: Ty, variant: string, typeDecls: readon
   if (ty.kind !== "user") return null;
   const decl = findSynthArrayUnion(ty.name, typeDecls);
   const f = decl?.variants?.find(v => v.name === variant)?.fields[0];
-  return f ? (f.type ?? parseSpecType(f.tsType)) : null;
+  return f ? f.type : null;
 }
 
 /** Narrow a pure access path to a union variant in `state`. For synth
@@ -311,7 +310,7 @@ function discriminantVariantWhen(cond: TExpr, truth: boolean, ctx: FlowCtx): Nar
   if (!path) return null;
   const matches = truth === (cond.op === "===");
   if (matches) return { path, narrowedTy: field.obj.ty, variant: label.value };
-  const decl = declOfDotted(ctx.typeDecls, tyBaseName(field.obj.ty.name));
+  const decl = declOfDotted(ctx.typeDecls, field.obj.ty.name);
   const rem = decl?.discriminant === field.field ? remainingVariant(decl, [label.value]) : undefined;
   return rem ? { path, narrowedTy: field.obj.ty, variant: rem.name } : null;
 }

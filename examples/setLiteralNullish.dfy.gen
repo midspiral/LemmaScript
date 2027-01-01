@@ -4,8 +4,6 @@ datatype Option<T> = None | Some(value: T)
 
 datatype Nullish<T> = Undefined | Null | Value(value: T)
 
-datatype Row = Row(a: int, b: int)
-
 function mixedNullishSize(x: Option<string>): int
 {
   |{(match x { case Some(i_value) => Nullish.Value(i_value) case None => Nullish.Undefined }), Nullish.Null, Nullish.Undefined}|

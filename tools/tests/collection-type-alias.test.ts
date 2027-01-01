@@ -171,13 +171,13 @@ test("Record<string, V> / Record<number, V> aliases lower to map, while finite-k
 
   const byName = new Map(raw.typeDecls.map(d => [d.name, d]));
   assert.equal(byName.get("Counts")?.kind, "alias");
-  assert.deepEqual(byName.get("Counts")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(byName.get("Counts")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   assert.equal(byName.get("IdMap")?.kind, "alias");
-  assert.deepEqual(byName.get("IdMap")?.aliasOfTy, { kind: "map", key: { kind: "int" }, value: { kind: "string" } });
+  assert.deepEqual(byName.get("IdMap")?.aliasOfTy, { kind: "map", key: { kind: "int" }, value: { kind: "string" }, record: true });
   assert.equal(byName.get("UnionKeyMap")?.kind, "alias");
-  assert.deepEqual(byName.get("UnionKeyMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(byName.get("UnionKeyMap")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   assert.equal(byName.get("AliasedKeyDict")?.kind, "alias");
-  assert.deepEqual(byName.get("AliasedKeyDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" } });
+  assert.deepEqual(byName.get("AliasedKeyDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: { kind: "int" }, record: true });
   assert.equal(byName.get("StatusCounts")?.kind, "record");
   assert.match(dfy, /datatype StatusCounts = StatusCounts\(open: int, closed: int\)/);
   assert.doesNotMatch(dfy, /Opaque_string_or_number/);
@@ -353,8 +353,8 @@ test("collection aliases preserve declared nullable value/element types even und
     assert.deepEqual(byName.get("NullableBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.deepEqual(byName.get("ChainedBag")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.deepEqual(byName.get("NullableSet")?.aliasOfTy, { kind: "set", elem: optStr });
-    assert.deepEqual(byName.get("NullableRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.deepEqual(byName.get("NullableDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("NullableRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt, record: true });
+    assert.deepEqual(byName.get("NullableDict")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt, record: true });
     assert.match(dfy, /type NullableBag = map<string, Option<int>>/);
     assert.match(dfy, /type NullableSet = set<Option<string>>/);
     assert.match(dfy, /type NullableRec = map<string, Option<int>>/);
@@ -454,8 +454,8 @@ test("generic collection alias wrappers preserve declared type arguments (paired
     assert.deepEqual(byName.get("Wrapped")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.deepEqual(byName.get("WrappedChained")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
     assert.deepEqual(byName.get("WrappedSet")?.aliasOfTy, { kind: "set", elem: optStr });
-    assert.deepEqual(byName.get("WrappedRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
-    assert.deepEqual(byName.get("WrappedLit")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt });
+    assert.deepEqual(byName.get("WrappedRec")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt, record: true });
+    assert.deepEqual(byName.get("WrappedLit")?.aliasOfTy, { kind: "map", key: { kind: "string" }, value: optInt, record: true });
     assert.match(dfy, /type Wrapped = map<string, Option<int>>/);
     assert.match(dfy, /type WrappedChained = map<string, Option<int>>/);
     assert.match(dfy, /type WrappedSet = set<Option<string>>/);
@@ -686,7 +686,6 @@ test("string-literal key in collection alias does not falsely trigger unrelated 
     key: { kind: "string", values: ["Jet", "Bus"] },
     value: { kind: "int" },
   });
-  assert.equal(byName.get("Fleet")?.aliasOf, undefined);
   assert.match(dfy, /type Fleet = map<string, int>/);
 
   const dir = mkdtempSync(path.join(tmpdir(), "lsc-strlit-key-"));

@@ -147,7 +147,7 @@ export function read(e: Envelope): boolean {
   return true;
 }`, { "phase.ts": phase });
   assert.deepEqual(raw.typeDecls.map(d => d.name), ["Envelope"]);
-  assert.equal(raw.typeDecls[0].fields![0].tsType, "string");
+  assert.deepEqual(raw.typeDecls[0].fields![0].type, { kind: "string" });
 });
 
 test("nullable alias discovery stops at a declared verification type", () => {

@@ -24,11 +24,11 @@ export type Ty =
   | { kind: "null" }
   | { kind: "array"; elem: Ty }
   | { kind: "tuple"; elems: Ty[] }           // heterogeneous fixed-arity tuple (`[A, B]`); homogeneous tuples lower to `array`
-  | { kind: "map"; key: Ty; value: Ty }
+  | { kind: "map"; key: Ty; value: Ty; record?: boolean }  // record: plain JS object (`Record<K, V>` / index signature) vs JS `Map`
   | { kind: "set"; elem: Ty }
   | { kind: "optional"; inner: Ty; absent?: "undefined" | "null"; fromNullish?: true }
   | { kind: "nullish"; inner: Ty }
-  | { kind: "user"; name: string }
+  | { kind: "user"; name: string; args?: Ty[] }
   | { kind: "fn"; params: Ty[]; result: Ty }
   | { kind: "unknown" }
 
@@ -44,7 +44,7 @@ export function unwrapAlias(
 ): Ty {
   let cur = ty;
   const seen = new Set<string>();
-  while (cur.kind === "user" && resolveAlias && !seen.has(cur.name)) {
+  while (cur.kind === "user" && !cur.args?.length && resolveAlias && !seen.has(cur.name)) {
     const target = resolveAlias(cur.name);
     if (!target) break;
     seen.add(cur.name);
@@ -57,7 +57,8 @@ export function unwrapAlias(
 export function forEachTyChild(ty: Ty, onTy: (c: Ty) => void): void {
   switch (ty.kind) {
     case "bool": case "nat": case "int": case "real": case "string":
-    case "void": case "null": case "user": case "unknown": return;
+    case "void": case "null": case "unknown": return;
+    case "user": ty.args?.forEach(onTy); return;
     case "array": case "set": onTy(ty.elem); return;
     case "tuple": ty.elems.forEach(onTy); return;
     case "map": onTy(ty.key); onTy(ty.value); return;
@@ -76,6 +77,7 @@ export function containsNat(
 ): boolean {
   if (ty.kind === "nat") return true;
   if (ty.kind === "user") {
+    if (ty.args?.some(a => containsNat(a, resolveAlias, seen))) return true;
     if (seen.has(ty.name)) return false;
     const unwrapped = unwrapAlias(ty, resolveAlias);
     if (unwrapped.kind === "user") return false;
@@ -114,14 +116,19 @@ export function tyEqual(a: Ty, b: Ty): boolean {
     }
     case "map": {
       const bm = b as typeof a;
-      return tyEqual(a.key, bm.key) && tyEqual(a.value, bm.value);
+      return tyEqual(a.key, bm.key) && tyEqual(a.value, bm.value) && !!a.record === !!bm.record;
     }
     case "optional": {
       const bo = b as typeof a;
       return tyEqual(a.inner, bo.inner) && optAbsent(a) === optAbsent(bo) && !!a.fromNullish === !!bo.fromNullish;
     }
     case "nullish": return tyEqual(a.inner, (b as typeof a).inner);
-    case "user":     return a.name === (b as typeof a).name;
+    case "user": {
+      const bu = b as typeof a;
+      if (a.name !== bu.name) return false;
+      const aa = a.args ?? [], ba = bu.args ?? [];
+      return aa.length === ba.length && aa.every((t, i) => tyEqual(t, ba[i]));
+    }
     case "fn": {
       const bf = b as typeof a;
       return a.params.length === bf.params.length

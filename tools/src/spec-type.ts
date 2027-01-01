@@ -23,12 +23,14 @@ function specTyToTy(st: SpecTy): Ty {
     case "null": return { kind: "null" };
     case "unknown": return { kind: "unknown" };
     case "user": return { kind: "user", name: st.name };
+    case "genericUser": return { kind: "user", name: st.name, args: st.args.map(specTyToTy) };
     case "array": return { kind: "array", elem: specTyToTy(st.elem) };
     case "set": return { kind: "set", elem: specTyToTy(st.elem) };
     case "optionalUndef": return { kind: "optional", inner: specTyToTy(st.inner) };
     case "optionalNull": return { kind: "optional", inner: specTyToTy(st.inner), absent: "null" };
     case "nullish": return { kind: "nullish", inner: specTyToTy(st.inner) };
     case "map": return { kind: "map", key: specTyToTy(st.key), value: specTyToTy(st.value) };
+    case "recordMap": return { kind: "map", key: specTyToTy(st.key), value: specTyToTy(st.value), record: true };
     case "tuple": return { kind: "tuple", elems: st.elems.map(specTyToTy) };
     case "fn": return { kind: "fn", params: st.params.map(specTyToTy), result: specTyToTy(st.result) };
   }

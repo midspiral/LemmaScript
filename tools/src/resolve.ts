@@ -15,7 +15,7 @@ import type { FieldInfo, TypeDeclInfo } from "./types.js";
 import { parseExpr } from "./specparser.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
-import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
+import { declOf, declOfKind, declOfDotted, declOfTy, remainingVariant } from "./typedecls.js";
 import {
   EMPTY_FLOW,
   type FlowState,
@@ -150,7 +150,7 @@ function invalidateOptsOf(env: Env | null, typeDecls: TypeDeclInfo[]): Invalidat
     isDiscriminantWrite: (root, field) => {
       const storage = lookup(env, root);
       if (storage?.kind !== "user") return false;
-      const udecl = declOfKind(typeDecls, tyBaseName(storage.name), "discriminated-union");
+      const udecl = declOfKind(typeDecls, storage.name, "discriminated-union");
       return udecl?.discriminant === field;
     },
   };
@@ -163,12 +163,59 @@ function lookupFlow(ctx: Ctx, name: string): Ty | undefined {
 
 // ── TS type → Ty ─────────────────────────────────────────────
 
-function resolveRawType(ty: Ty | undefined, tsType: string, overrides: Map<string, string>, varName?: string): Ty {
+/** When a `//@ type` override replaces a TS type (e.g. `//@ type xs Map<K,nat>[]`
+ *  on `xs: Record<K,number>[]`), preserve the JS runtime `record` flag from the
+ *  original TS type recursively across containers so satellites still know whether
+ *  each runtime map value is a plain object or JS `Map`. */
+function preserveMapRepr(overridden: Ty, orig: Ty): Ty {
+  if (overridden.kind === "map" && orig.kind === "map") {
+    const key = preserveMapRepr(overridden.key, orig.key);
+    const value = preserveMapRepr(overridden.value, orig.value);
+    return { kind: "map", key, value, ...(orig.record ? { record: true } : {}) };
+  }
+  if ((overridden.kind === "optional" || overridden.kind === "nullish") &&
+      (orig.kind === "optional" || orig.kind === "nullish")) {
+    return { ...overridden, inner: preserveMapRepr(overridden.inner, orig.inner) };
+  }
+  if (overridden.kind === "array" && orig.kind === "array") {
+    return { kind: "array", elem: preserveMapRepr(overridden.elem, orig.elem) };
+  }
+  if (overridden.kind === "array" && orig.kind === "tuple" && orig.elems.length > 0) {
+    const elems = orig.elems.map(e => preserveMapRepr(overridden.elem, e));
+    return elems.every(e => tyEqual(e, elems[0]))
+      ? { kind: "array", elem: elems[0] }
+      : { kind: "tuple", elems };
+  }
+  if (overridden.kind === "set" && orig.kind === "set") {
+    return { kind: "set", elem: preserveMapRepr(overridden.elem, orig.elem) };
+  }
+  if (overridden.kind === "tuple" && orig.kind === "tuple" && overridden.elems.length === orig.elems.length) {
+    return { kind: "tuple", elems: overridden.elems.map((e, i) => preserveMapRepr(e, orig.elems[i])) };
+  }
+  if (overridden.kind === "fn" && orig.kind === "fn" && overridden.params.length === orig.params.length) {
+    return {
+      kind: "fn",
+      params: overridden.params.map((p, i) => preserveMapRepr(p, orig.params[i])),
+      result: preserveMapRepr(overridden.result, orig.result),
+    };
+  }
+  if (overridden.kind === "user" && orig.kind === "user" && overridden.name === orig.name &&
+      overridden.args?.length && orig.args?.length === overridden.args.length) {
+    return {
+      kind: "user",
+      name: overridden.name,
+      args: overridden.args.map((a, i) => preserveMapRepr(a, orig.args![i])),
+    };
+  }
+  return overridden;
+}
+
+function resolveRawType(ty: Ty, overrides: Map<string, string>, varName?: string): Ty {
   if (varName) {
     const o = overrides.get(varName);
-    if (o) return parseSpecType(o);
+    if (o) return preserveMapRepr(parseSpecType(o), ty);
   }
-  return ty ?? parseSpecType(tsType);
+  return ty;
 }
 
 function joinIntNat(a: Ty, b: Ty): Ty | null {
@@ -191,11 +238,11 @@ function isNullableTy(ty: Ty): ty is Extract<Ty, { kind: "optional" | "nullish" 
 function compatibleFallback(aRaw: Ty, bRaw: Ty, decls: TypeDeclInfo[]): boolean {
   const a = expandAlias(aRaw, decls), b = expandAlias(isNullableTy(bRaw) ? bRaw.inner : bRaw, decls);
   if (a.kind === "unknown" || b.kind === "unknown") return true;
-  if (a.kind === b.kind) return a.kind !== "user" || tyBaseName(a.name) === tyBaseName((b as { kind: "user"; name: string }).name);
+  if (a.kind === b.kind) return a.kind !== "user" || a.name === (b as { kind: "user"; name: string }).name;
   const isNum = (t: Ty) => t.kind === "int" || t.kind === "nat" || t.kind === "real";
   if (isNum(a) && isNum(b)) return true;
   const userFits = (u: Ty, o: Ty): boolean => {
-    const d = u.kind === "user" ? declOfDotted(decls, tyBaseName(u.name)) : undefined;
+    const d = u.kind === "user" ? declOfDotted(decls, u.name) : undefined;
     if (d?.kind === "string-union") return o.kind === "string";
     return d?.kind === "discriminated-union" && d.discriminant === "__isArray__" &&
       !!d.variants?.some(v => v.fields[0]?.type && compatibleFallback(v.fields[0].type, o, decls));
@@ -404,14 +451,14 @@ function projectStructuralCallArgs(args: TExpr[], paramTypes: Ty[], ctx: Ctx): T
     if (!argPath) return arg;
     const variantName = lookupPathVariant(ctx.flow, argPath);
     if (!variantName) return arg;
-    const unionDecl = declOfKind(ctx.typeDecls, tyBaseName(arg.ty.name), "discriminated-union");
+    const unionDecl = declOfKind(ctx.typeDecls, arg.ty.name, "discriminated-union");
     const variant = unionDecl?.variants?.find(v => v.name === variantName);
     if (!variant) return arg;
     const matched: { targetName: string; sourceName: string; ty: Ty }[] = [];
     for (const tf of targetDecl.fields) {
       const sf = variant.fields.find(f => f.name === tf.name);
-      const tfTy = tf.type ?? parseSpecType(tf.tsType);
-      const sfTy = sf ? (sf.type ?? parseSpecType(sf.tsType)) : undefined;
+      const tfTy = tf.type;
+      const sfTy = sf?.type;
       if (!sf || !sfTy || !tyEqual(sfTy, tfTy)) return arg;
       matched.push({ targetName: tf.name, sourceName: sf.name, ty: sfTy });
     }
@@ -450,7 +497,7 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
     const enumDecl = typeDecls.find(d => d.name === ty.name.slice(0, dot));
     if (dot > 0 && enumDecl?.constEnumMembers?.some(m => m.name === ty.name.slice(dot + 1))) return { kind: "int" };
     const decl = declOfDotted(typeDecls, ty.name);
-    if (decl?.kind === "alias" && decl.aliasOfTy) {
+    if (decl?.kind === "alias" && decl.aliasOfTy && !ty.args?.length) {
       // Numeric enums must behave as numbers (not truthy user objects).
       if (decl.constEnumMembers) return { kind: "int" };
       const target = decl.aliasOfTy;
@@ -485,7 +532,7 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
   if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen) };
   if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen)) };
   if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
+  if (ty.kind === "map") return { ...ty, key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
   return ty;
 }
 
@@ -680,11 +727,10 @@ function inferLambdaParamTypes(fn: TExpr, rawArgs: RawExpr[], ctx?: Ctx): RawExp
       if (pTy.kind === "user") {
         const decl = declOf(ctx.typeDecls, (pTy as any).name);
         if (decl?.kind === "alias" && decl.aliasOfTy) pTy = decl.aliasOfTy;
-        else if (decl?.kind === "alias" && decl.aliasOf) pTy = parseSpecType(decl.aliasOf);
       }
       if (pTy.kind !== "fn") return a;
       const updatedParams = a.params.map((p, idx) =>
-        p.type || p.tsType || idx >= pTy.params.length ? p : { ...p, type: pTy.params[idx] });
+        p.type || idx >= pTy.params.length ? p : { ...p, type: pTy.params[idx] });
       return { ...a, params: updatedParams };
     });
   }
@@ -719,7 +765,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
     const p = e.params[i];
     return {
       name: p && !p.rest && !(p.defaultValue && defaults[i] === "missing") ? p.name : freshName(`_callbackArg${id}_${i}`),
-      ty: p && !p.rest && (p.type || p.tsType) ? (p.type ?? parseSpecType(p.tsType!))
+      ty: p && !p.rest && p.type ? p.type
         : ty.kind === "nat" ? { ...ty, kind: "int" as const } : ty,
     };
   });
@@ -742,7 +788,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
   const frames = e.params.map((p, i): Env => {
     const paramTy: Ty = executesDefault(i)
       ? expandAlias(
-          p.inferredType ?? p.type ?? (p.inferredTsType ?? p.tsType ? parseSpecType((p.inferredTsType ?? p.tsType)!) : { kind: "unknown" }),
+          p.inferredType ?? p.type ?? { kind: "unknown" },
           ctx.typeDecls,
         )
       : p.rest ? { kind: "unknown" } : slots[i]?.ty ?? { kind: "void" };
@@ -829,13 +875,13 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
   // Hygienic names make unsupported scope references backend errors, rather
   // than silently capturing an unrelated outer binding. No source call moves.
   for (const [i, p] of pending) emit(i, p.init);
-  const returnTy: Ty = e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" });
+  const returnTy: Ty = e.returnTy ?? { kind: "unknown" };
   const lambdaCtx = { ...ctx, env, flow: leaveScope(ctx.flow, e.params.map(p => p.name)), inLambda: true, returnTy };
   const body = [...prefix, ...(Array.isArray(e.body) ? resolveBlock(e.body, lambdaCtx)
     : [{ kind: "return" as const, value: resolveExpr(e.body, lambdaCtx) }])];
   const arity = Math.max(baseArity, used.lastIndexOf(true) + 1);
   const params = slots.slice(0, arity);
-  const ty: Ty = (e.returnTy || e.returnTsType) ? { kind: "fn", params: params.map(p => p.ty), result: returnTy } : { kind: "unknown" };
+  const ty: Ty = e.returnTy ? { kind: "fn", params: params.map(p => p.ty), result: returnTy } : { kind: "unknown" };
   return { kind: "lambda", params, body, ty };
 }
 
@@ -1134,7 +1180,7 @@ function resolveSpreadSegment(rawArg: RawExpr, ctx: Ctx): TExpr {
     return distinct(arr, arrTy, inner.elemType);
   }
   if (inner.kind === "emptyCollection" && inner.collectionType === "Set") {
-    const setTy = expandAlias(inner.type ?? parseSpecType(inner.tsType), ctx.typeDecls);
+    const setTy = expandAlias(inner.type, ctx.typeDecls);
     const setElem = setTy.kind === "set" ? setTy.elem : undefined;
     const expectedTy: Ty | null = setElem && setElem.kind !== "unknown"
       ? { kind: "array", elem: setElem } : null;
@@ -1205,7 +1251,7 @@ function lookupFieldTy(rawObjTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscr
     return { ty: { kind: "set", elem: objTy.key }, isDiscriminant: false };
   }
   if (objTy.kind === "user") {
-    const baseTyName = tyBaseName(objTy.name);
+    const baseTyName = objTy.name;
     const isDiscriminant = getDiscriminant(ctx, baseTyName) === field;
     const decl = findDecl(ctx, baseTyName);
     if (decl?.kind === "record") {
@@ -1779,7 +1825,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         const objPath = asTExprAccessPath(obj);
         const variantName = objPath ? lookupPathVariant(ctx.flow, objPath) : undefined;
         if (variantName) {
-          const decl = findDecl(ctx, tyBaseName(expandedObjTy.name));
+          const decl = findDecl(ctx, expandedObjTy.name);
           const f = decl?.variants?.find(v => v.name === variantName)?.fields.find(f => f.name === e.field);
           if (f?.type) {
             ofVariant = variantName;
@@ -2020,7 +2066,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
                 onAbsent,
               );
             }
-            const udecl = declOfKind(ctx.typeDecls, tyBaseName(innerTy.name), "discriminated-union");
+            const udecl = declOfKind(ctx.typeDecls, innerTy.name, "discriminated-union");
             if (udecl?.discriminant && udecl.variants) {
               const tagRaw = e.fields.find(f => f.name === udecl.discriminant)?.value;
               const targetVariant = (tagRaw?.kind === "str" || tagRaw?.kind === "bool")
@@ -2049,13 +2095,13 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           return applyMapFields({ kind: "record", spread, fields: [], ty: spread.ty }, spreadTy);
         } else {
           const isRecordOrUnion = spreadTy.kind === "user" &&
-            Boolean(declOfKind(ctx.typeDecls, tyBaseName(spreadTy.name), "record", "discriminated-union"));
+            Boolean(declOfKind(ctx.typeDecls, spreadTy.name, "record", "discriminated-union"));
           if (!isRecordOrUnion && e.fields.length === 0) {
             throw new Error(`cannot spread non-object operand of type '${tyToCanonical(spread.ty)}'`);
           }
         }
       }
-      const assertedRaw = e.assertedType ?? (e.assertedTsType ? parseSpecType(e.assertedTsType) : undefined);
+      const assertedRaw = e.assertedType;
       const asserted = assertedRaw && expandAlias(assertedRaw, ctx.typeDecls);
       const assertedUnion = asserted && asserted.kind === "user" &&
         declOfKind(ctx.typeDecls, asserted.name, "discriminated-union");
@@ -2081,7 +2127,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       let ofVariant: string | undefined;
       let spreadOfVariant: string | undefined;
       if (!declFields && recordTy) {
-        const udecl = declOfKind(ctx.typeDecls, tyBaseName(recordTy.name), "discriminated-union");
+        const udecl = declOfKind(ctx.typeDecls, recordTy.name, "discriminated-union");
         if (udecl?.discriminant && udecl.variants) {
           if (spread) {
             if (spread.kind === "record" && spread.ofVariant) {
@@ -2175,7 +2221,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // Resolve lambda params — types from explicit annotation or unknown
       const params = e.params.map(p => ({
         name: p.name,
-        ty: p.type ?? (p.tsType ? parseSpecType(p.tsType) : { kind: "unknown" as const }),
+        ty: p.type ?? { kind: "unknown" as const },
         ...(p.rest ? { rest: true as const } : {}),
         ...(p.defaultValue ? { defaultValue: resolveExpr(p.defaultValue, ctx) } : {}),
       }));
@@ -2185,7 +2231,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // Set returnTy to the lambda's own return annotation (not the enclosing
       // function's), so return-position record literals in the body resolve to
       // their named type rather than an anonymous tuple.
-      const lambdaReturnTy: Ty = e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" });
+      const lambdaReturnTy: Ty = e.returnTy ?? { kind: "unknown" };
       const lambdaCtx = { ...withEnv(ctx, lambdaEnv), flow: leaveScope(ctx.flow, params.map(p => p.name)), inLambda: true, returnTy: lambdaReturnTy };
       // Body: expression (wrap in return stmt) or statement block
       const body = Array.isArray(e.body)
@@ -2193,7 +2239,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         : [{ kind: "return" as const, value: resolveExpr(e.body, lambdaCtx) }];
       // Carry the lambda's type as a fn type when its return is known (or when
       // zero-parameter, so Lean emits `Unit → T` and applies `()` at call sites).
-      const lamTy: Ty = (e.returnTy || e.returnTsType) || params.length === 0
+      const lamTy: Ty = e.returnTy || params.length === 0
         ? { kind: "fn", params: params.map(p => p.ty), result: lambdaReturnTy }
         : { kind: "unknown" };
       return { kind: "lambda", params, body, ty: lamTy };
@@ -2247,7 +2293,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return resolveSpreadSegment(e.expr, ctx);
 
     case "emptyCollection": {
-      const ty = e.type ?? parseSpecType(e.tsType);
+      const ty = e.type;
       const setTy = expandAlias(ty, ctx.typeDecls);
       const hasInitElems = !!(e.initElems && e.initElems.length > 0);
       const elemTy = setTy.kind === "set" ? setTy.elem : null;
@@ -2293,7 +2339,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "havoc":
-      return { kind: "havoc", ty: e.type ?? parseSpecType(e.tsType) };
+      return { kind: "havoc", ty: e.type };
   }
 }
 
@@ -2370,7 +2416,7 @@ function resolveSwitchWithFlow(
   const expr = resolveExpr(s.expr, ctx);
   const baseFlow = invalidate(ctx.flow, [], s.expr, invalidateOptsOf(ctx.env, ctx.typeDecls));
   const fCtx = flowCtxOf(ctx);
-  const decl = expr.ty.kind === "user" ? findDecl(ctx, tyBaseName(expr.ty.name)) : undefined;
+  const decl = expr.ty.kind === "user" ? findDecl(ctx, expr.ty.name) : undefined;
   const path = decl?.kind === "discriminated-union" && decl.discriminant === s.discriminant
     ? asTExprAccessPath(expr) : null;
   const armCtx = (variant: string | undefined): Ctx =>
@@ -2480,7 +2526,7 @@ function resolveBlockWithFlow(stmts: RawStmt[], ctx: Ctx): { stmts: TStmt[]; exi
               flow = assumeVariant(flow, { rootVar: s.target, steps: [] }, storage, typed.value.fn.name, fCtx);
             }
           } else {
-            const udecl = declOfKind(ctx.typeDecls, tyBaseName(storage.name), "discriminated-union");
+            const udecl = declOfKind(ctx.typeDecls, storage.name, "discriminated-union");
             if (udecl?.discriminant && typed.kind === "assign" && typed.value.kind === "record") {
               let nextVariant: string | undefined;
               const tagF = typed.value.fields.find(f => f.name === udecl.discriminant);
@@ -2527,7 +2573,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
   switch (s.kind) {
     case "let": {
       // No source annotation → infer type from initializer (resolved first).
-      if (s.tsType === null) {
+      if (s.type === null) {
         const init = resolveExpr(s.init, ctx);
         const ty = init.ty;
         const mutable = s.mutable || isRefMutableInTS(ty);
@@ -2538,8 +2584,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // local dispatch correctly (params get the same treatment, see makeParams).
       const declTy = expandAlias(
         ctx.overrides.has(s.name)
-          ? parseSpecType(ctx.overrides.get(s.name)!)
-          : (s.type ?? parseSpecType(s.tsType)),
+          ? preserveMapRepr(parseSpecType(ctx.overrides.get(s.name)!), s.type)
+          : s.type,
         ctx.typeDecls,
       );
       // Propagate declared type as returnTy so nested record expressions resolve
@@ -2612,7 +2658,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
           if (curTy) {
             const unwrapped = (curTy.kind === "optional" || curTy.kind === "nullish") ? curTy.inner : curTy;
             if (unwrapped.kind === "user") {
-              const decl = findDecl(ctx, tyBaseName(unwrapped.name));
+              const decl = findDecl(ctx, unwrapped.name);
               if (decl?.kind === "discriminated-union" && decl.variants) {
                 const variant = (v ? decl.variants.find(vi => vi.name === v) : undefined)
                   ?? decl.variants.find(vi => vi.fields.some(f => f.name === fields[i]));
@@ -2755,9 +2801,9 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const collMatch = s.init.match(/^new\s+(Set|Map)<(.+)>\(\)$/);
       const collTsType = collMatch ? `${collMatch[1]}<${collMatch[2]}>` : null;
       const init = collMatch && collTsType
-        ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", tsType: collTsType, type: parseSpecType(collTsType), fromSpec: true }, specCtx)
+        ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", type: parseSpecType(collTsType), fromSpec: true }, specCtx)
         : resolveExpr(parseExpr(s.init), specCtx);
-      const ty = s.tsType ? parseSpecType(s.tsType) : init.ty;
+      const ty = s.type ?? init.ty;
       return [{ kind: "ghostLet", name: s.name, ty, init }, extend(ctx.env, s.name, ty)];
     }
 
@@ -2832,7 +2878,7 @@ function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>)
 function isMethodField(objTy: Ty, field: string, ofVariant: string | undefined, ctx: Ctx): boolean {
   const expanded = expandAlias(objTy, ctx.typeDecls);
   if (expanded.kind !== "user") return false;
-  const decl = findDecl(ctx, tyBaseName(expanded.name));
+  const decl = findDecl(ctx, expanded.name);
   if (decl?.kind === "record") {
     return decl.fields?.find(f => f.name === field)?.isMethod === true;
   }
@@ -2913,8 +2959,8 @@ function resolveFunction(
 ): TFunction {
 
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls) }));
-  const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls);
+  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, overrides, p.name), typeDecls) }));
+  const returnTy = expandAlias(resolveRawType(fn.returnTy, overrides, "\\result"), typeDecls);
 
   let env: Env | null = null;
   // Module-level constants are in scope for every function body. Added before
@@ -2956,10 +3002,10 @@ function resolveFunction(
 }
 
 function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInfo[], pureFns: Set<string>, fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(), externs: Map<string, ExternSignature> = new Map(), moduleConstants: Map<string, Ty> = new Map()): import("./typedir.js").TClass {
-  const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type ?? parseSpecType(f.tsType), typeDecls) }));
+  const fields = cls.fields.map(f => ({ name: f.name, ty: expandAlias(f.type, typeDecls) }));
   // Create a synthetic record type for 'this' so field access resolves
   const thisType: Ty = { kind: "user", name: cls.name };
-  const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, tsType: f.tsType, type: fields[i].ty })) };
+  const thisDecl: TypeDeclInfo = { name: cls.name, kind: "record", fields: cls.fields.map((f, i) => ({ name: f.name, type: fields[i].ty })) };
   const allTypeDecls = [...typeDecls, thisDecl];
 
   const methods = cls.methods.map(fn =>
@@ -2972,23 +3018,12 @@ function resolveClass(cls: import("./rawir.js").RawClass, typeDecls: TypeDeclInf
   return { name: cls.name, fields, methods };
 }
 
-/** Pre-compute Ty on all TypeDeclInfo fields/variants/aliases.
- *  Called once per module so consumers can read field.type instead of re-parsing tsType. */
+/** Expand alias references inside record/variant field types so downstream
+ *  code doesn't have to follow `user("Ruleset")` indirection at every lookup. */
 function precomputeFieldTypes(typeDecls: TypeDeclInfo[]) {
-  precomputeFieldTypesInner(typeDecls);
-  // Expand alias references inside record/variant field types so downstream
-  // code doesn't have to follow `user("Ruleset")` indirection at every lookup.
   for (const d of typeDecls) {
-    if (d.fields) for (const f of d.fields) if (f.type) f.type = expandAlias(f.type, typeDecls);
-    if (d.variants) for (const v of d.variants) for (const f of v.fields) if (f.type) f.type = expandAlias(f.type, typeDecls);
-  }
-}
-
-function precomputeFieldTypesInner(typeDecls: TypeDeclInfo[]) {
-  for (const d of typeDecls) {
-    if (d.fields) for (const f of d.fields) if (!f.type) f.type = parseSpecType(f.tsType);
-    if (d.variants) for (const v of d.variants) for (const f of v.fields) if (!f.type) f.type = parseSpecType(f.tsType);
-    if (d.aliasOf && !d.aliasOfTy) d.aliasOfTy = parseSpecType(d.aliasOf);
+    if (d.fields) for (const f of d.fields) f.type = expandAlias(f.type, typeDecls);
+    if (d.variants) for (const v of d.variants) for (const f of v.fields) f.type = expandAlias(f.type, typeDecls);
   }
 }
 
@@ -3003,8 +3038,8 @@ export function resolveModule(raw: RawModule): TModule {
   const fnReturns = new Map<string, Ty>();
   for (const fn of raw.functions) {
     const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-    fnParams.set(fn.name, fn.params.map(p => expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), raw.typeDecls)));
-    fnReturns.set(fn.name, expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), raw.typeDecls));
+    fnParams.set(fn.name, fn.params.map(p => expandAlias(resolveRawType(p.type, overrides, p.name), raw.typeDecls)));
+    fnReturns.set(fn.name, expandAlias(resolveRawType(fn.returnTy, overrides, "\\result"), raw.typeDecls));
   }
   // Externs: resolve param/return types once. For bare-name externs (no dot),
   // also register in fnReturns so ordinary `foo(args)` calls get the right
@@ -3018,8 +3053,8 @@ export function resolveModule(raw: RawModule): TModule {
   // declared alias names (`AssistantMessage`, `Multiset`) for the emitted
   // extern header so existing generated signatures stay stable.
   for (const ext of raw.externs ?? []) {
-    const declaredParams = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
-    const declaredReturnTy = ext.returnTy ?? parseSpecType(ext.returnType);
+    const declaredParams = ext.params.map(p => p.type);
+    const declaredReturnTy = ext.returnTy;
     externDeclaredSigs.set(ext.qualified, { params: declaredParams, returnTy: declaredReturnTy });
     const params = declaredParams.map(ty => expandAlias(ty, raw.typeDecls));
     const returnTy = expandAlias(declaredReturnTy, raw.typeDecls);
@@ -3077,7 +3112,7 @@ export function resolveModule(raw: RawModule): TModule {
   const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
-    const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);
+    const declaredTy = expandAlias(c.type, raw.typeDecls);
     // Propagate the declared type into the value's resolution context so that
     // record literals on map-typed constants (e.g. `Record<string, number>`)
     // get their `ty` set to `map<...>` rather than `user("...")`.
