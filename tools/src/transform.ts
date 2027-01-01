@@ -391,9 +391,8 @@ function asCondition(e: TExpr): TExpr {
 const asBoolLogical = (e: TExpr): TExpr =>
   e.kind === "binop" && (e.op === "||" || e.op === "&&") ? asCondition(e) : e;
 
-/** Evaluate a constant-truthiness operand for its preconditions/side effects
- *  before yielding its boolean truthiness (`truthy` for `!!e`, `!truthy` for `!e`). */
-function lowerConstantTruthy(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
+/** A known boolean result still requires the operand's effects and preconditions. */
+function lowerConstantBool(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
   const val: Expr = { kind: "bool", value: result };
   const bindsBefore = binds?.length ?? 0;
   const lowered = lowerExpr(e, binds);
@@ -549,12 +548,15 @@ function lowerNullableComparison(
 ): Expr {
   const isLeftNullable = left.ty.kind === nullableKind;
   const [nullSide, valSide] = isLeftNullable ? [left, right] : [right, left];
-  const nullExpr = lowerExpr(nullSide, binds);
-
   // Sentinel comparison: `x === undefined`, `x === null`, `x == null`, etc.
   if (valSide.kind === "var" && (valSide.name === "undefined" || valSide.name === "null")) {
     const isLoose = rawOp === "==" || rawOp === "!=";
     const isEq = rawOp === "===" || rawOp === "==";
+    // The other sentinel cannot match an Option, but its operand may be partial.
+    if (!isLoose && nullSide.ty.kind === "optional" && valSide.name !== optAbsent(nullSide.ty)) {
+      return lowerConstantBool(nullSide, !isEq, binds);
+    }
+    const nullExpr = lowerExpr(nullSide, binds);
     if (nullableKind === "nullish") {
       const nulTy = nullSide.ty as Extract<Ty, { kind: "nullish" }>;
       if (isLoose) {
@@ -567,15 +569,10 @@ function lowerNullableComparison(
       };
       return isEq ? pred : { kind: "unop", op: "¬", expr: pred };
     }
-    const optTy = nullSide.ty as Extract<Ty, { kind: "optional" }>;
-    // Strict comparison against the OTHER sentinel (`x: T | undefined; x === null`
-    // or `x: T | null; x === undefined`) is always false (and `!==` is always true).
-    if (!isLoose && valSide.name !== optAbsent(optTy)) {
-      return { kind: "bool", value: !isEq };
-    }
     return optionMatch(nullExpr, "_", { kind: "bool", value: !isEq }, { kind: "bool", value: isEq });
   }
 
+  const nullExpr = lowerExpr(nullSide, binds);
   // A string literal compared against an optional/nullish user type is the variant
   // constructor (`o === "red"` → `Some(v) => v == Color.red`).
   const innerTy = (nullSide.ty as Extract<Ty, { kind: "optional" | "nullish" }>).inner;
@@ -896,11 +893,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // or lifted side effects on the operand.
       if (e.op === "!" && e.expr.kind === "unop" && e.expr.op === "!") {
         const truthy = constantTruthiness(e.expr.expr);
-        if (truthy !== null) return lowerConstantTruthy(e.expr.expr, truthy, binds);
+        if (truthy !== null) return lowerConstantBool(e.expr.expr, truthy, binds);
       }
       if (e.op === "!") {
         const truthy = constantTruthiness(e.expr);
-        if (truthy !== null) return lowerConstantTruthy(e.expr, !truthy, binds);
+        if (truthy !== null) return lowerConstantBool(e.expr, !truthy, binds);
       }
       const inner = lowerExpr(e.expr, binds);
       if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {
@@ -1070,7 +1067,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // Definite non-nullable value compared against `null` or `undefined`
       // (e.g. `x === null` inside a `someMatch` body where `x` was already unwrapped
       // to `int`): constant-fold to `false` (for ===/==) or `true` (for !==/!=)
-      // while preserving any side-effecting lifts in the non-sentinel operand.
+      // while preserving the operand's effects and preconditions.
       if (["===", "!==", "==", "!="].includes(e.op)) {
         const isSentinel = (x: TExpr) => x.kind === "var" && (x.name === "null" || x.name === "undefined");
         if (isSentinel(e.left) !== isSentinel(e.right)) {
@@ -1082,8 +1079,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
-            lowerExpr(other, binds);
-            return { kind: "bool", value: e.op === "!==" || e.op === "!=" };
+            return lowerConstantBool(other, e.op === "!==" || e.op === "!=", binds);
           }
         }
       }
