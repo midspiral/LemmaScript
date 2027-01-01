@@ -196,7 +196,7 @@ export type TExpr =
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }
   | { kind: "nullish"; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
-      someBody: TExpr; noneBody: TExpr; ty: Ty; preBound?: true }
+      someBody: TExpr; noneBody: TExpr; ty: Ty }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;
       cases: { variant: string; body: TExpr }[];
       fallthrough: TExpr | null; ty: Ty }
@@ -547,15 +547,21 @@ export function collectTStmtNames(s: TStmt, into = new Set<string>()): Set<strin
   return into;
 }
 
-/** Replace every read of `path` with `var(binder, binderTy)`. */
+/** Replace every narrowed (non-nullable) read of `path` with `var(binder, binderTy)`.
+ *  Leaves reads still typed optional/nullish (e.g. in copied shared exits or
+ *  falsy `else` branches) on the original storage binding. */
+function replaceNarrowedPath(e: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr | null {
+  return matchesAccessPath(e, path) && e.ty.kind !== "optional" && e.ty.kind !== "nullish"
+    ? { kind: "var", name: binder, ty: binderTy }
+    : null;
+}
+
 export function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
-  return mapTExpr(expr, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null);
+  return mapTExpr(expr, e => replaceNarrowedPath(e, path, binder, binderTy));
 }
 
 export function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
-  return stmts.map(s => mapTStmt(s, e =>
-    matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } : null));
+  return stmts.map(s => mapTStmt(s, e => replaceNarrowedPath(e, path, binder, binderTy)));
 }
 
 export function anyTStmt(

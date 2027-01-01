@@ -136,10 +136,10 @@ function extendScope(scope: Scope, names: { name: string; ty: Ty }[]): Scope {
   return { types: extendStorageTypes(scope.types, names) };
 }
 
-function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty, preBound?: true): Scope {
+function enterSomeMatch(scope: Scope, scrutinee: TExpr, binder: string, binderTy: Ty): Scope {
   const types = new Map(scope.types);
   types.set(binder, binderTy);
-  const key = preBound ? null : pathKey(scrutinee);
+  const key = pathKey(scrutinee);
   if (key !== null) types.set(key, binderTy);
   return { types };
 }
@@ -150,7 +150,7 @@ function isDefinitelyUnwrappedStamp(ty: Ty): boolean {
 
 function synthArrayProjection(storage: Ty | null, flowTy: Ty, mod: TModule): { field: string; variant: string } | null {
   if (!storage || storage.kind !== "user") return null;
-  if (flowTy.kind === "unknown" || flowTy.kind === "void" || flowTy.kind === "null") return null;
+  if (!isDefinitelyUnwrappedStamp(flowTy)) return null;
   if (flowTy.kind === "user" && flowTy.name === storage.name) return null;
   const decl = mod.typeDecls.find(d => d.name === storage.name);
   if (!decl || decl.kind !== "discriminated-union" || decl.discriminant !== "__isArray__" || !decl.variants) return null;
@@ -332,7 +332,7 @@ function rewriteExpr(e: TExpr, scope: Scope, mod: TModule): TExpr {
     }
     case "someMatch": {
       const scrutinee = rewritePresenceOperand(e.scrutinee, scope, mod);
-      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy, e.preBound);
+      const someScope = enterSomeMatch(scope, e.scrutinee, e.binder, e.binderTy);
       return {
         ...e,
         scrutinee,

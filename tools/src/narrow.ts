@@ -33,11 +33,11 @@
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTStmt, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
-  type CondCtx, type PresentFact,
-  optionalPresentFact, canBeFalsy, extractConjunct, leadingPresent, leadingIsArray, flattenOr, optChainGuard,
+  type CondCtx,
+  optionalPresentFact, extractConjunct, leadingPresent, leadingIsArray, flattenOr, optChainGuard,
   excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
@@ -229,16 +229,6 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   return { kind: "someMatch", scrutinee: oc.obj, binder, binderTy: innerTy, someBody, noneBody: s.then };
 }
 
-/** When `noneBody` is copied into `someBody` and still mentions `check.scrutinee`
- *  at its outer optional type, pre-bind `parts` only so `noneBody` stays untouched. */
-function preBindParts(check: PresentFact, noneBody: TExpr, parts: TExpr[], ctx: CondCtx): { check: PresentFact; parts: TExpr[]; preBound?: true } | null {
-  if (!anyTExpr(noneBody, x => exprEqual(x, check.scrutinee), true, true)) return { check, parts };
-  const path = asTAccessPath(check.scrutinee);
-  if (!path) return null;
-  const binder = freshOcBinder(ctx);
-  return { check: { ...check, binder }, parts: parts.map(p => replacePathInTExpr(p, path, binder, check.innerTy)), preBound: true };
-}
-
 /** Driver (expression): `e !== undefined ? a : b` — presence fact in
  *  ternary position. */
 function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
@@ -247,8 +237,7 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
   if (!check) return null;
   const someBody = check.negated ? e.else : e.then;
   const noneBody = check.negated ? e.then : e.else;
-  const pb = canBeFalsy(check, ctx) ? preBindParts(check, noneBody, [someBody], ctx) : { check, parts: [someBody] };
-  return pb ? presentMatchExpr(pb.check, pb.parts[0], noneBody, e.ty, ctx, pb.preBound) : null;
+  return presentMatchExpr(check, someBody, noneBody, e.ty, ctx);
 }
 
 /** Driver (expression): `(path !== undefined [&& rest]) ==> B` or
@@ -462,10 +451,8 @@ function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "conditional") return null;
   const extracted = leadingPresent(e.cond);
   if (!extracted) return null;
-  const pb = preBindParts(extracted.check, e.else, [extracted.restCond, e.then], ctx);
-  if (!pb) return null;
-  const innerCond: TExpr = { kind: "conditional", cond: pb.parts[0], then: pb.parts[1], else: e.else, ty: e.ty };
-  return presentMatchExpr(pb.check, walkExpr(innerCond, ctx), e.else, e.ty, ctx, pb.preBound);
+  const innerCond: TExpr = { kind: "conditional", cond: extracted.restCond, then: e.then, else: e.else, ty: e.ty };
+  return presentMatchExpr(extracted.check, walkExpr(innerCond, ctx), e.else, e.ty, ctx);
 }
 
 // ── Variant drivers (discriminants and synth array-unions) ──

@@ -410,3 +410,123 @@ test("pure tag matches keep the trailing return on both unmatched and matched pa
   assert.match(lean, /\| \.b \w+ =>\s+0/);
   assert.match(lean, /\| \.NonArrayBranch \w+ =>\s+42/);
 });
+
+test("pure statement matches prime binders past enclosing someMatch binders", () => {
+  const falseSrc = `
+    type S = { kind: "a", n_val: number } | { kind: "b", m: number };
+    type S2 = { kind: "a", m: number } | { kind: "b", n_val: number };
+    interface Box { b?: number }
+    export function inTagMatch(x_n: number | undefined, x: S): number {
+      //@ ensures \\result === 0
+      if (x_n !== undefined && x.kind === "a") return x.n_val - x_n;
+      return 0;
+    }
+    export function inSwitch(x_n: number | undefined, x: S): number {
+      //@ ensures \\result === 0
+      if (x_n !== undefined) {
+        switch (x.kind) {
+          case "a": return x.n_val - x_n;
+          case "b": return 0;
+        }
+      }
+      return 0;
+    }
+    export function inRemaining(x_n: number | undefined, x: S2): number {
+      //@ ensures \\result === 0
+      if (x_n !== undefined) {
+        if (x.kind === "a") return 0;
+        return x.n_val - x_n;
+      }
+      return 0;
+    }
+    export function inArrayRemaining(a: Box, a_b: number | string[]): number {
+      //@ ensures \\result === 0
+      if (a.b !== undefined) {
+        if (Array.isArray(a_b)) return 0;
+        return a_b - a.b;
+      }
+      return 0;
+    }
+  `;
+  const bad = verifyDafnyInline(falseSrc);
+  assert.notEqual(bad.status, 0, bad.output);
+  assert.doesNotMatch(bad.output, /resolution|type errors/i, bad.output);
+  assert.equal(bad.output.match(/Error: a postcondition could not be proved/g)?.length, 4, bad.output);
+
+  const trueSrc = `
+    type S = { kind: "a", n_val: number } | { kind: "b", m: number };
+    export function diff(x_n: number | undefined, x: S): number {
+      //@ requires x_n === 1 && x.kind === "a" && x.n_val === 5
+      //@ ensures \\result === 4
+      if (x_n !== undefined && x.kind === "a") return x.n_val - x_n;
+      return 0;
+    }
+  `;
+  const good = verifyDafnyInline(trueSrc);
+  assert.equal(good.status, 0, good.output);
+
+  const lean = compileInline(falseSrc, "lean");
+  assert.match(lean, /\| \.a _x_n_val' =>\s+\(_x_n_val' : Int\) - \(_x_n_val : Int\)/, lean);
+  assert.match(lean, /\| \.b _x_n_val' =>\s+\(_x_n_val' : Int\) - \(_x_n_val : Int\)/, lean);
+  assert.match(lean, /\| \.NonArrayBranch _a_b_val' =>\s+\(_a_b_val' : Int\) - \(_a_b_val : Int\)/, lean);
+});
+
+test("optional path substitution keeps optional-typed reads in shared exits and falsy branches", () => {
+  const src = `
+    interface Inner { b?: number }
+    interface Outer { a?: Inner }
+    function helper(x: number | undefined): number {
+      return x === undefined ? -1 : x + 10;
+    }
+    function score(a: (string | number[]) | undefined): number {
+      return a === undefined ? 0 : 9;
+    }
+    export function exitHelperPure(x: number | undefined, p: boolean): number {
+      //@ ensures x === 7 && p ==> \\result === 17
+      //@ ensures x === undefined ==> \\result === -1
+      if (x === undefined || p) return helper(x);
+      return x;
+    }
+    export function exitHelperImpure(x: number | undefined, p: boolean): number {
+      //@ ensures x === 7 && p ==> \\result === 17
+      let r = 0;
+      if (x === undefined || p) return helper(x);
+      r = x;
+      return r;
+    }
+    export function exitReturnOpt(x: number | undefined, p: boolean): number | undefined {
+      //@ ensures x === 7 && p ==> \\result === 7
+      if (x === undefined || p) return x;
+      return x;
+    }
+    export function exitCoalesce(x: number | undefined, p: boolean): number {
+      //@ ensures x === 7 && p ==> \\result === 7
+      if (x === undefined || p) return x ?? 0;
+      return x;
+    }
+    export function exitNestedField(box: Outer, p: boolean): number {
+      if (box.a === undefined || p) return box.a?.b ?? 0;
+      return box.a.b ?? 0;
+    }
+    export function exitSynthArray(a: (string | number[]) | undefined, p: boolean): number {
+      //@ ensures a === undefined ==> \\result === 0
+      if (a === undefined || p) return score(a);
+      if (Array.isArray(a)) return a.length;
+      return 1;
+    }
+    export function falsyElseHelper(x: number | undefined): number {
+      //@ ensures x === 0 ==> \\result === 10
+      //@ ensures x === undefined ==> \\result === -1
+      if (x) return x;
+      else return helper(x);
+    }
+  `;
+  const good = verifyDafnyInline(src);
+  assert.equal(good.status, 0, good.output);
+
+  const lean = compileInline(src, "lean");
+  assert.match(lean, /helper x\b/, lean);
+  assert.match(lean, /score a\b/, lean);
+  assert.doesNotMatch(lean, /helper _x_val\b/, lean);
+  assert.doesNotMatch(lean, /score _a_val/, lean);
+});

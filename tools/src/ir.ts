@@ -463,6 +463,68 @@ export function usesName(e: Expr, name: string): boolean {
   return anyExpr(e, _refsName(name));
 }
 
+/** Names referenced free in `e` (excluding names bound by nested `let`,
+ *  `match`, `lambda`, `forall`/`exists`, or statement locals). */
+export function freeNames(e: Expr, into = new Set<string>()): Set<string> {
+  const walkExpr = (x: Expr, bound: ReadonlySet<string>): void => {
+    switch (x.kind) {
+      case "var": if (!bound.has(x.name)) into.add(x.name); return;
+      case "app": if (!bound.has(x.fn)) into.add(x.fn); x.args.forEach(a => walkExpr(a, bound)); return;
+      case "let": walkExpr(x.value, bound); walkExpr(x.body, new Set([...bound, x.name])); return;
+      case "forall": case "exists": walkExpr(x.body, new Set([...bound, x.var])); return;
+      case "match":
+        walkExpr(x.scrutinee, bound);
+        for (const a of x.arms) walkExpr(a.body, new Set([...bound, ...patternBinders(a.pattern)]));
+        return;
+      case "lambda": walkStmts(x.body, new Set([...bound, ...x.params.map(p => p.name)])); return;
+      case "doBlock": walkStmts(x.body, bound); return;
+      default: forEachExprChild(x, c => walkExpr(c, bound)); return;
+    }
+  };
+  const walkStmts = (stmts: Stmt[], outer: ReadonlySet<string>): void => {
+    const cur = new Set(outer);
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "let": case "let-bind": case "ghostLet":
+          walkExpr(s.value, cur); cur.add(s.name); break;
+        case "declare":
+          cur.add(s.name); break;
+        case "assign": case "bind": case "ghostAssign": {
+          const root = s.target.split(".")[0]!;
+          if (!cur.has(root)) into.add(root);
+          walkExpr(s.value, cur);
+          break;
+        }
+        case "if":
+          walkExpr(s.cond, cur); walkStmts(s.then, cur); walkStmts(s.else, cur); break;
+        case "match":
+          walkExpr(s.scrutinee, cur);
+          for (const a of s.arms) walkStmts(a.body, new Set([...cur, ...patternBinders(a.pattern)]));
+          break;
+        case "while":
+          walkExpr(s.cond, cur);
+          s.invariants.forEach(inv => walkExpr(inv, cur));
+          if (s.decreasing) walkExpr(s.decreasing, cur);
+          if (s.doneWith) walkExpr(s.doneWith, cur);
+          walkStmts(s.body, cur);
+          break;
+        case "forin": {
+          walkExpr(s.bound, cur);
+          const inner = new Set([...cur, s.idx]);
+          s.invariants.forEach(inv => walkExpr(inv, inner));
+          walkStmts(s.body, inner);
+          break;
+        }
+        default:
+          forEachStmtChild(s, c => walkExpr(c, cur), () => {});
+          break;
+      }
+    }
+  };
+  walkExpr(e, new Set());
+  return into;
+}
+
 export function usesNameInStmts(stmts: Stmt[], name: string): boolean {
   return anyExprInStmts(stmts, _refsName(name));
 }
