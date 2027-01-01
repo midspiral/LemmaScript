@@ -24,22 +24,20 @@
  * only (env extension, `narrowedPaths`). Narrow doesn't substitute on raw IR
  * — the body keeps its original expressions until transform.
  *
- * Walker shape: bottom-up over TExpr/TStmt. At each node, recurse children
- * via the *Recurse* helpers, then try the rules in order. List-level rules
- * (early returns) run in `walkStmts` so they can consume the rest
- * of the block. Rule order matters — see the comments at the two dispatch
- * chains.
+ * Split ordered guards before descending into statements. Other rules
+ * run bottom-up, except for early returns and discriminant chains in
+ * walkStmts, which may consume the rest of the block.
  *
  * State is explicit (§6.1): a `CondCtx` (type declarations + optChain
  * binder counter) threads through the walk; no module-level state.
  */
 
 import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
-import { anyTExpr, anyTStmt, asTAccessPath, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren, replacePathInTExpr } from "./typedir.js";
+import { anyTStmt, collectTExprNames, collectTStmtNames, isTerminatorKind, mapTExprChildren, mapTStmtChildren } from "./typedir.js";
 import { isAlwaysTruthyTy } from "./typedecls.js";
 import {
-  type CondCtx, type PresentFact, type NoneDetector,
-  optionalPresentFact, canBeFalsy, leadingPresent, leadingIsArray, flattenOr, noneDetector,
+  type CondCtx,
+  optionalPresentFact, extractConjunct, leadingPresent, leadingIsArray, flattenOr, optChainGuard,
   excludesUndefined, freshPathBinder, binderHintForMapAccess, freshOcBinder,
   applyChain, restoreDiscriminantFlag, arrayBoundsCond, exprEqual,
   isArrayFact, typeofStringFact, variantFact, negVariantFact,
@@ -71,16 +69,28 @@ function recurseExpr(e: TExpr, ctx: CondCtx, inCond: boolean): TExpr {
 }
 
 function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
-  // Recurse into children first, then try rules at this node.
+  // An if without an else and a discarded && both have a single continuation.
+  // Split before walking so ordinary if rules bind each optional at its test.
+  const cond = s.kind === "expr" ? s.expr : s.kind === "if" && !s.else.length ? s.cond : null;
+  const split = cond && splitOptionalAnd(cond);
+  if (split) {
+    const { check, restCond } = split;
+    const tail: TStmt = s.kind === "if" ? { ...s, cond: restCond } : { kind: "expr", expr: restCond };
+    return walkStmt({ kind: "if", cond: check, then: [tail], else: [] }, ctx);
+  }
   const r = recurseStmt(s, ctx);
-  // Optional narrowing fires before Array.isArray narrowing: in a chain like
-  // `next && Array.isArray(next.content)` the optional check must unwrap `next`
-  // *outside* the array match, since `next.content` is unreachable until then.
-  // (When the chain has no leading optional, ruleIfAndOptional no-ops and the
-  // array rule fires; independent narrows commute, so the order is harmless.)
-  // && rules fire before the simple rule because they produce nested ifs whose
-  // inner shape doesn't match the simple rule directly.
-  return ruleIfAndOptional(r, ctx) ?? ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleExprStmtAndOptional(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
+  return ruleIfAndArrayIsArray(r, ctx) ?? ruleIfOptionalSimple(r, ctx) ?? ruleOptionalIndexBinding(r, ctx) ?? r;
+}
+
+/** Peel the first operand, even when the optional guard comes later.
+ *  Leave unrelated conjunctions intact. */
+function splitOptionalAnd(cond: TExpr) {
+  function hasPresenceTest(e: TExpr): boolean {
+    if (e.kind === "binop" && e.op === "&&") return hasPresenceTest(e.left) || hasPresenceTest(e.right);
+    return optionalPresentFact(e)?.negated === false;
+  }
+  return cond.kind === "binop" && cond.op === "&&" && hasPresenceTest(cond)
+    ? extractConjunct(cond, e => e) : null;
 }
 
 function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
@@ -95,7 +105,9 @@ function walkStmts(stmts: TStmt[], ctx: CondCtx): TStmt[] {
       i += tagged.consumed - 1;
       continue;
     }
-    const consumed = ruleEarlyReturnOrChain(s, rest, ctx) ?? ruleEarlyReturnConsume(s, rest, ctx) ?? ruleEarlyReturnOptChainCompare(s, rest, ctx);
+    const guards = splitEarlyReturn(s);
+    if (guards && rest.length) return [...result, ...walkStmts([...guards, ...rest], ctx)];
+    const consumed = ruleEarlyReturnConsume(s, rest, ctx) ?? ruleEarlyReturnOptChainCompare(s, rest, ctx);
     if (consumed) {
       result.push(walkStmt(consumed, ctx));
       return result;
@@ -178,65 +190,31 @@ function ruleEarlyReturnConsume(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | 
   return presentMatchStmts(check, rest, noneBranch, ctx);
 }
 
-/** Driver: `if (D1 || … || Dn) terminate; rest` — De-Morgan position. Each `Di`
- *  that detects some optional `x` is None (`!x`, `x === undefined`,
- *  `x?.chain !== lit`) narrows that `x` to Some across `rest`; the rest —
- *  value guards reading a narrowed `x` directly, plus the detectors' Some-case
- *  residuals — become a trailing early-return. Sound: reaching `rest` means
- *  every disjunct was false, so every detected optional is present. */
-function ruleEarlyReturnOrChain(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (rest.length === 0) return null;
-  if (s.then.length === 0 || s.else.length !== 0 || !isTerminating(s.then)) return null;
-  if (s.cond.kind !== "binop" || s.cond.op !== "||") return null;  // single check is the simpler rule
+/** `if (A || B) exit` is two successive guards. Reuse the single-guard
+ *  rules in source order, so a later match cannot skip an earlier operand.
+ *  Leave repeated tests of one path together to avoid matching a payload twice. */
+function splitEarlyReturn(s: TStmt): TStmt[] | null {
+  if (s.kind !== "if" || s.else.length || !isTerminating(s.then)) return null;
+  if (s.cond.kind !== "binop" || s.cond.op !== "||") return null;
   const leaves = flattenOr(s.cond);
-  if (leaves.length < 2) return null;
-
-  const detectors: NoneDetector[] = [];
-  const residualLeaves: TExpr[] = [];
   const seen = new Set<string>();
   for (const leaf of leaves) {
-    const d = noneDetector(leaf, ctx);
-    if (!d) { residualLeaves.push(leaf); continue; }
-    const key = d.binder;  // memoized by full path, not by the ambiguous hint
-    if (seen.has(key)) return null;  // two detectors on one optional: rare; leave to other rules
-    seen.add(key);
-    detectors.push(d);
-    if (d.residual) residualLeaves.push(d.residual);
+    const f = optionalPresentFact(leaf);
+    const obj = f?.negated ? f.scrutinee : optChainGuard(leaf)?.oc.obj;
+    if (!obj) continue;
+    const path = exprPathStr(obj);
+    if (path === null) continue;
+    if (seen.has(path)) return null;
+    seen.add(path);
   }
-  if (detectors.length === 0) return null;
-  if (detectors.some(d => scrutineeMayBeReassigned(d.scrutinee, rest))) return null;
-
-  let inner: TStmt[] = residualLeaves.length === 0
-    ? rest
-    : [{ kind: "if", cond: residualLeaves.reduce((a, b): TExpr => ({ kind: "binop", op: "||", left: a, right: b, ty: { kind: "bool" } })), then: s.then, else: [] }, ...rest];
-  for (let i = detectors.length - 1; i >= 0; i--) {
-    const d = detectors[i]!;
-    inner = [{ kind: "someMatch", scrutinee: d.scrutinee, binderTy: d.innerTy, binder: d.binder, someBody: inner, noneBody: s.then }];
-  }
-  return inner[0];
+  return seen.size ? leaves.map(cond => ({ ...s, cond })) : null;
 }
 
-/** Driver: `if (opt?.chain !== lit) terminate; rest` — bound-optional
- *  early-return. `opt?.chain` is `undefined` when `opt` is None, and
- *  `undefined !== lit` is true, so the None case takes the terminating branch —
- *  falling through to `rest` proves `opt` is Some. Rewrite to
- *    someMatch opt { Some(v) => [if (v.chain !== lit) terminate; rest]; None => terminate }
- *  narrowing `opt` to `v` across `rest` and handing the now-non-optional inner
- *  guard to the ordinary rules (e.g. discriminant narrowing). Restricted to
- *  `!==` so the None case is guaranteed to terminate. */
 function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (rest.length === 0) return null;
-  if (s.else.length !== 0 || !isTerminating(s.then)) return null;
-  const c = s.cond;
-  if (c.kind !== "binop" || c.op !== "!==") return null;
-  const oc = c.left.kind === "optChain" ? c.left : c.right.kind === "optChain" ? c.right : null;
-  if (!oc || oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
-  if (scrutineeMayBeReassigned(oc.obj, rest)) return null;
-  const lit = c.left === oc ? c.right : c.left;
-  if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
-  const innerTy = oc.obj.ty.inner;
+  if (s.kind !== "if" || !rest.length || s.else.length || !isTerminating(s.then)) return null;
+  const guard = optChainGuard(s.cond);
+  if (!guard || scrutineeMayBeReassigned(guard.oc.obj, rest)) return null;
+  const { oc, lit, innerTy } = guard;
   const binder = freshPathBinder(oc.obj, ctx);
   if (binder === null) return null;
   const binderVar: TExpr = { kind: "var", name: binder, ty: innerTy };
@@ -251,16 +229,6 @@ function ruleEarlyReturnOptChainCompare(s: TStmt, rest: TStmt[], ctx: CondCtx): 
   return { kind: "someMatch", scrutinee: oc.obj, binder, binderTy: innerTy, someBody, noneBody: s.then };
 }
 
-/** When `noneBody` is copied into `someBody` and still mentions `check.scrutinee`
- *  at its outer optional type, pre-bind `parts` only so `noneBody` stays untouched. */
-function preBindParts(check: PresentFact, noneBody: TExpr, parts: TExpr[], ctx: CondCtx): { check: PresentFact; parts: TExpr[]; preBound?: true } | null {
-  if (!anyTExpr(noneBody, x => exprEqual(x, check.scrutinee), true, true)) return { check, parts };
-  const path = asTAccessPath(check.scrutinee);
-  if (!path) return null;
-  const binder = freshOcBinder(ctx);
-  return { check: { ...check, binder }, parts: parts.map(p => replacePathInTExpr(p, path, binder, check.innerTy)), preBound: true };
-}
-
 /** Driver (expression): `e !== undefined ? a : b` — presence fact in
  *  ternary position. */
 function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
@@ -269,8 +237,7 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
   if (!check) return null;
   const someBody = check.negated ? e.else : e.then;
   const noneBody = check.negated ? e.then : e.else;
-  const pb = canBeFalsy(check, ctx) ? preBindParts(check, noneBody, [someBody], ctx) : { check, parts: [someBody] };
-  return pb ? presentMatchExpr(pb.check, pb.parts[0], noneBody, e.ty, ctx, pb.preBound) : null;
+  return presentMatchExpr(check, someBody, noneBody, e.ty, ctx);
 }
 
 /** Driver (expression): `(path !== undefined [&& rest]) ==> B` or
@@ -284,22 +251,15 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
  *  `string | undefined`) still guard on value truthiness (#438). */
 function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "binop" || e.op !== "==>") return null;
-  let check: PresentFact;
-  let restCond: TExpr | null = null;
-  const extracted = leadingPresent(e.left);
-  if (extracted) {
-    check = extracted.check;
-    restCond = extracted.restCond;
-  } else {
-    const c = optionalPresentFact(e.left);
-    if (!c || c.negated) return null;
-    check = c;
-  }
-  const innerBody: TExpr = restCond
-    ? { kind: "binop", op: "==>", left: restCond, right: e.right, ty: { kind: "bool" } }
-    : e.right;
+  // A && B ==> C is A ==> (B ==> C). Keep the prefix outside any
+  // match so it retains its obligations, and bind B for its conclusion.
+  const split = splitOptionalAnd(e.left);
+  const first = split?.check ?? e.left;
+  const check = optionalPresentFact(first);
+  const inner = split ? walkExpr({ ...e, left: split.restCond }, ctx) : e.right;
+  if (!check || check.negated) return split ? { ...e, left: first, right: inner } : null;
   const boolTy = { kind: "bool" as const };
-  return presentMatchExpr(check, walkExpr(innerBody, ctx), { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
+  return presentMatchExpr(check, inner, { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
 /** Driver (expression): `left ?? right` — nullish coalescing.
@@ -441,6 +401,7 @@ function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
   const innerTy = e.obj.ty.inner;
   const binder = freshOcBinder(ctx);
   const body = applyChain({ kind: "var", name: binder, ty: innerTy }, e.chain);
+  restoreDiscriminantFlag(body, ctx.decls);
   const noneBody: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
   return {
     kind: "someMatch",
@@ -480,36 +441,6 @@ function ruleConditionalInMap(e: TExpr, ctx: CondCtx): TExpr | null {
   };
 }
 
-/** Driver: `if (x !== undefined && rest) then` (no else) — presence fact in
- *  guarded-if position.
- *  → `someMatch x { Some(_x_val) => if rest then then; , None => {} }`.
- *  Walks the inner if back through narrow so that nested optional checks in
- *  rest also become someMatches. */
-function ruleIfAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
-  if (s.kind !== "if") return null;
-  if (s.else.length !== 0) return null;
-  const extracted = leadingPresent(s.cond);
-  if (!extracted) return null;
-  const { check, restCond } = extracted;
-  if (scrutineeMayBeReassigned(check.scrutinee, s.then)) return null;
-  const innerIf: TStmt = { kind: "if", cond: restCond, then: s.then, else: [] };
-  return presentMatchStmts(check, [walkStmt(innerIf, ctx)], [], ctx);
-}
-
-/** Driver: a bare expression statement `x !== undefined && rest` (the
- *  `if`-less guard idiom, TS-equivalent to `if (x !== undefined) rest;`).
- *  → `someMatch x { Some(_x_val) => rest;, None => {} }`.
- *  Runs `rest` for effect inside the narrowed scope. */
-function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
-  if (s.kind !== "expr") return null;
-  if (s.expr.kind !== "binop" || s.expr.op !== "&&") return null;
-  const extracted = leadingPresent(s.expr);
-  if (!extracted) return null;
-  const { check, restCond } = extracted;
-  const innerStmt: TStmt = { kind: "expr", expr: restCond };
-  return presentMatchStmts(check, [walkStmt(innerStmt, ctx)], [], ctx);
-}
-
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
  *  guarded-ternary position.
  *  → `someMatch x { Some(_x_val) => if rest then a else b, None => b }`.
@@ -518,12 +449,10 @@ function ruleExprStmtAndOptional(s: TStmt, ctx: CondCtx): TStmt | null {
  *  in a let initializer where eagerly evaluating `b` would be incorrect. */
 function ruleConditionalAndOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "conditional") return null;
-  const extracted = leadingPresent(e.cond, true);
+  const extracted = leadingPresent(e.cond);
   if (!extracted) return null;
-  const pb = preBindParts(extracted.check, e.else, [extracted.restCond, e.then], ctx);
-  if (!pb) return null;
-  const innerCond: TExpr = { kind: "conditional", cond: pb.parts[0], then: pb.parts[1], else: e.else, ty: e.ty };
-  return presentMatchExpr(pb.check, walkExpr(innerCond, ctx), e.else, e.ty, ctx, pb.preBound);
+  const innerCond: TExpr = { kind: "conditional", cond: extracted.restCond, then: e.then, else: e.else, ty: e.ty };
+  return presentMatchExpr(extracted.check, walkExpr(innerCond, ctx), e.else, e.ty, ctx);
 }
 
 // ── Variant drivers (discriminants and synth array-unions) ──
@@ -578,9 +507,9 @@ function ruleConditionalArrayIsArray(e: TExpr, ctx: CondCtx): TExpr | null {
   };
 }
 
-/** Driver: `if (<rest> && Array.isArray(path) && <more>) then [else]` —
+/** Driver: `if (Array.isArray(path) && rest) then [else]` —
  *  isArray fact in guarded-if position.
- *  → `tagMatch path { ArrayBranch => if (<rest && more>) then [else] }`.
+ *  → `tagMatch path { ArrayBranch => if rest then [else] }`.
  *  The remaining conjuncts move inside the matched arm so any narrowing the
  *  `then` body relies on (typed `path` accesses) sees the unwrapped variant. */
 function ruleIfAndArrayIsArray(s: TStmt, ctx: CondCtx): TStmt | null {
@@ -600,9 +529,9 @@ function ruleIfAndArrayIsArray(s: TStmt, ctx: CondCtx): TStmt | null {
   };
 }
 
-/** Driver (expression): `(<rest> && Array.isArray(path)) ? a : b` — isArray
+/** Driver (expression): `(Array.isArray(path) && rest) ? a : b` — isArray
  *  fact in guarded-ternary position.
- *  → `tagMatch path { ArrayBranch => (<rest>) ? a : b } fallthrough b`. */
+ *  → `tagMatch path { ArrayBranch => rest ? a : b } fallthrough b`. */
 function ruleConditionalAndArrayIsArray(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "conditional") return null;
   const extracted = leadingIsArray(e.cond, ctx);

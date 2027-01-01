@@ -353,7 +353,7 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
         intrinsic: true,
       };
     }
-    return wrapNullishValue(value, targetTy);
+    return wrapNullishValue(coerceArrayUnion(value, targetTy.inner, typeDecls), targetTy);
   }
   if (value.ty.kind === "unknown" || value.ty.kind === "void" || value.ty.kind === "null") return value;
   if (targetTy.kind === "optional") {
@@ -368,9 +368,14 @@ function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[])
       };
     }
     if (value.ty.kind !== "optional") {
-      return wrapSome(value, targetTy);
+      return wrapSome(coerceArrayUnion(value, targetTy.inner, typeDecls), targetTy);
     }
   }
+  return coerceArrayUnion(value, targetTy, typeDecls);
+}
+
+// A narrowed payload must enter its array union before any Some or Value wrapper.
+function coerceArrayUnion(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr {
   if (targetTy.kind === "user") {
     if (value.ty.kind === "user" && value.ty.name === targetTy.name) return value;
     const synth = findSynthArrayUnion(targetTy.name, typeDecls);

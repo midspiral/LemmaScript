@@ -2,11 +2,8 @@
  * `Array.isArray` narrowing where the scrutinee is a field-access *path*
  * (`m.content`) rather than a bare variable, inside an `&&` condition.
  *
- * `if (m.role === 'assistant' && Array.isArray(m.content)) { ...m.content... }`
- * narrows via `ruleIfAndArrayIsArray` to a `tagMatch` whose scrutinee is the
- * path `m.content`. The transform must emit `match m.content { ... }` and
- * substitute `m.content` references in the matched arm with the variant's
- * payload binder — mirroring how `someMatch` already handles path scrutinees.
+ * The role test runs first. The subsequent array test justifies reading
+ * the array payload of `m.content` inside the branch.
  *
  * Mirrors mastra's `sanitizeOrphanedToolPairs`, where
  * `if (current.role === 'assistant' && Array.isArray(current.content))` reads

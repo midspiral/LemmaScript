@@ -234,7 +234,9 @@ not implement routing themselves.
 
 `narrow.ts` (structural-narrowing rewrite pass) takes typed IR and rewrites narrowing patterns into IR nodes that transform lowers uniformly: `someMatch` (binary, for optional checks) or `tagMatch` (multi-case, for discriminated unions). Each carries the scrutinee, the matched cases, and the fallthrough.
 
-The walker is bottom-up over TExpr/TStmt. At each node, recurse into children, then try the rules in order.
+Only the first test may become the outer match (see [Guard order](ARCHITECTURE_NARROWING.md#guard-order)). A later optional check in `A && B` stays inside the branch where `A` holds. For an `if` without an `else` or a discarded expression, the walker splits the guards before descending. For a spec premise with an optional presence test, `A && B ==> C` becomes `A ==> (B ==> C)`.
+
+For terminating `||` guards with distinct optional paths, the walker emits successive exits in source order. The shortcut for `x?.field !== literal` requires a literal because the other operand still runs when `x` is absent.
 
 Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare truthiness `e` where `e` is optional-typed, and (for the negative direction) `e === undefined`, `undefined === e`, `!e`. A double negation `!!c` is the same check as `c`, so `!!e` is a truthiness form and `!!!e` a negative one.
 
@@ -242,11 +244,12 @@ Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare
 
 | Pattern | Rewrites to |
 |---------|-------------|
-| `if (e !== undefined) S` (some-branch non-empty) | `someMatch e { Some(_e_val) => S, None => {} }` |
+| `if (e !== undefined) S [else E]` (some-branch non-empty) | `someMatch e { Some(_e_val) => S, None => E }` |
 | `if (e === undefined) terminate; rest` (some-branch empty + rest) | `someMatch e { Some(_e_val) => rest, None => terminate }` |
-| `if (e !== undefined && rest) S` (no else) | `someMatch e { Some(_e_val) => if rest S, None => {} }` |
-| `e !== undefined && rest` (bare expression statement — the `if`-less guard idiom) | `someMatch e { Some(_e_val) => rest;, None => {} }` |
-| `if (a === undefined \|\| b === undefined \|\| ...) terminate; rest` | nested `someMatch` for each var, deepest body is rest |
+| `if (x?.chain !== literal) terminate; rest` | `someMatch x { Some(_x_val) => [if (_x_val.chain !== literal) terminate; rest], None => terminate }` |
+| `if (A && B) S` (no else, with a presence test in the chain) | `if (A) { if (B) S }` (split left-to-right before walking) |
+| `A && B;` (discarded expression with a presence test in the chain) | `if (A) { B; }` (split left-to-right before walking) |
+| `if (A \|\| B \|\| ...) terminate; rest` (distinct optional paths) | `if (A) terminate; if (B) terminate; ...; rest` (split in source order) |
 
 **Statement-level rules — discriminated-union narrowing** (emit `tagMatch` IR)
 
@@ -254,7 +257,7 @@ Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare
 |---------|-------------|
 | `if (x.kind === "v1") S1 [else if (x.kind === "v2") S2 ...]` (also `'k' in x` and `Array.isArray(x)` forms) | `tagMatch x { v1 => S1, v2 => S2, ..., _ => fallthrough }` |
 | `if (x.kind !== "v") terminate; rest` (also `!Array.isArray(x)` form) | `tagMatch x { v => rest, _ => terminate }` |
-| `if (<rest> && Array.isArray(path) && <more>) S [else]` | `tagMatch path { ArrayBranch => if (<rest && more>) S [else] }` |
+| `if (Array.isArray(path) && rest) S [else]` | `tagMatch path { ArrayBranch => if rest S [else] }` |
 
 For the chain and neg-early-return rules, the `Array.isArray(x)` / `!Array.isArray(x)` discriminant forms match bare-var scrutinees; path scrutinees like `m.content` go through the guarded-if and expression-form rules below.
 
@@ -282,14 +285,14 @@ The `k in m` map rule mirrors the discriminant-`in` path but is gated on `map`; 
 | Pattern | Rewrites to |
 |---------|-------------|
 | `Array.isArray(x) ? a : b` (or `!Array.isArray(x) ? a : b`) | `tagMatch x { ArrayBranch => a } fallthrough b` (`NonArrayBranch` when negated) |
-| `(<rest> && Array.isArray(path)) ? a : b` | `tagMatch path { ArrayBranch => (<rest>) ? a : b } fallthrough b` |
+| `(Array.isArray(path) && rest) ? a : b` | `tagMatch path { ArrayBranch => rest ? a : b } fallthrough b` |
 | `Array.isArray(x) ==> B` (or `!Array.isArray(x) ==> B`) | `tagMatch x { ArrayBranch => B, _ => true }` (`NonArrayBranch` when negated) |
 
 The `==>` form mirrors `ruleImplOptional`: the unmatched variant becomes a vacuous-`true` fallthrough, since the implication is trivially satisfied when the premise is false.
 
 **Scrutinee handling**
 
-The path-narrowing rules accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes via `replacePathInTExpr` / `replacePathInTStmts` at lowering time. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
+The path-narrowing rules accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes narrowed (non-nullable) reads of the path via `replacePathInTExpr` / `replacePathInTStmts` at lowering time, leaving reads still typed `optional`/`nullish` (such as shared exits or falsy `else` branches) on storage. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
 
 The value operations `?.`, `??`, and nullable `||` also accept complex scrutinees. Narrow uses a fresh binder for the payload. Resolve checks optional chain arguments and computed keys with the receiver known to be present.
 

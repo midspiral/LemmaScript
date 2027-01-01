@@ -22,7 +22,7 @@ method nullableLimit (options : NullableOptions) returns (res : Option Int)
 
 method dependentDefault (options : Options) returns (res : Int)
   ensures ensures_1: ((match options.next with | .some _options_next_val => res = _options_next_val | .none => true) : Prop)
-  ensures ensures_2: ((match options.limit with | .some _options_limit_val => (match options.next with | .some _ => false | .none => true) → res = _options_limit_val + 1 | .none => true) : Prop)
+  ensures ensures_2: ((match options.next with | .some _ => false | .none => true) → (match options.limit with | .some _options_limit_val => res = _options_limit_val + 1 | .none => true) : Prop)
   ensures ensures_3: ((match options.next with | .some _ => false | .none => true) → (match options.limit with | .some _ => false | .none => true) → res = 11 : Prop)
   do
     return Pure.dependentDefault options

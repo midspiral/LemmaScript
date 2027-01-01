@@ -463,6 +463,45 @@ export function usesName(e: Expr, name: string): boolean {
   return anyExpr(e, _refsName(name));
 }
 
+/** Names referenced or bound in `e` that an enclosing binder must avoid.
+ *  When `skipExprMatchBinders` is set, binders introduced by nested expression
+ *  `match` arms (and their local reads) are omitted so outer union matches keep
+ *  their unprimed names while `substIntoMatch` renames colliding inner arms. */
+export function collectIrNames(e: Expr, into = new Set<string>(), skipExprMatchBinders = false): Set<string> {
+  const walkExpr = (x: Expr, matchBound: ReadonlySet<string>): void => {
+    switch (x.kind) {
+      case "var": if (!matchBound.has(x.name)) into.add(x.name); return;
+      case "app": if (!matchBound.has(x.fn)) into.add(x.fn); x.args.forEach(a => walkExpr(a, matchBound)); return;
+      case "let": into.add(x.name); walkExpr(x.value, matchBound); walkExpr(x.body, matchBound); return;
+      case "forall": case "exists": into.add(x.var); walkExpr(x.body, matchBound); return;
+      case "lambda": x.params.forEach(p => into.add(p.name)); walkStmts(x.body, matchBound); return;
+      case "doBlock": walkStmts(x.body, matchBound); return;
+      case "match":
+        walkExpr(x.scrutinee, matchBound);
+        for (const a of x.arms) {
+          const bs = patternBinders(a.pattern);
+          if (skipExprMatchBinders) walkExpr(a.body, new Set([...matchBound, ...bs]));
+          else { bs.forEach(b => into.add(b)); walkExpr(a.body, matchBound); }
+        }
+        return;
+      default: forEachExprChild(x, c => walkExpr(c, matchBound)); return;
+    }
+  };
+  const walkStmts = (stmts: Stmt[], matchBound: ReadonlySet<string>): void => {
+    for (const s of stmts) {
+      if (s.kind === "let" || s.kind === "declare" || s.kind === "let-bind" || s.kind === "ghostLet") into.add(s.name);
+      else if (s.kind === "assign" || s.kind === "bind" || s.kind === "ghostAssign") {
+        const root = s.target.split(".")[0]!;
+        if (!matchBound.has(root)) into.add(root);
+      } else if (s.kind === "forin") into.add(s.idx);
+      else if (s.kind === "match") s.arms.forEach(a => patternBinders(a.pattern).forEach(b => into.add(b)));
+      forEachStmtChild(s, c => walkExpr(c, matchBound), c => walkStmts([c], matchBound));
+    }
+  };
+  walkExpr(e, new Set());
+  return into;
+}
+
 export function usesNameInStmts(stmts: Stmt[], name: string): boolean {
   return anyExprInStmts(stmts, _refsName(name));
 }

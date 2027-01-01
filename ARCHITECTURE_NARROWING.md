@@ -16,19 +16,38 @@ TypeScript narrows types **by control flow**. After `if (x !== undefined)`,
 inside the then-branch, `x` has type `T` instead of `T | undefined`. The
 same identifier carries different types in different scopes.
 
-Dafny and Lean narrow types **by binding introduction**. To use `x` as a
-narrower type, you introduce a new binding via `match` or `let`, and uses
-of the new type reference the new name.
+Dafny and Lean have single-typed bindings: `x` stays `Option<T>` for its
+entire scope, so narrowed uses of `x` cannot be emitted as bare `x`.
+Instead, the translation lowers narrowing at the use sites in one of two
+ways — either by binding the unwrapped payload in a match arm
+(`match x { case Some(i_x_val) => i_x_val + 1 }`) or by projecting from
+storage under a guard that proves `x` is present (`if x.Some? { x.value + 1 }`).
 
-Every narrowing pattern translation comes down to: **find each narrowing
-site, introduce a binding, redirect uses within the narrowed scope to the
-binding**. Doing this incrementally — partly in resolve, partly in
-transform, sharing intermediate state through TExpr fields — was the
-source of years of accumulated tangle (synthetic vars, raw-IR substitution,
-duplicated logic in pure-vs-impure paths, scattered field-replacement
-helpers).
+## Guard order
 
-The current design splits the problem along a clean boundary.
+**A narrowing rewrite must preserve which operands run and what is
+known when each runs.** Even a pure read can have a proof obligation.
+
+```ts
+export function readFirst(x: number | undefined, xs: string[]): number {
+  //@ requires x !== undefined ==> xs.length > 0
+  if (xs[0].length === 0 || x === undefined) return 0;
+  return x;
+}
+```
+
+With `x = undefined` and `xs = []`, the precondition holds, but reading
+`xs[0].length` throws. An outer `match x` that returns zero for `None`
+would hide the bounds obligation.
+
+With `if (x === undefined || xs[0].length === 0) return 0;`, that same
+match is correct. The read runs only when `x` is present, so the
+precondition guarantees a nonempty array.
+
+Both orders establish the same facts at `return x`. What differs is
+which facts hold **at the read**. In `A || B`, check `A` under the incoming
+assumptions and `B` under the additional assumption that `A` is false.
+In `A && B` and the spec implication `A ==> B`, `B` can assume `A` is true.
 
 ---
 
@@ -82,19 +101,11 @@ Complex expressions (call results, and index ops in executable code) are
 This avoids the soundness hazard of retyping based on structural equality
 of impure calls or mutable containers.
 
-Resolve does **no structural rewriting** for narrowing: no substitution, no
-synthetic vars, no `match` generation. Its one rewriting step is
-[callback binding](TOOLS.md#callback-binding-and-lowering), which uses the
-lexical environment to bind callback parameters.
-
-**Narrow owns structural narrowing.** A separate pass between resolve and
-transform takes typed IR and rewrites optional-narrowing patterns into a
-single IR primitive: `someMatch`. Each TS pattern (`if !== undefined`,
-ternary, `&&`, `||`, early return, truthiness, `??`, optional chain `?.`) is detected by a focused rule and rewritten
-compositionally. The rules are positional drivers: *what* each condition
-establishes lives in `condition-facts.ts`, shared with resolve so a check is
-taught once. See [TOOLS.md#narrow-rules](TOOLS.md#narrow-rules) for the full
-list.
+**Narrow owns structural narrowing.** Resolve and narrow share the
+meaning of each test in [condition-facts.ts](tools/src/condition-facts.ts).
+Narrow can introduce a `someMatch` or `tagMatch` where the test runs.
+When a guard stays explicit, `checked-reads.ts` can project the payload
+at the use site. See the [narrow rules](TOOLS.md#narrow-rules).
 
 **Transform owns lowering.** It chooses the backend patterns from the
 scrutinee's storage type and substitutes the binder for simple paths.
@@ -106,7 +117,7 @@ local `do` block.
 
 ## The `someMatch` Primitive
 
-The single IR node that all narrowing rewrites produce:
+An optional match binds the payload in the present arm.
 
 ```ts
 | { kind: "someMatch";
@@ -123,10 +134,11 @@ also accepts `Nullish<T>`. Its `Value` arm binds the payload and the two
 sentinels share the absent arm.
 
 For pure access path scrutinees (var or any depth of `obj.f.g.h`), the
-body keeps its original references — transform substitutes the entire
-path with the binder at lowering time via `replacePathInTExpr` /
-`replacePathInTStmts`. The substitution walks the typed IR looking for
-TExprs whose access-path shape matches the scrutinee exactly.
+body keeps its original references — transform substitutes the narrowed
+(non-nullable) reads of the path with the binder at lowering time via
+`replacePathInTExpr` / `replacePathInTStmts`. Reads still typed
+`optional` or `nullish` (such as duplicated shared exits or falsy `else`
+branches) stay on the original storage binding.
 
 For complex scrutinees, narrow constructs the present arm with the fresh
 binder directly, so transform skips path substitution.
@@ -135,43 +147,24 @@ binder directly, so transform skips path substitution.
 
 ## Why a Separate Pass
 
-Narrow is a separate pass mostly because the rewrites compose better in
-isolation than they did when scattered across resolve and transform:
+Once `A || B` is known false, resolve can use both negative facts.
+Those facts say nothing about which operand ran first. Narrow still
+has the original guard in the typed IR and can preserve its order.
 
-- **Each pattern is one rule** instead of a code path in resolve plus one
-  in transform. Adding a TS narrowing pattern is one rule in narrow.
-- **Narrow doesn't touch unrelated work.** Method dispatch, HOF lowering,
-  loop transformation, monadic ANF — all stay in transform. Narrow only
-  rewrites optional-narrowing shapes.
-- **The `someMatch` primitive** is the contract between layers. Resolve
-  produces conditionals (no someMatch); transform consumes someMatch
-  (chooses the storage patterns). Narrow sits in between, doing the conversion.
-
-Note: each new TS pattern still touches all three layers (resolve to type
-narrowed accesses, narrow to rewrite the shape, transform to substitute the
-binder). Narrow is the *structural* layer of a three-layer system, not a
-hermetic component.
+For example, narrow splits eligible `if (A || B) return 0;` guards into
+`if (A) return 0;` followed by `if (B) return 0;`. It can then apply
+the ordinary rule for each test. If only `B` narrows a value, `A` still
+runs before the match on `B`.
 
 ---
 
 ## Narrow vs Peephole
 
-Two passes that operate on different IRs and solve different problems:
+Narrow introduces matches in typed IR before transform.
 
-- **Narrow** runs on typed IR before transform. It eliminates flow-sensitive
-  narrowing — rewrites `if (x !== undefined) use(x)` to `someMatch x { ... }`.
-- **Peephole** runs on backend IR after transform. It eliminates
-  wrap-then-unwrap ceremony around partial-access expressions —
-  rewrites `match m.get(k) { Some(v) => v == 0, None => false }` to
-  `k in m && m[k] == 0`.
-
-Narrow is structural; peephole is local. Narrow is necessary for correctness
-(without it, the IR has no narrowing); peephole is a cleanup (without
-it, the verifier sees through the ceremony but the output is verbose).
-
-They compose: narrow converts narrowing to `someMatch` → transform lowers
-`someMatch` to `match` → peephole simplifies the `match` if its scrutinee
-is a `Map.get` call.
+Peephole simplifies backend IR after transform. For example, it can
+simplify `match m.get(k) { Some(v) => v == 0, None => false }` to
+`k in m && m[k] == 0`. The membership test still guards the lookup.
 
 ---
 
@@ -225,11 +218,15 @@ When the chain covers all variants but one, the fallthrough `_` arm is
 replaced with the remaining variant's pattern.
 
 Pure functions (`transformPureSwitch` / `transformPureMatch`) destructure
-each arm into per-field match binders (`case a(i_x_n) => ...`). Imperative
-methods (`emitSwitchStmt` / `emitMatchStmt`) always match union arms with
-wildcard patterns (`case a(_) => ...` / `| .a _ => ...`) and operate directly
-on live scrutinee storage — avoiding stale binders when a branch reassigns
-the scrutinee, mutates a field, or captures it in a callback (in Lean,
+each arm into per-field match binders (`case a(i_x_n) => ...`), priming
+binders past names referenced or bound in the lowered arm
+(`collectIrNames`, with nested expression `match` arms alpha-renamed by
+`substIntoMatch`) so enclosing `someMatch` binders and spec quantifiers
+cannot be captured. Imperative methods (`emitSwitchStmt` /
+`emitMatchStmt`) always match union arms with wildcard patterns
+(`case a(_) => ...` / `| .a _ => ...`) and operate directly on live
+scrutinee storage — avoiding stale binders when a branch reassigns the
+scrutinee, mutates a field, or captures it in a callback (in Lean,
 spreads and field writes on multi-constructor inductives emit
 constructor-preserving `match` updates).
 
@@ -262,18 +259,15 @@ constructor-preserving `match` updates).
 
 ## Hybrid Checked Reads, `Place` Write-Back, and Live-Alias Rejection
 
-`someMatch` alone breaks down when a narrowed value is mutated in place,
-reassigned inside a branch, or narrowed across a `while`
-condition, definite assignment, or `||` chain. Three additions extend the
-pipeline while keeping `someMatch` for safe cases (preserving zero diff
-churn on existing proofs):
+A flow fact can hold without an enclosing match, and a write can
+change the value in storage. Both affect how narrowed reads are lowered.
 
 1. **Checked reads (`checked-reads.ts`).** Runs at the end of `narrow` on
    any variable, field path, or spec indexed path whose declared `storageTy`
    is `Option<T>` (or `Nullish<T>`) but whose flow type was narrowed without
    an enclosing `someMatch` (such as `while (cur !== undefined)`, definite
-   assignment `if (v === undefined) { v = 6; }`, `||` chains, a branch that
-   may reassign the variable, or spec indexed paths like `rs[0].version` /
+   assignment `if (v === undefined) { v = 6; }`, unsplit `||` guards, branches
+   that may reassign the variable, or spec indexed paths like `rs[0].version` /
    `xs[i]`, which stay off `someMatch` so leading bounds guards like
    `rs.length > 0` are never reordered past the subscript), wrapping those
    reads in `checkedUnwrap` (`.value` in Dafny; `.get (by grind)` in Lean,

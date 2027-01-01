@@ -3,7 +3,7 @@
  *
  * One module owns condition semantics: detecting the facts a condition
  * establishes (optional presence, discriminant variants, synth array-union
- * branches, `||`-chain None-detectors, in-bounds) and materializing them as
+ * branches, optional-chain guards, in-bounds) and materializing them as
  * IR (`someMatch` / `tagMatch` / bounds conditionals). `narrow`'s rules are
  * positional drivers over these helpers; `resolve` consults the same
  * detection for branch typing.
@@ -278,44 +278,26 @@ export const bound = (f: PresentFact): TExpr =>
 
 // ── `&&`-chain analysis: one leading fact + residual ────────
 
-/** Pull one `parse`-matching conjunct out of an `&&` tree, returning it plus
- *  the tree with that conjunct removed:
- *  `(x !== undefined && b) && c` → { check, restCond: b && c }.
- *
- *  Search matching conjuncts in source order. A later check may read a field
- *  whose root an earlier check unwraps, so the left subtree must be searched
- *  before the right operand. Keep the remaining conjuncts in their original
- *  relative order. */
+/** Only the first test may become the outer match. Pulling a later test
+ *  forward would skip earlier operands on its failing branch. */
 export function extractConjunct<C>(
-  cond: TExpr, parse: (e: TExpr) => C | null, leftmostOnly = false,
+  cond: TExpr, parse: (e: TExpr) => C | null,
 ): { check: C; restCond: TExpr } | null {
   if (cond.kind !== "binop" || cond.op !== "&&") return null;
-  const left = parse(cond.left);
-  if (left) return { check: left, restCond: cond.right };
   if (cond.left.kind === "binop" && cond.left.op === "&&") {
-    const inner = extractConjunct(cond.left, parse, leftmostOnly);
-    if (inner) return { check: inner.check, restCond: { ...cond, left: inner.restCond } as TExpr };
+    const first = extractConjunct(cond.left, parse);
+    return first && { check: first.check, restCond: { ...cond, left: first.restCond } };
   }
-  if (leftmostOnly) return null;
-  const right = parse(cond.right);
-  if (right) return { check: right, restCond: cond.left };
-  if (cond.right.kind === "binop" && cond.right.op === "&&") {
-    const inner = extractConjunct(cond.right, parse);
-    if (inner) return { check: inner.check, restCond: { ...cond, right: inner.restCond } as TExpr };
-  }
-  return null;
+  const check = parse(cond.left);
+  return check === null ? null : { check, restCond: cond.right };
 }
 
-/** The first positive presence fact in source order, plus the residual.
- *  It becomes the outermost match, keeping later path checks in its arm. */
-export function leadingPresent(cond: TExpr, leftmostOnly = false): { check: PresentFact; restCond: TExpr } | null {
+export function leadingPresent(cond: TExpr) {
   return extractConjunct(cond, e => {
     const f = optionalPresentFact(e);
     return f && !f.negated ? f : null;
-  }, leftmostOnly);
+  });
 }
-
-// ── `||`-chain analysis (De Morgan): None-detectors ─────────
 
 /** Flatten a nested `||` chain into its leaf conditions. */
 export function flattenOr(e: TExpr): TExpr[] {
@@ -323,11 +305,15 @@ export function flattenOr(e: TExpr): TExpr[] {
   return [e];
 }
 
-/** A `||` disjunct that `x === None` makes true (so if every disjunct is false,
- *  `x` is Some). `residual` is the guard it still contributes once `x` is Some
- *  (`!v` for a falsy-capable `!x`; `v.chain !== lit` for an optchain compare;
- *  null otherwise). */
-export type NoneDetector = { scrutinee: TExpr; innerTy: Ty; binder: string; residual: TExpr | null };
+/** `o?.field !== literal` is true when o is absent. A nonliteral operand
+ *  must still be evaluated on that path, even when its type excludes undefined. */
+export function optChainGuard(e: TExpr) {
+  if (e.kind !== "binop" || e.op !== "!==") return null;
+  const [oc, lit] = e.left.kind === "optChain" ? [e.left, e.right] : [e.right, e.left];
+  if (oc.kind !== "optChain" || oc.obj.ty.kind !== "optional" || oc.obj.ty.fromNullish) return null;
+  if (!["str", "num", "bool", "bigint"].includes(lit.kind)) return null;
+  return { oc, lit, innerTy: oc.obj.ty.inner };
+}
 
 /** True when `e` cannot evaluate to `undefined` at runtime.
  *  Rules out `undefined`, optional/nullish/void/unknown types, function type
@@ -360,33 +346,6 @@ function tyExcludesUndefined(ty: Ty, decls: TypeDecls, typeParams?: ReadonlySet<
   }
 }
 
-export function noneDetector(leaf: TExpr, ctx: CondCtx): NoneDetector | null {
-  // `x?.chain !== lit` — `undefined !== lit` is true when x is None, provided
-  // `lit` itself cannot evaluate to `undefined`.
-  if (leaf.kind === "binop" && leaf.op === "!==") {
-    const oc = leaf.left.kind === "optChain" ? leaf.left : leaf.right.kind === "optChain" ? leaf.right : null;
-    if (oc && oc.kind === "optChain" && oc.obj.ty.kind === "optional" && !oc.obj.ty.fromNullish) {
-      const lit = leaf.left === oc ? leaf.right : leaf.left;
-      if (!excludesUndefined(lit, ctx.decls, ctx.typeParams)) return null;
-      const binder = freshPathBinder(oc.obj, ctx);
-      if (binder === null) return null;
-      const unwrapped = applyChain({ kind: "var", name: binder, ty: oc.obj.ty.inner }, oc.chain);
-      restoreDiscriminantFlag(unwrapped, ctx.decls);
-      return { scrutinee: oc.obj, innerTy: oc.obj.ty.inner, binder, residual: { kind: "binop", op: "!==", left: unwrapped, right: lit, ty: { kind: "bool" } } };
-    }
-  }
-  // `!x` / `x === undefined` (genuine Option<T> only; Nullish<T> uses checked reads).
-  const detected = optionalPresentFact(leaf);
-  if (detected && detected.negated) {
-    const f = bindPresentFact(detected, ctx);
-    const residual: TExpr | null = canBeFalsy(f, ctx)
-      ? { kind: "unop", op: "!", expr: { kind: "var", name: f.binder, ty: f.innerTy }, ty: { kind: "bool" } }
-      : null;
-    return { scrutinee: f.scrutinee, innerTy: f.innerTy, binder: f.binder, residual };
-  }
-  return null;
-}
-
 // ── Optional chains ─────────────────────────────────────────
 
 type OptChain = Extract<TExpr, { kind: "optChain" }>;
@@ -406,7 +365,7 @@ export function applyChain(body: TExpr, chain: OptChain["chain"]): TExpr {
 /** `applyChain` rebuilds a field access without the `isDiscriminant` flag
  *  resolve sets on a direct `x.disc`; restore it when the unwrapped access
  *  is the binder union's discriminant, so the guard feeds discriminant
- *  narrowing. (The single home of a fixup formerly duplicated per rule.) */
+ *  narrowing. */
 export function restoreDiscriminantFlag(unwrapped: TExpr, decls: TypeDecls): void {
   if (unwrapped.kind === "field" &&
       discriminantOf(decls, unwrapped.obj.ty) === unwrapped.field) {
@@ -591,8 +550,8 @@ export function presentMatchStmts(f: PresentFact, some: TStmt[], none: TStmt[], 
 }
 
 /** Reify a presence fact in expression position; same falsy gate. */
-export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx, preBound?: true): TExpr {
-  if (!preBound) f = bindPresentFact(f, ctx);
+export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: Ty, ctx: CondCtx): TExpr {
+  f = bindPresentFact(f, ctx);
   return {
     kind: "someMatch",
     scrutinee: f.scrutinee, binderTy: f.innerTy,
@@ -600,6 +559,5 @@ export function presentMatchExpr(f: PresentFact, some: TExpr, none: TExpr, ty: T
     someBody: canBeFalsy(f, ctx) ? { kind: "conditional", cond: bound(f), then: some, else: none, ty } : some,
     noneBody: none,
     ty,
-    ...(preBound ? { preBound } : {}),
   };
 }
