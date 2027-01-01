@@ -2586,6 +2586,67 @@ function transformDecreasesExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
+let _assignedExprsByVar = new Map<string, TExpr[]>();
+let _mutatedCollectionVars = new Set<string>();
+
+function collectBodyWrites(stmts: readonly TStmt[]): { assigned: Map<string, TExpr[]>; mutatedCollections: Set<string> } {
+  const assigned = new Map<string, TExpr[]>();
+  const mutatedCollections = new Set<string>();
+  const recordExpr = (e: TExpr): void => {
+    if (e.kind === "call" && e.fn.kind === "field" &&
+        ["push", "unshift", "splice", "set", "add"].includes(e.fn.field)) {
+      const path = asTAccessPath(e.fn.obj);
+      if (path) mutatedCollections.add(path.rootVar);
+    }
+    forEachTExprChild(e, recordExpr, recordStmt);
+  };
+  const recordStmt = (s: TStmt): void => {
+    if (s.kind === "assign") {
+      const root = s.target.split(".")[0]!;
+      const list = assigned.get(root) ?? [];
+      list.push(s.value);
+      assigned.set(root, list);
+    }
+    forEachTStmtChild(s, recordExpr, recordStmt);
+  };
+  stmts.forEach(recordStmt);
+  return { assigned, mutatedCollections };
+}
+
+function satisfiesNatSlots(
+  target: Ty,
+  source: Ty,
+  resolveAlias: (name: string) => Ty | undefined,
+): boolean {
+  if (!containsNat(target, resolveAlias)) return true;
+  const t = unwrapAlias(target, resolveAlias);
+  const s = unwrapAlias(source, resolveAlias);
+  if (t.kind === "nat") return s.kind === "nat";
+  if (t.kind === "array" && s.kind === "array") return satisfiesNatSlots(t.elem, s.elem, resolveAlias);
+  if (t.kind === "set" && s.kind === "set") return satisfiesNatSlots(t.elem, s.elem, resolveAlias);
+  if (t.kind === "map" && s.kind === "map") {
+    return satisfiesNatSlots(t.key, s.key, resolveAlias) && satisfiesNatSlots(t.value, s.value, resolveAlias);
+  }
+  if (t.kind === "optional" || t.kind === "nullish") {
+    if (s.kind === "void" || s.kind === "null") return true;
+    const sInner = (s.kind === "optional" || s.kind === "nullish") ? s.inner : s;
+    return satisfiesNatSlots(t.inner, sInner, resolveAlias);
+  }
+  if (t.kind === "tuple" && s.kind === "tuple" && t.elems.length === s.elems.length) {
+    return t.elems.every((el, idx) => satisfiesNatSlots(el, s.elems[idx], resolveAlias));
+  }
+  return false;
+}
+
+function needsDafnyNatAscribe(name: string, ty: Ty, initTy: Ty, typeDecls: TypeDeclInfo[]): boolean {
+  if (_opts.backend !== "dafny") return false;
+  const resolveAliasTy = (n: string): Ty | undefined => resolveAliasInModule(n, typeDecls);
+  if (!containsNat(ty, resolveAliasTy)) return false;
+  if (!satisfiesNatSlots(ty, initTy, resolveAliasTy)) return true;
+  if (_assignedExprsByVar.get(name)?.some(rhs => !satisfiesNatSlots(ty, rhs.ty, resolveAliasTy))) return true;
+  if (unwrapAlias(ty, resolveAliasTy).kind !== "nat" && _mutatedCollectionVars.has(name)) return true;
+  return false;
+}
 // Type parameters in scope for the currently lowered function/method/extern (#435).
 let _typeParams: ReadonlySet<string> = new Set();
 const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
@@ -2732,7 +2793,8 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr }];
+      const ascribe = needsDafnyNatAscribe(s.name, s.ty, s.init.ty, typeDecls);
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, value: expr, ...(ascribe ? { ascribe: true as const } : {}) }];
     }
 
     case "assign": {
@@ -3236,9 +3298,12 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         if (!restExpr) return null;
         // Preserve explicit `nat` annotations (including named `nat` aliases) on
         // immutable pure locals so Lean enforces the Nat type rather than silently
-        // inferring Int (#429).
+        // inferring Int (#429), and on Dafny whenever a non-nat init flows into a
+        // nat slot (so e.g. `//@ type x nat; const x = -1` cannot slip through).
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
-        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        const type = containsNat(s.ty, resolveAliasTy) &&
+          (_opts.backend === "lean" || !satisfiesNatSlots(s.ty, s.init.ty, resolveAliasTy))
+          ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
@@ -3561,6 +3626,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
+      ({ assigned: _assignedExprsByVar, mutatedCollections: _mutatedCollectionVars } = collectBodyWrites(fn.body));
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in
       // inline mode or substitute `fn(args)` in companion-lemma mode.
@@ -3685,6 +3751,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _forofCounters.clear();
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+    ({ assigned: _assignedExprsByVar, mutatedCollections: _mutatedCollectionVars } = collectBodyWrites(fn.body));
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
@@ -3738,6 +3805,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
+      ({ assigned: _assignedExprsByVar, mutatedCollections: _mutatedCollectionVars } = collectBodyWrites(fn.body));
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);

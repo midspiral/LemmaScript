@@ -7,8 +7,8 @@
 
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import { forEachRawExprChild, forEachRawStmtChild, walkRawStmts } from "./rawir.js";
-import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
-import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
+import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind, TsRuntimeKind } from "./typedir.js";
+import { checkInitOverrideCompatibility, checkOverrideCompatibility, isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
@@ -162,6 +162,37 @@ function lookupFlow(ctx: Ctx, name: string): Ty | undefined {
 }
 
 // ── TS type → Ty ─────────────────────────────────────────────
+
+function resolveOverrideTargetTy(ty: Ty, typeDecls: TypeDeclInfo[]): Ty {
+  return primitiveValueType(expandAlias(ty, typeDecls), typeDecls);
+}
+
+function isAllowedOverrideUser(name: string, expected: TsRuntimeKind["kind"], typeDecls: TypeDeclInfo[]): boolean {
+  const decl = declOfDotted(typeDecls, tyBaseName(name));
+  if (!decl || decl.kind === "opaque") return true;
+  if (decl.kind === "string-union") return expected === "string";
+  return false;
+}
+
+function assertResolvedTypeOverride(
+  label: string,
+  sourceKind: TsRuntimeKind | undefined,
+  overrideTy: Ty,
+  typeDecls: TypeDeclInfo[],
+  line?: number,
+): void {
+  if (!sourceKind) return;
+  const err = checkOverrideCompatibility(
+    sourceKind,
+    overrideTy,
+    t => resolveOverrideTargetTy(t, typeDecls),
+    (name, expected) => isAllowedOverrideUser(name, expected, typeDecls),
+  );
+  if (err) {
+    const loc = line !== undefined ? ` at line ${line}` : "";
+    throw new Error(`Incompatible //@ type override for ${label}${loc}: ${err}`);
+  }
+}
 
 function resolveRawType(ty: Ty | undefined, tsType: string, overrides: Map<string, string>, varName?: string): Ty {
   if (varName) {
@@ -2541,12 +2572,16 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // expandAlias unwraps an array/collection alias (`type Board = number[]`)
       // to its underlying type, so array methods / index-assignment on the
       // local dispatch correctly (params get the same treatment, see makeParams).
+      const hasOverride = ctx.overrides.has(s.name);
       const declTy = expandAlias(
-        ctx.overrides.has(s.name)
+        hasOverride
           ? parseSpecType(ctx.overrides.get(s.name)!)
           : (s.type ?? parseSpecType(s.tsType)),
         ctx.typeDecls,
       );
+      if (hasOverride) {
+        assertResolvedTypeOverride(`local '${s.name}'`, s.overrideSourceKind, declTy, ctx.typeDecls, s.line);
+      }
       // Propagate declared type as returnTy so nested record expressions resolve
       // union variants correctly (e.g., EffectState → mode: EffectMode → { kind:
       // 'Idle' }). Arrays too, so `const xs: Foo[] = [{...}]` threads the element
@@ -2564,6 +2599,17 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const deferOptionalIndex = declTy.kind === "optional" && init.kind === "index" &&
         init.obj.ty.kind === "array" && init.ty.kind !== "optional";
       if (!deferOptionalIndex) init = coerceToTargetTy(init, declTy, ctx.typeDecls);
+      if (hasOverride && s.init.kind !== "havoc") {
+        const initErr = checkInitOverrideCompatibility(
+          init.ty,
+          declTy,
+          t => resolveOverrideTargetTy(t, ctx.typeDecls),
+          (name, expected) => isAllowedOverrideUser(name, expected, ctx.typeDecls),
+        );
+        if (initErr) {
+          throw new Error(`Incompatible //@ type override '${ctx.overrides.get(s.name)}' for local '${s.name}' at line ${s.line}: ${initErr}`);
+        }
+      }
       let ty: Ty;
       if (isUnmodeledTy(declTy, ctx.typeDecls) && !isUnmodeledTy(init.ty, ctx.typeDecls)) {
         // ts-morph's declared type is opaque to us (an expanded union it made
@@ -2933,8 +2979,17 @@ function resolveFunction(
 ): TFunction {
 
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls) }));
+  const params: TParam[] = fn.params.map(p => {
+    const ty = expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls);
+    if (overrides.has(p.name)) {
+      assertResolvedTypeOverride(`parameter '${p.name}'`, p.overrideSourceKind, ty, typeDecls, fn.line);
+    }
+    return { name: p.name, ty };
+  });
   const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls);
+  if (overrides.has("\\result")) {
+    assertResolvedTypeOverride(`\\result of '${fn.name}'`, fn.returnOverrideSourceKind, returnTy, typeDecls, fn.line);
+  }
 
   let env: Env | null = null;
   // Module-level constants are in scope for every function body. Added before

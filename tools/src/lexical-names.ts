@@ -133,7 +133,12 @@ export class LexicalNames {
           const fresh = this.fresh(name);
           emitted = fresh;
           this.renamed.set(symbol.compilerSymbol, fresh);
-          this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
+          // Only propagate a function-level `//@ type` override to renamed sibling
+          // locals (e.g. reused `for (let i = ...)` counters), never to a local
+          // shadowing a parameter, a callback parameter, or a `for...in` key.
+          if (!parameterClash && !owner && !Node.isForInStatement(decl.getParent()?.getParent())) {
+            this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
+          }
         }
         locals.push({ name: emitted, scope });
         bound.add(emitted);
