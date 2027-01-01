@@ -156,23 +156,15 @@ function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; ind
   return null;
 }
 
-/** What `for...in` over `type` enumerates at runtime: array indices, or the keys
- *  of a plain object. Null when `type` admits a `Set` or `Map` (whose entries
- *  are not enumerable) or mixes arrays with plain objects. */
-export function forInKeyKind(type: Type): "index" | "key" | null {
+/** Whether `type` admits a built-in `Set` or `Map`, whose entries `for...in`
+ *  does not enumerate. The model cannot tell a `Map` from a `Record`. */
+export function admitsSetOrMap(type: Type): boolean {
   const constraint = type.isTypeParameter() ? type.getConstraint() : undefined;
-  if (constraint) return forInKeyKind(constraint);
-  if (type.isUnion()) {
-    const kinds = new Set(type.getUnionTypes().map(forInKeyKind));
-    return kinds.size === 1 ? [...kinds][0] : null;
-  }
-  if (type.isIntersection()) {
-    const kinds = type.getIntersectionTypes().map(forInKeyKind);
-    return kinds.includes(null) ? null : kinds.includes("index") ? "index" : "key";
-  }
-  if (isBuiltinArrayType(type) || type.isTuple()) return "index";
+  if (constraint) return admitsSetOrMap(constraint);
+  const parts = [...type.getUnionTypes(), ...type.getIntersectionTypes()];
+  if (parts.length > 0) return parts.some(admitsSetOrMap);
   const sym = unwrapAliasSymbol(type.getSymbol());
-  return isDefaultLibCollectionSymbol(sym) && sym?.getName() !== "Record" ? null : "key";
+  return isDefaultLibCollectionSymbol(sym) && /^(Readonly)?(Set|Map)$/.test(sym!.getName());
 }
 
 function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {

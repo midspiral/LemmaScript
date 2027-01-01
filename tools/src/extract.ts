@@ -13,12 +13,12 @@ import { forEachTyChild, tyEqual } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import { parseExpr } from "./specparser.js";
 import {
+  admitsSetOrMap,
   eraseTypeText,
   extractBuiltinCollection,
   extractSetElemTy,
   extractTy,
   extractTyFromNode,
-  forInKeyKind,
   hasIndexedAccessType,
   isAssertionSignature,
   isBuiltinArrayType,
@@ -2569,12 +2569,11 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
       return;
     }
 
-    // for...in: for (const k in obj) → treat as forof with single key name.
-    // Over an array, k is the stringified loop counter rather than the element.
+    // for...in: for (const k in obj) → treat as forof with single key name;
+    // resolve binds the index string instead when the iterable is an array.
     if (Node.isForInStatement(s)) {
-      const keyKind = forInKeyKind(s.getExpression().getType());
-      if (!keyKind) {
-        throw new Error(`Unsupported for...in at line ${line}: '${s.getExpression().getText().slice(0, 80)}' must be a plain object or an array; use for...of for a Set or Map`);
+      if (admitsSetOrMap(s.getExpression().getType())) {
+        throw new Error(`Unsupported for...in over a Set or Map at line ${line}: '${s.getExpression().getText().slice(0, 80)}'; use for...of`);
       }
       const init = s.getInitializer();
       let name = "_";
@@ -2590,27 +2589,15 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
       const idx = _lexicalNames?.forOfCounter(s, name, rawName);
       const bodyNode = s.getStatement();
       const annots = collectLoopAnnotations(bodyNode);
-      const body = extractBody(bodyNode);
-      let boundName = name;
-      if (keyKind === "index") {
-        if (!idx || !Node.isVariableDeclarationList(init)) {
-          throw new Error(`for...in at line ${line}: only variable-declaration init supported over an array`);
-        }
-        boundName = freshName(`_${name}_elem`);
-        body.unshift({
-          kind: "let", name, mutable: init.getDeclarationKind() !== "const", tsType: "string", line,
-          init: { kind: "binop", op: "+", left: stringLiteral("", s), right: { kind: "var", name: idx } },
-        });
-      }
       result.push({
         kind: "forof",
-        names: [boundName],
-        ...(keyKind === "key" ? { forIn: true as const } : {}),
+        names: [name],
+        forIn: !Node.isVariableDeclarationList(init) ? "existing" : init.getDeclarationKind() === "const" ? "const" : "let",
         ...(idx ? { idx } : {}),
         iterable,
         invariants: annotExprs(annots, "invariant"),
         doneWith: firstAnnotExpr(annots, "done_with"),
-        body,
+        body: extractBody(bodyNode),
         line,
       });
       return;

@@ -71,32 +71,41 @@ export function f(arr: number[], _: number, _k_elem: number): number {
   assert.equal(status, 0, output);
 });
 
-test("for...in is rejected where JavaScript enumerates no entries or the key kind is ambiguous", () => {
-  for (const type of ["Set<string>", "ReadonlyMap<string, number>", "string[] | Record<string, string>"]) {
-    for (const backend of ["dafny", "lean"] as const) {
-      assert.throws(() => generate(`
-export function f(xs: ${type}): number {
-  let n = 0;
-  for (const k in xs) { n = n + 1; }
-  return n;
-}`, backend), /Unsupported for\.\.\.in at line \d+/, type);
-    }
-  }
+test("an array declared only by a //@ type override binds index strings too", () => {
+  const firstKey = (expected: string) => `
+interface Cfg { items: string[] }
+//@ requires arr.length === 1 && arr[0] === "foo"
+//@ ensures \\result === "${expected}"
+export function direct(arr: any): string {
+  //@ type arr string[]
+  for (const k in arr) { return k; }
+  return "${expected}";
+}
+//@ requires c.items.length === 1 && c.items[0] === "foo"
+//@ ensures \\result === "${expected}"
+export function field(c: any): string {
+  //@ type c Cfg
+  for (const k in c.items) { return k; }
+  return "${expected}";
+}`;
+  const actual = verify(firstKey("0"));
+  assert.equal(actual.status, 0, actual.output);
+  const element = verify(firstKey("foo"));
+  assert.equal(element.output.match(/postcondition could not be proved/g)?.length, 2, element.output);
 });
 
-test("for...in is rejected when only a //@ type override makes the iterable an array or set", () => {
-  for (const [tsType, override, iterable] of [
-    ["any", "string[]", "xs"], ["object", "Set<string>", "xs"], ["any", "Cfg", "xs.items"],
+test("for...in over a Set or Map is rejected, since JavaScript enumerates no entries", () => {
+  for (const [type, override] of [
+    ["Set<string>"], ["ReadonlyMap<string, number>"], ["Map<string, number> | Record<string, number>"], ["any", "Set<string>"],
   ]) {
     for (const backend of ["dafny", "lean"] as const) {
       assert.throws(() => generate(`
-interface Cfg { items: string[] }
-export function f(xs: ${tsType}): number {
-  //@ type xs ${override}
+export function f(xs: ${type}): number {
+  ${override ? `//@ type xs ${override}` : ""}
   let n = 0;
-  for (const k in ${iterable}) { n = n + 1; }
+  for (const k in xs) { n = n + 1; }
   return n;
-}`, backend), /its TypeScript type is not an array/, `${tsType} as ${override}`);
+}`, backend), /Unsupported for\.\.\.in over a Set/, type);
     }
   }
 });
