@@ -131,10 +131,11 @@ also accepts `Nullish<T>`. Its `Value` arm binds the payload and the two
 sentinels share the absent arm.
 
 For pure access path scrutinees (var or any depth of `obj.f.g.h`), the
-body keeps its original references — transform substitutes the entire
-path with the binder at lowering time via `replacePathInTExpr` /
-`replacePathInTStmts`. The substitution walks the typed IR looking for
-TExprs whose access-path shape matches the scrutinee exactly.
+body keeps its original references — transform substitutes the narrowed
+(non-nullable) reads of the path with the binder at lowering time via
+`replacePathInTExpr` / `replacePathInTStmts`. Reads still typed
+`optional` or `nullish` (such as duplicated shared exits or falsy `else`
+branches) stay on the original storage binding.
 
 For complex scrutinees, narrow constructs the present arm with the fresh
 binder directly, so transform skips path substitution.
@@ -214,11 +215,15 @@ When the chain covers all variants but one, the fallthrough `_` arm is
 replaced with the remaining variant's pattern.
 
 Pure functions (`transformPureSwitch` / `transformPureMatch`) destructure
-each arm into per-field match binders (`case a(i_x_n) => ...`). Imperative
-methods (`emitSwitchStmt` / `emitMatchStmt`) always match union arms with
-wildcard patterns (`case a(_) => ...` / `| .a _ => ...`) and operate directly
-on live scrutinee storage — avoiding stale binders when a branch reassigns
-the scrutinee, mutates a field, or captures it in a callback (in Lean,
+each arm into per-field match binders (`case a(i_x_n) => ...`), priming
+binders past names referenced or bound in the lowered arm
+(`collectIrNames`, with nested expression `match` arms alpha-renamed by
+`substIntoMatch`) so enclosing `someMatch` binders and spec quantifiers
+cannot be captured. Imperative methods (`emitSwitchStmt` /
+`emitMatchStmt`) always match union arms with wildcard patterns
+(`case a(_) => ...` / `| .a _ => ...`) and operate directly on live
+scrutinee storage — avoiding stale binders when a branch reassigns the
+scrutinee, mutates a field, or captures it in a callback (in Lean,
 spreads and field writes on multi-constructor inductives emit
 constructor-preserving `match` updates).
 

@@ -244,11 +244,12 @@ Throughout, `e !== undefined` includes equivalent forms: `undefined !== e`, bare
 
 | Pattern | Rewrites to |
 |---------|-------------|
-| `if (e !== undefined) S` (some-branch non-empty) | `someMatch e { Some(_e_val) => S, None => {} }` |
+| `if (e !== undefined) S [else E]` (some-branch non-empty) | `someMatch e { Some(_e_val) => S, None => E }` |
 | `if (e === undefined) terminate; rest` (some-branch empty + rest) | `someMatch e { Some(_e_val) => rest, None => terminate }` |
-| `if (e !== undefined && rest) S` (no else) | `someMatch e { Some(_e_val) => if rest S, None => {} }` |
-| `e !== undefined && rest` (bare expression statement — the `if`-less guard idiom) | `someMatch e { Some(_e_val) => rest;, None => {} }` |
-| `if (a === undefined \|\| b === undefined \|\| ...) terminate; rest` | nested `someMatch` for each var, deepest body is rest |
+| `if (x?.chain !== literal) terminate; rest` | `someMatch x { Some(_x_val) => [if (_x_val.chain !== literal) terminate; rest], None => terminate }` |
+| `if (A && B) S` (no else, with a presence test in the chain) | `if (A) { if (B) S }` (split left-to-right before walking) |
+| `A && B;` (discarded expression with a presence test in the chain) | `if (A) { B; }` (split left-to-right before walking) |
+| `if (A \|\| B \|\| ...) terminate; rest` (distinct optional paths) | `if (A) terminate; if (B) terminate; ...; rest` (split in source order) |
 
 **Statement-level rules — discriminated-union narrowing** (emit `tagMatch` IR)
 
@@ -291,7 +292,7 @@ The `==>` form mirrors `ruleImplOptional`: the unmatched variant becomes a vacuo
 
 **Scrutinee handling**
 
-The path-narrowing rules accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes via `replacePathInTExpr` / `replacePathInTStmts` at lowering time. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
+The path-narrowing rules accept any pure access path (`var(x)`, `field(var(o), f)`, or any depth of `field(field(...), name)`) — matching TS, which narrows access paths but not method-call results. The rules build `someMatch` with the body still referencing the scrutinee; transform substitutes narrowed (non-nullable) reads of the path via `replacePathInTExpr` / `replacePathInTStmts` at lowering time, leaving reads still typed `optional`/`nullish` (such as shared exits or falsy `else` branches) on storage. Binder name joins the path: `_root_val` for a bare var, `_root_f1_f2_val` for `root.f1.f2`.
 
 The value operations `?.`, `??`, and nullable `||` also accept complex scrutinees. Narrow uses a fresh binder for the payload. Resolve checks optional chain arguments and computed keys with the receiver known to be present.
 
