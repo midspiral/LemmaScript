@@ -216,8 +216,10 @@ export function check<T>(xs: number[], ys: number[]): number {
   return 0;
 }
 `);
-  assert.match(dafny, /exists x: T, y: T ::/);
-  assert.match(lean, /∃ x : T, ∃ y : T,/);
+  assert.match(dafny, /function check<T_1>/);
+  assert.match(dafny, /lemma check_ensures<T_1>/);
+  assert.match(dafny, /exists x: T_1, y: T_1 ::/);
+  assert.match(lean, /∃ x : T_1, ∃ y : T_1,/);
 });
 
 test("joint-quantifier checkAll verifies in Dafny with --allow-warnings=false (#488)", () => {

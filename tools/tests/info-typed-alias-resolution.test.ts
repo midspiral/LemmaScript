@@ -232,8 +232,19 @@ export function checkAll(xs: Matrix[], ys: Dicts[], k: number): boolean {
   }
 });
 
-test("Dafny rejects false proofs from nested optionals, explicit int quantifiers, and shadowed type params", () => {
-  const cases: { name: string; source: string }[] = [
+test("a tuple result does not turn the array being indexed into a tuple", () => {
+  const info = runTypedInfo(`//@ type [number, string]
+export type Pair = [number, string];
+export function pick(a: Pair, b: Pair, i: number): Pair {
+  //@ requires 0 <= i && i < 2
+  return [a, b][i];
+}
+`, ["--bodies"]);
+  assert.equal(info.functions[0].body[0].value.obj.ty.kind, "array");
+});
+
+test("Dafny rejects false proofs from alias resolution", async t => {
+  const cases: { name: string; source: string; diagnostic?: RegExp }[] = [
     {
       name: "nested optional from .at(0) in array literal",
       source: `//@ backend dafny
@@ -284,8 +295,69 @@ export function badParam<T>(x: T): boolean {
 }
 `,
     },
+    {
+      name: "annotating the callback must preserve Some(None) for xs = [undefined]",
+      diagnostic: /case bodies do not agree|negation expects a boolean|postcondition could not be proved|callback.*(optional|representation)/i,
+      source: `//@ type number[] | undefined
+export type Maybe = number[] | undefined;
+export function present(xs: Maybe[]): boolean {
+  //@ requires xs.length > 0
+  //@ ensures \\result
+  return ![xs.at(0)].some((x: Maybe) => !x);
+}
+`,
+    },
+    {
+      name: "a generic argument can be falsy even when the module alias is an array",
+      diagnostic: /negation expects a boolean|truthiness|postcondition could not be proved/i,
+      source: `export type T = number[];
+export function truth<T>(x: T): boolean { return !!x; }
+export function bad(): boolean {
+  //@ ensures \\result
+  return truth(0);
+}
+`,
+    },
+    {
+      name: "a generic element can trigger the default, e.g. use([undefined], 7)",
+      diagnostic: /callback default.*known argument type|postcondition could not be proved/i,
+      source: `export type T = number[];
+export function use<T>(xs: T[], d: T): T[] {
+  return xs.map((v = d) => v);
+}
+export function bad(xs: (number | undefined)[], d: number | undefined): (number | undefined)[] {
+  //@ requires xs.length > 0 && xs[0] === undefined && d !== undefined
+  //@ ensures \\result[0] === undefined
+  return use(xs, d);
+}
+`,
+    },
+    {
+      name: "the module's two-color Row cannot have three distinct entries",
+      diagnostic: /postcondition could not be proved/,
+      source: `export type T = "a" | "b";
+export type Row = T[];
+export function bad<T>(r: T[]): boolean {
+  //@ requires r.length === 3 && r[0] !== r[1] && r[1] !== r[2] && r[2] !== r[0]
+  //@ ensures exists(s: Row, s.length === 3 && s[0] !== s[1] && s[1] !== s[2] && s[2] !== s[0])
+  return true;
+}
+`,
+    },
+    {
+      name: "the inner Ints binder determines the domain of i, including -1",
+      diagnostic: /postcondition could not be proved/,
+      source: `//@ type nat[]
+export type Nats = number[];
+export type Ints = number[];
+export function check(): boolean {
+  //@ ensures forall(r: Nats, r.length > 0 ==> forall(i, forall(r: Ints, i in r || i >= 0)))
+  return true;
+}
+`,
+    },
   ];
-  for (const { name, source } of cases) {
+  for (const { name, source, diagnostic } of cases) await t.test(name, () => {
     const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "lsc-alias-reject-")));
     try {
       const tsPath = path.join(dir, "main.ts");
@@ -298,9 +370,10 @@ export function badParam<T>(x: T): boolean {
       assert.ifError(res.error);
       const combined = res.stdout + res.stderr;
       assert.doesNotMatch(combined, /could not run `dafny`/i, `${name}: dafny did not run:\n${combined}`);
-      assert.notEqual(res.status, 0, `${name} must not verify:\n${combined}`);
+      assert.equal(res.status, 1, combined);
+      if (diagnostic) assert.match(combined, diagnostic);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }
+  });
 });
