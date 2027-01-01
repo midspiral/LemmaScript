@@ -440,12 +440,12 @@ function findDecl(ctx: Ctx, name: string): TypeDeclInfo | undefined {
 }
 
 /** Expand alias-kind typeDecls when the alias target is structural (array,
- *  map, set, optional, or another user type). Primitive-typed aliases like
+ *  tuple, map, set, optional, or another user type). Primitive-typed aliases like
  *  `type TaskId = number` stay as `user("TaskId")` so the generated Dafny
  *  preserves the alias name. Recursive through compound types; cycle-safe. */
-function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new Set()): Ty {
+function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], typeParams?: ReadonlySet<string>, seen = new Set<string>()): Ty {
   if (ty.kind === "user") {
-    if (seen.has(ty.name)) return ty;
+    if (typeParams?.has(ty.name) || seen.has(ty.name)) return ty;
     const dot = ty.name.lastIndexOf(".");
     const enumDecl = typeDecls.find(d => d.name === ty.name.slice(0, dot));
     if (dot > 0 && enumDecl?.constEnumMembers?.some(m => m.name === ty.name.slice(dot + 1))) return { kind: "int" };
@@ -460,13 +460,14 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
         return ty;
       }
       if (target.kind === "array" || target.kind === "tuple" || target.kind === "map" || target.kind === "set" || target.kind === "optional" || target.kind === "nullish" || target.kind === "user") {
-        return expandAlias(target, typeDecls, new Set([...seen, ty.name]));
+        // The alias definition is in module scope, outside the caller's type parameters.
+        return expandAlias(target, typeDecls, undefined, new Set([...seen, ty.name]));
       }
     }
     return ty;
   }
   if (ty.kind === "optional") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, typeParams, seen);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") {
       const mergedNull = optAbsent(ty) === "null" || optAbsent(expanded) === "null";
@@ -477,15 +478,15 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
     return { ...ty, inner: expanded };
   }
   if (ty.kind === "nullish") {
-    const expanded = expandAlias(ty.inner, typeDecls, seen);
+    const expanded = expandAlias(ty.inner, typeDecls, typeParams, seen);
     if (expanded.kind === "nullish") return expanded;
     if (expanded.kind === "optional") return { kind: "nullish", inner: expanded.inner };
     return { kind: "nullish", inner: expanded };
   }
-  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, seen)) };
-  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, seen) };
-  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, seen), value: expandAlias(ty.value, typeDecls, seen) };
+  if (ty.kind === "array") return { kind: "array", elem: expandAlias(ty.elem, typeDecls, typeParams, seen) };
+  if (ty.kind === "tuple") return { kind: "tuple", elems: ty.elems.map(e => expandAlias(e, typeDecls, typeParams, seen)) };
+  if (ty.kind === "set") return { kind: "set", elem: expandAlias(ty.elem, typeDecls, typeParams, seen) };
+  if (ty.kind === "map") return { kind: "map", key: expandAlias(ty.key, typeDecls, typeParams, seen), value: expandAlias(ty.value, typeDecls, typeParams, seen) };
   return ty;
 }
 
@@ -585,7 +586,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
   // `forall(x, x in \result ==> ...)` do not silently fall back to `int`.
   if (body.kind === "binop" && body.op === "in" &&
       body.left.kind === "var" && body.left.name === varName) {
-    const collectionTy = expandAlias(resolveExpr(body.right, ctx).ty, ctx.typeDecls);
+    const collectionTy = resolveExpr(body.right, ctx).ty;
     if (collectionTy.kind === "map") return collectionTy.key;
     if (collectionTy.kind === "set" || collectionTy.kind === "array") return collectionTy.elem;
   }
@@ -593,8 +594,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
   // array.includes(k) — registry `argIsKey`) where k is our variable
   if (body.kind === "call" && body.fn.kind === "field" &&
       body.args.length === 1 && body.args[0].kind === "var" && body.args[0].name === varName) {
-    const rawObjTy = lookupFlow(ctx, body.fn.obj.kind === "var" ? body.fn.obj.name : "");
-    const objTy = rawObjTy ? expandAlias(rawObjTy, ctx.typeDecls) : undefined;
+    const objTy = lookupFlow(ctx, body.fn.obj.kind === "var" ? body.fn.obj.name : "");
     const id = objTy ? recognizeBuiltin(objTy, body.fn.field) : null;
     if (id && builtinSpec(id).argIsKey && objTy) {
       if (objTy.kind === "map") return objTy.key;
@@ -720,7 +720,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
     const p = e.params[i];
     return {
       name: p && !p.rest && !(p.defaultValue && defaults[i] === "missing") ? p.name : freshName(`_callbackArg${id}_${i}`),
-      ty: p && !p.rest && (p.type || p.tsType) ? expandAlias(p.type ?? parseSpecType(p.tsType!), ctx.typeDecls)
+      ty: p && !p.rest && (p.type || p.tsType) ? expandAlias(p.type ?? parseSpecType(p.tsType!), ctx.typeDecls, ctx.typeParams)
         : ty.kind === "nat" ? { ...ty, kind: "int" as const } : ty,
     };
   });
@@ -745,6 +745,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
       ? expandAlias(
           p.inferredType ?? p.type ?? (p.inferredTsType ?? p.tsType ? parseSpecType((p.inferredTsType ?? p.tsType)!) : { kind: "unknown" }),
           ctx.typeDecls,
+          ctx.typeParams,
         )
       : p.rest ? { kind: "unknown" } : slots[i]?.ty ?? { kind: "void" };
     const frame: Env = {
@@ -830,7 +831,7 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
   // Hygienic names make unsupported scope references backend errors, rather
   // than silently capturing an unrelated outer binding. No source call moves.
   for (const [i, p] of pending) emit(i, p.init);
-  const returnTy: Ty = expandAlias(e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" }), ctx.typeDecls);
+  const returnTy: Ty = expandAlias(e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" }), ctx.typeDecls, ctx.typeParams);
   const lambdaCtx = { ...ctx, env, flow: leaveScope(ctx.flow, e.params.map(p => p.name)), inLambda: true, returnTy };
   const body = [...prefix, ...(Array.isArray(e.body) ? resolveBlock(e.body, lambdaCtx)
     : [{ kind: "return" as const, value: resolveExpr(e.body, lambdaCtx) }])];
@@ -840,13 +841,12 @@ function resolveCallback(e: Extract<RawExpr, { kind: "lambda" }>, actual: Ty[], 
   return { kind: "lambda", params, body, ty };
 }
 
-function callbackContext(fn: TExpr, typeDecls: TypeDeclInfo[], initial?: TExpr): { actual: Ty[]; baseArity: number } | undefined {
+function callbackContext(fn: TExpr, initial?: TExpr): { actual: Ty[]; baseArity: number } | undefined {
   if (fn.kind !== "field") return undefined;
-  const objTy = expandAlias(fn.obj.ty, typeDecls);
-  const id = recognizeBuiltin(objTy, fn.field);
+  const id = recognizeBuiltin(fn.obj.ty, fn.field);
   if (!id) return undefined;
   const spec = builtinSpec(id);
-  const actual = callbackArgumentTypes(spec, objTy, initial?.ty);
+  const actual = callbackArgumentTypes(spec, fn.obj.ty, initial?.ty);
   return actual && spec.hof ? { actual, baseArity: callbackBaseArity(spec.hof.shape) } : undefined;
 }
 
@@ -1188,7 +1188,7 @@ function inferMethodReturnTy(fn: TExpr, args: TExpr[], ctx: Ctx): Ty {
         args[0].ty.kind === "nat") return { kind: "nat" };
     if (["floor", "ceil", "round", "trunc"].includes(fn.field)) return { kind: "int" };
   }
-  const objTy = expandAlias(fn.obj.ty, ctx.typeDecls);
+  const objTy = fn.obj.ty;
   const id = recognizeBuiltin(objTy, fn.field);
   if (id) return builtinSpec(id).ret(objTy, args, { inSpec: ctx.inSpec });
   return { kind: "unknown" };
@@ -1323,7 +1323,7 @@ function wrapOptionalSpread(
  *  the key's values, so a subset key stays sound. Returns null if the shape
  *  doesn't apply (caller falls back to plain index). */
 function tryRecordIndexByEnum(obj: TExpr, idx: TExpr, ctx: Ctx): TExpr | null {
-  const objTy = expandAlias(obj.ty, ctx.typeDecls), keyTy = expandAlias(idx.ty, ctx.typeDecls);
+  const objTy = obj.ty, keyTy = idx.ty;
   if (objTy.kind !== "user") return null;
   const rec = declOfKind(ctx.typeDecls, objTy.name, "record");
   if (!rec?.fields) return null;
@@ -1423,9 +1423,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     case "nonNull": {
       const expr = resolveExpr(e.expr, ctx);
       // Unwrap optional type; for map.get()!, force to direct access type
-      if (expr.kind === "call" && expr.fn.kind === "field" && expr.fn.field === "get") {
-        const objTy = expandAlias(expr.fn.obj.ty, ctx.typeDecls);
-        if (objTy.kind === "map") return { ...expr, ty: objTy.value };
+      if (expr.kind === "call" && expr.fn.kind === "field" &&
+          expr.fn.obj.ty.kind === "map" && expr.fn.field === "get") {
+        return { ...expr, ty: expr.fn.obj.ty.value };
       }
       const ty = (expr.ty.kind === "optional" || expr.ty.kind === "nullish") ? expr.ty.inner : expr.ty;
       return { ...expr, ty };
@@ -1481,9 +1481,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           warnRefEq(e.op, left.ty, right.ty);
         }
       } else if (e.op === "in") {
-        const rightTy = expandAlias(right.ty, ctx.typeDecls);
-        const keySlot = rightTy.kind === "map" ? rightTy.key
-          : (rightTy.kind === "set" || rightTy.kind === "array") ? rightTy.elem : null;
+        const keySlot = right.ty.kind === "map" ? right.ty.key
+          : (right.ty.kind === "set" || right.ty.kind === "array") ? right.ty.elem : null;
         if (keySlot) left = coerceToTargetTy(left, keySlot, ctx.typeDecls);
       }
       let ty: Ty = { kind: "unknown" };
@@ -1625,8 +1624,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         }
       }
       const fn = resolveExpr(e.fn, ctx);
-      const fnObjTy = fn.kind === "field" ? expandAlias(fn.obj.ty, ctx.typeDecls) : null;
-      const builtinId = fn.kind === "field" && fnObjTy ? recognizeBuiltin(fnObjTy, fn.field) : null;
+      const builtinId = fn.kind === "field" ? recognizeBuiltin(fn.obj.ty, fn.field) : null;
       const bSpec = builtinId ? builtinSpec(builtinId) : null;
       const rawArgs = inferLambdaParamTypes(fn, e.args, ctx);
       // Propagate parameter / builtin-slot types to arguments for record literal
@@ -1635,10 +1633,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const paramTypes = fn.kind === "var" && !binding(ctx.env, fn.name) ? ctx.fnParams.get(fn.name) ?? null : null;
       const initial = fn.kind === "field" && fn.field === "reduce" && rawArgs.length >= 2
         ? resolveExpr(rawArgs[1], ctx) : undefined;
-      const callback = callbackContext(fn, ctx.typeDecls, initial);
+      const callback = callbackContext(fn, initial);
       let args = coerceCallArgs(rawArgs.map((a, i) => {
         const slotTy = (paramTypes && i < paramTypes.length ? paramTypes[i] : null)
-          ?? (bSpec?.argSlot && fnObjTy ? bSpec.argSlot(fnObjTy, i) : null);
+          ?? (bSpec?.argSlot && fn.kind === "field" ? bSpec.argSlot(fn.obj.ty, i) : null);
         let aCtx = ctx;
         if (slotTy &&
             (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")) {
@@ -1647,8 +1645,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         if (i === 0 && a.kind === "lambda" && callback)
           return resolveCallback(a, callback.actual, callback.baseArity, aCtx);
         const resolved = i === 1 && initial ? initial : resolveExpr(a, aCtx);
-        if (bSpec?.argSlot && fnObjTy) {
-          const bSlot = bSpec.argSlot(fnObjTy, i);
+        if (bSpec?.argSlot && fn.kind === "field") {
+          const bSlot = bSpec.argSlot(fn.obj.ty, i);
           if (bSlot) return coerceToTargetTy(resolved, bSlot, ctx.typeDecls);
         }
         return resolved;
@@ -1688,9 +1686,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       const filterSentinel = e.fn.kind === "field" && e.fn.field === "filter" && e.args.length === 1
         ? definedCheckRawLambdaSentinel(e.args[0]) : null;
       if (filterSentinel !== null
-          && fn.kind === "field" && fnObjTy?.kind === "array" && fnObjTy.elem.kind === "optional"
-          && (filterSentinel === "both" || filterSentinel === optAbsent(fnObjTy.elem))) {
-        return { kind: "call", fn: { ...fn, field: "filterSome" }, args: [], ty: { kind: "array", elem: fnObjTy.elem.inner }, callKind: "method" };
+          && fn.kind === "field" && fn.obj.ty.kind === "array" && fn.obj.ty.elem.kind === "optional"
+          && (filterSentinel === "both" || filterSentinel === optAbsent(fn.obj.ty.elem))) {
+        return { kind: "call", fn: { ...fn, field: "filterSome" }, args: [], ty: { kind: "array", elem: fn.obj.ty.elem.inner }, callKind: "method" };
       }
       const isTopLevelFn = e.fn.kind === "var" && !binding(ctx.env, e.fn.name) &&
         ctx.fnReturns.has(e.fn.name) && !ctx.externs.has(e.fn.name);
@@ -1719,31 +1717,30 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // known `k in m` atom matching (obj, idx) — from requires, assert, an enclosing
       // `if (k in m)`, or a loop invariant — narrow to V. Parallels how `narrowedPaths`
       // narrows `obj.field.field` under optional-undefined checks.
-      const objTy = expandAlias(obj.ty, ctx.typeDecls);
       let idxTy: Ty;
       let narrowedMapKey: true | undefined;
-      if (objTy.kind === "array") {
-        idxTy = objTy.elem;
-      } else if (objTy.kind === "string") {
+      if (obj.ty.kind === "array") {
+        idxTy = obj.ty.elem;
+      } else if (obj.ty.kind === "string") {
         idxTy = { kind: "string" };
-      } else if (objTy.kind === "tuple") {
+      } else if (obj.ty.kind === "tuple") {
         // Tuple projection: the position must be a literal — a tuple has a
         // distinct type per slot, so a runtime index has no single result type
         // and no backend projection (`t.0`/`t.1`) exists for it.
-        const elems = objTy.elems;
+        const elems = obj.ty.elems;
         if (idx.kind !== "num" || !Number.isInteger(idx.value) || idx.value < 0 || idx.value >= elems.length) {
-          throw new Error(`tuple index must be an integer literal in [0, ${elems.length}); got ${tyToCanonical(idx.ty)} index into ${tyToCanonical(objTy)}`);
+          throw new Error(`tuple index must be an integer literal in [0, ${elems.length}); got ${tyToCanonical(idx.ty)} index into ${tyToCanonical(obj.ty)}`);
         }
         idxTy = elems[idx.value];
-      } else if (objTy.kind === "map") {
-        idx = coerceToTargetTy(idx, objTy.key, ctx.typeDecls);
+      } else if (obj.ty.kind === "map") {
+        idx = coerceToTargetTy(idx, obj.ty.key, ctx.typeDecls);
         const objPath = asTExprAccessPath(obj);
         const idxPath = asTExprAccessPath(idx);
         const narrowed = Boolean(objPath && idxPath && hasNarrowedIndex(ctx.flow, objPath, idxPath));
         if (narrowed) narrowedMapKey = true;
         // Reuse executable `map.get` flattening so `r[k]` on `Record<K, V | null>`
         // resolves to `Nullish<V>` (matching the emitter) rather than `Option<Option<V>>`.
-        idxTy = narrowed ? objTy.value : builtinSpec("map.get").ret(objTy, [idx], { inSpec: false });
+        idxTy = narrowed ? obj.ty.value : builtinSpec("map.get").ret(obj.ty, [idx], { inSpec: false });
       } else {
         const recIdx = tryRecordIndexByEnum(obj, idx, ctx);
         if (recIdx) return recIdx;
@@ -1856,11 +1853,10 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           stepInTy = fieldTy;
         } else if (step.kind === "index") {
           let idx = resolveExpr(step.idx, ctx);
-          const expandedStepInTy = expandAlias(stepInTy, ctx.typeDecls);
-          if (expandedStepInTy.kind === "map") idx = coerceToTargetTy(idx, expandedStepInTy.key, ctx.typeDecls);
-          const idxTy: Ty = expandedStepInTy.kind === "array" ? expandedStepInTy.elem
-            : expandedStepInTy.kind === "string" ? { kind: "string" }
-            : expandedStepInTy.kind === "map" ? { kind: "optional", inner: expandedStepInTy.value }
+          if (stepInTy.kind === "map") idx = coerceToTargetTy(idx, stepInTy.key, ctx.typeDecls);
+          const idxTy: Ty = stepInTy.kind === "array" ? stepInTy.elem
+            : stepInTy.kind === "string" ? { kind: "string" }
+            : stepInTy.kind === "map" ? { kind: "optional", inner: stepInTy.value }
             : { kind: "unknown" };
           chain.push({ kind: "index", idx, ty: idxTy });
           stepInTy = idxTy;
@@ -1876,16 +1872,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           let callKind: CallKind = "unknown";
           let rawArgs = step.args;
           if (lastField) {
-            const rawPriorInTy = chain.length >= 2 ? chain[chain.length - 2].ty
+            const priorInTy = chain.length >= 2 ? chain[chain.length - 2].ty
               : ((obj.ty.kind === "optional" || obj.ty.kind === "nullish") ? obj.ty.inner : obj.ty);
-            const priorInTy = expandAlias(rawPriorInTy, ctx.typeDecls);
             const fakeObj: TExpr = { kind: "var", name: "_chain_recv", ty: priorInTy };
             const fakeFn: TExpr = { kind: "field", obj: fakeObj, field: lastField.name, ty: lastField.ty };
             const builtinId = recognizeBuiltin(priorInTy, lastField.name);
             const bSpec = builtinId ? builtinSpec(builtinId) : null;
             rawArgs = inferLambdaParamTypes(fakeFn, rawArgs);
             const initial = lastField.name === "reduce" && rawArgs.length >= 2 ? resolveExpr(rawArgs[1], ctx) : undefined;
-            const callback = callbackContext(fakeFn, ctx.typeDecls, initial);
+            const callback = callbackContext(fakeFn, initial);
             const args = rawArgs.map((a, i) => {
               const slotTy = bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null;
               const aCtx = slotTy && (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")
@@ -2129,28 +2124,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       if (!ctx.allowResult) throw new Error("\\result is only valid in ensures");
       return { kind: "var", name: "\\result", ty: lookupFlow(ctx, "\\result") ?? ctx.returnTy };
 
-    case "forall": {
-      const varTy: Ty = expandAlias(
-        e.varType !== "int" ? parseSpecType(e.varType)
-          : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" },
-        ctx.typeDecls,
-      );
-      const bound = quantified(ctx.env, e.var, varTy);
-      const qName = bound.emittedName ?? e.var;
-      const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
-      return { kind: "forall", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
-    }
-
+    case "forall":
     case "exists": {
-      const varTy: Ty = expandAlias(
-        e.varType !== "int" ? parseSpecType(e.varType)
-          : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" },
-        ctx.typeDecls,
-      );
+      // Infer only omitted annotations. An explicit int must keep negative witnesses.
+      const varTy: Ty = e.varType !== null
+        ? expandAlias(parseSpecType(e.varType), ctx.typeDecls, ctx.typeParams)
+        : inferQuantVarType(e.var, e.body, ctx) ?? { kind: "int" };
       const bound = quantified(ctx.env, e.var, varTy);
       const qName = bound.emittedName ?? e.var;
       const bodyCtx: Ctx = { ...withEnv(ctx, bound), flow: leaveScope(ctx.flow, [e.var, qName]) };
-      return { kind: "exists", var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
+      return { kind: e.kind, var: qName, varTy, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "arrayLiteral": {
@@ -2188,7 +2171,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // Resolve lambda params — types from explicit annotation or unknown
       const params = e.params.map(p => ({
         name: p.name,
-        ty: expandAlias(p.type ?? (p.tsType ? parseSpecType(p.tsType) : { kind: "unknown" as const }), ctx.typeDecls),
+        ty: expandAlias(p.type ?? (p.tsType ? parseSpecType(p.tsType) : { kind: "unknown" as const }), ctx.typeDecls, ctx.typeParams),
         ...(p.rest ? { rest: true as const } : {}),
         ...(p.defaultValue ? { defaultValue: resolveExpr(p.defaultValue, ctx) } : {}),
       }));
@@ -2198,7 +2181,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // Set returnTy to the lambda's own return annotation (not the enclosing
       // function's), so return-position record literals in the body resolve to
       // their named type rather than an anonymous tuple.
-      const lambdaReturnTy: Ty = expandAlias(e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" }), ctx.typeDecls);
+      const lambdaReturnTy: Ty = expandAlias(e.returnTy ?? (e.returnTsType ? parseSpecType(e.returnTsType) : { kind: "unknown" }), ctx.typeDecls, ctx.typeParams);
       const lambdaCtx = { ...withEnv(ctx, lambdaEnv), flow: leaveScope(ctx.flow, params.map(p => p.name)), inLambda: true, returnTy: lambdaReturnTy };
       // Body: expression (wrap in return stmt) or statement block
       const body = Array.isArray(e.body)
@@ -2260,7 +2243,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       return resolveSpreadSegment(e.expr, ctx);
 
     case "emptyCollection": {
-      const ty = expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls);
+      const ty = expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls, ctx.typeParams);
       const hasInitElems = !!(e.initElems && e.initElems.length > 0);
       const elemTy = ty.kind === "set" ? ty.elem : null;
       if (hasInitElems && elemTy) {
@@ -2305,7 +2288,7 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "havoc":
-      return { kind: "havoc", ty: expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls) };
+      return { kind: "havoc", ty: expandAlias(e.type ?? parseSpecType(e.tsType), ctx.typeDecls, ctx.typeParams) };
   }
 }
 
@@ -2553,6 +2536,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
           ? parseSpecType(ctx.overrides.get(s.name)!)
           : (s.type ?? parseSpecType(s.tsType)),
         ctx.typeDecls,
+        ctx.typeParams,
       );
       // Propagate declared type as returnTy so nested record expressions resolve
       // union variants correctly (e.g., EffectState → mode: EffectMode → { kind:
@@ -2706,22 +2690,21 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "forof": {
       const iterable = resolveExpr(s.iterable, ctx);
-      const iterTy = expandAlias(iterable.ty, ctx.typeDecls);
       // Determine element types for each destructured name
       const nameTypes: Ty[] = [];
       let env = ctx.env;
       if (s.names.length === 1) {
         // Single name: element type from array/set
-        const elemTy: Ty = iterTy.kind === "array" ? iterTy.elem
-          : iterTy.kind === "set" ? iterTy.elem
+        const elemTy: Ty = iterable.ty.kind === "array" ? iterable.ty.elem
+          : iterable.ty.kind === "set" ? iterable.ty.elem
           : { kind: "unknown" };
         nameTypes.push(elemTy);
-      } else if (s.names.length >= 2 && iterTy.kind === "map") {
+      } else if (s.names.length >= 2 && iterable.ty.kind === "map") {
         // Map destructuring: [key, value]
-        nameTypes.push(iterTy.key, iterTy.value);
-      } else if (s.names.length >= 2 && iterTy.kind === "array" && iterTy.elem.kind === "tuple") {
+        nameTypes.push(iterable.ty.key, iterable.ty.value);
+      } else if (s.names.length >= 2 && iterable.ty.kind === "array" && iterable.ty.elem.kind === "tuple") {
         // Array of tuples: bind each name to its slot type.
-        const elems = iterTy.elem.elems;
+        const elems = iterable.ty.elem.elems;
         for (let i = 0; i < s.names.length; i++) nameTypes.push(elems[i] ?? { kind: "unknown" });
       } else {
         // General tuple destructuring: all unknown
@@ -2770,7 +2753,7 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const init = collMatch && collTsType
         ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", tsType: collTsType, type: parseSpecType(collTsType), fromSpec: true }, specCtx)
         : resolveExpr(parseExpr(s.init), specCtx);
-      const ty = s.tsType ? expandAlias(parseSpecType(s.tsType), ctx.typeDecls) : init.ty;
+      const ty = s.tsType ? expandAlias(parseSpecType(s.tsType), ctx.typeDecls, ctx.typeParams) : init.ty;
       return [{ kind: "ghostLet", name: s.name, ty, init }, extend(ctx.env, s.name, ty)];
     }
 
@@ -2926,8 +2909,9 @@ function resolveFunction(
 ): TFunction {
 
   const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls) }));
-  const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls);
+  const fnTypeParams = new Set(fn.typeParams);
+  const params: TParam[] = fn.params.map(p => ({ name: p.name, ty: expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), typeDecls, fnTypeParams) }));
+  const returnTy = expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), typeDecls, fnTypeParams);
 
   let env: Env | null = null;
   // Module-level constants are in scope for every function body. Added before
@@ -2992,8 +2976,9 @@ function precomputeFieldTypes(typeDecls: TypeDeclInfo[]) {
   // Expand alias references inside record/variant field types so downstream
   // code doesn't have to follow `user("Ruleset")` indirection at every lookup.
   for (const d of typeDecls) {
-    if (d.fields) for (const f of d.fields) if (f.type) f.type = expandAlias(f.type, typeDecls);
-    if (d.variants) for (const v of d.variants) for (const f of v.fields) if (f.type) f.type = expandAlias(f.type, typeDecls);
+    const dtp = d.typeParams?.length ? new Set(d.typeParams) : undefined;
+    if (d.fields) for (const f of d.fields) if (f.type) f.type = expandAlias(f.type, typeDecls, dtp);
+    if (d.variants) for (const v of d.variants) for (const f of v.fields) if (f.type) f.type = expandAlias(f.type, typeDecls, dtp);
   }
 }
 
@@ -3016,8 +3001,9 @@ export function resolveModule(raw: RawModule): TModule {
   const fnReturns = new Map<string, Ty>();
   for (const fn of raw.functions) {
     const overrides = new Map(fn.typeAnnotations.map(a => [a.name, a.type]));
-    fnParams.set(fn.name, fn.params.map(p => expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), raw.typeDecls)));
-    fnReturns.set(fn.name, expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), raw.typeDecls));
+    const fnTypeParams = new Set(fn.typeParams);
+    fnParams.set(fn.name, fn.params.map(p => expandAlias(resolveRawType(p.type, p.tsType, overrides, p.name), raw.typeDecls, fnTypeParams)));
+    fnReturns.set(fn.name, expandAlias(resolveRawType(fn.returnTy, fn.returnType, overrides, "\\result"), raw.typeDecls, fnTypeParams));
   }
   // Externs: resolve param/return types once. For bare-name externs (no dot),
   // also register in fnReturns so ordinary `foo(args)` calls get the right
@@ -3034,8 +3020,9 @@ export function resolveModule(raw: RawModule): TModule {
     const declaredParams = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const declaredReturnTy = ext.returnTy ?? parseSpecType(ext.returnType);
     externDeclaredSigs.set(ext.qualified, { params: declaredParams, returnTy: declaredReturnTy });
-    const params = declaredParams.map(ty => expandAlias(ty, raw.typeDecls));
-    const returnTy = expandAlias(declaredReturnTy, raw.typeDecls);
+    const extTypeParams = new Set(ext.typeParams);
+    const params = declaredParams.map(ty => expandAlias(ty, raw.typeDecls, extTypeParams));
+    const returnTy = expandAlias(declaredReturnTy, raw.typeDecls, extTypeParams);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
     if (!ext.qualified.includes(".")) {
       fnReturns.set(ext.qualified, returnTy);

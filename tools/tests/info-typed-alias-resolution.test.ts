@@ -166,7 +166,23 @@ export function bodyAliases(m: Matrix): number {
   assert.deepEqual(forOfStmt.nameTypes, [{ kind: "int" }, rowTy]);
 });
 
-test("Dafny emission lowers nested alias operations inside quantifiers cleanly", () => {
+test("indexing and callbacks preserve the element representation of a computed array", () => {
+  const info = runTypedInfo(`
+export function pick(xs: (number[] | undefined)[]): number[] | undefined {
+  return [xs.at(0)][0];
+}
+export function missing(xs: (number[] | undefined)[]): boolean {
+  return [xs.at(0)].some(x => !x);
+}
+`, ["--bodies"]);
+  // SeqAt can return Some(None). Dropping the inner option would make
+  // !![xs.at(0)][0] true for xs = [undefined].
+  const [pick, missing] = info.functions.map((f: any) => f.body[0].value);
+  assert.deepEqual(pick.ty, pick.obj.ty.elem);
+  assert.deepEqual(missing.args[0].params[0].ty, missing.fn.obj.ty.elem);
+});
+
+test("Dafny lowers quantified aliases and preserves computed collection types", () => {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "lsc-alias-dfy-")));
   try {
     const tsPath = path.join(dir, "main.ts");
@@ -178,8 +194,20 @@ export type Matrix = Row[];
 export type Dict = Map<number, Row>;
 export type Dicts = Dict[];
 
+export type Counts = Record<string, number>;
+
+export function read(f: () => Counts, k: string): number {
+  //@ requires k in f()
+  //@ ensures \\result === f()[k]
+  return f()[k];
+}
+
+export function missing(xs: (number | null)[], ys: (number | null)[]): boolean {
+  //@ ensures \\result === (xs.length === 0 || ys.length === 0)
+  return [xs.at(0), ys.at(0)].includes(undefined);
+}
+
 export function checkAll(xs: Matrix[], ys: Dicts[], k: number): boolean {
-  //@ verify
   //@ ensures \\result ==> forall(m: Matrix, xs.includes(m) ==> m.length > 0 && m[0].length > 0 && m[0][0] > 0)
   //@ ensures \\result ==> forall(ds: Dicts, ys.includes(ds) ==> ds.length > 0 && ds[0].has(k) && ds[0].get(k).length > 0 && ds[0].get(k)[0] > 0)
   return false;
@@ -201,5 +229,78 @@ export function checkAll(xs: Matrix[], ys: Dicts[], k: number): boolean {
     assert.match(dfy, /ds\[0\]\[k\]\[0\] > 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Dafny rejects false proofs from nested optionals, explicit int quantifiers, and shadowed type params", () => {
+  const cases: { name: string; source: string }[] = [
+    {
+      name: "nested optional from .at(0) in array literal",
+      source: `//@ backend dafny
+export function present(xs: (number[] | undefined)[]): boolean {
+  //@ ensures \\result === (xs.length > 0)
+  return !![xs.at(0)][0];
+}
+`,
+    },
+    {
+      name: "nested optional from .at(0) through .some() callback",
+      source: `//@ backend dafny
+export function presentSome(xs: (number[] | undefined)[]): boolean {
+  //@ ensures \\result === (xs.length > 0)
+  return [xs.at(0)].some(x => !!x);
+}
+`,
+    },
+    {
+      name: "explicit int quantifier over nat[] alias",
+      source: `//@ backend dafny
+//@ type nat[]
+export type Row = number[];
+export function check(): boolean {
+  //@ ensures forall(r: Row, i: int, i in r || i >= 0)
+  return true;
+}
+`,
+    },
+    {
+      name: "generic type parameter shadowing module alias in quantifier",
+      source: `//@ backend dafny
+export type T = number[];
+export function ok<U>(x: U): boolean { return true; }
+export function bad<T>(): boolean {
+  //@ ensures forall(x: T, ok(x) ==> x !== undefined)
+  return true;
+}
+`,
+    },
+    {
+      name: "generic type parameter shadowing module alias in parameter",
+      source: `//@ backend dafny
+export type T = number[];
+export function badParam<T>(x: T): boolean {
+  //@ ensures \\result
+  return x !== undefined;
+}
+`,
+    },
+  ];
+  for (const { name, source } of cases) {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "lsc-alias-reject-")));
+    try {
+      const tsPath = path.join(dir, "main.ts");
+      writeFileSync(tsPath, source, "utf8");
+      const res = spawnSync(
+        process.execPath,
+        ["--import", TSX_LOADER, LSC, "check", "--backend=dafny", "--time-limit=10", tsPath],
+        { cwd: dir, env: { ...process.env, LSC_RUN_LOG: "false" }, encoding: "utf8", timeout: 60_000 },
+      );
+      assert.ifError(res.error);
+      const combined = res.stdout + res.stderr;
+      assert.doesNotMatch(combined, /could not run `dafny`/i, `${name}: dafny did not run:\n${combined}`);
+      assert.notEqual(res.status, 0, `${name} must not verify:\n${combined}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

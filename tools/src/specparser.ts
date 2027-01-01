@@ -286,10 +286,10 @@ class Parser {
     return t0?.type === "ident" && t1?.type === "punc" && (t1.value === "," || t1.value === ":");
   }
 
-  private parseQuantifierBinder(): { var: string; varType: string } {
+  private parseQuantifierBinder(): { var: string; varType: string | null } {
     const v = this.expect("ident").value as string;
     if (RESERVED_BINDERS.has(v)) throw new Error(`Invalid quantifier binder name '${v}'`);
-    let varType: string = "int";
+    let varType: string | null = null;
     if (this.match("punc", ":")) {
       varType = this.expect("ident").value as string;
     }
@@ -335,7 +335,7 @@ class Parser {
         const q = t.value as "forall" | "exists";
         this.advance();
         this.expect("punc", "(");
-        const binders: { var: string; varType: string }[] = [];
+        const binders: { var: string; varType: string | null }[] = [];
         const seen = new Set<string>();
         do {
           const b = this.parseQuantifierBinder();

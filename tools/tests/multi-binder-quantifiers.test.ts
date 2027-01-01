@@ -81,13 +81,13 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, flag)"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: { kind: "var", name: "flag" },
   });
   assert.deepEqual(parseExpr("forall(r, u ? a : b)"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "conditional",
       cond: { kind: "var", name: "u" },
@@ -98,7 +98,7 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, f(r, u))"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "call",
       fn: { kind: "var", name: "f" },
@@ -108,11 +108,11 @@ test("single-binder quantifiers remain unambiguous with identifier, ternary, cal
   assert.deepEqual(parseExpr("forall(r, exists(u, r === u))"), {
     kind: "forall",
     var: "r",
-    varType: "int",
+    varType: null,
     body: {
       kind: "exists",
       var: "u",
-      varType: "int",
+      varType: null,
       body: {
         kind: "binop",
         op: "===",
@@ -185,6 +185,39 @@ export function checkCollections(m: Map<string, number>, s: Set<number>): boolea
 `);
   // Dafny omits `: string` on string binders while emitting `: int` for inferred number binders.
   assert.match(dafny, /forall k, v: int ::/);
+});
+
+test("explicit int binders keep negative witnesses when membership would infer nat", () => {
+  const { dafny, lean } = compile(`
+//@ type nat[]
+export type Row = number[];
+
+//@ verify
+//@ ensures forall(r: Row, i: int, i in r || i >= 0)
+//@ ensures exists(r: Row, i: int, i in r || i < 0)
+//@ ensures forall(r: Row, j, j in r || j >= 0)
+export function check(): boolean { return true; }
+`);
+  assert.match(dafny, /forall r: seq<nat>, i: int ::/);
+  assert.match(dafny, /exists r: seq<nat>, i: int ::/);
+  assert.match(dafny, /forall r: seq<nat>, j: nat ::/);
+  assert.match(lean, /∀ i : Int,/);
+  assert.match(lean, /∃ i : Int,/);
+  assert.match(lean, /∀ j : Nat,/);
+});
+
+test("a quantified type parameter shadows a module alias", () => {
+  const { dafny, lean } = compile(`
+export type T = number[];
+export function id<U>(x: U): U { return x; }
+export function check<T>(xs: number[], ys: number[]): number {
+  //@ requires id(xs) !== id(ys)
+  //@ ensures exists(x: T, y: T, id(x) !== id(y))
+  return 0;
+}
+`);
+  assert.match(dafny, /exists x: T, y: T ::/);
+  assert.match(lean, /∃ x : T, ∃ y : T,/);
 });
 
 test("joint-quantifier checkAll verifies in Dafny with --allow-warnings=false (#488)", () => {
