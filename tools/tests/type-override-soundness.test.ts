@@ -76,6 +76,17 @@ export function compareLocalOuter(arr: string[]): boolean {
   for (const k in arr) return k < "1";
   return k === 0;
 }
+
+//@ verify
+export function compareNestedLocalShadow(): boolean {
+  //@ type k nat
+  //@ ensures \\result
+  const k = 0;
+  {
+    const k = "0";
+    return k < "1";
+  }
+}
 `;
   const ok = verifyDafny(trueSrc);
   assert.equal(ok.status, 0, `true postconditions should verify:\n${ok.output}\n${ok.dfy}`);
@@ -147,6 +158,21 @@ export function f(n: number): boolean {
 }`],
     ["constrained type param as nat", `//@ verify
 export function f<T extends string>(s: T): boolean {
+  //@ type s nat
+  return typeof s === "number";
+}`],
+    ["nullable constrained type param T | undefined as nat", `//@ verify
+export function f<T extends string>(s: T | undefined): boolean {
+  //@ type s nat
+  return typeof s === "number";
+}`],
+    ["destructured string param as nat", `//@ verify
+export function f({ s }: { s: string }): boolean {
+  //@ type s nat
+  return typeof s === "number";
+}`],
+    ["renamed destructured string param as nat", `//@ verify
+export function f({ a: s }: { a: string }): boolean {
   //@ type s nat
   return typeof s === "number";
 }`],
@@ -278,6 +304,35 @@ export function divAsInt(): number {
   const x = 3 / 2;
   return x;
 }`],
+    ["reduce with nat accumulator returning negative", `//@ verify
+export function reduced(): number {
+  //@ type x nat
+  //@ ensures \\result === 1
+  const x = [-1].reduce((sum, v) => sum + v, 0);
+  return x % 2;
+}`],
+    ["concat adding negative to nat[]", `//@ verify
+export function concatted(): number {
+  //@ type xs nat[]
+  const xs = [0].concat([-1]);
+  return xs[1] % 2;
+}`],
+    ["with replacing element with negative in nat[]", `//@ verify
+export function withNeg(): number {
+  //@ type xs nat[]
+  const xs = [0].with(0, -1);
+  return xs[0] % 2;
+}`],
+    ["for...of assigning negative element into nat local", `//@ verify
+export function forOfNeg(): number {
+  //@ type x nat
+  //@ ensures \\result === 1
+  let x = 0;
+  for (const e of [0, -1]) {
+    x = e;
+  }
+  return x % 2;
+}`],
   ];
 
   for (const [label, src] of mustFail) {
@@ -313,6 +368,28 @@ export function countUp(n: number): number {
   assert.equal(ok.status, 0, `valid nat programs should verify:\n${ok.output}\n${ok.dfy}`);
   assert.match(ok.dfy, /var x: nat := 0;/);
   assert.match(ok.dfy, /var i := 0;/);
+
+  // Integer parameter bound/assigned to a real-overridden local emits explicit `as real`.
+  const realOk = verifyDafny(`//@ verify
+export function toRealPure(i: number): number {
+  //@ type x real
+  //@ type \\result real
+  const x = i;
+  return x;
+}
+
+//@ verify
+export function toRealImpure(i: number, j: number): number {
+  //@ type x real
+  //@ type \\result real
+  let x = i;
+  x = j;
+  return x;
+}
+`);
+  assert.equal(realOk.status, 0, `int->real local overrides should verify:\n${realOk.output}\n${realOk.dfy}`);
+  assert.match(realOk.dfy, /var x: real := \(i as real\);/);
+  assert.match(realOk.dfy, /x := \(j as real\);/);
 });
 
 test("legitimate overrides remain accepted (any, unknown, real, Record->Map, nullable string-union)", () => {

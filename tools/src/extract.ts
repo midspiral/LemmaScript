@@ -702,19 +702,17 @@ let _deferredOverrideChecks: { tag: PrimTag; override: string; overrideTy: Ty; c
 
 /** Return the runtime JS primitive tag when every non-nullish value of `t`
  *  unconditionally has that `typeof` result, or `null` otherwise. */
-function tsPrimitiveTag(t: Type, seen: Set<Type> = new Set()): PrimTag | null {
+function tsPrimitiveTag(t: Type, seen: ReadonlySet<Type> = new Set()): PrimTag | null {
   if (t.isAny() || t.isUnknown() || t.isNever() || seen.has(t)) return null;
   if (t.isTypeParameter()) {
     const c = t.getConstraint();
-    if (!c) return null;
-    seen.add(t);
-    return tsPrimitiveTag(c, seen);
+    return c ? tsPrimitiveTag(c, new Set([...seen, t])) : null;
   }
   if (t.isUnion()) {
     const parts = t.getUnionTypes().filter(m => !m.isUndefined() && !m.isNull());
     if (parts.length === 0) return null;
     const first = tsPrimitiveTag(parts[0]!, seen);
-    return first && parts.every(m => tsPrimitiveTag(m, seen) === first) ? first : null;
+    return first && parts.slice(1).every(m => tsPrimitiveTag(m, seen) === first) ? first : null;
   }
   if (t.isString() || t.isStringLiteral() || t.isTemplateLiteral()) return "string";
   if (t.isNumber() || t.isNumberLiteral() || constEnumInfo(t) !== undefined) return "number";
@@ -3077,9 +3075,21 @@ function extractFunctionSignature(
         : undefined;
       return nameNode.getElements().map(el => {
         const name = el.getName();
-        const propType = type.getProperty(name)?.getTypeAtLocation(p);
+        const propName = el.getPropertyNameNode()?.getText() ?? name;
+        const propType = type.getProperty(propName)?.getTypeAtLocation(p);
+        const paramOverride = typeOverrideMap.get(name);
+        if (paramOverride) {
+          const parsed = checkPrimitiveOverride(
+            () => propType ?? el.getType(),
+            paramOverride,
+            parseSpecType(paramOverride),
+            `${(fn as { getName?: () => string | undefined }).getName?.() ?? "<anonymous>"}(${name})`,
+          );
+          const origTsType = propType ? typeToString(propType) : (declFields?.find(f => f.name === propName)?.tsType ?? "unknown");
+          return { name, tsType: origTsType, type: parsed };
+        }
         if (propType) return { name, tsType: typeToString(propType), type: extractTy(propType, undefined, ctx) };
-        const declField = declFields?.find(f => f.name === name);
+        const declField = declFields?.find(f => f.name === propName);
         return {
           name,
           tsType: declField?.tsType ?? "unknown",

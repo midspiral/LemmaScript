@@ -2586,41 +2586,88 @@ function transformDecreasesExpr(e: TExpr): Expr {
 let _writeBackFrames: WriteBackFrame[] = [];
 // Declared types of in-scope variables and narrowing binders (for optional-field wrap checks).
 let _varTypes: Map<string, Ty> = new Map();
-// Variables assigned a non-`nat` RHS in the current method body (forces `: nat` on Dafny `let`).
+// Scalar `nat` bindings whose non-negativity is enforced by a signature,
+// loop counter, or `let` declaration in the current body (never `for...of`
+// element binders or lambda params whose `nat` may come from optimistic inference).
+let _trustedNatVars: Set<string> = new Set();
+// Variables assigned a non-guaranteed-non-negative RHS in the current method body.
 let _nonNatAssigned: Set<string> = new Set();
 // Type parameters in scope for the currently lowered function/method/extern (#435).
 let _typeParams: ReadonlySet<string> = new Set();
 const typeParamSet = (tps: readonly string[]): ReadonlySet<string> =>
   new Set(tps.map(tp => tp.replace(/\(.*\)$/, "")));
 
-function collectNonNatAssigned(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Set<string> {
+/** True only when `e` is syntactically guaranteed to evaluate to a non-negative
+ *  integer (`num >= 0`, trusted `nat` var, `.length`/`.size`, or `+`/`*`/`?:`
+ *  built from them). Calls (`.reduce()`, `.concat()`, `.with()`), indexing,
+ *  subtraction, etc. return `false` so locals receiving them get explicit `: nat`. */
+function isGuaranteedNonNeg(e: TExpr, resolveAliasTy: (name: string) => Ty | undefined): boolean {
+  switch (e.kind) {
+    case "num": return Number.isInteger(e.value) && e.value >= 0;
+    case "var": return unwrapAlias(e.ty, resolveAliasTy).kind === "nat" && _trustedNatVars.has(e.name);
+    case "field":
+      return (e.field === "length" && (e.obj.ty.kind === "array" || e.obj.ty.kind === "string")) ||
+        (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"));
+    case "binop":
+      return (e.op === "+" || e.op === "*") &&
+        unwrapAlias(e.ty, resolveAliasTy).kind === "nat" &&
+        isGuaranteedNonNeg(e.left, resolveAliasTy) && isGuaranteedNonNeg(e.right, resolveAliasTy);
+    case "conditional":
+      return unwrapAlias(e.ty, resolveAliasTy).kind === "nat" &&
+        isGuaranteedNonNeg(e.then, resolveAliasTy) && isGuaranteedNonNeg(e.else, resolveAliasTy);
+    default: return false;
+  }
+}
+
+function initNatWriteAnalysis(params: readonly { name: string; ty: Ty }[], stmts: TStmt[], typeDecls: TypeDeclInfo[]): void {
   const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+  const trusted = new Set<string>();
+  for (const p of params) {
+    if (unwrapAlias(p.ty, resolveAliasTy).kind === "nat") trusted.add(p.name);
+  }
+  const visitExprFor = (onStmt: (s: TStmt) => void) => {
+    const walk = (e: TExpr): void => {
+      if (e.kind === "lambda") e.body.forEach(onStmt);
+      else forEachTExprChild(e, walk);
+    };
+    return walk;
+  };
+  const collectTrusted = (s: TStmt): void => {
+    if (s.kind === "let" && unwrapAlias(s.ty, resolveAliasTy).kind === "nat") trusted.add(s.name);
+    if (s.kind === "forof") trusted.add(s.idx);
+    forEachTStmtChild(s, visitExprFor(collectTrusted), collectTrusted, false);
+  };
+  stmts.forEach(collectTrusted);
+  _trustedNatVars = trusted;
+
   const out = new Set<string>();
-  const visitExpr = (e: TExpr): void => {
-    if (e.kind === "lambda") e.body.forEach(visitStmt);
-    else forEachTExprChild(e, visitExpr);
+  const collectBadAssign = (s: TStmt): void => {
+    if (s.kind === "assign" && !isGuaranteedNonNeg(s.value, resolveAliasTy)) out.add(s.target);
+    forEachTStmtChild(s, visitExprFor(collectBadAssign), collectBadAssign, false);
   };
-  const visitStmt = (s: TStmt): void => {
-    if (s.kind === "assign" && unwrapAlias(s.value.ty, resolveAliasTy).kind !== "nat") {
-      out.add(s.target);
-    }
-    forEachTStmtChild(s, visitExpr, visitStmt, false);
-  };
-  stmts.forEach(visitStmt);
-  return out;
+  stmts.forEach(collectBadAssign);
+  _nonNatAssigned = out;
+}
+
+/** Explicit `int`/`nat` → `real` conversion when binding/assigning to a `real` local. */
+function coerceRealTarget(targetTy: Ty | undefined, srcTy: Ty, value: Expr): Expr {
+  if (!targetTy) return value;
+  const dst = unwrapAlias(targetTy, resolveAliasInModule);
+  const src = unwrapAlias(srcTy, resolveAliasInModule);
+  return dst.kind === "real" && isIntegral(src) && !isBigInt(src) ? { kind: "toReal", expr: value } : value;
 }
 
 /** Whether a local `let` needs an explicit `: T` ascription so Dafny/Lean
  *  enforces `s.ty` rather than inferring a wider or incompatible type from the
- *  initializer. Scalar `nat` locals initialized and only reassigned with `nat`
- *  expressions (e.g. loop counters) stay bare to avoid diff churn. */
+ *  initializer. Scalar `nat` locals initialized and only reassigned with
+ *  syntactically guaranteed non-negative expressions stay bare to avoid churn. */
 function needsLetAscribe(s: TStmt & { kind: "let" }, typeDecls: TypeDeclInfo[]): boolean {
   if (s.ty.kind === "unknown") return false;
   const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
   if (s.overridden && !tyEqual(s.ty, s.init.ty)) return true;
   if (!containsNat(s.ty, resolveAliasTy)) return false;
   if (unwrapAlias(s.ty, resolveAliasTy).kind !== "nat") return true;
-  return unwrapAlias(s.init.ty, resolveAliasTy).kind !== "nat" || _nonNatAssigned.has(s.name);
+  return !isGuaranteedNonNeg(s.init, resolveAliasTy) || _nonNatAssigned.has(s.name);
 }
 
 /** Look up the declared field type and union-owner tags reached by walking
@@ -2705,7 +2752,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       const popOrShiftLet = lowerArrayPopOrShift(s.init, "value");
       if (popOrShiftLet) {
         return [
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: popOrShiftLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, popOrShiftLet.result) },
           ...popOrShiftLet.writeStmts,
         ];
       }
@@ -2713,7 +2760,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       if (spliceLet) {
         return [
           ...spliceLet.binds,
-          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: spliceLet.result },
+          { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, spliceLet.result) },
           ...spliceLet.writeStmts,
         ];
       }
@@ -2765,7 +2812,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         }
       }
       const { binds, expr } = liftMethodCalls(s.init);
-      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: expr }];
+      return [...binds, { kind: "let", name: s.name, type: s.ty, mutable: s.mutable, ...ascribe, value: coerceRealTarget(s.ty, s.init.ty, expr) }];
     }
 
     case "assign": {
@@ -2896,7 +2943,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ...emitWriteBacksForTarget(s.target, _writeBackFrames),
         ];
       }
-      return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      return [...binds, { kind: "assign", target: s.target, value: coerceRealTarget(_varTypes.get(s.target), s.value.ty, expr) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
     case "return": {
@@ -3273,7 +3320,7 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
         const type = (_opts.backend === "lean" && containsNat(s.ty, resolveAliasTy)) || needsLetAscribe(s, typeDecls)
           ? s.ty : undefined;
-        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
+        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: coerceRealTarget(s.ty, s.init.ty, transformExpr(s.init)), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3571,7 +3618,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     _typeParams = typeParamSet(fn.typeParams);
-    _nonNatAssigned = new Set();
+    initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
     const body = transformPureBody(fn.body, mod.typeDecls);
     if (body) {
       // Preserve `\result` on Dafny pure defs so the emitter can bind a named
@@ -3596,7 +3643,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
-      _nonNatAssigned = collectNonNatAssigned(fn.body, mod.typeDecls);
+      initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
       const methodBody = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       // Preserve `\result` on Dafny so the emitter can bind a named result in
       // inline mode or substitute `fn(args)` in companion-lemma mode.
@@ -3721,7 +3768,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     _forofCounters.clear();
     _writeBackFrames = [];
     _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-    _nonNatAssigned = pureDefNames.has(fn.name) ? new Set() : collectNonNatAssigned(fn.body, mod.typeDecls);
+    if (!pureDefNames.has(fn.name)) initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
     let body = pureDefNames.has(fn.name)
       ? [{ kind: "return" as const, value: { kind: "app" as const, fn: _opts.backend === "lean" ? `Pure.${fn.name}` : fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) } }]
       : promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
@@ -3775,7 +3822,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       _forofCounters.clear();
       _writeBackFrames = [];
       _varTypes = new Map(fn.params.map(p => [p.name, p.ty]));
-      _nonNatAssigned = collectNonNatAssigned(fn.body, mod.typeDecls);
+      initNatWriteAnalysis(fn.params, fn.body, mod.typeDecls);
       let body = promoteAssignedLets(transformStmts(fn.body, mod.typeDecls));
       const paramNames = new Set(fn.params.map(p => p.name));
       const reassigned = findReassignedNames(fn.body, paramNames);
