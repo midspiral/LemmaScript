@@ -230,6 +230,34 @@ function asLeanInt(e: Expr): Expr {
   if (e.kind === "toInt" || (e.kind === "binop" && e.op === "-")) return e;
   return { kind: "toInt", expr: e };
 }
+
+/** In Lean, `Array Nat` / `HashSet Nat` / `HashMap Nat V` expect a `Nat`
+ *  argument to `.contains`. When the tested value is a signed `Int` (such as
+ *  an explicit `i: int` quantifier binder), guard with `i ≥ 0 ∧ ...contains i.toNat`
+ *  so negative integers evaluate to false instead of mapping `-1` to `0`. */
+function wrapLeanSignedNatMembership(
+  elemExpr: TExpr,
+  loweredElem: Expr,
+  collTy: Ty,
+  build: (natElem: Expr) => Expr,
+): Expr | null {
+  if (_opts.backend !== "lean") return null;
+  const unwrappedColl = unwrapAlias(collTy, resolveAliasInModule);
+  const memberTy = unwrappedColl.kind === "map" ? unwrappedColl.key
+    : (unwrappedColl.kind === "array" || unwrappedColl.kind === "set") ? unwrappedColl.elem
+    : null;
+  if (!memberTy || unwrapAlias(memberTy, resolveAliasInModule).kind !== "nat") return null;
+  if (!isIntegral(unwrapAlias(elemExpr.ty, resolveAliasInModule)) || isGuaranteedLeanNat(elemExpr)) return null;
+  const buildGuarded = (v: Expr): Expr => ({
+    kind: "binop",
+    op: "∧",
+    left: { kind: "binop", op: "≥", left: v, right: { kind: "num", value: 0 } },
+    right: build({ kind: "toNat", expr: v }),
+  });
+  if (loweredElem.kind === "var") return buildGuarded(loweredElem);
+  const tmp = freshName(`_m${_liftCounter++}`);
+  return { kind: "let", name: tmp, type: { kind: "int" }, value: asLeanInt(loweredElem), body: buildGuarded({ kind: "var", name: tmp }) };
+}
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
 function classFieldsOfTy(ty: Ty): readonly { name: string; ty: Ty }[] | undefined {
@@ -1143,6 +1171,18 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           };
         }
       }
+      if (e.op === "in") {
+        const left = lowerExpr(e.left, binds);
+        const right = lowerExpr(e.right, binds);
+        const guarded = wrapLeanSignedNatMembership(e.left, left, e.right.ty, natElem => ({
+          kind: "binop",
+          op: "in",
+          left: natElem,
+          right,
+        }));
+        if (guarded) return guarded;
+        return { kind: "binop", op: "in", left, right };
+      }
       return {
         kind: "binop",
         op: OP_MAP[e.op] ?? e.op,
@@ -1446,6 +1486,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         }
         // Check if any lambda arg has monadic body
         const needsMonadic = _opts.monadic && args.some(a => a.kind === "lambda" && isMonadicBody(a.body));
+        if ((e.builtinId === "array.includes" || e.builtinId === "set.has" || e.builtinId === "map.has") && e.args.length >= 1) {
+          const objTy = e.fn.obj.ty;
+          const guarded = wrapLeanSignedNatMembership(e.args[0], args[0], objTy, natElem => ({
+            kind: "methodCall", obj: recv, objTy, method, args: [natElem, ...args.slice(1)], monadic: needsMonadic,
+          }));
+          if (guarded) return guarded;
+        }
         const indexed = spec?.hof ? lowerIndexedCallback(recv, e.fn.obj.ty, method, args,
           spec.hof.shape, needsMonadic, _callbackCounter++) : null;
         const isFnField = !!e.fnField;
