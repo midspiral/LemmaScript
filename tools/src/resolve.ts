@@ -2699,6 +2699,21 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "forof": {
       const iterable = resolveExpr(s.iterable, ctx);
+      const iterKind = expandAlias(iterable.ty, ctx.typeDecls).kind;
+      if (s.forIn && iterKind === "set") {
+        throw new Error(`Unsupported for...in over a Set at line ${s.line}; use for...of`);
+      }
+      if (s.forIn && iterKind === "array") {
+        // JS enumerates index strings: bind the stringified counter, not the element.
+        if (s.forIn === "existing" || !s.idx) {
+          throw new Error(`for...in at line ${s.line}: only variable-declaration init supported over an array`);
+        }
+        const key: RawStmt = {
+          kind: "let", name: s.names[0], mutable: s.forIn === "let", tsType: "string", line: s.line,
+          init: { kind: "binop", op: "+", left: { kind: "str", value: "" }, right: { kind: "var", name: s.idx } },
+        };
+        s = { ...s, names: [freshName(`_${s.names[0]}_elem`)], body: [key, ...s.body] };
+      }
       // Determine element types for each destructured name
       const nameTypes: Ty[] = [];
       let env = ctx.env;

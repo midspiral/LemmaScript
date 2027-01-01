@@ -156,6 +156,17 @@ function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; ind
   return null;
 }
 
+/** Whether `type` admits a built-in `Set` or `Map`, whose entries `for...in`
+ *  does not enumerate. The model cannot tell a `Map` from a `Record`. */
+export function admitsSetOrMap(type: Type): boolean {
+  const constraint = type.isTypeParameter() ? type.getConstraint() : undefined;
+  if (constraint) return admitsSetOrMap(constraint);
+  const parts = [...type.getUnionTypes(), ...type.getIntersectionTypes()];
+  if (parts.length > 0) return parts.some(admitsSetOrMap);
+  const sym = unwrapAliasSymbol(type.getSymbol());
+  return isDefaultLibCollectionSymbol(sym) && /^(Readonly)?(Set|Map)$/.test(sym!.getName());
+}
+
 function extractIndexValueNode(tn: TypeNode, ctx: ExtractTypeCtx): TypeNode | undefined {
   if (Node.isTypeReference(tn) && tn.getTypeArguments().length === 2) {
     const target = unwrapAliasSymbol(resolveTypeRefSymbol(tn, ctx));

@@ -13,6 +13,7 @@ import { forEachTyChild, tyEqual } from "./typedir.js";
 import { parseSpecType } from "./spec-type.js";
 import { parseExpr } from "./specparser.js";
 import {
+  admitsSetOrMap,
   eraseTypeText,
   extractBuiltinCollection,
   extractSetElemTy,
@@ -2568,8 +2569,12 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
       return;
     }
 
-    // for...in: for (const k in obj) → treat as forof with single key name
+    // for...in: for (const k in obj) → treat as forof with single key name;
+    // resolve binds the index string instead when the iterable is an array.
     if (Node.isForInStatement(s)) {
+      if (admitsSetOrMap(s.getExpression().getType())) {
+        throw new Error(`Unsupported for...in over a Set or Map at line ${line}: '${s.getExpression().getText().slice(0, 80)}'; use for...of`);
+      }
       const init = s.getInitializer();
       let name = "_";
       let rawName = "_";
@@ -2587,6 +2592,7 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
       result.push({
         kind: "forof",
         names: [name],
+        forIn: !Node.isVariableDeclarationList(init) ? "existing" : init.getDeclarationKind() === "const" ? "const" : "let",
         ...(idx ? { idx } : {}),
         iterable,
         invariants: annotExprs(annots, "invariant"),

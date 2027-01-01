@@ -198,6 +198,7 @@ export interface RawForOf {
   kind: "forof";
   names: string[];        // single name or destructured: [k, v, ...]
   idx?: string;           // loop counter name minted by LexicalNames
+  forIn?: "const" | "let" | "existing";  // for...in: how its variable is bound
   iterable: RawExpr;
   invariants: string[];  doneWith: string | null;
   body: RawStmt[];

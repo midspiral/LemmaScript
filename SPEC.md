@@ -828,6 +828,8 @@ When the bound variable IS used after the match, the `let` is preserved and the 
 
 **Set iteration:** `for (const x of s)` where `s` is a `Set<T>` converts the set to an array first (Lean: `.toArray`, Dafny: `SetToSeq` helper), then iterates with a standard indexed loop.
 
+**Key iteration:** `for (const k in r)` binds each key of a `Record`. Over an array it binds the index string (`"0"`, `"1"`, …), not the element. A `Set` or `Map` is rejected, since JavaScript does not enumerate its entries.
+
 **Map/Record iteration via `Object.entries`:** `for (const [k, v] of Object.entries(map))` where `map` has type `Map<K,V>` or `Record<K,V>` desugars to iterating over `map.Keys` (via `SetToSeq`), with `k` bound to each key and `v` bound to `map[k]`. The `Object.entries()` wrapper is required because `for...of` on plain objects is not valid TypeScript or JavaScript — `Record<K,V>` is a plain object at runtime and does not have a `[Symbol.iterator]()` method. Similarly, `for (const v of Object.values(map))` desugars to the same key-iteration pattern, binding only the values. General destructuring in for-of (e.g., `for (const [a, b, c] of tuples)`) binds each name to `elem[0]`, `elem[1]`, etc.
 
 ---
