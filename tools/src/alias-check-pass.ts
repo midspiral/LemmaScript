@@ -201,13 +201,14 @@ function aliasSourceInfo(e: TExpr, typeDecls: TypeDeclInfo[], allowNonMutableWra
         if (objTy === "array") {
           // The result is an element of the receiver.
           if (m === "find" || m === "findLast" || m === "at") return memberSourceInfo(e.fn.obj, typeDecls);
-          // A removed element is no longer in the receiver, but may still be
-          // held by whatever the receiver was built from.
+          // A removed element is no longer in the receiver, assuming its elements are
+          // distinct references, but may still be held by whatever the receiver was built from.
           if (m === "pop" || m === "shift") return { ...empty, derefBases: memberSourceInfo(e.fn.obj, typeDecls).derefBases };
           // The result is a new array holding the same elements.
-          if (m === "filter" || m === "slice" || m === "concat" || m === "with") {
+          if (m === "filter" || m === "filterSome" || m === "slice" || m === "concat" || m === "with") {
             if (!hasNestedMutableRef(e.ty, typeDecls)) return empty;
-            const sources = m === "concat" || m === "with" ? [e.fn.obj, ...e.args] : [e.fn.obj];
+            const inserted = m === "concat" ? e.args : m === "with" ? e.args.slice(1) : [];
+            const sources = [e.fn.obj, ...inserted];
             const merged = mergeSourceInfo(sources.map(src => aliasSourceInfo(src, typeDecls, true)));
             return { ...empty, shallow: [...new Set([...merged.direct, ...merged.shallow, ...merged.derefBases])] };
           }

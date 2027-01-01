@@ -386,12 +386,13 @@ test("review regressions (#50): break/continue liveness & forward escape, ternar
 
 test("elements read through array methods alias the array they came from", () => {
   const module = (body: string) => `interface P { id: number; n: number }
-export function f(ps: P[], p: P): number { ${body} }`;
+export function f(ps: P[], p: P, slots: (P | undefined)[]): number { ${body} }`;
   for (const body of [
     "const q = ps.find(x => x.id === 1); if (q !== undefined) { q.n = 5; } return ps[0].n;",
     "const q = ps.findLast(x => x.id === 1); if (q !== undefined) { q.n = 5; } return ps[0].n;",
     "const q = ps.at(-1); if (q !== undefined) { q.n = 5; } return ps[0].n;",
     "const qs = ps.filter(x => x.id === 1); const q = qs[0]; q.n = 5; return ps[0].n;",
+    "const qs = slots.filter(x => x !== undefined); const q = qs[0]; q.n = 5; const s = slots[0]; return s === undefined ? 0 : s.n;",
     "const qs = ps.slice(); const q = qs[0]; q.n = 5; return ps[0].n;",
     "const qs = ps.concat([p]); const q = qs[0]; q.n = 5; return p.n;",
     "const qs = ps.with(0, p); const q = qs[0]; q.n = 5; return p.n;",
@@ -406,6 +407,7 @@ export function f(ps: P[], p: P): number { ${body} }`;
     "const q = ps.find(x => x.id === 1); if (q !== undefined) { q.n = 5; return q.n; } return 0;",
     "const q = ps.shift(); if (q !== undefined) { q.n = 5; } return ps.length;",
     "const qs = ps.slice(); qs.push(p); return ps.length;",
+    "const qs = ps.with(p.id, { id: 1, n: 1 }); const q = qs[0]; q.n = 5; return p.n;",
     "const ns = [1, 2].filter(x => x > 1); ns.push(3); return ns.length;",
   ]) {
     assert.deepEqual(checkAliasesOfSource(module(body)), [], body);
