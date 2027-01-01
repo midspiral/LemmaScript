@@ -274,6 +274,82 @@ export function bad<T>(r: T[]): boolean {
 `,
     },
     {
+      name: "generic <Unknown> does not capture Row = unknown[] in quantifier",
+      diagnostic: /postcondition could not be proved/,
+      source: `export type Row = unknown[];
+export function id<A>(x: A): A { return x; }
+export function good<Unknown>(x: Unknown): boolean {
+  //@ ensures forall(a: Unknown, id(a) === x) ==> forall(s: Row, s.length === 2 ==> id(s[0]) === id(s[1]))
+  return true;
+}
+`,
+    },
+    {
+      name: "generic <Box> keeps existing Box<Color>[] behavior and verifies",
+      verifies: true,
+      source: `export type Color = "a" | "b";
+export type Box<U> = { kind: "some"; value: U } | { kind: "none" };
+export type Row = Box<Color>[];
+export function good<Box>(x: Box): boolean {
+  //@ ensures forall(s: Row, s.length > 0 ==> s[0] === s[0])
+  return true;
+}
+`,
+    },
+    {
+      name: "generic <Option> keeps existing (number | undefined)[] behavior and verifies",
+      verifies: true,
+      source: `export type Row = (number | undefined)[];
+export function good<Option>(x: Option): boolean {
+  //@ ensures forall(s: Row, s.length >= 0)
+  return true;
+}
+`,
+    },
+    {
+      name: "havoc optional-element array alias does not admit Some(None) false proof",
+      source: `export type Row = (number | undefined)[];
+function load(): Row { return []; }
+export function bad(): boolean {
+  //@ ensures \\result
+  //@ havoc load
+  return load().concat([undefined]).at(-1) !== undefined;
+}
+`,
+    },
+    {
+      name: "quantified optional-element array alias does not admit Some(None) false proof",
+      source: `export type Row = (number | undefined)[];
+export function bad(): boolean {
+  //@ ensures forall(r: Row, r.length > 0 ==> r.at(0) !== undefined)
+  return true;
+}
+`,
+    },
+    {
+      name: "ghost optional-element array alias does not admit Some(None) false proof",
+      source: `export type Row = (number | undefined)[];
+export function bad(xs: Row): boolean {
+  //@ requires xs.length > 0
+  //@ ghost let g: Row = xs
+  //@ assert g.at(0) !== undefined
+  return true;
+}
+`,
+    },
+    {
+      name: "ghost Record alias verifies with explicit key guard on the copy",
+      verifies: true,
+      source: `export type Counts = Record<string, number>;
+export function good(xs: Counts, k: string): boolean {
+  //@ requires k in xs
+  //@ ghost let g: Counts = xs
+  //@ assert k in g && g[k] + 1 > g[k]
+  return true;
+}
+`,
+    },
+    {
       name: "ghostLet with optional alias rejects nested optional from .at(0)",
       source: `//@ backend dafny
 //@ type number[] | undefined

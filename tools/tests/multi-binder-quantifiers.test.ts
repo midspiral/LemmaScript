@@ -195,32 +195,57 @@ export function checkCollections(m: Map<string, number>, s: Set<number>): boolea
 
 test("untyped binders can depend on a later binder without eagerly inferring the entire suffix", () => {
   const names = Array.from({ length: 22 }, (_, i) => `i${i}`);
+  const chainNames = Array.from({ length: 18 }, (_, i) => `c${i}`);
+  const chainBody = chainNames
+    .slice(0, -2)
+    .map((v, i) => `${v} in [${chainNames.slice(i + 1).join(" - ")}]`)
+    .join(" || ");
+  const start = performance.now();
   const { dafny } = compile(`
 //@ ensures forall(${names.join(", ")}, ${names.join(" + ")} >= 0)
+//@ ensures forall(${chainNames.join(", ")}, ${chainBody})
 //@ ensures forall(x, row, x in row ==> row in rows)
-export function check(rows: string[][]): boolean { return true; }
+//@ ensures forall(i, r, i in r || r in [[i]] || i in strings)
+export function check(rows: string[][], strings: string[]): boolean { return true; }
 `);
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 2000, `dependent binder inference took ${elapsedMs.toFixed(1)}ms`);
   assert.match(dafny, /i21: int ::/);
+  assert.match(dafny, /c17: int ::/);
   assert.match(dafny, /forall x, row: seq<string> ::/);
+  assert.match(dafny, /forall i, r: seq<string> ::/);
 });
 
-test("explicit int binders keep negative witnesses when membership would infer nat", () => {
+test("explicit int binders keep negative witnesses and emit signed Lean membership over nat collections", () => {
   const { dafny, lean } = compile(`
 //@ type nat[]
 export type Row = number[];
+//@ type Set<nat>
+export type NatSet = Set<number>;
+//@ type Map<nat, string>
+export type NatMap = Map<number, string>;
 
 //@ verify
 //@ ensures forall(i: int, i in r || i >= 0)
 //@ ensures exists(i: int, i in r || i < 0)
+//@ ensures forall(i: int, r.includes(i) ==> i >= 0)
 //@ ensures forall(j, j in r || j >= 0)
-export function check(r: Row): boolean { return true; }
+//@ ensures forall(k: int, k in s || s.has(k) || m.has(k))
+//@ ensures forall(i: int, (i - 1) in r ==> i >= 1)
+export function check(r: Row, s: NatSet, m: NatMap): boolean {
+  return true;
+}
 `);
   assert.match(dafny, /forall i: int ::/);
   assert.match(dafny, /exists i: int ::/);
   assert.match(dafny, /forall j: nat ::/);
-  assert.match(lean, /∀ i : Int,/);
-  assert.match(lean, /∃ i : Int,/);
-  assert.match(lean, /∀ j : Nat,/);
+  assert.match(lean, /∀ i : Int, i ≥ 0 ∧ r\.contains i\.toNat ∨ i ≥ 0/);
+  assert.match(lean, /∃ i : Int, i ≥ 0 ∧ r\.contains i\.toNat ∨ i < 0/);
+  assert.match(lean, /∀ i : Int, i ≥ 0 ∧ r\.contains i\.toNat → i ≥ 0/);
+  assert.match(lean, /∀ j : Nat, r\.contains j ∨ j ≥ 0/);
+  assert.match(lean, /k ≥ 0 ∧ s\.contains k\.toNat/);
+  assert.match(lean, /k ≥ 0 ∧ m\.contains k\.toNat/);
+  assert.match(lean, /\(let _m\d+ : Int := \(i : Int\) - \(1 : Int\); _m\d+ ≥ 0 ∧ r\.contains _m\d+\.toNat\)/);
 });
 
 test("inner shadowed binder overrides outer collection type during quantifier inference", () => {
@@ -258,6 +283,36 @@ export type Nats = number[];
 export type Ints = number[];
 export function check(r: Nats, ys: Ints[]): boolean {
   //@ ensures forall(i, forall(r, r in ys ==> i in r || i >= 0))
+  return true;
+}
+`,
+    },
+    {
+      name: "circular binder inference does not capture outer shadowed nat parameter (bindI)",
+      source: `//@ backend dafny
+export function f(i: number, j: number): boolean {
+  //@ type i nat
+  //@ ensures forall(i, r, i in r || i >= 0 || r in [[i]])
+  return true;
+}
+`,
+    },
+    {
+      name: "circular binder inference behaves identically under alpha-renaming (bindJ)",
+      source: `//@ backend dafny
+export function f(i: number, j: number): boolean {
+  //@ type i nat
+  //@ ensures forall(j, r, j in r || j >= 0 || r in [[j]])
+  return true;
+}
+`,
+    },
+    {
+      name: "circular binder inference with later int anchor does not capture outer nat (bindAnchored)",
+      source: `//@ backend dafny
+export function f(i: number, xs: number[]): boolean {
+  //@ type i nat
+  //@ ensures forall(i, r, i in r || i >= 0 || r in [[i]] || i in xs)
   return true;
 }
 `,
