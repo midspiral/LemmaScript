@@ -93,6 +93,27 @@ interface ExternSignature {
   impure: boolean;
 }
 
+type QuantExpr = Extract<RawExpr, { kind: "forall" | "exists" }>;
+
+interface QuantBinderSlot {
+  emittedName: string;
+  state: "pending" | "inferring" | "cycle" | "done";
+  depth: number;
+  blockedDepth: number;
+  ty?: Ty;
+}
+
+interface QuantInferState {
+  slots: Map<QuantExpr, QuantBinderSlot>;
+  activeDepth: number;
+  minCycleDepth: number;
+  cycleSlots: QuantBinderSlot[];
+}
+
+function newQuantInferState(): QuantInferState {
+  return { slots: new Map(), activeDepth: 0, minCycleDepth: Infinity, cycleSlots: [] };
+}
+
 interface Ctx {
   env: Env | null;
   typeDecls: TypeDeclInfo[];
@@ -108,6 +129,7 @@ interface Ctx {
   inLambda: boolean;
   flow: FlowState;  // flow-sensitive narrowings (vars, access paths, k in m indices)
   forofCounts: Map<string, number>;  // per-function for-of loops seen, by head name
+  quantInfer: QuantInferState;  // shared per-binder quantifier type inference state
 }
 
 function withEnv(ctx: Ctx, env: Env | null): Ctx {
@@ -565,50 +587,145 @@ function isWidenedStringUnionTy(declTy: Ty, initTy: Ty, typeDecls: TypeDeclInfo[
   return false;
 }
 
-/** Inference and resolution must see the same lexical scope. Introduce a
- *  nested binder immediately, but infer its type only on lookup. Otherwise
- *  every unannotated binder triggers two walks of the remaining formula. */
-function quantifierScope(e: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx: Ctx) {
+function tyContainsUnknown(ty: Ty): boolean {
+  switch (ty.kind) {
+    case "unknown": return true;
+    case "array": case "set": return tyContainsUnknown(ty.elem);
+    case "map": return tyContainsUnknown(ty.key) || tyContainsUnknown(ty.value);
+    case "tuple": return ty.elems.some(tyContainsUnknown);
+    case "optional": case "nullish": return tyContainsUnknown(ty.inner);
+    case "fn": return ty.params.some(tyContainsUnknown) || tyContainsUnknown(ty.result);
+    default: return false;
+  }
+}
+
+function flushCycleSlots(qs: QuantInferState, depth: number): void {
+  if (qs.cycleSlots.length === 0) return;
+  const remaining: QuantBinderSlot[] = [];
+  for (const cs of qs.cycleSlots) {
+    if (cs.state === "cycle" && cs.blockedDepth >= depth) {
+      cs.state = "pending";
+      cs.blockedDepth = Infinity;
+    } else if (cs.state === "cycle") {
+      remaining.push(cs);
+    }
+  }
+  qs.cycleSlots = remaining;
+}
+
+/** Inference and resolution must see the same lexical scope.
+ *  - Share one memoized slot per lexical quantifier node `e` so dependent
+ *    binder chains infer in linear time instead of reconstructing scopes.
+ *  - Install the binder in `bodyCtx` before inferring its type so circular
+ *    references hit the cycle detector instead of reading a shadowed outer name.
+ *  - Detect cycles via active binder depth: cycle-tainted sites are skipped,
+ *    and non-root cycle slots defer until their enclosing cycle root commits. */
+function quantifierScope(e: QuantExpr, ctx: Ctx) {
+  const qs = ctx.quantInfer;
   const name = e.var;
-  const emittedName = envContains(ctx.env, name)
-    ? freshNameWhere(name, n => isUserName(n) || envContains(ctx.env, n)) : name;
-  let ty: Ty | undefined;
-  const env = {
-    name, emittedName, parent: ctx.env,
+  let slot = qs.slots.get(e);
+  if (!slot) {
+    const emittedName = envContains(ctx.env, name)
+      ? freshNameWhere(name, n => isUserName(n) || envContains(ctx.env, n)) : name;
+    slot = { emittedName, state: "pending", depth: 0, blockedDepth: Infinity };
+    qs.slots.set(e, slot);
+  }
+  const s = slot;
+  const env: Env = {
+    name,
+    emittedName: s.emittedName,
+    parent: ctx.env,
     get ty(): Ty {
-      // An explicit int must keep negative witnesses.
-      return ty ??= e.varType !== null
-        ? parseSpecType(e.varType)
-        : inferQuantVarType(name, e.body, ctx) ?? { kind: "int" };
+      if (s.state === "done") return s.ty!;
+      if (s.state === "inferring") {
+        qs.minCycleDepth = Math.min(qs.minCycleDepth, s.depth);
+        return { kind: "unknown" };
+      }
+      if (s.state === "cycle") {
+        qs.minCycleDepth = Math.min(qs.minCycleDepth, s.blockedDepth);
+        return { kind: "unknown" };
+      }
+      if (e.varType !== null) {
+        // An explicit int must keep negative witnesses.
+        s.ty = parseSpecType(e.varType);
+        s.state = "done";
+        return s.ty;
+      }
+      const depth = ++qs.activeDepth;
+      const savedMin = qs.minCycleDepth;
+      qs.minCycleDepth = Infinity;
+      s.state = "inferring";
+      s.depth = depth;
+      let inferred: Ty | null = null;
+      let threw = false;
+      try {
+        inferred = inferQuantVarType(name, e.body, bodyCtx);
+      } catch (err) {
+        threw = true;
+        throw err;
+      } finally {
+        qs.activeDepth--;
+        if (threw) {
+          s.state = "pending";
+          s.depth = 0;
+          qs.minCycleDepth = savedMin;
+        }
+      }
+      const innerMin = qs.minCycleDepth;
+      if (inferred !== null || innerMin >= depth) {
+        s.ty = inferred ?? { kind: "int" };
+        s.state = "done";
+        flushCycleSlots(qs, depth);
+        qs.minCycleDepth = savedMin;
+        return s.ty;
+      }
+      s.state = "cycle";
+      s.blockedDepth = innerMin;
+      qs.cycleSlots.push(s);
+      qs.minCycleDepth = Math.min(savedMin, innerMin);
+      return { kind: "unknown" };
     },
   };
-  return { ...ctx, env, flow: leaveScope(ctx.flow, [name, emittedName]) };
+  const bodyCtx: Ctx = { ...ctx, env, flow: leaveScope(ctx.flow, [name, s.emittedName]) };
+  return { bodyCtx, env };
 }
 
 /** Infer quantifier variable type from usage in body.
  *  If the variable is used as a map/set key (e.g. map.has(k), map.get(k)),
  *  return the collection's key type. Otherwise return null (default to int). */
 function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null {
+  const qs = ctx.quantInfer;
   // Spec membership uses a binary node (`x in collection`), unlike the
   // executable `.has(x)` / `.includes(x)` calls handled below. Infer the
   // quantified variable from the RHS collection so documented forms such as
   // `forall(x, x in \result ==> ...)` do not silently fall back to `int`.
   if (body.kind === "binop" && body.op === "in" &&
       body.left.kind === "var" && body.left.name === varName) {
+    const savedMin = qs.minCycleDepth;
+    qs.minCycleDepth = Infinity;
     const collectionTy = resolveExpr(body.right, ctx).ty;
-    if (collectionTy.kind === "map") return collectionTy.key;
-    if (collectionTy.kind === "set" || collectionTy.kind === "array") return collectionTy.elem;
+    const siteCycle = qs.minCycleDepth;
+    qs.minCycleDepth = Math.min(savedMin, siteCycle);
+    const elemTy = collectionTy.kind === "map" ? collectionTy.key
+      : (collectionTy.kind === "set" || collectionTy.kind === "array") ? collectionTy.elem
+      : null;
+    if (elemTy && siteCycle === Infinity && !tyContainsUnknown(elemTy)) return elemTy;
   }
   // Look for membership/lookup builtins (map.has(k), map.get(k),
   // array.includes(k) — registry `argIsKey`) where k is our variable
   if (body.kind === "call" && body.fn.kind === "field" &&
       body.args.length === 1 && body.args[0].kind === "var" && body.args[0].name === varName) {
+    const savedMin = qs.minCycleDepth;
+    qs.minCycleDepth = Infinity;
     const objTy = lookupFlow(ctx, body.fn.obj.kind === "var" ? body.fn.obj.name : "");
+    const siteCycle = qs.minCycleDepth;
+    qs.minCycleDepth = Math.min(savedMin, siteCycle);
     const id = objTy ? recognizeBuiltin(objTy, body.fn.field) : null;
-    if (id && builtinSpec(id).argIsKey && objTy) {
-      if (objTy.kind === "map") return objTy.key;
-      if (objTy.kind === "set") return objTy.elem;
-      if (objTy.kind === "array") return objTy.elem;
+    if (id && builtinSpec(id).argIsKey && objTy && siteCycle === Infinity) {
+      const elemTy = objTy.kind === "map" ? objTy.key
+        : (objTy.kind === "set" || objTy.kind === "array") ? objTy.elem
+        : null;
+      if (elemTy && !tyContainsUnknown(elemTy)) return elemTy;
     }
   }
   // Recurse into subexpressions
@@ -629,7 +746,7 @@ function inferQuantVarType(varName: string, body: RawExpr, ctx: Ctx): Ty | null 
       inferQuantVarType(varName, body.then, ctx) ?? inferQuantVarType(varName, body.else, ctx);
   }
   if ((body.kind === "forall" || body.kind === "exists") && body.var !== varName) {
-    return inferQuantVarType(varName, body.body, quantifierScope(body, ctx));
+    return inferQuantVarType(varName, body.body, quantifierScope(body, ctx).bodyCtx);
   }
   if (body.kind === "arrayLiteral") {
     for (const el of body.elems) { const r = inferQuantVarType(varName, el, ctx); if (r) return r; }
@@ -2134,9 +2251,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
     case "forall":
     case "exists": {
-      const bodyCtx = quantifierScope(e, ctx);
-      const { emittedName, ty } = bodyCtx.env;
-      return { kind: e.kind, var: emittedName, varTy: ty, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
+      const { bodyCtx, env } = quantifierScope(e, ctx);
+      return { kind: e.kind, var: env.emittedName!, varTy: env.ty, body: resolveExpr(e.body, bodyCtx), ty: { kind: "bool" } };
     }
 
     case "arrayLiteral": {
@@ -2922,7 +3038,7 @@ function resolveFunction(
   if (opts?.thisBinding) env = extend(env, opts.thisBinding.name, opts.thisBinding.ty);
   for (const p of params) env = extend(env, p.name, p.ty);
 
-  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+  const baseCtx: Ctx = { env, typeDecls, typeParams: new Set(fn.typeParams), overrides, allowResult: false, returnTy, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map(), quantInfer: newQuantInferState() };
   const requiresCtx: Ctx = { ...baseCtx, inSpec: true };
   const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", returnTy), allowResult: true, inSpec: true };
 
@@ -3037,7 +3153,7 @@ export function resolveModule(raw: RawModule): TModule {
     for (let i = 0; i < ext.params.length; i++) {
       env = extend(env, ext.params[i].name, sig.params[i]);
     }
-    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+    const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, typeParams: new Set(ext.typeParams), overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map(), quantInfer: newQuantInferState() };
     let reqCtx = baseCtx;
     const requires = ext.requires.map(s => {
       try {
@@ -3073,7 +3189,7 @@ export function resolveModule(raw: RawModule): TModule {
       ...(ext.pureEnsures !== undefined ? { pureEnsures: ext.pureEnsures } : {}),
     };
   });
-  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map() };
+  const emptyCtx: Ctx = { env: null, typeDecls: raw.typeDecls, typeParams: new Set(), overrides: new Map(), allowResult: false, returnTy: { kind: "int" }, pureFns, fnParams, fnReturns, externs, inSpec: false, inLambda: false, flow: EMPTY_FLOW, forofCounts: new Map(), quantInfer: newQuantInferState() };
   let constantEnv: Env | null = null;
   const constants = (raw.constants ?? []).map(c => {
     const declaredTy = expandAlias(c.type ?? parseSpecType(c.tsType), raw.typeDecls);
