@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_OPTIONS, resolveOptions } from "../src/config.ts";
-import { DAFNY_HELPER_NAMES, declaredNames, emitDafnyFile } from "../src/dafny-emit.ts";
+import { DAFNY_HELPER_NAMES, declaredNames, emitDafnyFile, emittedHelperNames } from "../src/dafny-emit.ts";
 import type { Decl, Expr, Module } from "../src/ir.ts";
 
 const utf16 = resolveOptions({ "string-semantics": "javascript-utf16", "dafny-library": "local" }, "test");
@@ -163,4 +163,39 @@ test("Dafny rejects string.split with limit or missing separator (#430)", () => 
       value: splitCall(badArgs),
     }), "split.ts"), /string\.split\(\) requires exactly 1 argument/);
   }
+});
+
+test("emittedHelperNames tracks only built-in preambles emitted by the latest emitDafnyFile call (#523)", () => {
+  emitDafnyFile(moduleWith({
+    kind: "def", name: "MaxOfSeq", typeParams: [],
+    params: [{ name: "xs", type: { kind: "array", elem: { kind: "int" } } }],
+    returnType: { kind: "int" }, requires: [], ensures: [], decreases: null,
+    body: { kind: "num", value: 0 },
+  }), "user.ts");
+  assert.deepEqual([...emittedHelperNames()], []);
+
+  emitDafnyFile(moduleWith({
+    kind: "const", name: "m", type: { kind: "int" },
+    value: { kind: "app", fn: "MaxOfSeq", args: [{ kind: "arrayLiteral", elems: [{ kind: "num", value: 1 }] }] },
+  }), "builtin.ts");
+  assert.deepEqual([...emittedHelperNames()].sort(), ["MathMax", "MaxOfSeq", "MaxOfSeqConcat"]);
+
+  // User-authored dafny-preambles overrides are not built-in helpers, and previous state clears.
+  emitDafnyFile(
+    moduleWith({
+      kind: "const", name: "parts", type: { kind: "array", elem: { kind: "string" } },
+      value: {
+        kind: "methodCall",
+        obj: { kind: "str", value: "a,b" },
+        objTy: { kind: "string" },
+        method: "split",
+        args: [{ kind: "str", value: "," }],
+        monadic: false,
+      },
+    }),
+    "override.ts",
+    DEFAULT_OPTIONS,
+    { StringSplit: { inline: "function StringSplit(s: string, d: string): seq<string> { [s] }" } },
+  );
+  assert.deepEqual([...emittedHelperNames()], []);
 });

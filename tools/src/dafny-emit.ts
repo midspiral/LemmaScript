@@ -1265,6 +1265,12 @@ export function activePreambleKeys(): ReadonlySet<DafnyPreambleKey> {
   return new Set(_neededPreambles);
 }
 
+/** Built-in preamble helper names emitted by the most recent `emitDafnyFile` call. */
+const _emittedHelperNames = new Set<string>();
+export function emittedHelperNames(): ReadonlySet<string> {
+  return new Set(_emittedHelperNames);
+}
+
 /** Declaration-level `{:axiom}` entries emitted by the most recent `emitDafnyFile` call. */
 let _emittedExternAxioms: DafnyAxiomInfo[] = [];
 let _emittedAxioms: DafnyAxiomInfo[] = [];
@@ -1438,6 +1444,7 @@ export function emitDafnyFile(
   resetDafnyNameCache();
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();
+  _emittedHelperNames.clear();
   _emittedExternAxioms = [];
   _emittedAxioms = [];
   _emittedUnprobedAxioms = [];
@@ -1531,6 +1538,7 @@ export function emitDafnyFile(
     const rendered = renderPreamble(key, isUtf16());
     lines.push("");
     lines.push(rendered);
+    for (const name of declaredNames(rendered)) _emittedHelperNames.add(name);
     const builtinAxioms = BUILTIN_PREAMBLE_AXIOMS[key];
     if (builtinAxioms) emittedAxiomsList.push(...builtinAxioms);
   }

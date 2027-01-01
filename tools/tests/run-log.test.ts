@@ -480,11 +480,39 @@ for (const [name, overrides] of [
   ["a numeric id", { id: 7 }],
   ["no partial flag", { partial: undefined }],
   ["a numeric hash", { tsHash: 5 }],
+  ["helpers as a string", { helpers: "JSFloorDiv" }],
+  ["a non-string helper name", { helpers: ["JSFloorDiv", 3] }],
 ] as const) {
   test(`readRecords skips a record with ${name}`, () => {
     assert.deepEqual(readIds([recordLine("a"), recordLine("bad", overrides), recordLine("c")]), ["a", "c"]);
   });
 }
+
+test("readRecords keeps records with valid helpers lists (including empty)", () => {
+  assert.deepEqual(readIds([
+    recordLine("empty", { helpers: [] }),
+    recordLine("some", { helpers: ["JSFloorDiv", "MaxOfSeq"] }),
+  ]), ["empty", "some"]);
+});
+
+test("RunLog records deduplicated sorted helpers when provided, including empty (#523)", () => {
+  const root = tempDir();
+  try {
+    const source = join(root, "a.ts");
+    const dfy = join(root, "a.dfy");
+    writeFileSync(source, "export const a = 1;\n");
+    writeFileSync(dfy, "lemma L() {}\n");
+    new RunLog({ logDir: root, cmd: "check", sourcePath: source, helpers: [], lscVersion: "0" })
+      .finish({ stage: "ok", exit: 0, dfyPath: dfy });
+    new RunLog({ logDir: root, cmd: "check", sourcePath: source, helpers: ["MaxOfSeqConcat", "MaxOfSeq", "MaxOfSeq"], lscVersion: "0" })
+      .finish({ stage: "ok", exit: 0, dfyPath: dfy });
+    const [emptyRec, helperRec] = readRecords(root);
+    assert.deepEqual(emptyRec.helpers, []);
+    assert.deepEqual(helperRec.helpers, ["MaxOfSeq", "MaxOfSeqConcat"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("readRecords keeps a record whose hashes are null", () => {
   assert.deepEqual(readIds([recordLine("a", { tsHash: null, dfyHash: null })]), ["a"]);
