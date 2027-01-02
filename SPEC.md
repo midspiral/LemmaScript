@@ -127,6 +127,8 @@ The init expression in `ghost let` supports `new Set<T>()` and `new Map<K,V>()` 
 
 Use `nat` for non-negative loop counters and array indices.
 
+**Scoping:** `//@ type x T` applies to a parameter `x`, or to a local `x` and any sibling locals of the same name in disjoint scopes (such as sequential `for (let i = 0; ...)` loops or `if`/`else` branches). It does not apply to inner bindings that shadow a parameter or enclosing local — including a `for (let i = ...)` in a block that also declares `let i` — nor to callback parameters or `for...in`/`for...of` bindings. To share one `//@ type` across loops, keep each counter in its own sibling scope.
+
 For generic functions that compare values with `===`, the Dafny backend needs an equality constraint on the type parameter. Annotate with:
 
 ```
