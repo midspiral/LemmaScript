@@ -254,6 +254,26 @@ export function f(xs: string[]): boolean {
 }
 `);
   assert.equal(trueRes.status, 0, `true postcondition should verify:\n${trueRes.output}\n${trueRes.dfy}`);
+
+  const swappedFalse = verifyDafny(`//@ verify
+export function g(xs: string[]): boolean {
+  //@ type k nat
+  //@ requires xs.length === 1 && xs[0] === "a"
+  //@ ensures !\\result
+  for (let k = 0; k < xs.length; k++) {
+    //@ invariant 0 <= k && k <= xs.length
+    if (xs[k] === "b") return true;
+  }
+  for (const k in xs) {
+    //@ invariant _k_idx === 0
+    if (k < "1") return true;
+  }
+  return false;
+}
+`);
+  assert.notEqual(swappedFalse.status, 0, `swapped false postcondition must fail:\n${swappedFalse.output}\n${swappedFalse.dfy}`);
+  assert.match(swappedFalse.output, /postcondition could not be proved/);
+  assert.match(swappedFalse.dfy, /JSStringLt\(k_2, "1"\)/);
 });
 
 test("counting-loop initializers shadowing an enclosing local do not inherit outer //@ type nat", () => {

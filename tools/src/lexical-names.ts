@@ -135,7 +135,7 @@ export class LexicalNames {
           const fresh = this.fresh(name);
           emitted = fresh;
           this.renamed.set(symbol.compilerSymbol, fresh);
-          if (!parameterClash && !localShadow && !owner && !Node.isForInStatement(decl.getParent()?.getParent())) {
+          if (!parameterClash && !localShadow && !owner) {
             this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
           }
         }
@@ -180,8 +180,8 @@ export class LexicalNames {
   }
 
   /** A local type override follows non-shadowing renamed bindings (e.g.,
-   *  sibling block-scope reuse), excluding parameter/local shadows, callback
-   *  parameters, and `for...in` bindings. */
+   *  sibling block-scope reuse), excluding parameter/local shadows and
+   *  callback parameters. */
   typeNames(name: string): string[] {
     return [name, ...this.aliases.get(name) ?? []];
   }
