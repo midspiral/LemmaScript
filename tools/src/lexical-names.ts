@@ -108,7 +108,7 @@ export class LexicalNames {
     for (const p of root.getChildrenOfKind(SyntaxKind.Parameter)) {
       for (const id of bindings(p.getNameNode())) bound.add(id.getText());
     }
-    const locals: { name: string; sourceName: string; scope: Node; rawScope: Node; start: number }[] = [];
+    const locals: { name: string; sourceName: string; scope: Node; rawScope: Node }[] = [];
     // Prefer enclosing locals even if they occur later in source order. This
     // also preserves the existing names of counters hoisted out of for-loops.
     // Callback parameters are bindings too; the function's own stay public.
@@ -128,10 +128,7 @@ export class LexicalNames {
           && a.getChildrenOfKind(SyntaxKind.Parameter).some(p => bindings(p.getNameNode()).some(b => b.getText() === name)));
         const symbol = id.getSymbol();
         const localClash = locals.some(l => l.name === name && (l.scope === scope || scope.getAncestors().includes(l.scope)));
-        const localShadow = locals.some(l =>
-          l.sourceName === name &&
-          rawScope.getAncestors().includes(l.rawScope) &&
-          !(Node.isForStatement(rawScope) && scopeOf(rawScope) === l.rawScope && l.start > decl.getStart()));
+        const localShadow = locals.some(l => l.sourceName === name && rawScope.getAncestors().includes(l.rawScope));
         let emitted = name;
         if (symbol && ((mayCapture ? outer : moduleNames).has(name) || parameterClash || localClash || localShadow
             || (owner && receiverMentions(owner, name)))) {
@@ -142,7 +139,7 @@ export class LexicalNames {
             this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
           }
         }
-        locals.push({ name: emitted, sourceName: name, scope, rawScope, start: decl.getStart() });
+        locals.push({ name: emitted, sourceName: name, scope, rawScope });
         bound.add(emitted);
         this.used.add(name);
       }

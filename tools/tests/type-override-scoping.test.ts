@@ -161,7 +161,7 @@ export function compare2(k: number): boolean {
   assert.match(lean, /let k_2 := "0"/);
 });
 
-test("sibling for/while block-scope reuse still shares //@ type override", () => {
+test("nested for-before-let does not inherit outer //@ type override, while sibling loops still do", () => {
   const src = `//@ verify
 export function sumThenCount(xs: number[]): number {
   //@ type i nat
@@ -184,10 +184,36 @@ export function sumThenCount(xs: number[]): number {
 }
 `;
   const ok = verifyDafny(src);
-  assert.equal(ok.status, 0, `sibling block reuse should verify:\n${ok.output}\n${ok.dfy}`);
+  assert.equal(ok.status, 0, `block-scope reuse should verify:\n${ok.output}\n${ok.dfy}`);
   const lean = compile(src, "lean");
-  assert.match(lean, /let mut i_2 : Nat := 0/);
+  assert.match(lean, /let mut i_2 : Int := 0/);
   assert.match(lean, /let mut i : Nat := 0/);
+
+  const siblingLoops = `//@ verify
+export function twoLoops(xs: number[]): number {
+  //@ type i nat
+  //@ ensures \\result >= 0
+  let total = 0;
+  for (let i = 0; i < xs.length; i = i + 1) {
+    //@ invariant i <= xs.length
+    //@ invariant total >= 0
+    //@ decreases xs.length - i
+    if (xs[i]! > 0) total = total + 1;
+  }
+  for (let i = 0; i < xs.length; i = i + 1) {
+    //@ invariant i <= xs.length
+    //@ invariant total >= 0
+    //@ decreases xs.length - i
+    if (xs[i]! < 0) total = total + 1;
+  }
+  return total;
+}
+`;
+  const siblingOk = verifyDafny(siblingLoops);
+  assert.equal(siblingOk.status, 0, `sibling loops should verify:\n${siblingOk.output}\n${siblingOk.dfy}`);
+  const siblingLean = compile(siblingLoops, "lean");
+  assert.match(siblingLean, /let mut i : Nat := 0/);
+  assert.match(siblingLean, /let mut i_2 : Nat := 0/);
 });
 
 test("for...in key bypasses //@ type overrides regardless of loop order", () => {
@@ -230,7 +256,7 @@ export function f(xs: string[]): boolean {
   assert.equal(trueRes.status, 0, `true postcondition should verify:\n${trueRes.output}\n${trueRes.dfy}`);
 });
 
-test("nested counting-loop initializers do not inherit outer //@ type nat", () => {
+test("counting-loop initializers shadowing an enclosing local do not inherit outer //@ type nat", () => {
   const nestedFalse = verifyDafny(`//@ verify
 export function f(flag: boolean): boolean {
   //@ type k nat
@@ -248,4 +274,20 @@ export function f(flag: boolean): boolean {
   assert.notEqual(nestedFalse.status, 0, `nested string for-init false contract must fail:\n${nestedFalse.output}\n${nestedFalse.dfy}`);
   assert.match(nestedFalse.output, /postcondition could not be proved/);
   assert.match(nestedFalse.dfy, /JSStringLt\(k_2, "1"\)/);
+
+  const sameBlockFalse = verifyDafny(`//@ verify
+export function g(flag: boolean): boolean {
+  //@ type k nat
+  //@ ensures !\\result
+  for (let k = "0"; flag;) {
+    //@ decreases 0
+    return k < "1";
+  }
+  const k = 0;
+  return k !== 0;
+}
+`);
+  assert.notEqual(sameBlockFalse.status, 0, `same-block string for-init false contract must fail:\n${sameBlockFalse.output}\n${sameBlockFalse.dfy}`);
+  assert.match(sameBlockFalse.output, /postcondition could not be proved/);
+  assert.match(sameBlockFalse.dfy, /JSStringLt\(k_2, "1"\)/);
 });
