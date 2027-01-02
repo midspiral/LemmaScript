@@ -2708,8 +2708,10 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         if (s.forIn === "existing" || !s.idx) {
           throw new Error(`for...in at line ${s.line}: only variable-declaration init supported over an array`);
         }
+        // Leave `tsType: null` so `resolveStmt` infers `string` from `"" + s.idx`
+        // instead of consulting function-level `//@ type` overrides for another `k`.
         const key: RawStmt = {
-          kind: "let", name: s.names[0], mutable: s.forIn === "let", tsType: "string", line: s.line,
+          kind: "let", name: s.names[0], mutable: s.forIn === "let", tsType: null, line: s.line,
           init: { kind: "binop", op: "+", left: { kind: "str", value: "" }, right: { kind: "var", name: s.idx } },
         };
         s = { ...s, names: [freshName(`_${s.names[0]}_elem`)], body: [key, ...s.body] };
