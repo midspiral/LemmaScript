@@ -15,6 +15,8 @@
  */
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
 import { mapExprChildren, mapStmtChildren, patternCtor, patternBinders, usesName, usesNameInStmts } from "./ir.js";
+import type { Ty } from "./typedir.js";
+import { tyEqual } from "./typedir.js";
 
 // ── Shape detection ──────────────────────────────────────────
 
@@ -93,6 +95,13 @@ function ruleIfTrueElse(e: Expr): Expr | null {
   return null;
 }
 
+/** True when `declTy` matches `m.get(k)`'s `Option<V>` result type so
+ *  collapsing `let x = m.get(k); match x` does not erase a narrowing/override
+ *  type check (e.g. `//@ type x nat|undefined` on `Map<number, number>`). */
+function matchesMapGetResultTy(declTy: Ty, objTy: MethodCall["objTy"]): boolean {
+  return objTy.kind === "map" && declTy.kind === "optional" && tyEqual(declTy.inner, objTy.value);
+}
+
 /** Rule 6 (let-expr collapse): let x = m.get(k) in match x { Some(v) => sb, None => nb }
  *  → if k in m then (let v = m[k] in sb) else nb
  *  Body must reference x only as the match scrutinee. Bind v once via let-expression
@@ -101,6 +110,7 @@ function ruleLetMatchOnMapGetExpr(e: Expr): Expr | null {
   if (e.kind !== "let") return null;
   const get = isMapGet(e.value);
   if (!get) return null;
+  if (e.type && !matchesMapGetResultTy(e.type, get.objTy)) return null;
   if (e.body.kind !== "match") return null;
   const m = e.body;
   const matchOnX = m.scrutinee.kind === "var" && m.scrutinee.name === e.name;
@@ -175,6 +185,7 @@ function tryLetMatchOnMapGet(s1: Stmt, s2: Stmt, restStmts: Stmt[]): Stmt | null
   if (s1.kind !== "let" || s1.mutable) return null;
   const get = isMapGet(s1.value);
   if (!get) return null;
+  if (!matchesMapGetResultTy(s1.type, get.objTy)) return null;
   if (s2.kind !== "match") return null;
   const matchOnX = s2.scrutinee.kind === "var" && s2.scrutinee.name === s1.name;
   if (!matchOnX) return null;

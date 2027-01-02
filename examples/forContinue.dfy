@@ -17,7 +17,7 @@ method countOdds(xs: seq<int>) returns (res: int)
   ensures (res <= |xs|)
 {
   var n := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |xs|)
     invariant (i <= |xs|)
     invariant (n <= i)
@@ -37,7 +37,7 @@ method copyNonzero(xs: seq<int>) returns (res: seq<int>)
   ensures (|res| <= |xs|)
 {
   var out: seq<int> := [];
-  var i := 0;
+  var i: nat := 0;
   while (i < |xs|)
     invariant (i <= |xs|)
     invariant (|out| <= i)
@@ -60,7 +60,7 @@ method countPositivesNonNested(grid: seq<seq<int>>) returns (res: int)
   ensures (res >= 0)
 {
   var total := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |grid|)
     invariant (i <= |grid|)
     invariant (total >= 0)
@@ -126,7 +126,7 @@ method countKeep(items: seq<Item>) returns (res: int)
   ensures (res <= |items|)
 {
   var count := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |items|)
     invariant (0 <= i)
     invariant (i <= |items|)

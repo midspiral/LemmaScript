@@ -615,8 +615,8 @@ lemma dispatchProjectedPure_ensures(outcome: ProjectedOutcome)
 method countAbove(arr: seq<int>, threshold: int) returns (res: int)
   ensures (res <= |arr|)
 {
-  var count := 0;
-  var i := 0;
+  var count: nat := 0;
+  var i: nat := 0;
   while (i < |arr|)
     invariant (i <= |arr|)
     invariant (count <= i)
@@ -637,7 +637,7 @@ method search(arr: seq<int>, target: int) returns (res: int)
   ensures ((|arr| > 0) ==> (res == -1) ==> forall k: nat :: ((k < |arr|) ==> (arr[k] != target)))
 {
   var result := -1;
-  var i := 0;
+  var i: nat := 0;
   while (i < |arr|)
     invariant (i <= |arr|)
     invariant ((result == -1) || (((result >= 0) && (result < |arr|)) && (arr[result] == target)))
@@ -717,7 +717,7 @@ method whileInvariantInMap(m: map<string, int>, k: string, reps: nat) returns (r
   ensures (res == (m[k] * reps))
 {
   var total := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < reps)
     invariant (k in m)
     invariant (i <= reps)

@@ -6,7 +6,7 @@ method isSorted(arr: seq<int>) returns (res: bool)
   ensures ((res == false) ==> exists k: nat :: (((k + 1) < |arr|) && (arr[k] > arr[(k + 1)])))
 {
   var result := true;
-  var i := 0;
+  var i: nat := 0;
   while ((i + 1) < |arr|)
     invariant (i < |arr|)
     invariant ((result == true) ==> forall k: nat :: ((k < i) ==> (arr[k] <= arr[(k + 1)])))

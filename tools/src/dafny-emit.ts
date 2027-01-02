@@ -6,7 +6,7 @@ import type { Expr, Stmt, Decl, FnDef, FnDefByMethod, Module, MatchPattern } fro
 import { anyExpr, anyExprInStmts, bindsNameInStmts, capturesResult, decimalNumberLiteral, exactIntegerLiteral, usesName, usesNameInStmts } from "./ir.js";
 import { replaceVar } from "./transform.js";
 import type { Ty } from "./typedir.js";
-import { optAbsent } from "./typedir.js";
+import { containsNat, optAbsent } from "./typedir.js";
 import { freshNameWhere, userNames } from "./names.js";
 import {
   DEFAULT_OPTIONS,
@@ -957,16 +957,23 @@ function emitStmts(stmts: Stmt[], indent: number): string {
 function emitStmt(s: Stmt, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (s.kind) {
-    case "let":
+    case "let": {
       // Record literal assigned to map type → emit as map[k := v, ...]
       if (s.type.kind === "map" && s.value.kind === "record" && !s.value.spread) {
         const entries = s.value.fields.map(f => `${emitExpr({ kind: "str", value: f.name })} := ${emitExpr(f.value)}`);
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(resolveTy(s.type))} := map[${entries.join(", ")}];`;
       }
+      // Ascribe any local whose declared type contains `nat` (directly or via a
+      // named `nat` alias), matching lean-emit.ts (#429), so Dafny enforces the
+      // `nat` subset constraint rather than inferring `int` / `seq<int>`.
+      const resolveAliasTy = (name: string): Ty | undefined =>
+        _typeAliases.get(name) ?? _typeAliases.get(name.includes("<") ? name.slice(0, name.indexOf("<")) : name);
       if (s.value.kind === "havoc" || s.value.kind === "emptyMap" || s.value.kind === "emptySet" ||
-          (s.value.kind === "arrayLiteral" && s.value.elems.length === 0))
+          (s.value.kind === "arrayLiteral" && s.value.elems.length === 0) ||
+          containsNat(s.type, resolveAliasTy))
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)} := ${emitExpr(s.value)};`;
       return `${pad}var ${escapeName(s.name)} := ${emitExpr(s.value)};`;
+    }
     case "declare":
       return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)};`;
     case "assign":
@@ -1314,6 +1321,7 @@ export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
 let _recordCtors = new Map<string, string>();
 let _structureDecls = new Map<string, { name: string; type: Ty }[]>();
 let _declaredTypes = new Set<string>();
+let _typeAliases = new Map<string, Ty>();
 let _ambiguousCtors = new Set<string>();
 // `"<union>.<ctor>.<field>"` → per-constructor destructor name, for fields the
 // inductive emission renames (shared name, differing types). Field reads and
@@ -1324,6 +1332,7 @@ function buildRecordCtorMap(decls: Decl[]) {
   _recordCtors = new Map();
   _structureDecls = new Map();
   _declaredTypes = new Set();
+  _typeAliases = new Map();
   _ambiguousCtors = new Set();
   _ctorFieldRenames = new Map();
   const ctorSeen = new Set<string>();
@@ -1359,7 +1368,10 @@ function buildRecordCtorMap(decls: Decl[]) {
             `${f.name}_${c.name.replace(/[^A-Za-z0-9_'?]/g, "_")}`);
         }
     }
-    if (d.kind === "type-alias") _declaredTypes.add(d.name);
+    if (d.kind === "type-alias") {
+      _declaredTypes.add(d.name);
+      _typeAliases.set(d.name, d.target);
+    }
     if (d.kind === "def") _declaredTypes.add(d.name);
     if (d.kind === "namespace") for (const inner of d.decls) collectDecl(inner);
   }

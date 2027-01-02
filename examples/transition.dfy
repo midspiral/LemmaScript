@@ -32,7 +32,7 @@ lemma transition_ensures(state: State, event: Event)
 method runSession(events: seq<Event>) returns (res: State)
 {
   var state := State.idle;
-  var i := 0;
+  var i: nat := 0;
   while (i < |events|)
     invariant (i <= |events|)
     invariant ((i > 0) ==> events[(i - 1)].timeout? ==> state.idle?)

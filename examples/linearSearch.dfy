@@ -6,7 +6,7 @@ method linearSearch(arr: seq<int>, target: int) returns (res: int)
   ensures ((res >= 0) ==> (arr[res] == target))
   ensures ((res == -1) ==> forall k: nat :: ((k < |arr|) ==> (arr[k] != target)))
 {
-  var i := 0;
+  var i: nat := 0;
   var result := -1;
   while (i < |arr|)
     invariant (0 <= i)

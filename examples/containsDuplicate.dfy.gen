@@ -32,7 +32,7 @@ method containsNearbyDuplicate(nums: seq<int>, k: nat) returns (res: bool)
   if (k == 0) {
     return false;
   }
-  var i := 0;
+  var i: nat := 0;
   while (i < n)
     invariant (0 <= i)
     invariant (i <= n)

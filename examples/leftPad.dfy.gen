@@ -8,7 +8,7 @@ method leftPad(str: string, len: int, ch: string) returns (res: string)
   var len := len;
   var result := str;
   len := (len - |str|);
-  var i := 0;
+  var i: nat := 0;
   while (i < len)
     invariant (|result| == (|str| + i))
     invariant (i >= 0)

@@ -10,7 +10,7 @@ method countAssistantParts(msgs: seq<Msg>) returns (res: int)
   ensures (res >= 0)
 {
   var n := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |msgs|)
     invariant (i <= |msgs|)
     invariant (n >= 0)
