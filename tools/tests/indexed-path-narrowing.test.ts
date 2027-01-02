@@ -330,3 +330,166 @@ test("folded sentinel comparisons preserve the operand's obligations", () => {
   `);
   assert.equal(guarded.status, 0, guarded.output);
 });
+
+test("null-typed ?? and ?. preserve obligations and reject arbitrary void", () => {
+  const nullBox = "type NullBox = { n: null };\n";
+  for (const src of [
+    `${nullBox}export function f(xs: readonly NullBox[]): number {\n  //@ ensures \\result === 42\n  return xs[0].n ?? 42;\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): string {\n  //@ ensures \\result === "ok"\n  return xs[0].n?.[0] ?? "ok";\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): string | undefined {\n  return xs[0].n?.[0];\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): string | null | undefined {\n  return xs[0].n?.[0];\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): boolean {\n  //@ ensures \\result === false\n  if (xs[0].n?.[0]) return true;\n  return false;\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): boolean {\n  //@ ensures \\result === true\n  return xs[0].n?.[0] === undefined;\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): boolean {\n  //@ ensures \\result === true\n  return xs[0].n === null;\n}`,
+    `${nullBox}export function f(xs: readonly NullBox[]): boolean {\n  //@ ensures \\result === false\n  return xs[0].n === undefined;\n}`,
+    `export function f(xs: readonly null[]): number {\n  //@ ensures \\result === 42\n  return xs[0] ?? 42;\n}`,
+  ]) {
+    const res = verifyDafny(src);
+    assert.notEqual(res.status, 0, src);
+    assert.match(res.output, /index out of range/, src + "\n" + res.output);
+  }
+
+  const div0 = verifyDafny(`
+    type NullBox = { n: null };
+    export function f(xs: readonly NullBox[], d: number): number {
+      //@ requires xs.length > 2 && d >= 0
+      return xs[Math.trunc(1 / d)].n ?? 42;
+    }
+  `);
+  assert.notEqual(div0.status, 0, div0.output);
+  assert.match(div0.output, /requires b != 0/, div0.output);
+
+  for (const [ret, body] of [
+    ["number", "return posNull(0, b) ?? 42;"],
+    ["string", 'return posNull(0, b)?.[0] ?? "ok";'],
+  ] as const) {
+    const req = verifyDafny(`
+      type NullBox = { n: null };
+      //@ requires x > 0
+      export function posNull(x: number, b: NullBox): null { return b.n; }
+      export function f(b: NullBox): ${ret} {
+        ${body}
+      }
+    `);
+    assert.notEqual(req.status, 0, body + "\n" + req.output);
+    assert.match(req.output, /precondition could not be proved/, body + "\n" + req.output);
+  }
+
+  // Arbitrary void expressions must fail closed (TS allows () => T to inhabit () => void).
+  for (const [ret, body] of [
+    ["number", "return check(0) ?? 42;"],
+    ["string", 'return check(0)?.[0] ?? "ok";'],
+  ] as const) {
+    assert.throws(
+      () => compileAndCheck(`
+        //@ requires x > 0
+        export function check(x: number): void {}
+        export function f(): ${ret} { ${body} }
+      `),
+      /nullish|optChain/,
+      body,
+    );
+  }
+
+  const guarded = verifyDafny(`
+    type NullBox = { n: null };
+    export function helper(xs: number[]): number {
+      xs.push(1);
+      return xs.length;
+    }
+    export function nullishOk(xs: readonly NullBox[]): number {
+      //@ requires xs.length > 0
+      //@ ensures \\result === 42
+      return xs[0].n ?? 42;
+    }
+    export function optChainNullishOk(xs: readonly NullBox[]): string {
+      //@ requires xs.length > 0
+      //@ ensures \\result === "ok"
+      return xs[0].n?.[0] ?? "ok";
+    }
+    export function optChainTernaryOpt(flag: boolean, xs: readonly NullBox[]): string | undefined {
+      //@ requires xs.length > 0
+      //@ ensures !flag ==> \\result === undefined
+      return flag ? "hi" : xs[0].n?.[0];
+    }
+    export function optChainTernaryNullish(flag: boolean, xs: readonly NullBox[]): string | null | undefined {
+      //@ requires xs.length > 0
+      //@ ensures !flag ==> \\result === undefined
+      return flag ? "hi" : xs[0].n?.[0];
+    }
+    export function optChainCondOk(xs: readonly NullBox[]): boolean {
+      //@ requires xs.length > 0
+      //@ ensures \\result === false
+      if (xs[0].n?.[0]) return true;
+      return false;
+    }
+    export function nullishImpureOrder(ns: readonly NullBox[], xs: number[]): number {
+      //@ requires ns.length > 0
+      return ns[0].n ?? helper(xs);
+    }
+  `);
+  assert.equal(guarded.status, 0, guarded.output);
+  // In imperative bodies, the LHS check must run before lifting the RHS call.
+  assert.match(guarded.dafny, /var i_truthy\d+ := ns\[0\]\.n;\n  var i_t\d+ := helper\(xs\);/, guarded.dafny);
+  assert.match(guarded.lean, /let _truthy\d+ := \(ns\[0\]!\)\.n\n    let _t\d+ ← helper xs/, guarded.lean);
+  assert.match(guarded.lean, /if \(let _truthy\d+ := \(xs\[0\]!\)\.n; false\) then/, guarded.lean);
+});
+
+test("opposite-sentinel Option comparisons and 2-arg array.includes preserve RHS/operand obligations", () => {
+  for (const op of ["===", "!=="]) {
+    const oob = verifyDafny(`
+      export function f(x: number | null, xs: readonly (number | undefined)[]): boolean {
+        //@ requires x === null
+        //@ ensures \\result === ${op === "!==" ? "true" : "false"}
+        return x ${op} xs[0];
+      }
+    `);
+    assert.notEqual(oob.status, 0, op + "\n" + oob.output);
+    assert.match(oob.output, /index out of range/, op + "\n" + oob.output);
+  }
+
+  const req = verifyDafny(`
+    //@ requires n > 0
+    export function posOpt(n: number): number | undefined { return n; }
+    export function f(x: number | null): boolean {
+      //@ requires x === null
+      //@ ensures \\result === false
+      return x === posOpt(0);
+    }
+  `);
+  assert.notEqual(req.status, 0, req.output);
+  assert.match(req.output, /precondition could not be proved/, req.output);
+
+  const guardedOpp = verifyDafny(`
+    export function eqGuarded(x: number | null, xs: readonly (number | undefined)[]): boolean {
+      //@ requires x === null && xs.length > 0
+      //@ ensures \\result === false
+      return x === xs[0];
+    }
+    export function neqGuarded(x: number | null, xs: readonly (number | undefined)[]): boolean {
+      //@ requires x === null && xs.length > 0
+      //@ ensures \\result === true
+      return x !== xs[0];
+    }
+  `);
+  assert.equal(guardedOpp.status, 0, guardedOpp.output);
+  assert.match(guardedOpp.lean, /let _cmp\d+ := xs\[0\]!\n  match x with/, guardedOpp.lean);
+
+  const includes2Arg = verifyDafny(`
+    export function f(xs: readonly number[]): boolean {
+      //@ ensures \\result === false
+      return xs.includes(1, -1) === undefined;
+    }
+  `);
+  assert.notEqual(includes2Arg.status, 0, includes2Arg.output);
+  assert.match(includes2Arg.output, /lower bound|index out of range|range/, includes2Arg.output);
+
+  const includes2ArgGuarded = verifyDafny(`
+    export function f(xs: readonly number[]): boolean {
+      //@ requires xs.length > 1
+      //@ ensures \\result === false
+      return xs.includes(1, 1) === undefined;
+    }
+  `);
+  assert.equal(includes2ArgGuarded.status, 0, includes2ArgGuarded.output);
+});

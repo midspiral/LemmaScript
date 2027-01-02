@@ -120,16 +120,30 @@ function isFunctionTy(ty: Ty, seen: Set<string> = new Set()): boolean {
   return false;
 }
 
-/** Constant JS truthiness for always-falsy (`null` / literal `undefined`) and
- *  known always-truthy expressions, or `null` when truthiness depends on the
- *  runtime value. Arbitrary `void` expressions do not fold because TypeScript
- *  allows `() => T` to inhabit `() => void`, so a `void`-typed result may be
- *  truthy at runtime. Logical `&&`/`||` never fold as a whole because `resolve`
- *  types them by their RHS even when the LHS can short-circuit to falsy.
- *  Function values fold only for bound variables (`fs[0]` may be `undefined`). */
+/** Return `"null"` or `"undefined"` when `e` is statically guaranteed to
+ *  evaluate to that sentinel at runtime, or `null` otherwise (notably arbitrary
+ *  `void` expressions, since TS allows `() => T` to inhabit `() => void`). */
+function definitelyNullishSentinel(e: TExpr): "null" | "undefined" | null {
+  if (e.kind === "var" && (e.name === "null" || e.name === "undefined")) return e.name;
+  if (e.ty.kind === "null") return "null";
+  if (e.kind === "optChain" && definitelyNullishSentinel(e.obj) !== null) return "undefined";
+  if (e.kind === "nullish" && definitelyNullishSentinel(e.left) !== null) {
+    return definitelyNullishSentinel(e.right);
+  }
+  return null;
+}
+
+/** Constant JS truthiness for always-falsy (`null`, literal `undefined`, or a
+ *  short-circuiting chain over one) and known always-truthy expressions, or
+ *  `null` when truthiness depends on the runtime value. Arbitrary `void`
+ *  expressions do not fold because TypeScript allows `() => T` to inhabit
+ *  `() => void`, so a `void`-typed result may be truthy at runtime. Logical
+ *  `&&`/`||` never fold as a whole because `resolve` types them by their RHS
+ *  even when the LHS can short-circuit to falsy. Function values fold only for
+ *  bound variables (`fs[0]` may be `undefined`). */
 function constantTruthiness(e: TExpr): boolean | null {
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) return null;
-  if (e.ty.kind === "null" || (e.kind === "var" && e.name === "undefined")) return false;
+  if (definitelyNullishSentinel(e) !== null) return false;
   if (!isKnownAlwaysTruthy(e.ty)) return null;
   return !isFunctionTy(e.ty) || e.kind === "var" ? true : null;
 }
@@ -392,13 +406,51 @@ function asCondition(e: TExpr): TExpr {
 const asBoolLogical = (e: TExpr): TExpr =>
   e.kind === "binop" && (e.op === "||" || e.op === "&&") ? asCondition(e) : e;
 
+/** Evaluate `discarded` for its side effects and proof obligations before
+ *  yielding `makeResult()`. When `makeResult()` lifts method calls into `binds`,
+ *  splice the obligation check into `binds` *before* those lifts to preserve
+ *  left-to-right JavaScript evaluation order; otherwise bind inline via `let`. */
+function lowerPreservingObligations(
+  discarded: TExpr,
+  makeResult: () => Expr,
+  binds: Stmt[] | null,
+): Expr {
+  const bindsBefore = binds?.length ?? 0;
+  const lowered = lowerExpr(discarded, binds);
+  const alreadyLifted = binds !== null && binds.length > bindsBefore && lowered.kind === "var";
+  const needsCheck = hasPreconditionExpr(discarded) && !alreadyLifted;
+  const rightBindsBefore = binds?.length ?? 0;
+  const result = makeResult();
+  if (!needsCheck) return result;
+  const name = freshName(`_truthy${_liftCounter++}`);
+  if (binds !== null && binds.length > rightBindsBefore) {
+    binds.splice(rightBindsBefore, 0, { kind: "let", name, type: discarded.ty, mutable: false, value: lowered });
+    return result;
+  }
+  return { kind: "let", name, value: lowered, body: result };
+}
+
+/** Evaluate a definitely-nullish expression (`null`-typed expr, short-circuiting
+ *  `optChain`, or nested definitely-nullish `nullish`) for its effects and
+ *  obligations before yielding `makeResult()`, without binding intermediate
+ *  untyped `undefined`/`None` placeholders. */
+function lowerDefinitelyNullishThen(e: TExpr, makeResult: () => Expr, binds: Stmt[] | null): Expr {
+  if (e.kind === "optChain" && definitelyNullishSentinel(e.obj) !== null) {
+    return lowerDefinitelyNullishThen(e.obj, makeResult, binds);
+  }
+  if (e.kind === "nullish" && definitelyNullishSentinel(e.left) !== null && definitelyNullishSentinel(e.right) !== null) {
+    return lowerDefinitelyNullishThen(e.left, () => lowerDefinitelyNullishThen(e.right, makeResult, binds), binds);
+  }
+  return lowerPreservingObligations(e, makeResult, binds);
+}
+
 /** A known boolean result still requires the operand's effects and preconditions. */
 function lowerConstantBool(e: TExpr, result: boolean, binds: Stmt[] | null): Expr {
-  const val: Expr = { kind: "bool", value: result };
-  const bindsBefore = binds?.length ?? 0;
-  const lowered = lowerExpr(e, binds);
-  if (!hasPreconditionExpr(e) || (binds && binds.length > bindsBefore && lowered.kind === "var")) return val;
-  return { kind: "let", name: freshName(`_truthy${_liftCounter++}`), value: lowered, body: val };
+  const makeVal = (): Expr => ({ kind: "bool", value: result });
+  if (definitelyNullishSentinel(e) !== null) {
+    return lowerDefinitelyNullishThen(e, makeVal, binds);
+  }
+  return lowerPreservingObligations(e, makeVal, binds);
 }
 
 function optionMatch(scrutinee: Expr, binder: string, someBody: Expr, noneBody: Expr): Expr {
@@ -602,6 +654,17 @@ function lowerNullableComparison(
   return makeMatch(valExpr);
 }
 
+/** Replace a terminal `undefined` placeholder inside obligation-preserving `let`
+ *  wrappers (from lowering definitely-nullish `optChain`/`nullish` expressions). */
+function replaceTerminalUndefined(expr: Expr, replacement: Expr): Expr | null {
+  if (expr.kind === "var" && expr.name === "undefined") return replacement;
+  if (expr.kind === "let") {
+    const body = replaceTerminalUndefined(expr.body, replacement);
+    if (body) return { ...expr, body };
+  }
+  return null;
+}
+
 /** Wrap an expression in Some/None for optional-typed conditionals.
  *  If the raw TExpr is `undefined`/`null`, emit `.none`; otherwise wrap in `Some`. */
 function wrapOptionalBranch(expr: Expr, raw: TExpr): Expr {
@@ -614,6 +677,15 @@ function wrapOptionalBranch(expr: Expr, raw: TExpr): Expr {
     return nullishToOptionMatch(expr);
   }
   if (raw.ty.kind === "optional") return expr;  // already Option<T>, don't double-wrap
+  if (definitelyNullishSentinel(raw) !== null) {
+    const noneExpr: Expr = { kind: "constructor", name: "none", type: "Option", args: [] };
+    const replaced = replaceTerminalUndefined(expr, noneExpr);
+    if (replaced) return replaced;
+    if (hasPreconditionExpr(raw) && expr.kind !== "var") {
+      return { kind: "let", name: freshName(`_opt${_liftCounter++}`), value: expr, body: noneExpr };
+    }
+    return noneExpr;
+  }
   return { kind: "constructor", name: "some", type: "Option", args: [expr] };
 }
 
@@ -629,6 +701,13 @@ function wrapNullishBranch(expr: Expr, raw: TExpr): Expr {
   if (raw.ty.kind === "nullish" || (raw.ty.kind === "optional" && raw.ty.fromNullish)) return expr;
   if (expr.kind === "if" && raw.kind === "conditional" && raw.ty.kind !== "optional") {
     return { ...expr, then: wrapNullishBranch(expr.then, raw.then), else: wrapNullishBranch(expr.else, raw.else) };
+  }
+  const nullishSentinel = definitelyNullishSentinel(raw);
+  if (nullishSentinel !== null) {
+    const ctor = nullishSentinel === "null" ? "nullishNull" : "nullishUndefined";
+    const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+    const replaced = replaceTerminalUndefined(expr, ctorExpr);
+    if (replaced) return replaced;
   }
   if (raw.ty.kind === "void" || raw.ty.kind === "null") {
     const ctor = raw.ty.kind === "null" ? "nullishNull" : "nullishUndefined";
@@ -981,11 +1060,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           const rExpr = lowerExpr(e.right, binds);
           const lv = matchBinder("lv");
           const rv = matchBinder("rv");
-          return {
+          const makeMatch = (rhs: Expr): Expr => ({
             kind: "match", scrutinee: lExpr,
             arms: [
               { pattern: pCtor("some", lv), body: {
-                kind: "match", scrutinee: rExpr,
+                kind: "match", scrutinee: rhs,
                 arms: [
                   { pattern: pCtor("some", rv), body: { kind: "binop", op: cmpOp, left: { kind: "var", name: lv }, right: { kind: "var", name: rv } } },
                   { pattern: pCtor("none"), body: { kind: "bool", value: !isEq } },
@@ -993,7 +1072,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
               } },
               { pattern: pCtor("none"), body: { kind: "bool", value: !isEq } },
             ],
-          };
+          });
+          // JS evaluates both sides of `===`/`!==` unconditionally; hoist a
+          // partial RHS so `case None` on the LHS cannot skip its obligations.
+          if (rExpr.kind !== "var" && hasPreconditionExpr(e.right)) {
+            const tmp = freshName(`_cmp${_cmpCounter++}`);
+            return { kind: "let", name: tmp, value: rExpr, body: makeMatch({ kind: "var", name: tmp }) };
+          }
+          return makeMatch(rExpr);
         }
         if (isLoose && e.left.ty.kind === "nullish" && e.right.ty.kind === "nullish") {
           const lExpr = lowerExpr(e.left, binds);
@@ -1077,6 +1163,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           const k = other.ty.kind;
           if (k === "user" && _typeParams.has(tyBaseName(other.ty.name))) {
             throw new Error(`Cannot compare unconstrained type parameter '${tyBaseName(other.ty.name)}' against ${sentinel.kind === "var" ? sentinel.name : "null/undefined"}`);
+          }
+          const otherSentinel = definitelyNullishSentinel(other);
+          if (otherSentinel !== null && sentinel.kind === "var") {
+            const isLoose = e.op === "==" || e.op === "!=";
+            const eq = isLoose || otherSentinel === sentinel.name;
+            const res = (e.op === "===" || e.op === "==") ? eq : !eq;
+            return lowerConstantBool(other, res, binds);
           }
           if (k !== "optional" && k !== "nullish" && k !== "unknown" && k !== "void" && k !== "null" &&
               excludesUndefined(other, _typeDecls, _typeParams)) {
@@ -1757,9 +1850,22 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return lowerIf(cond, yes, no, e.ty, binds);
     }
 
-    case "optChain":
-    case "nullish":
-      throw new Error(`${e.kind} reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
+    case "optChain": {
+      if (definitelyNullishSentinel(e.obj) !== null) {
+        const result: Expr = e.ty.kind === "nullish"
+          ? { kind: "constructor", name: "nullishUndefined", type: "Nullish", args: [] }
+          : { kind: "var", name: "undefined" };
+        return lowerDefinitelyNullishThen(e.obj, () => result, binds);
+      }
+      throw new Error(`optChain reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
+    }
+
+    case "nullish": {
+      if (definitelyNullishSentinel(e.left) !== null) {
+        return lowerDefinitelyNullishThen(e.left, () => lowerExpr(e.right, binds), binds);
+      }
+      throw new Error(`nullish reached transform — narrow should have rewritten it: ${JSON.stringify(e).slice(0, 400)}`);
+    }
 
     case "havoc":
       // Dafny's * only works in var/assign positions — lift to own declaration
@@ -1779,6 +1885,9 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     case "nullishSentinel": {
       const ctor = e.sentinel === "null" ? "nullishNull" : "nullishUndefined";
       const ctorExpr: Expr = { kind: "constructor", name: ctor, type: "Nullish", args: [] };
+      if ((e.expr.kind === "optChain" || e.expr.kind === "nullish") && definitelyNullishSentinel(e.expr) !== null) {
+        return lowerDefinitelyNullishThen(e.expr, () => ctorExpr, binds);
+      }
       const bindsBefore = binds?.length ?? 0;
       const lowered = lowerExpr(e.expr, binds);
       if (binds && binds.length > bindsBefore && lowered.kind === "var") {
@@ -2639,11 +2748,20 @@ const TOTAL_PURE_BUILTINS = new Set([
   "string.trim", "string.toLowerCase", "string.toUpperCase", "string.at",
 ]);
 
+function isTotalPureBuiltinCall(e: Extract<TExpr, { kind: "call" }>): boolean {
+  if (!e.builtinId || !TOTAL_PURE_BUILTINS.has(e.builtinId)) return false;
+  // 2-arg `array.includes(x, from)` slices `arr[from..]` in Dafny (requires
+  // `0 <= from <= |arr|`) and coerces `from` via `toNat` in Lean.
+  if (e.builtinId === "array.includes" && e.args.length > 1) return false;
+  return true;
+}
+
 function hasPreconditionExpr(e: TExpr): boolean {
-  if (e.kind === "optChain" || e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
+  if (e.kind === "lambda" || e.kind === "forall" || e.kind === "exists") return false;
+  if (e.kind === "optChain") return hasPreconditionExpr(e.obj);
   if (e.kind === "index" || e.kind === "checkedUnwrap" ||
       (e.kind === "binop" && (e.op === "/" || e.op === "%")) ||
-      (e.kind === "call" && !(e.builtinId && TOTAL_PURE_BUILTINS.has(e.builtinId)))) {
+      (e.kind === "call" && !isTotalPureBuiltinCall(e))) {
     return true;
   }
   let hit = false;

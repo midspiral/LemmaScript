@@ -1815,11 +1815,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
       // The default shares the result type, so coerce a string literal to a
       // string-union enum (e.g. `availableLevels[0] ?? "off"`).
       const right = coerceToTargetTy(resolveExpr(e.right, ctx), isLeftNullishLit ? { kind: "unknown" } : inner, ctx.typeDecls);
-      // When `left` is non-nullable and not an unchecked array index (#352):
-      // `undefined ?? right` / `null ?? right` has `right`'s type, and `nonOpt ?? right`
-      // evaluates to `left` directly (narrow.ts strips the dead fallback).
+      // When `left` is statically nullish (`undefined`/`null`/`void`), the
+      // fallback supplies the result type (even for `null[]` array indexing).
+      // When `left` is non-nullable and not an unchecked array index (#352),
+      // `nonOpt ?? right` evaluates to `left` directly (narrow.ts strips the dead fallback).
+      if (isLeftNullishLit) {
+        return { kind: "nullish", left, right, ty: right.ty };
+      }
       if (!isLeftNullable && !isArrayIndex) {
-        return { kind: "nullish", left, right, ty: isLeftNullishLit ? right.ty : left.ty };
+        return { kind: "nullish", left, right, ty: left.ty };
       }
       // `??` is only total when its default is: with a nullable/null/undefined
       // right operand (`x ?? undefined`, `ruleA(e) ?? ruleB(e) ?? null`), the
