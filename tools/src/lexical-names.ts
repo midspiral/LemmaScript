@@ -108,11 +108,7 @@ export class LexicalNames {
     for (const p of root.getChildrenOfKind(SyntaxKind.Parameter)) {
       for (const id of bindings(p.getNameNode())) bound.add(id.getText());
     }
-    const isNumeric = (node: Node): boolean => {
-      const t = node.getType();
-      return t.isNumber() || t.isNumberLiteral();
-    };
-    const locals: { name: string; sourceName: string; scope: Node; rawScope: Node; start: number; numeric: boolean }[] = [];
+    const locals: { name: string; sourceName: string; scope: Node; rawScope: Node; start: number }[] = [];
     // Prefer enclosing locals even if they occur later in source order. This
     // also preserves the existing names of counters hoisted out of for-loops.
     // Callback parameters are bindings too; the function's own stay public.
@@ -127,7 +123,6 @@ export class LexicalNames {
       for (const id of bindings(decl.getNameNode())) {
         const name = id.getText();
         const rawScope = scopeOf(decl);
-        const numeric = isNumeric(id);
         const { scope, mayCapture } = loweredScope(decl);
         const parameterClash = decl.getAncestors().some(a => a !== owner && functionLike(a)
           && a.getChildrenOfKind(SyntaxKind.Parameter).some(p => bindings(p.getNameNode()).some(b => b.getText() === name)));
@@ -136,7 +131,7 @@ export class LexicalNames {
         const localShadow = locals.some(l =>
           l.sourceName === name &&
           rawScope.getAncestors().includes(l.rawScope) &&
-          !(Node.isForStatement(rawScope) && scopeOf(rawScope) === l.rawScope && l.start > decl.getStart() && numeric && l.numeric));
+          !(Node.isForStatement(rawScope) && scopeOf(rawScope) === l.rawScope && l.start > decl.getStart()));
         let emitted = name;
         if (symbol && ((mayCapture ? outer : moduleNames).has(name) || parameterClash || localClash || localShadow
             || (owner && receiverMentions(owner, name)))) {
@@ -147,7 +142,7 @@ export class LexicalNames {
             this.aliases.set(name, [...this.aliases.get(name) ?? [], fresh]);
           }
         }
-        locals.push({ name: emitted, sourceName: name, scope, rawScope, start: decl.getStart(), numeric });
+        locals.push({ name: emitted, sourceName: name, scope, rawScope, start: decl.getStart() });
         bound.add(emitted);
         this.used.add(name);
       }

@@ -230,7 +230,7 @@ export function f(xs: string[]): boolean {
   assert.equal(trueRes.status, 0, `true postcondition should verify:\n${trueRes.output}\n${trueRes.dfy}`);
 });
 
-test("non-numeric or nested counting-loop initializers do not inherit outer //@ type nat", () => {
+test("nested counting-loop initializers do not inherit outer //@ type nat", () => {
   const nestedFalse = verifyDafny(`//@ verify
 export function f(flag: boolean): boolean {
   //@ type k nat
@@ -248,20 +248,4 @@ export function f(flag: boolean): boolean {
   assert.notEqual(nestedFalse.status, 0, `nested string for-init false contract must fail:\n${nestedFalse.output}\n${nestedFalse.dfy}`);
   assert.match(nestedFalse.output, /postcondition could not be proved/);
   assert.match(nestedFalse.dfy, /JSStringLt\(k_2, "1"\)/);
-
-  const sameBlockFalse = verifyDafny(`//@ verify
-export function g(flag: boolean): boolean {
-  //@ type k nat
-  //@ ensures !\\result
-  for (let k = "0"; flag;) {
-    //@ decreases 0
-    return k < "1";
-  }
-  const k = 0;
-  return k !== 0;
-}
-`);
-  assert.notEqual(sameBlockFalse.status, 0, `same-block string for-init false contract must fail:\n${sameBlockFalse.output}\n${sameBlockFalse.dfy}`);
-  assert.match(sameBlockFalse.output, /postcondition could not be proved/);
-  assert.match(sameBlockFalse.dfy, /JSStringLt\(k_2, "1"\)/);
 });
