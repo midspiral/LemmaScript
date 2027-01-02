@@ -6,7 +6,7 @@ method maxElement(arr: seq<int>) returns (res: int)
   ensures exists k: nat :: ((k < |arr|) && (arr[k] == res))
 {
   var max := arr[0];
-  var i := 1;
+  var i: nat := 1;
   while (i < |arr|)
     invariant (1 <= i)
     invariant (i <= |arr|)

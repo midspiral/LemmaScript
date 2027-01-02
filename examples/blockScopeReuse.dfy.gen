@@ -4,7 +4,7 @@ method sumThenCount(xs: seq<int>) returns (res: int)
   ensures (res >= 0)
 {
   var total := 0;
-  var i_2 := 0;
+  var i_2: nat := 0;
   while (i_2 < |xs|)
     invariant (i_2 <= |xs|)
     invariant (total >= 0)
@@ -15,7 +15,7 @@ method sumThenCount(xs: seq<int>) returns (res: int)
     }
     i_2 := (i_2 + 1);
   }
-  var i := 0;
+  var i: nat := 0;
   while (i < total)
     invariant (0 <= i)
     invariant (i <= total)
@@ -32,8 +32,8 @@ method dodgeTakenName(n: int) returns (res: int)
   ensures (res >= 0)
 {
   var acc := 0;
-  var i_2 := n;
-  var i_3 := 0;
+  var i_2: nat := n;
+  var i_3: nat := 0;
   while (i_3 < n)
     invariant (i_3 <= n)
     invariant (acc >= 0)
@@ -42,7 +42,7 @@ method dodgeTakenName(n: int) returns (res: int)
     acc := (acc + 1);
     i_3 := (i_3 + 1);
   }
-  var i := 0;
+  var i: nat := 0;
   while (i < n)
     invariant (0 <= i)
     invariant (i <= n)

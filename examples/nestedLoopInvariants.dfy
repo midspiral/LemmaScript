@@ -5,14 +5,14 @@ method nestedSum(n: int) returns (res: int)
   ensures (res >= 0)
 {
   var acc := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < n)
     invariant (0 <= i)
     invariant (i <= n)
     invariant (acc >= 0)
     decreases (n - i)
   {
-    var j := 0;
+    var j: nat := 0;
     while (j < n)
       invariant (0 <= j)
       invariant (j <= n)

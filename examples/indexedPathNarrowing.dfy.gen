@@ -92,7 +92,7 @@ method allVersionsNonEmpty(rs: seq<R>) returns (res: bool)
   ensures (res ==> forall i: int :: ((0 <= i) ==> (i < |rs|) ==> (match rs[i].version { case Some(_) => true case None => false }) ==> (|rs[i].version.value| > 0)))
 {
   var ok := true;
-  var i := 0;
+  var i: nat := 0;
   while (i < |rs|)
     invariant (i <= |rs|)
     invariant (ok ==> forall j: int :: ((0 <= j) ==> (j < i) ==> (match rs[j].version { case Some(_) => true case None => false }) ==> (|rs[j].version.value| > 0)))

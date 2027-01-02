@@ -41,7 +41,7 @@ function allPairsImpl(nums: seq<int>): set<Pair>
 }
 by method {
   var result: set<Pair> := {};
-  var i := 0;
+  var i: nat := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
@@ -49,7 +49,7 @@ by method {
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
   {
-    var j := (i + 1);
+    var j: nat := (i + 1);
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
@@ -77,7 +77,7 @@ function goodPairsImpl(nums: seq<int>): set<Pair>
 }
 by method {
   var result: set<Pair> := {};
-  var i := 0;
+  var i: nat := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
@@ -85,7 +85,7 @@ by method {
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) == (y - x)) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
   {
-    var j := (i + 1);
+    var j: nat := (i + 1);
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
@@ -115,7 +115,7 @@ function badPairsImpl(nums: seq<int>): set<Pair>
 }
 by method {
   var result: set<Pair> := {};
-  var i := 0;
+  var i: nat := 0;
   while (i < |nums|)
     invariant (0 <= i)
     invariant (i <= |nums|)
@@ -123,7 +123,7 @@ by method {
     invariant forall x: nat, y: nat :: ((x < i) ==> (y < |nums|) ==> (x < y) ==> ((nums[y] - nums[x]) != (y - x)) ==> (Pair(x, y) in result))
     decreases (|nums| - i)
   {
-    var j := (i + 1);
+    var j: nat := (i + 1);
     while (j < |nums|)
       invariant ((i + 1) <= j)
       invariant (j <= |nums|)
@@ -528,7 +528,7 @@ method countBadPairsNaive(nums: seq<int>) returns (res: int)
   var count := 0;
   var n := |nums|;
   ghost var pairsI: set<Pair> := {};
-  var i := 0;
+  var i: nat := 0;
   while (i < (n - 1))
     invariant (0 <= i)
     invariant (i <= (n - 1))
@@ -540,7 +540,7 @@ method countBadPairsNaive(nums: seq<int>) returns (res: int)
     var iprime := (nums[i] - i);
     ghost var oldCount := count;
     ghost var pairsIK: set<Pair> := {};
-    var k := (i + 1);
+    var k: nat := (i + 1);
     while (k < n)
       invariant ((i + 1) <= k)
       invariant (k <= n)
@@ -587,7 +587,7 @@ method countBadPairs(nums: seq<int>) returns (res: int)
   var diffMap: map<int, int> := map[];
   ghost var goodPairs: set<Pair> := {};
   ghost var diffCosets: map<int, set<nat>> := map[];
-  var i := 0;
+  var i: nat := 0;
   while (i < n)
     invariant (0 <= i)
     invariant (i <= n)

@@ -4,7 +4,7 @@ method arraySum(arr: seq<int>) returns (res: int)
   ensures (res == sumTo(arr, |arr|))
 {
   var sum := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |arr|)
     invariant (0 <= i)
     invariant (i <= |arr|)

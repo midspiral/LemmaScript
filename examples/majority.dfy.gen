@@ -18,7 +18,7 @@ method majority(arr: seq<int>) returns (res: int)
 {
   var cand := 0;
   var cnt := 0;
-  var i := 0;
+  var i: nat := 0;
   while (i < |arr|)
     invariant (0 <= i)
     invariant (i <= |arr|)
@@ -39,7 +39,7 @@ method majority(arr: seq<int>) returns (res: int)
     i := (i + 1);
   }
   var occ := 0;
-  var j := 0;
+  var j: nat := 0;
   while (j < |arr|)
     invariant (0 <= j)
     invariant (j <= |arr|)

@@ -309,7 +309,8 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
   if (first.kind === "return") return first.value;
   if (first.kind === "let" && !first.mutable) {
     const body = flattenLambdaBody(rest);
-    return body === null ? null : { kind: "let", name: first.name, value: first.value, body };
+    const type = containsNat(first.type, resolveAliasInModule) ? first.type : undefined;
+    return body === null ? null : { kind: "let", name: first.name, ...(type ? { type } : {}), value: first.value, body };
   }
   if (first.kind === "if") {
     const thenTerminates = flattenLambdaBody(first.then);
@@ -3235,10 +3236,9 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
         // Preserve explicit `nat` annotations (including named `nat` aliases) on
-        // immutable pure locals so Lean enforces the Nat type rather than silently
-        // inferring Int (#429).
+        // immutable pure locals so both backends enforce the nat subset type (#429).
         const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
-        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        const type = containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
         return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
