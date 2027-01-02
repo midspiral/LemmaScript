@@ -158,11 +158,13 @@ function builtinCollectionInfo(type: Type): { kind: "array" | "set" | "map"; ind
 
 /** Whether `type` admits a built-in `Set` or `Map`, whose entries `for...in`
  *  does not enumerate. The model cannot tell a `Map` from a `Record`. */
-export function admitsSetOrMap(type: Type): boolean {
+export function admitsSetOrMap(type: Type, seen: ReadonlySet<Type> = new Set()): boolean {
+  if (seen.has(type)) return false;
+  const next = new Set(seen).add(type);
   const constraint = type.isTypeParameter() ? type.getConstraint() : undefined;
-  if (constraint) return admitsSetOrMap(constraint);
+  if (constraint) return admitsSetOrMap(constraint, next);
   const parts = [...type.getUnionTypes(), ...type.getIntersectionTypes()];
-  if (parts.length > 0) return parts.some(admitsSetOrMap);
+  if (parts.length > 0) return parts.some(t => admitsSetOrMap(t, next));
   const sym = unwrapAliasSymbol(type.getSymbol());
   return isDefaultLibCollectionSymbol(sym) && /^(Readonly)?(Set|Map)$/.test(sym!.getName());
 }

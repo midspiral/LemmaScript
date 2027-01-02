@@ -58,6 +58,7 @@ lean_lib Examples where
     `«nameClash.types», `«nameClash.def»,
     `«tuples.types», `«tuples.def», `«tuples.proof»,
     `«forContinue.types», `«forContinue.def», `«forContinue.proof»,
+    `«forInKeys.def», `«forInKeys.proof»,
     `«arrayFind.types», `«arrayFind.def»,
     `«ctorName.types», `«ctorName.def»,
     `«switchEnumField.types», `«switchEnumField.def», `«switchEnumField.proof»,

@@ -40,8 +40,7 @@ method joinKeys(arr: seq<string>) returns (res: string)
     invariant ((i_k_idx == 1) ==> (out == "0"))
     invariant ((i_k_idx == 2) ==> (out == "01"))
   {
-    var i_k_elem := arr[i_k_idx];
-    var k := ("" + NatToString(i_k_idx));
+    var k := NatToString(i_k_idx);
     out := (out + k);
     i_k_idx := i_k_idx + 1;
   }
@@ -57,8 +56,7 @@ method countKeys(arr: seq<int>) returns (res: int)
     invariant (i_k_idx <= |arr|)
     invariant (n == i_k_idx)
   {
-    var i_k_elem := arr[i_k_idx];
-    var k := ("" + NatToString(i_k_idx));
+    var k := NatToString(i_k_idx);
     n := (n + 1);
     i_k_idx := i_k_idx + 1;
   }
@@ -79,4 +77,22 @@ method hasKeys(r: map<string, int>) returns (res: bool)
     i_k_idx := i_k_idx + 1;
   }
   return false;
+}
+
+method markedLength(r: map<string, int>) returns (res: int)
+  ensures (res >= 0)
+{
+  var n := 0;
+  var i_k_keys := SetToSeq(r.Keys);
+  var i_k_idx := 0;
+  while i_k_idx < |i_k_keys|
+    invariant (i_k_idx <= |i_k_keys|)
+    invariant (n >= 0)
+  {
+    var k := i_k_keys[i_k_idx];
+    k := (k + "!");
+    n := (n + |k|);
+    i_k_idx := i_k_idx + 1;
+  }
+  return n;
 }

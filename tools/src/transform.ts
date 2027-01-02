@@ -2433,7 +2433,7 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         result.push({ kind: "let", name: keysSeqName, type: { kind: "array", elem: keyTy }, mutable: false,
           value: { kind: "app", fn: "SetToSeq", args: [{ kind: "field", obj: iterExpr, field: "keys", intrinsic: true }], intrinsic: true } });
         seq = { kind: "var", name: keysSeqName };
-        const letKey: Stmt = { kind: "let", name: headName, type: keyTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } };
+        const letKey: Stmt = { kind: "let", name: headName, type: keyTy, mutable: s.forIn === "let", value: { kind: "index", arr: seq, idx: idxVar } };
         if (s.names.length >= 2) {
           const valueTy = s.nameTypes[1] ?? { kind: "unknown" as const };
           const letVal: Stmt = { kind: "let", name: s.names[1], type: valueTy, mutable: false,
@@ -2464,7 +2464,11 @@ function transformStmts(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Stmt[] {
         } else {
           seq = iterExpr;
         }
-        perIter = [{ kind: "let", name: headName, type: headTy, mutable: false, value: { kind: "index", arr: seq, idx: idxVar } }];
+        // for (const k in arr) enumerates index strings, not elements.
+        const value: Expr = s.forIn && s.iterable.ty.kind === "array"
+          ? { kind: "app", fn: _opts.backend === "dafny" ? "NatToString" : "ToString", args: [idxVar], intrinsic: true }
+          : { kind: "index", arr: seq, idx: idxVar };
+        perIter = [{ kind: "let", name: headName, type: headTy, mutable: s.forIn === "let", value }];
       }
 
       const arrSize: Expr = { kind: "field", obj: seq, field: "size", intrinsic: true };

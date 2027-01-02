@@ -60,17 +60,6 @@ export function firstKey(arr: string[]): string {
   assert.match(element.output, /postcondition could not be proved/);
 });
 
-test("the hidden array element does not capture user names", () => {
-  const { status, output } = verify(`
-//@ requires arr.length === 1 && arr[0] === 7 && _ === 5 && _k_elem === 5
-//@ ensures \\result === 10
-export function f(arr: number[], _: number, _k_elem: number): number {
-  for (const k in arr) { return _ + _k_elem; }
-  return 10;
-}`);
-  assert.equal(status, 0, output);
-});
-
 test("an array declared only by a //@ type override binds index strings too", () => {
   const firstKey = (expected: string) => `
 interface Cfg { items: string[] }
@@ -108,4 +97,19 @@ export function f(xs: ${type}): number {
 }`, backend), /Unsupported for\.\.\.in over a Set/, type);
     }
   }
+});
+
+test("record keys compare as JavaScript strings (#618)", () => {
+  const less = (expected: boolean) => `
+//@ requires "0" in r
+//@ ensures \\result === ${expected}
+export function less(r: Record<string, number>): boolean {
+  for (const k in r) { if (k === "0") return k < "1"; }
+  return ${expected};
+}`;
+  const actual = verify(less(true));
+  assert.equal(actual.status, 0, actual.output);
+  const prefix = verify(less(false));
+  assert.notEqual(prefix.status, 0, prefix.output);
+  assert.match(prefix.output, /postcondition could not be proved/);
 });

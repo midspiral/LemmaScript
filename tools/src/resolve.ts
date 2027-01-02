@@ -2699,32 +2699,22 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "forof": {
       const iterable = resolveExpr(s.iterable, ctx);
-      const iterKind = expandAlias(iterable.ty, ctx.typeDecls).kind;
-      if (s.forIn && iterKind === "set") {
+      const iterTy = expandAlias(iterable.ty, ctx.typeDecls);
+      if (s.forIn && iterTy.kind === "set") {
         throw new Error(`Unsupported for...in over a Set at line ${s.line}; use for...of`);
       }
-      if (s.forIn && iterKind === "array") {
-        // JS enumerates index strings: bind the stringified counter, not the element.
-        if (s.forIn === "existing" || !s.idx) {
-          throw new Error(`for...in at line ${s.line}: only variable-declaration init supported over an array`);
-        }
-        // Leave `tsType: null` so `resolveStmt` infers `string` from `"" + s.idx`
-        // instead of consulting function-level `//@ type` overrides for another `k`.
-        const key: RawStmt = {
-          kind: "let", name: s.names[0], mutable: s.forIn === "let", tsType: null, line: s.line,
-          init: { kind: "binop", op: "+", left: { kind: "str", value: "" }, right: { kind: "var", name: s.idx } },
-        };
-        s = { ...s, names: [freshName(`_${s.names[0]}_elem`)], body: [key, ...s.body] };
+      if (s.forIn === "existing" && iterTy.kind === "array") {
+        throw new Error(`for...in at line ${s.line}: only variable-declaration init supported over an array`);
       }
       // Determine element types for each destructured name
       const nameTypes: Ty[] = [];
       let env = ctx.env;
-      if (s.names.length === 1) {
+      if (s.forIn) {
+        // JS enumerates index strings for an array, and the keys of a record.
+        nameTypes.push(iterTy.kind === "array" ? { kind: "string" } : iterTy.kind === "map" ? iterTy.key : { kind: "unknown" });
+      } else if (s.names.length === 1) {
         // Single name: element type from array/set
-        const elemTy: Ty = iterable.ty.kind === "array" ? iterable.ty.elem
-          : iterable.ty.kind === "set" ? iterable.ty.elem
-          : { kind: "unknown" };
-        nameTypes.push(elemTy);
+        nameTypes.push(iterTy.kind === "array" || iterTy.kind === "set" ? iterTy.elem : { kind: "unknown" });
       } else if (s.names.length >= 2 && iterable.ty.kind === "map") {
         // Map destructuring: [key, value]
         nameTypes.push(iterable.ty.key, iterable.ty.value);
@@ -2758,7 +2748,9 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       const resolvedInvariants = resolveSpecs(s.invariants, bodySpecCtx, "indices");
       const loopBodyCtx = withFlow(bodyCtx, addInAtoms(loopFlow, resolvedInvariants.flatMap(extractInAtoms)));
       return [{
-        kind: "forof", names: s.names, nameTypes, iterable, idx: idxName,
+        kind: "forof", names: s.names, nameTypes, idx: idxName,
+        // transform picks record keys or array indices by the iterable's type.
+        ...(s.forIn ? { forIn: s.forIn, iterable: { ...iterable, ty: iterTy } } : { iterable }),
         invariants: resolvedInvariants,
         doneWith: s.doneWith ? resolveSpec(s.doneWith, bodySpecCtx) : null,
         body: resolveBlock(s.body, loopBodyCtx),

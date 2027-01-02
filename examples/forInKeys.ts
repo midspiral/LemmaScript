@@ -1,5 +1,3 @@
-//@ backend dafny
-
 // `for...in` over an array enumerates index strings ("0", "1", ...), not elements.
 
 export function joinKeys(arr: string[]): string {
@@ -35,4 +33,16 @@ export function hasKeys(r: Record<string, number>): boolean {
     return true;
   }
   return false;
+}
+
+export function markedLength(r: Record<string, number>): number {
+  //@ verify
+  //@ ensures \result >= 0
+  let n = 0;
+  for (let k in r) {
+    //@ invariant n >= 0
+    k = k + "!";
+    n = n + k.length;
+  }
+  return n;
 }

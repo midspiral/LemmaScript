@@ -2570,7 +2570,7 @@ function extractStmt(s: Node, line: number, result: RawStmt[]): void {
     }
 
     // for...in: for (const k in obj) → treat as forof with single key name;
-    // resolve binds the index string instead when the iterable is an array.
+    // `forIn` has transform bind index strings when the iterable is an array.
     if (Node.isForInStatement(s)) {
       if (admitsSetOrMap(s.getExpression().getType())) {
         throw new Error(`Unsupported for...in over a Set or Map at line ${line}: '${s.getExpression().getText().slice(0, 80)}'; use for...of`);

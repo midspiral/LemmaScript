@@ -229,6 +229,8 @@ export type TStmt =
       cases: { label: string; body: TStmt[] }[];
       defaultBody: TStmt[] }
   | { kind: "forof"; names: string[]; nameTypes: Ty[]; iterable: TExpr;
+      // for...in: names[0] is an object key or array index string, bound this way.
+      forIn?: "const" | "let" | "existing";
       // Loop counter name, minted once by resolve; specs may name it.
       idx: string;
       invariants: TExpr[]; doneWith: TExpr | null; body: TStmt[] }
