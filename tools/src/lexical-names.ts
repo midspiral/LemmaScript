@@ -187,7 +187,9 @@ export class LexicalNames {
     return node.getText();
   }
 
-  /** A local type override follows every renamed binding of that source name. */
+  /** A local type override follows non-shadowing renamed bindings (e.g.,
+   *  sibling block-scope reuse), excluding parameter/local shadows, callback
+   *  parameters, and `for...in` bindings. */
   typeNames(name: string): string[] {
     return [name, ...this.aliases.get(name) ?? []];
   }
