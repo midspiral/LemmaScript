@@ -16,8 +16,16 @@
  * are not registry entries: they are not methods on receiver values.
  */
 
-import type { Ty, TExpr } from "./typedir.js";
-import { optAbsent } from "./typedir.js";
+import type { Ty, TExpr, TStmt } from "./typedir.js";
+import { forEachTStmtChild, optAbsent } from "./typedir.js";
+
+/** Widen `nat` to `int`/`real` (or `int` to `real`) when combining an element
+ *  or accumulator type with a wider numeric argument/callback return type. */
+function widenNumeric(a: Ty, b: Ty): Ty {
+  if (a.kind === "nat" && b.kind === "int" && !!a.big === !!b.big) return b;
+  if ((a.kind === "nat" || a.kind === "int") && !a.big && b.kind === "real") return b;
+  return a;
+}
 
 export type RecvKind = "array" | "string" | "map" | "set";
 
@@ -78,7 +86,15 @@ export const BUILTINS = {
   "array.unshift": { ret: self, pure: false, mutates: "size", argSlot: arrElemAll },
   "array.splice": { ret: self, pure: false, mutates: "size",
     argSlot: (objTy, i) => i >= 2 && objTy.kind === "array" ? objTy.elem : null },
-  "array.concat": { ret: self, pure: true },
+  "array.concat": {
+    pure: true,
+    ret: (objTy, args) => {
+      if (objTy.kind !== "array") return objTy;
+      let elem = objTy.elem;
+      for (const a of args) elem = widenNumeric(elem, a.ty.kind === "array" ? a.ty.elem : a.ty);
+      return elem === objTy.elem ? objTy : { kind: "array", elem };
+    },
+  },
   "array.sort": { ret: self, pure: false, mutates: "order",
     hof: { shape: "comparator" } },
   "array.filter": { ret: self, pure: false,
@@ -89,7 +105,21 @@ export const BUILTINS = {
     hof: { shape: "element" } },
   "array.reduce": { pure: false,
     hof: { shape: "reduce" },
-    ret: (_objTy, args) => args.length === 2 ? args[1].ty : UNKNOWN },
+    ret: (_objTy, args) => {
+      if (args.length !== 2) return UNKNOWN;
+      let acc = args[1].ty;
+      if (args[0].ty.kind === "fn" && args[0].ty.result.kind !== "unknown") {
+        return widenNumeric(acc, args[0].ty.result);
+      }
+      if (args[0].kind === "lambda") {
+        const visit = (s: TStmt) => {
+          if (s.kind === "return") acc = widenNumeric(acc, s.value.ty);
+          forEachTStmtChild(s, undefined, visit, false);
+        };
+        args[0].body.forEach(visit);
+      }
+      return acc;
+    } },
   "array.find": { ret: optElem, pure: false,
     hof: { shape: "element" } },
   "array.findLast": { ret: optElem, pure: false,
@@ -118,7 +148,13 @@ export const BUILTINS = {
       }
       return UNKNOWN;
     } },
-  "array.with": { ret: (objTy) => objTy, pure: true,
+  "array.with": {
+    pure: true,
+    ret: (objTy, args) => {
+      if (objTy.kind !== "array" || args.length < 2) return objTy;
+      const elem = widenNumeric(objTy.elem, args[1].ty);
+      return elem === objTy.elem ? objTy : { kind: "array", elem };
+    },
     intArgPositions: [0], argSlot: arrElemAt1 },
   "array.at": { ret: optElem, pure: true },
 

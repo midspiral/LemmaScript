@@ -2734,6 +2734,17 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
         // General tuple destructuring: all unknown
         for (const _ of s.names) nameTypes.push({ kind: "unknown" });
       }
+      // A mutable `for (let e of [1])` binder reassigned in the body (e.g.
+      // `e = -1`) must not inherit an inferred `nat` element type from the
+      // iterable, because `let e` has TS type `number`, not `nat`.
+      const reassignedLoopNames = new Set<string>();
+      walkRawStmts(s.body, st => { if (st.kind === "assign") reassignedLoopNames.add(st.target); });
+      for (let j = 0; j < s.names.length; j++) {
+        const ty = nameTypes[j];
+        if (ty?.kind === "nat" && reassignedLoopNames.has(s.names[j])) {
+          nameTypes[j] = { ...ty, kind: "int" };
+        }
+      }
       // The loop counter is minted by LexicalNames during extraction (or here
       // for synthetic RawForOf nodes) and recorded on the loop so transform
       // emits the same name a spec here refers to.

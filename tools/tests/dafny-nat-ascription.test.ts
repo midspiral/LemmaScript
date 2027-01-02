@@ -140,6 +140,24 @@ export function divAsNat(): number {
   const x = 3 / 2;
   return x;
 }`],
+    ["pure map.get overridden to nat|undefined", `//@ verify
+export function mapGetPure(m: Map<number, number>): number {
+  //@ type x nat|undefined
+  //@ ensures \\result >= 0
+  const x = m.get(0);
+  if (x === undefined) return 0;
+  return x % 2;
+}`],
+    ["impure map.get overridden to nat|undefined", `//@ verify
+export function mapGetImpure(m: Map<number, number>): number {
+  //@ type x nat|undefined
+  //@ ensures \\result >= 0
+  let out = 0;
+  const x = m.get(0);
+  if (x === undefined) return out;
+  out = x % 2;
+  return out;
+}`],
   ];
 
   for (const [label, src] of mustFail) {
@@ -149,6 +167,9 @@ export function divAsNat(): number {
       `${label} failed for an unrelated reason:\n${res.output}\n${res.dfy}`);
     assert.match(res.output, /not known to be an instance of type|subset (?:type )?constraints?|does not match type of bound variable|used as if it had type|cannot be assigned to|not assignable to|RHS .* not assignable|expected type/i,
       `${label} should fail on type/subset enforcement:\n${res.output}\n${res.dfy}`);
+    if (label.includes("for...of")) {
+      assert.match(res.dfy, /var (e|k) := /, `${label} should keep loop binder untyped int so assignment to x is what fails:\n${res.dfy}`);
+    }
   }
 });
 
@@ -191,4 +212,44 @@ export function okCount(): number {
   assert.match(ok.dfy, /var x: nat := 0;/);
   assert.match(ok.dfy, /var i: nat := 0;/);
   assert.match(ok.dfy, /var c: Count := 1;/);
+
+  // Unannotated loops over .with / .concat / reassigned [1] must keep verifying.
+  const unannotatedLoops = verifyDafny(`//@ verify
+//@ ensures \\result === -1
+export function firstWith(): number {
+  for (const e of [0].with(0, -1)) return e;
+  return -1;
+}
+
+//@ verify
+//@ ensures \\result === -1
+export function lastConcat(): number {
+  let out = 0;
+  for (const e of [0].concat([-1])) {
+    //@ invariant _e_idx === 0 ==> out === 0
+    //@ invariant _e_idx === 1 ==> out === 0
+    //@ invariant _e_idx === 2 ==> out === -1
+    out = e;
+  }
+  return out;
+}
+
+//@ verify
+//@ ensures \\result === -1
+export function reassignLoopElem(): number {
+  for (let e of [1]) {
+    e = -1;
+    return e;
+  }
+  return 0;
+}
+
+//@ verify
+//@ ensures \\result === -1
+export function firstReduce(): number {
+  for (const e of [[-1].reduce((sum, v) => sum + v, 0)]) return e;
+  return 0;
+}
+`);
+  assert.equal(unannotatedLoops.status, 0, `unannotated loops should verify:\n${unannotatedLoops.output}\n${unannotatedLoops.dfy}`);
 });
