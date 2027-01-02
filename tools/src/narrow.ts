@@ -262,16 +262,24 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   return presentMatchExpr(check, inner, { kind: "bool", value: true, ty: boolTy }, boolTy, ctx);
 }
 
+/** True for bare `undefined` or `null` literals, which carry no obligations or effects. */
+function isNullishLiteral(e: TExpr): boolean {
+  return e.kind === "var" && (e.name === "undefined" || e.name === "null");
+}
+
 /** Driver (expression): `left ?? right` — nullish coalescing.
  *  → `someMatch left { Some(_v) => _v, None => right }`.
  *  Any scrutinee is allowed. Only null and undefined select the fallback. */
 function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "nullish") return null;
-  // Non-optional left operand (#352): `undefined ?? r` / `null ?? r` -> `r`; plain `x ?? r` -> `x`.
-  // Never collapse when `e.left` may still be undefined/null (e.g. unconstrained generic `T`, #435).
+  // Non-optional left operand (#352): bare `undefined ?? r` / `null ?? r` -> `r`;
+  // plain `x ?? r` -> `x`. Non-literal `null`-typed operands stay `nullish` so
+  // transform preserves their obligations/effects before yielding `r`; arbitrary
+  // `void` expressions stay un-folded so transform fails closed (TS allows
+  // `() => T` to inhabit `() => void`). Unconstrained generics also stay un-folded (#435).
   if (!isNullable(e.left.ty)) {
-    if (e.left.kind === "var" && (e.left.name === "undefined" || e.left.name === "null")) return e.right;
-    if (e.left.ty.kind === "void" || e.left.ty.kind === "null") return e.right;
+    if (isNullishLiteral(e.left)) return e.right;
+    if (e.left.ty.kind === "void" || e.left.ty.kind === "null") return null;
     if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) return null;
     return e.left;
   }
@@ -326,7 +334,7 @@ function ruleNullishIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   let thenExpr: TExpr;
   if (isNullable(e.left.ty)) {
     thenExpr = ruleNullish(e, ctx) ?? e;
-  } else if (!excludesUndefined(e.left, ctx.decls, ctx.typeParams)) {
+  } else if (e.left.ty.kind === "null" || !excludesUndefined(e.left, ctx.decls, ctx.typeParams)) {
     return null;
   } else {
     thenExpr = e.left;
@@ -348,7 +356,7 @@ function ruleOptChainIndex(e: TExpr, ctx: CondCtx): TExpr | null {
   let body: TExpr;
   if (isNullable(e.obj.ty)) {
     body = ruleOptChain(e, ctx) ?? e;
-  } else if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) {
+  } else if (e.obj.ty.kind === "null" || !excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) {
     return null;
   } else {
     body = applyChain(e.obj, e.chain); // arr[i] — in bounds under `cond`
@@ -388,13 +396,16 @@ function ruleOptionalIndexBinding(s: TStmt, ctx: CondCtx): TStmt | null {
  *  and transform substitutes references in the chain arguments. */
 function ruleOptChain(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "optChain") return null;
-  // Non-optional receiver (#352): `undefined?.foo` / `null?.foo` -> `undefined`; plain `s?.length` -> `s.length`.
-  // Never strip `?.` when `e.obj` may still be undefined/null (e.g. unconstrained generic `T`, #435).
+  // Non-optional receiver (#352): bare `undefined?.foo` / `null?.foo` -> `undefined`;
+  // plain `s?.length` -> `s.length`. Non-literal `null`-typed receivers stay
+  // `optChain` so transform preserves their obligations/effects before yielding
+  // `undefined`; arbitrary `void` expressions and unconstrained generics stay
+  // un-folded so transform fails closed (#435).
   if (!isNullable(e.obj.ty)) {
-    if ((e.obj.kind === "var" && (e.obj.name === "undefined" || e.obj.name === "null")) ||
-        e.obj.ty.kind === "void" || e.obj.ty.kind === "null") {
+    if (isNullishLiteral(e.obj)) {
       return { kind: "var", name: "undefined", ty: { kind: "void" } };
     }
+    if (e.obj.ty.kind === "void" || e.obj.ty.kind === "null") return null;
     if (!excludesUndefined(e.obj, ctx.decls, ctx.typeParams)) return null;
     return applyChain(e.obj, e.chain);
   }
